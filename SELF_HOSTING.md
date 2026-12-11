@@ -91,4 +91,4 @@ Required acceptance checks:
 8. stage1/stage2 reproduction gate.
 
 
-The Heme-written WASM backend currently covers scalar `i32`/`i64`/`bool` expressions plus static strings and `print`, locals, mutation, `if`, `while`, direct calls, and recursion; generated recursive fib modules validate and execute correctly.
+The Heme-written WASM backend currently covers scalar `i32`/`i64`/`bool` expressions plus static/runtime strings, `concat`, `substring`, indexing, `len`, and `print`, locals, mutation, `if`, `while`, direct calls, and recursion; generated recursive fib modules validate and execute correctly.

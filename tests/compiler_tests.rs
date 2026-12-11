@@ -827,7 +827,7 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     assert_eq!(status.code(), Some(0));
     let wasm = fs::read(&output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
-    assert_eq!(wasm.len(), 73);
+    assert_eq!(wasm.len(), 98);
 
     fs::write(&input, "fn main() -> i32 { let mut x = 40; x = x + 2; if x == 42 { x } else { 1 } }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
@@ -850,6 +850,11 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
 
     fs::write(&input, "fn main() -> i32 with console { print(\"hi\"); 42 }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "fn main() -> i32 { len(concat(\"he\", \"llo\")) + substring(\"hello\", 1, 3)[0] }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
