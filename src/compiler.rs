@@ -2113,14 +2113,45 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn infer_block(&mut self, block: &Block) -> Type {
-        for stmt in block.iter().rev() {
-            return match stmt {
+        self.scopes.push(HashMap::new());
+        let mut result = Type::Unit;
+        for stmt in block {
+            result = match stmt {
+                Stmt::Let { name, typ, expr, mutable, .. } => {
+                    let inferred = self.infer_expr(expr);
+                    let resolved = typ.clone().unwrap_or(inferred);
+                    self.scopes.last_mut().unwrap().insert(name.clone(), (usize::MAX, resolved, *mutable));
+                    Type::Unit
+                }
+                Stmt::Assign { expr, .. } => {
+                    self.infer_expr(expr);
+                    Type::Unit
+                }
+                Stmt::IndexAssign { array, index, expr } => {
+                    self.infer_expr(array);
+                    self.infer_expr(index);
+                    self.infer_expr(expr);
+                    Type::Unit
+                }
+                Stmt::ExprStmt(expr) => {
+                    self.infer_expr(expr);
+                    Type::Unit
+                }
                 Stmt::FinalExpr(expr) => self.infer_expr(expr),
-                Stmt::Return(_) | Stmt::Break | Stmt::Continue => Type::Never,
-                _ => Type::Unit,
+                Stmt::Return(expr) => {
+                    self.infer_expr(expr);
+                    Type::Never
+                }
+                Stmt::While { cond, body } => {
+                    self.infer_expr(cond);
+                    self.infer_block(body);
+                    Type::Unit
+                }
+                Stmt::Break | Stmt::Continue => Type::Never,
             };
         }
-        Type::Unit
+        self.scopes.pop();
+        result
     }
 
     fn encode_expr(&mut self, expr: &Expr) -> Vec<u8> {

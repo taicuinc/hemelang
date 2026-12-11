@@ -43,11 +43,12 @@ Implemented enough for the first compiler components:
 Status: started.
 
 - `selfhost/lexer.heme` implements the Heme lexer in Heme, including keywords, fixed-width integer tokens, strings/escapes, comments, operators, and structured token/result enums. It is compiled by the bootstrap into validated WASM and a native ELF test executable.
-- `selfhost/parser.heme` now parses the core module/function/statement/expression subset into a recursive typed AST written in Heme. It covers enough for the Fibonacci fixture, including precedence, calls, conditionals, loops, returns, mutable bindings, assignments, primitive types, parameters, effects, and imports.
+- `selfhost/parser.heme` now parses the current executable language into a recursive typed AST written in Heme: modules, imports, enum declarations, composite types, functions, precedence-aware expressions, arrays, records, tuples, indexing/field access, enum construction, pattern matching, loops, mutable bindings, assignments, returns, parameters, and effects. Its regression fixture parses all checked-in examples plus `selfhost/lexer.heme` and `selfhost/parser.heme` itself.
+- The self-hosted lexer uses a dynamically growing token buffer rather than quadratic token-vector appends. Native executables now reserve a larger bootstrap arena so these compiler-sized workloads can run before ownership/freeing exists.
 
 Still to write in Heme:
 
-- the remaining lossless parser surface: enum declarations, array/record literals, indexing/field postfix syntax, enum construction, pattern matching, composite types, and comments/trivia preservation;
+- lossless trivia/comment preservation and exact source spans in the AST;
 - canonical AST and semantic hashing;
 - type/effect checker;
 - WASM emitter;

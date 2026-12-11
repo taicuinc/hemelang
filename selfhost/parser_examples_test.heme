@@ -1,0 +1,121 @@
+import "parser";
+
+fn exprs_size(xs: [ExprNode]) -> i32 {
+  let mut out = 0;
+  let mut i = 0;
+  while i < len(xs) {
+    out = out + expr_size(xs[i]);
+    i = i + 1;
+  }
+  out
+}
+
+fn stmts_size(xs: [StmtNode]) -> i32 {
+  let mut out = 0;
+  let mut i = 0;
+  while i < len(xs) {
+    out = out + stmt_size(xs[i]);
+    i = i + 1;
+  }
+  out
+}
+
+fn arms_size(xs: [MatchArmNode]) -> i32 {
+  let mut out = 0;
+  let mut i = 0;
+  while i < len(xs) {
+    match xs[i] {
+      MatchArmNode::Arm(arm) => { out = out + stmts_size(arm.body); }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn record_fields_size(xs: [RecordFieldNode]) -> i32 {
+  let mut out = 0;
+  let mut i = 0;
+  while i < len(xs) {
+    match xs[i] {
+      RecordFieldNode::RecordField(field) => { out = out + expr_size(field.value); }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn expr_size(expr: ExprNode) -> i32 {
+  match expr {
+    ExprNode::EInt(x) => { 1 }
+    ExprNode::EI64(x) => { 1 }
+    ExprNode::EBool(x) => { 1 }
+    ExprNode::EString(x) => { 1 }
+    ExprNode::EVar(x) => { 1 }
+    ExprNode::EUnary(x) => { 1 + expr_size(x.expr) }
+    ExprNode::EBinary(x) => { 1 + expr_size(x.left) + expr_size(x.right) }
+    ExprNode::ECall(x) => { 1 + exprs_size(x.args) }
+    ExprNode::EIf(x) => { 1 + expr_size(x.cond) + stmts_size(x.then_body) + stmts_size(x.else_body) }
+    ExprNode::EArray(xs) => { 1 + exprs_size(xs) }
+    ExprNode::EIndex(x) => { 1 + expr_size(x.target) + expr_size(x.index) }
+    ExprNode::ETupleIndex(x) => { 1 + expr_size(x.target) }
+    ExprNode::ERecord(xs) => { 1 + record_fields_size(xs) }
+    ExprNode::EField(x) => { 1 + expr_size(x.target) }
+    ExprNode::EEnumConstruct(x) => { 1 + expr_size(x.payload) }
+    ExprNode::EMatch(x) => { 1 + expr_size(x.scrutinee) + arms_size(x.arms) }
+  }
+}
+
+fn stmt_size(stmt: StmtNode) -> i32 {
+  match stmt {
+    StmtNode::SLet(x) => { expr_size(x.value) }
+    StmtNode::SExpr(x) => { expr_size(x) }
+    StmtNode::SFinal(x) => { expr_size(x) }
+    StmtNode::SAssign(x) => { expr_size(x.value) }
+    StmtNode::SIndexAssign(x) => { expr_size(x.target) + expr_size(x.index) + expr_size(x.value) }
+    StmtNode::SReturn(x) => { expr_size(x) }
+    StmtNode::SWhile(x) => { expr_size(x.cond) + stmts_size(x.body) }
+    StmtNode::SBreak => { 0 }
+    StmtNode::SContinue => { 0 }
+  }
+}
+
+fn function_size(value: FunctionNode) -> i32 {
+  match value {
+    FunctionNode::Function(f) => { stmts_size(f.body) }
+  }
+}
+
+fn check_source(path: str) -> i32 with fs, console {
+  match parse_module_source(read_file(path)) {
+    ModuleResult::Error(message) => {
+      print(concat("ERR ", concat(path, concat(": ", concat(message, "\n")))));
+      1
+    }
+    ModuleResult::ModuleOk(result) => {
+      match result.value {
+        ModuleNode::Module(module) => {
+          print(concat("OK ", concat(path, "\n")));
+          0
+        }
+      }
+    }
+  }
+}
+
+fn main() -> i32 with fs, console {
+  let mut total = 0;
+  total = total + check_source("examples/fib.heme");
+  total = total + check_source("examples/arrays.heme");
+  total = total + check_source("examples/allocated-array.heme");
+  total = total + check_source("examples/records.heme");
+  total = total + check_source("examples/tuples.heme");
+  total = total + check_source("examples/variants.heme");
+  total = total + check_source("examples/typed-arrays.heme");
+  total = total + check_source("examples/int-to-string.heme");
+  total = total + check_source("examples/loop-control.heme");
+  total = total + check_source("examples/file-effects.heme");
+  total = total + check_source("examples/imports.heme");
+  total = total + check_source("selfhost/lexer.heme");
+  total = total + check_source("selfhost/parser.heme");
+  total
+}

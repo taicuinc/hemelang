@@ -685,6 +685,22 @@ fn self_hosted_parser_builds_fibonacci_ast() {
 }
 
 #[test]
+fn self_hosted_parser_parses_examples_and_itself() {
+    let module = load_module(&PathBuf::from("selfhost/parser_examples_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("selfhost-parser-examples-native");
+    write_native_executable(&module, &path).unwrap();
+    let output = run_executable_output(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches("OK ").count(), 13);
+    assert!(stdout.contains("OK selfhost/parser.heme"));
+}
+
+#[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";
     let ours = "fn main() -> i32 { 1 }\n\nfn ours() -> i32 { 2 }\n";

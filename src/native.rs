@@ -1242,7 +1242,7 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
         }
     }
 
-    let heap_size = 2 * 1024 * 1024u64;
+    let heap_size = 64 * 1024 * 1024u64;
     let heap_base = (base_vaddr + code_offset as u64 + image.len() as u64 + 15) & !15;
     image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&(heap_base as u32).to_le_bytes());
     let total_size = (code_offset + image.len()) as u64;
