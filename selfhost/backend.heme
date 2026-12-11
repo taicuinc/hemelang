@@ -785,6 +785,9 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
       }
     }
     ExprNode::ECall(x) => {
+      let exact = exact_type_code(expr_exact_type(expr, env, fns));
+      if exact >= 0 { return exact; } else {
+      };
       if x.name == "read_file" || x.name == "arg" || x.name == "concat" || x.name == "substring" || x.name == "bytepack" || x.name == "byte_string" {
         1
       } else {
@@ -833,7 +836,10 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
       }
     }
     ExprNode::EEnumConstruct(x) => { 4 }
-    ExprNode::EMatch(x) => { 0 }
+    ExprNode::EMatch(x) => {
+      let exact = exact_type_code(expr_exact_type(expr, env, fns));
+      if exact >= 0 { exact } else { 0 }
+    }
   }
 }
 
@@ -1951,25 +1957,25 @@ fn memo_probe_patch(buf: { data: [mut i32], len: i32 }, patch: i32, target: i32)
 }
 
 fn emit_memo_probe(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { data: [mut i32], len: i32 } {
-  let hashed = emit_bytes(buf, [137, 248, 37, 255, 3, 0, 0, 193, 224, 4, 186, 16, 0, 80, 0, 72, 1, 194, 131, 58, 0]);
+  let hashed = emit_bytes(buf, [72, 137, 248, 37, 255, 3, 0, 0, 193, 224, 5, 186, 16, 0, 80, 0, 72, 1, 194, 131, 58, 0]);
   let empty_jump = emit2(hashed, 15, 132);
   let empty_patch = buf_len(empty_jump);
   let empty_space = push_le32(empty_jump, 0);
-  let key_check = emit3(empty_space, 57, 122, 4);
+  let key_check = emit4(empty_space, 72, 57, 122, 8);
   let collision_jump = emit2(key_check, 15, 133);
   let collision_patch = buf_len(collision_jump);
   let collision_space = push_le32(collision_jump, 0);
-  let function_check = emit3(collision_space, 129, 122, 8);
+  let function_check = emit3(collision_space, 129, 122, 16);
   let function_imm = push_le32(function_check, function_id);
   let function_jump = emit2(function_imm, 15, 133);
   let function_patch = buf_len(function_jump);
   let function_space = push_le32(function_jump, 0);
-  let hit = emit3(function_space, 139, 66, 12);
+  let hit = emit4(function_space, 72, 139, 66, 24);
   let hit_done = emit2(hit, 201, 195);
   let miss_target = buf_len(hit_done);
   let saved = emit2(hit_done, 65, 86);
   let slot_saved = emit3(saved, 73, 137, 214);
-  let invalidated = emit_bytes(slot_saved, [65, 199, 6, 0, 0, 0, 0, 65, 137, 126, 4, 65, 199, 70, 8]);
+  let invalidated = emit_bytes(slot_saved, [65, 199, 6, 0, 0, 0, 0, 73, 137, 126, 8, 65, 199, 70, 16]);
   let ready = push_le32(invalidated, function_id);
   let patched_empty = memo_probe_patch(ready, empty_patch, miss_target);
   let patched_collision = memo_probe_patch(patched_empty, collision_patch, miss_target);
@@ -1977,7 +1983,7 @@ fn emit_memo_probe(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { da
 }
 
 fn emit_memo_epilogue(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [65, 137, 70, 12, 65, 199, 6, 1, 0, 0, 0, 65, 94])
+  emit_bytes(buf, [73, 137, 70, 24, 65, 199, 6, 1, 0, 0, 0, 65, 94])
 }
 
 fn param_is_i32(param: ParamNode) -> bool {
@@ -2001,27 +2007,19 @@ fn param_is_i32(param: ParamNode) -> bool {
   }
 }
 
-fn memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }) -> bool {
-  if len(f.params) == 1 && len(f.effects) == 0 && !stmt_list_has_return(f.body, 0) {
-    match f.return_type {
-      TypeNode::TI32 => {
-param_is_i32(f.params[0])
-      }
-      TypeNode::TI64 => { false }
-      TypeNode::TBool => { false }
-      TypeNode::TStr => { false }
-      TypeNode::TUnit => { false }
-      TypeNode::TNever => { false }
-      TypeNode::TArray(x) => { false }
-      TypeNode::TSlice(x) => { false }
-      TypeNode::TMutSlice(x) => { false }
-      TypeNode::TTuple(x) => { false }
-      TypeNode::TRecord(x) => { false }
-      TypeNode::TEnum(x) => { false }
-    }
-  } else {
-    false
+
+fn memo_scalar_code(code: i32) -> bool {
+  code == 0 || code == 5 || code == 6
+}
+
+fn param_type_code(param: ParamNode) -> i32 {
+  match param {
+    ParamNode::Param(p) => { type_code(p.typ) }
   }
+}
+
+fn memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }) -> bool {
+  len(f.params) == 1 && len(f.effects) == 0 && !stmt_list_has_return(f.body, 0) && memo_scalar_code(type_code(f.return_type)) && memo_scalar_code(param_type_code(f.params[0]))
 }
 
 fn emit_function(buf: { data: [mut i32], len: i32 }, node: FunctionNode, fns: BackendEnv) -> FunctionEmitResult {

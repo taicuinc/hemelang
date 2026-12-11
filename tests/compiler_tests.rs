@@ -880,6 +880,11 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(status.code(), Some(0));
     assert_eq!(run_executable(&output).code(), Some(2));
 
+    fs::write(&input, "fn biginc(n: i64) -> i64 { n + 1i64 }\nfn fib64(n: i64) -> i64 { if n < 2i64 { n } else { fib64(n - 1i64) + fib64(n - 2i64) } }\nfn main() -> i32 { i32(biginc(4294967296i64) >> 32i64) + i32(fib64(30i64) % 256i64) }\n").unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(run_executable(&output).code(), Some(41));
+
     fs::write(&input, "fn inc(n: i32) -> i32 { n + 1 }\nfn double(n: i32) -> i32 { n + n }\nfn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { inc(5) * 100 + double(5) + fib(30) % 256 }\n").unwrap();
     let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
