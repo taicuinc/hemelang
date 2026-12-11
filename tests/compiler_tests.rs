@@ -827,7 +827,7 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     assert_eq!(status.code(), Some(0));
     let wasm = fs::read(&output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
-    assert_eq!(wasm.len(), 98);
+    assert_eq!(wasm.len(), 176);
 
     fs::write(&input, "fn main() -> i32 { let mut x = 40; x = x + 2; if x == 42 { x } else { 1 } }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
@@ -870,6 +870,11 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
 
     fs::write(&input, "fn main() -> i32 { if concat(\"he\", \"llo\") == \"hello\" { 42 } else { 1 } }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "fn main() -> i32 with fs { len(read_file(\"examples/fib.heme\")) }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
