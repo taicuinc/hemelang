@@ -847,6 +847,8 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
         ("fn main() -> i32 { let mut xs = array(3, 7); xs[1] = 9; xs[0] + xs[1] + xs[2] }\n", 23),
         ("fn main() -> i32 { let r = { a: 4, b: 6 }; r.a + r.b }\n", 10),
         ("fn main() -> i32 { let p = tuple(4, \"hi\"); p.0 + len(p.1) }\n", 6),
+        ("fn pick(r: { value: str }) -> i32 { if r.value == \"a\" { 7 } else { 1 } }\nfn main() -> i32 { pick({ value: \"a\" }) }\n", 7),
+        ("fn main() -> i32 { let p = tuple(1, \"a\"); if p.1 == \"a\" { 7 } else { 1 } }\n", 7),
         ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::Some(41); match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 0 } } }\n", 42),
         ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::None; match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 7 } } }\n", 7),
         ("fn side() -> i32 { 1 / 0 }\nfn main() -> i32 { if false && side() == 0 { 1 } else { if true || side() == 0 { 9 } else { 2 } } }\n", 9),

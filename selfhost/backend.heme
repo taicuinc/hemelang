@@ -160,7 +160,7 @@ fn stmt_as_final_int(stmt: StmtNode) -> IntExprResult {
 
 enum BackendEnv {
   BEmpty,
-  BCons({ name: str, slot: i32, aux: i32, parent: BackendEnv })
+  BCons({ name: str, slot: i32, aux: i32, typ: TypeNode, parent: BackendEnv })
 }
 
 enum SlotResult {
@@ -173,7 +173,11 @@ fn backend_env_push(env: BackendEnv, name: str, slot: i32) -> BackendEnv {
 }
 
 fn backend_env_push_typed(env: BackendEnv, name: str, slot: i32, typ: i32) -> BackendEnv {
-  BackendEnv::BCons({ name: name, slot: slot, aux: typ, parent: env })
+  BackendEnv::BCons({ name: name, slot: slot, aux: typ, typ: TypeNode::TNever, parent: env })
+}
+
+fn backend_env_push_exact(env: BackendEnv, name: str, slot: i32, typ: TypeNode) -> BackendEnv {
+  BackendEnv::BCons({ name: name, slot: slot, aux: type_code(typ), typ: typ, parent: env })
 }
 
 fn backend_env_lookup(env: BackendEnv, name: str) -> SlotResult {
@@ -194,8 +198,8 @@ enum FunctionSlotResult {
   FunctionSlotMissing
 }
 
-fn function_env_push(env: BackendEnv, name: str, position: i32, arity: i32, typ: i32) -> BackendEnv {
-  BackendEnv::BCons({ name: name, slot: position, aux: arity + typ * 16, parent: env })
+fn function_env_push(env: BackendEnv, name: str, position: i32, arity: i32, typ: TypeNode) -> BackendEnv {
+  BackendEnv::BCons({ name: name, slot: position, aux: arity + type_code(typ) * 16, typ: typ, parent: env })
 }
 
 fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
@@ -518,6 +522,243 @@ fn backend_env_type(env: BackendEnv, name: str) -> i32 {
   }
 }
 
+
+enum ExactTypeResult {
+  TypeKnown(TypeNode),
+  TypeUnknown
+}
+
+fn type_is_never(typ: TypeNode) -> bool {
+  match typ {
+    TypeNode::TI32 => { false }
+    TypeNode::TI64 => { false }
+    TypeNode::TBool => { false }
+    TypeNode::TStr => { false }
+    TypeNode::TUnit => { false }
+    TypeNode::TNever => { true }
+    TypeNode::TArray(x) => { false }
+    TypeNode::TSlice(x) => { false }
+    TypeNode::TMutSlice(x) => { false }
+    TypeNode::TTuple(x) => { false }
+    TypeNode::TRecord(x) => { false }
+    TypeNode::TEnum(x) => { false }
+  }
+}
+
+fn backend_env_exact_type(env: BackendEnv, name: str) -> ExactTypeResult {
+  match env {
+    BackendEnv::BEmpty => { ExactTypeResult::TypeUnknown }
+    BackendEnv::BCons(x) => {
+      if x.name == name {
+        if type_is_never(x.typ) { ExactTypeResult::TypeUnknown } else { ExactTypeResult::TypeKnown(x.typ) }
+      } else {
+        backend_env_exact_type(x.parent, name)
+      }
+    }
+  }
+}
+
+fn type_elem_exact(typ: TypeNode) -> ExactTypeResult {
+  match typ {
+    TypeNode::TI32 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TI64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TBool => { ExactTypeResult::TypeUnknown }
+    TypeNode::TStr => { ExactTypeResult::TypeKnown(TypeNode::TI32) }
+    TypeNode::TUnit => { ExactTypeResult::TypeUnknown }
+    TypeNode::TNever => { ExactTypeResult::TypeUnknown }
+    TypeNode::TArray(x) => { ExactTypeResult::TypeKnown(x.elem) }
+    TypeNode::TSlice(x) => { ExactTypeResult::TypeKnown(x.elem) }
+    TypeNode::TMutSlice(x) => { ExactTypeResult::TypeKnown(x.elem) }
+    TypeNode::TTuple(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TRecord(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TEnum(x) => { ExactTypeResult::TypeUnknown }
+  }
+}
+
+fn record_type_field(fields: [mut TypeFieldNode], name: str, index: i32) -> ExactTypeResult {
+  if index >= len(fields) {
+    ExactTypeResult::TypeUnknown
+  } else {
+    match fields[index] {
+      TypeFieldNode::TypeField(field) => {
+        if field.name == name { ExactTypeResult::TypeKnown(field.typ) } else { record_type_field(fields, name, index + 1) }
+      }
+    }
+  }
+}
+
+fn record_type_exact(typ: TypeNode, name: str) -> ExactTypeResult {
+  match typ {
+    TypeNode::TI32 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TI64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TBool => { ExactTypeResult::TypeUnknown }
+    TypeNode::TStr => { ExactTypeResult::TypeUnknown }
+    TypeNode::TUnit => { ExactTypeResult::TypeUnknown }
+    TypeNode::TNever => { ExactTypeResult::TypeUnknown }
+    TypeNode::TArray(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TSlice(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TMutSlice(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TTuple(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TRecord(fields) => { record_type_field(fields, name, 0) }
+    TypeNode::TEnum(x) => { ExactTypeResult::TypeUnknown }
+  }
+}
+
+fn exact_type_code(result: ExactTypeResult) -> i32 {
+  match result {
+    ExactTypeResult::TypeUnknown => { 0 - 1 }
+    ExactTypeResult::TypeKnown(typ) => { type_code(typ) }
+  }
+}
+
+fn record_literal_type(xs: [mut RecordFieldNode], env: BackendEnv, fns: BackendEnv) -> ExactTypeResult {
+  let dummy_field = TypeFieldNode::TypeField({ name: "", typ: TypeNode::TNever });
+  let mut fields = array(len(xs), dummy_field);
+  let mut ok = true;
+  let mut i = 0;
+  while i < len(xs) {
+    match xs[i] {
+      RecordFieldNode::RecordField(field) => {
+        match expr_exact_type(field.value, env, fns) {
+          ExactTypeResult::TypeUnknown => { ok = false; }
+          ExactTypeResult::TypeKnown(typ) => {
+            fields[i] = TypeFieldNode::TypeField({ name: field.name, typ: typ });
+          }
+        }
+      }
+    };
+    i = i + 1;
+  }
+  if ok { ExactTypeResult::TypeKnown(TypeNode::TRecord(fields)) } else { ExactTypeResult::TypeUnknown }
+}
+
+fn tuple_literal_type(args: [mut ExprNode], env: BackendEnv, fns: BackendEnv) -> ExactTypeResult {
+  let mut types = array(len(args), TypeNode::TNever);
+  let mut ok = true;
+  let mut i = 0;
+  while i < len(args) {
+    match expr_exact_type(args[i], env, fns) {
+      ExactTypeResult::TypeUnknown => { ok = false; }
+      ExactTypeResult::TypeKnown(typ) => { types[i] = typ; }
+    };
+    i = i + 1;
+  }
+  if ok { ExactTypeResult::TypeKnown(TypeNode::TTuple(types)) } else { ExactTypeResult::TypeUnknown }
+}
+
+fn block_exact_type(body: [mut StmtNode], env: BackendEnv, fns: BackendEnv) -> ExactTypeResult {
+  match block_as_final_expr(body) {
+    FinalExprResult::NoFinalExpr => { ExactTypeResult::TypeUnknown }
+    FinalExprResult::FinalExpr(expr) => { expr_exact_type(expr, env, fns) }
+  }
+}
+
+fn tuple_index_type(types: [mut TypeNode], index: i32) -> ExactTypeResult {
+  if index >= 0 && index < len(types) { ExactTypeResult::TypeKnown(types[index]) } else { ExactTypeResult::TypeUnknown }
+}
+
+fn tuple_type_index(typ: TypeNode, index: i32) -> ExactTypeResult {
+  match typ {
+    TypeNode::TI32 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TI64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TBool => { ExactTypeResult::TypeUnknown }
+    TypeNode::TStr => { ExactTypeResult::TypeUnknown }
+    TypeNode::TUnit => { ExactTypeResult::TypeUnknown }
+    TypeNode::TNever => { ExactTypeResult::TypeUnknown }
+    TypeNode::TArray(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TSlice(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TMutSlice(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TTuple(types) => { tuple_index_type(types, index) }
+    TypeNode::TRecord(x) => { ExactTypeResult::TypeUnknown }
+    TypeNode::TEnum(x) => { ExactTypeResult::TypeUnknown }
+  }
+}
+
+fn expr_exact_type(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> ExactTypeResult {
+  match expr {
+    ExprNode::EInt(x) => { ExactTypeResult::TypeKnown(TypeNode::TI32) }
+    ExprNode::EI64(x) => { ExactTypeResult::TypeKnown(TypeNode::TI64) }
+    ExprNode::EBool(x) => { ExactTypeResult::TypeKnown(TypeNode::TBool) }
+    ExprNode::EString(x) => { ExactTypeResult::TypeKnown(TypeNode::TStr) }
+    ExprNode::EVar(x) => { backend_env_exact_type(env, x) }
+    ExprNode::EUnary(x) => { expr_exact_type(x.expr, env, fns) }
+    ExprNode::EBinary(x) => {
+      if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" {
+        ExactTypeResult::TypeKnown(TypeNode::TBool)
+      } else {
+        expr_exact_type(x.left, env, fns)
+      }
+    }
+    ExprNode::ECall(x) => {
+      if x.name == "len" || x.name == "write_file" || x.name == "print" || x.name == "arg_count" {
+        ExactTypeResult::TypeKnown(TypeNode::TI32)
+      } else {
+        if x.name == "read_file" || x.name == "arg" || x.name == "concat" || x.name == "substring" || x.name == "bytepack" || x.name == "byte_string" {
+          ExactTypeResult::TypeKnown(TypeNode::TStr)
+        } else {
+          if x.name == "tuple" && len(x.args) >= 2 {
+            tuple_literal_type(x.args, env, fns)
+          } else {
+            if x.name == "array" && len(x.args) == 2 {
+              match expr_exact_type(x.args[1], env, fns) {
+                ExactTypeResult::TypeUnknown => { ExactTypeResult::TypeUnknown }
+                ExactTypeResult::TypeKnown(elem) => { ExactTypeResult::TypeKnown(TypeNode::TMutSlice({ elem: elem })) }
+              }
+            } else {
+              backend_env_exact_type(fns, x.name)
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EIf(x) => {
+      match block_exact_type(x.then_body, env, fns) {
+        ExactTypeResult::TypeUnknown => { block_exact_type(x.else_body, env, fns) }
+        ExactTypeResult::TypeKnown(typ) => { ExactTypeResult::TypeKnown(typ) }
+      }
+    }
+    ExprNode::EArray(xs) => {
+      if len(xs) == 0 {
+        ExactTypeResult::TypeUnknown
+      } else {
+        match expr_exact_type(xs[0], env, fns) {
+          ExactTypeResult::TypeUnknown => { ExactTypeResult::TypeUnknown }
+          ExactTypeResult::TypeKnown(elem) => { ExactTypeResult::TypeKnown(TypeNode::TArray({ elem: elem, len: len(xs) })) }
+        }
+      }
+    }
+    ExprNode::EIndex(x) => {
+      match expr_exact_type(x.target, env, fns) {
+        ExactTypeResult::TypeUnknown => { ExactTypeResult::TypeUnknown }
+        ExactTypeResult::TypeKnown(target) => { type_elem_exact(target) }
+      }
+    }
+    ExprNode::ETupleIndex(x) => {
+      match expr_exact_type(x.target, env, fns) {
+        ExactTypeResult::TypeUnknown => { ExactTypeResult::TypeUnknown }
+        ExactTypeResult::TypeKnown(target) => { tuple_type_index(target, x.index) }
+      }
+    }
+    ExprNode::ERecord(xs) => { record_literal_type(xs, env, fns) }
+    ExprNode::EField(x) => {
+      match expr_exact_type(x.target, env, fns) {
+        ExactTypeResult::TypeUnknown => { ExactTypeResult::TypeUnknown }
+        ExactTypeResult::TypeKnown(target) => { record_type_exact(target, x.name) }
+      }
+    }
+    ExprNode::EEnumConstruct(x) => { ExactTypeResult::TypeKnown(TypeNode::TEnum(x.enum_name)) }
+    ExprNode::EMatch(x) => {
+      if len(x.arms) == 0 {
+        ExactTypeResult::TypeUnknown
+      } else {
+        match x.arms[0] {
+          MatchArmNode::Arm(arm) => { block_exact_type(arm.body, env, fns) }
+        }
+      }
+    }
+  }
+}
+
 fn block_type_code(body: [mut StmtNode], env: BackendEnv, fns: BackendEnv) -> i32 {
   match block_as_final_expr(body) {
     FinalExprResult::NoFinalExpr => { 0 }
@@ -531,7 +772,10 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
     ExprNode::EI64(x) => { 5 }
     ExprNode::EBool(x) => { 6 }
     ExprNode::EString(x) => { 1 }
-    ExprNode::EVar(x) => { backend_env_type(env, x) }
+    ExprNode::EVar(x) => {
+      let exact = exact_type_code(backend_env_exact_type(env, x));
+      if exact >= 0 { exact } else { backend_env_type(env, x) }
+    }
     ExprNode::EUnary(x) => { expr_type_code(x.expr, env, fns) }
     ExprNode::EBinary(x) => {
       if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" {
@@ -559,19 +803,33 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
       if then_type == 0 { block_type_code(x.else_body, env, fns) } else { then_type }
     }
     ExprNode::EArray(xs) => {
-      if len(xs) == 0 { 2 } else { 2 + (expr_type_code(xs[0], env, fns) + 1) * 10 }
+      let exact = exact_type_code(expr_exact_type(expr, env, fns));
+      if exact >= 0 { exact } else { 2 }
     }
     ExprNode::EIndex(x) => {
-      let target_type = expr_type_code(x.target, env, fns);
-      if target_type >= 12 { target_type / 10 - 1 } else { 0 }
+      let exact = exact_type_code(expr_exact_type(expr, env, fns));
+      if exact >= 0 {
+        exact
+      } else {
+        let target_type = expr_type_code(x.target, env, fns);
+        if target_type >= 12 { target_type / 10 - 1 } else { 0 }
+      }
     }
-    ExprNode::ETupleIndex(x) => { 0 }
+    ExprNode::ETupleIndex(x) => {
+      let exact = exact_type_code(expr_exact_type(expr, env, fns));
+      if exact >= 0 { exact } else { 0 }
+    }
     ExprNode::ERecord(xs) => { 3 }
     ExprNode::EField(x) => {
-      if x.name == "name" || x.name == "text" || x.name == "variant" || x.name == "binding" || x.name == "enum_name" || x.name == "op" || x.name == "path" || x.name == "message" {
-        1
+      let exact = exact_type_code(expr_exact_type(expr, env, fns));
+      if exact >= 0 {
+        exact
       } else {
-        2
+        if x.name == "name" || x.name == "text" || x.name == "variant" || x.name == "binding" || x.name == "enum_name" || x.name == "op" || x.name == "path" || x.name == "message" {
+          1
+        } else {
+          2
+        }
       }
     }
     ExprNode::EEnumConstruct(x) => { 4 }
@@ -1324,7 +1582,12 @@ fn emit_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: BackendEnv
       match emit_expr(buf, x.value, env, next_slot, fns) {
         EmitResult::EmitError(message) => { stmt_emit_error(message) }
         EmitResult::EmitOk(done) => {
-          stmt_emit_ok(emit_store_slot(done, next_slot), backend_env_push_typed(env, x.name, next_slot, expr_type_code(x.value, env, fns)), next_slot + 1, false)
+          let exact = expr_exact_type(x.value, env, fns);
+            let new_env = match exact {
+              ExactTypeResult::TypeUnknown => { backend_env_push_typed(env, x.name, next_slot, expr_type_code(x.value, env, fns)) }
+              ExactTypeResult::TypeKnown(typ) => { backend_env_push_exact(env, x.name, next_slot, typ) }
+            };
+            stmt_emit_ok(emit_store_slot(done, next_slot), new_env, next_slot + 1, false)
         }
       }
     }
@@ -1515,7 +1778,7 @@ fn params_env(params: [mut ParamNode]) -> BackendEnv {
   while i < len(params) {
     match params[i] {
       ParamNode::Param(p) => {
-        env = backend_env_push_typed(env, p.name, i + 1, type_code(p.typ));
+        env = backend_env_push_exact(env, p.name, i + 1, p.typ);
       }
     };
     i = i + 1;
@@ -1558,7 +1821,7 @@ fn register_module_functions(functions: [mut FunctionNode], index: i32, table_st
         if f.name == "main" {
           register_module_functions(functions, index + 1, table_start, table_index, env)
         } else {
-          register_module_functions(functions, index + 1, table_start, table_index + 1, function_env_push(env, f.name, table_start + table_index * 5, len(f.params), type_code(f.return_type)))
+          register_module_functions(functions, index + 1, table_start, table_index + 1, function_env_push(env, f.name, table_start + table_index * 5, len(f.params), f.return_type))
         }
       }
     }
