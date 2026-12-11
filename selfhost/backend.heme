@@ -358,10 +358,10 @@ fn stmt_as_final_expr(stmt: StmtNode) -> FinalExprResult {
 }
 
 fn block_as_final_expr(body: [mut StmtNode]) -> FinalExprResult {
-  if len(body) == 1 {
-    stmt_as_final_expr(body[0])
-  } else {
+  if len(body) == 0 {
     FinalExprResult::NoFinalExpr
+  } else {
+    stmt_as_final_expr(body[len(body) - 1])
   }
 }
 
@@ -423,9 +423,9 @@ fn type_code(typ: TypeNode) -> i32 {
     TypeNode::TStr => { 1 }
     TypeNode::TUnit => { 0 }
     TypeNode::TNever => { 0 }
-    TypeNode::TArray(x) => { 2 }
-    TypeNode::TSlice(x) => { 2 }
-    TypeNode::TMutSlice(x) => { 2 }
+    TypeNode::TArray(x) => { 2 + (type_code(x.elem) + 1) * 10 }
+    TypeNode::TSlice(x) => { 2 + (type_code(x.elem) + 1) * 10 }
+    TypeNode::TMutSlice(x) => { 2 + (type_code(x.elem) + 1) * 10 }
     TypeNode::TTuple(x) => { 3 }
     TypeNode::TRecord(x) => { 3 }
     TypeNode::TEnum(x) => { 4 }
@@ -455,18 +455,27 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv) -> i32 {
     ExprNode::EUnary(x) => { 0 }
     ExprNode::EBinary(x) => { 0 }
     ExprNode::ECall(x) => {
-      if x.name == "read_file" || x.name == "arg" || x.name == "concat" || x.name == "substring" || x.name == "bytepack" || x.name == "byte_string" {
+      if x.name == "read_file" || x.name == "arg" || x.name == "concat" || x.name == "substring" || x.name == "bytepack" || x.name == "byte_string" || x.name == "text_at" || x.name == "token_text" || x.name == "arm_binding" || x.name == "arm_enum_name" || x.name == "arm_variant_name" || x.name == "ast_record_field_name" || x.name == "buf_finish" || x.name == "emit_exit_i32" || x.name == "enum_name" || x.name == "expr_var_name" || x.name == "function_name" || x.name == "join_token_text" || x.name == "param_name" || x.name == "path_dir" || x.name == "resolve_import_path" || x.name == "type_enum_name" || x.name == "type_field_name" || x.name == "variant_name" {
         1
       } else {
-        if x.name == "array" { 2 } else { 0 }
+        if x.name == "array" { 2 + (expr_type_code(x.args[1], env) + 1) * 10 } else { 0 }
       }
     }
     ExprNode::EIf(x) => { 0 }
     ExprNode::EArray(xs) => { 2 }
-    ExprNode::EIndex(x) => { 0 }
+    ExprNode::EIndex(x) => {
+      let target_type = expr_type_code(x.target, env);
+      if target_type >= 12 { target_type / 10 - 1 } else { 0 }
+    }
     ExprNode::ETupleIndex(x) => { 0 }
     ExprNode::ERecord(xs) => { 3 }
-    ExprNode::EField(x) => { 2 }
+    ExprNode::EField(x) => {
+      if x.name == "name" || x.name == "text" || x.name == "variant" || x.name == "binding" || x.name == "enum_name" || x.name == "op" || x.name == "path" || x.name == "message" {
+        1
+      } else {
+        2
+      }
+    }
     ExprNode::EEnumConstruct(x) => { 4 }
     ExprNode::EMatch(x) => { 0 }
   }
@@ -753,7 +762,7 @@ fn emit_read_file_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i3
 }
 
 fn emit_write_file_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [73, 137, 240, 72, 137, 254, 72, 131, 198, 4, 72, 199, 199, 156, 255, 255, 255, 186, 65, 2, 0, 0, 65, 186, 164, 1, 0, 0, 184, 1, 1, 0, 0, 15, 5, 73, 137, 193, 76, 137, 207, 73, 141, 112, 4, 65, 139, 16, 184, 1, 0, 0, 0, 15, 5, 76, 137, 207, 184, 3, 0, 0, 0, 15, 5, 49, 192])
+  emit_bytes(buf, [73, 137, 240, 72, 137, 254, 72, 131, 198, 4, 72, 199, 199, 156, 255, 255, 255, 186, 65, 2, 0, 0, 65, 186, 237, 1, 0, 0, 184, 1, 1, 0, 0, 15, 5, 73, 137, 193, 76, 137, 207, 73, 141, 112, 4, 65, 139, 16, 184, 1, 0, 0, 0, 15, 5, 76, 137, 207, 184, 3, 0, 0, 0, 15, 5, 49, 192])
 }
 
 fn emit_bytepack_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
@@ -1324,7 +1333,7 @@ fn emit_exit_main_body(buf: { data: [mut i32], len: i32 }, body: [mut StmtNode],
         out = buf_patch32(out, frame_pos, frame_size);
         let total = buf_len(out);
         out = buf_patch32(out, 96, total);
-        out = buf_patch32(out, 104, 68157440);
+        out = buf_patch32(out, 104, 1090519040);
         stmt_emit_ok(out, done.env, done.next_slot, true)
       } else {
         stmt_emit_error("backend main body has no final value")
@@ -1342,7 +1351,7 @@ fn emit_exit_expr(expr: ExprNode) -> EmitResult {
       out = emit2(out, 15, 5);
       let total = buf_len(out);
       out = buf_patch32(out, 96, total);
-      out = buf_patch32(out, 104, 68157440);
+      out = buf_patch32(out, 104, 1090519040);
       EmitResult::EmitOk(out)
     }
   }

@@ -868,6 +868,29 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(run_executable(&output).code(), Some(30));
     assert_eq!(fs::read("/tmp/heme-stage1-bytes").unwrap(), b"ABC");
 
+    let stage2 = temp_path("heme-stage2");
+    let status = Command::new(&stage1)
+        .arg("selfhost/compiler_driver.heme")
+        .arg(&stage2)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let stage3 = temp_path("heme-stage3");
+    let status = Command::new(&stage2)
+        .arg("selfhost/compiler_driver.heme")
+        .arg(&stage3)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(fs::read(&stage2).unwrap(), fs::read(&stage3).unwrap());
+
+    fs::write(&input, "fn main() -> i32 { 42 }\n").unwrap();
+    let status = Command::new(&stage3).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(run_executable(&output).code(), Some(42));
+
+    let _ = fs::remove_file(&stage2);
+    let _ = fs::remove_file(&stage3);
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
     let _ = fs::remove_file(&output);
