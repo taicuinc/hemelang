@@ -503,6 +503,16 @@ fn wasm_scan_function_strings(functions: [mut FunctionNode], index: i32, env: Wa
   }
 }
 
+fn wasm_loop_depth(env: WasmEnv) -> i32 {
+  let depth = wasm_env_slot(env, "$loop");
+  if depth < 0 { 0 } else { depth }
+}
+
+fn wasm_loop_env(env: WasmEnv) -> WasmEnv {
+  let depth = wasm_loop_depth(env);
+  if depth == 0 { env } else { wasm_env_push(env, "$loop", depth + 1, TypeNode::TI32) }
+}
+
 fn wasm_stmt_result_width(stmt: StmtNode, env: WasmEnv, fns: WasmEnv) -> i32 {
   match stmt {
     StmtNode::SLet(x) => { 0 }
@@ -892,11 +902,11 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
         WasmEmit::WOk(cond_done) => {
           let if_done = wbuf_push(wbuf_push(cond_done, 4), if wasm_body_result_width(x.then_body, 0, env, fns) == 64 { 126 } else { 127 });
-          match wasm_encode_stmt_list(if_done, x.then_body, 0, env, next_slot, fns) {
+          match wasm_encode_stmt_list(if_done, x.then_body, 0, wasm_loop_env(env), next_slot, fns) {
             WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
             WasmStmtEmit::WSOk(then_done) => {
               let else_started = wbuf_push(then_done.buf, 5);
-              match wasm_encode_stmt_list(else_started, x.else_body, 0, env, next_slot, fns) {
+              match wasm_encode_stmt_list(else_started, x.else_body, 0, wasm_loop_env(env), next_slot, fns) {
                 WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
                 WasmStmtEmit::WSOk(else_done) => { WasmEmit::WOk(wbuf_push(else_done.buf, 11)) }
               }
@@ -1027,7 +1037,7 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
         WasmEmit::WOk(cond_done) => {
           let tested = wbuf_bytes(cond_done, [69, 13, 1], 0);
-          match wasm_encode_stmt_list(tested, x.body, 0, env, next_slot, fns) {
+          match wasm_encode_stmt_list(tested, x.body, 0, wasm_env_push(env, "$loop", 1, TypeNode::TI32), next_slot, fns) {
             WasmStmtEmit::WSError(message) => { wasm_stmt_error(message) }
             WasmStmtEmit::WSOk(done) => {
               wasm_stmt_ok(wbuf_bytes(done.buf, [12, 0, 11, 11], 0), env, done.next_slot, false)
@@ -1036,8 +1046,14 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
         }
       }
     }
-    StmtNode::SBreak => { wasm_stmt_error("wasm backend does not support break yet") }
-    StmtNode::SContinue => { wasm_stmt_error("wasm backend does not support continue yet") }
+    StmtNode::SBreak => {
+      let depth = wasm_loop_depth(env);
+      if depth == 0 { wasm_stmt_error("break outside loop") } else { wasm_stmt_ok(push_uleb(wbuf_push(buf, 12), depth), env, next_slot, false) }
+    }
+    StmtNode::SContinue => {
+      let depth = wasm_loop_depth(env);
+      if depth == 0 { wasm_stmt_error("continue outside loop") } else { wasm_stmt_ok(push_uleb(wbuf_push(buf, 12), depth - 1), env, next_slot, false) }
+    }
   }
 }
 
