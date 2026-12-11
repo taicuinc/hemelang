@@ -1,0 +1,186 @@
+import "parser";
+
+enum BackendResult {
+  BackendOk(str),
+  BackendError(str)
+}
+
+fn buf_new(cap: i32) -> { data: [mut i32], len: i32 } {
+  { data: array(cap, 0), len: 0 }
+}
+
+fn buf_push(buf: { data: [mut i32], len: i32 }, byte: i32) -> { data: [mut i32], len: i32 } {
+  if buf.len < len(buf.data) {
+    buf.data[buf.len] = byte & 255;
+    { data: buf.data, len: buf.len + 1 }
+  } else {
+    let mut grown = array(len(buf.data) * 2, 0);
+    let mut i = 0;
+    while i < buf.len {
+      grown[i] = buf.data[i];
+      i = i + 1;
+    }
+    grown[buf.len] = byte & 255;
+    { data: grown, len: buf.len + 1 }
+  }
+}
+
+fn buf_bytes(buf: { data: [mut i32], len: i32 }) -> [mut i32] {
+  buf.data
+}
+
+fn buf_len(buf: { data: [mut i32], len: i32 }) -> i32 {
+  buf.len
+}
+
+fn push_le16(buf: { data: [mut i32], len: i32 }, value: i32) -> { data: [mut i32], len: i32 } {
+  let one = buf_push(buf, value);
+  buf_push(one, value >> 8)
+}
+
+fn push_le32(buf: { data: [mut i32], len: i32 }, value: i32) -> { data: [mut i32], len: i32 } {
+  let one = buf_push(buf, value);
+  let two = buf_push(one, value >> 8);
+  let three = buf_push(two, value >> 16);
+  buf_push(three, value >> 24)
+}
+
+fn push_le64_low(buf: { data: [mut i32], len: i32 }, value: i32) -> { data: [mut i32], len: i32 } {
+  let low = push_le32(buf, value);
+  let one = buf_push(low, 0);
+  let two = buf_push(one, 0);
+  let three = buf_push(two, 0);
+  buf_push(three, 0)
+}
+
+fn buf_finish(buf: { data: [mut i32], len: i32 }) -> str {
+  let mut exact = array(buf.len, 0);
+  let mut i = 0;
+  while i < buf.len {
+    exact[i] = buf.data[i];
+    i = i + 1;
+  }
+  bytepack(exact)
+}
+
+fn emit_exit_i32(value: i32) -> str {
+  let mut out = buf_new(160);
+
+  out = buf_push(out, 127);
+  out = buf_push(out, 69);
+  out = buf_push(out, 76);
+  out = buf_push(out, 70);
+  out = buf_push(out, 2);
+  out = buf_push(out, 1);
+  out = buf_push(out, 1);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = buf_push(out, 0);
+  out = push_le16(out, 2);
+  out = push_le16(out, 62);
+  out = push_le32(out, 1);
+  out = push_le64_low(out, 4194424);
+  out = push_le64_low(out, 64);
+  out = push_le64_low(out, 0);
+  out = push_le32(out, 0);
+  out = push_le16(out, 64);
+  out = push_le16(out, 56);
+  out = push_le16(out, 1);
+  out = push_le16(out, 0);
+  out = push_le16(out, 0);
+  out = push_le16(out, 0);
+
+  out = push_le32(out, 1);
+  out = push_le32(out, 7);
+  out = push_le64_low(out, 0);
+  out = push_le64_low(out, 4194304);
+  out = push_le64_low(out, 4194304);
+  out = push_le64_low(out, 134);
+  out = push_le64_low(out, 134);
+  out = push_le64_low(out, 4096);
+
+  out = buf_push(out, 184);
+  out = push_le32(out, value);
+  out = buf_push(out, 137);
+  out = buf_push(out, 199);
+  out = buf_push(out, 184);
+  out = push_le32(out, 60);
+  out = buf_push(out, 15);
+  out = buf_push(out, 5);
+  buf_finish(out)
+}
+
+
+enum IntExprResult {
+  IntExpr(i32),
+  NotIntExpr
+}
+
+fn expr_as_int(expr: ExprNode) -> IntExprResult {
+  match expr {
+    ExprNode::EInt(x) => { IntExprResult::IntExpr(x) }
+    ExprNode::EI64(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EBool(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EString(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EVar(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EUnary(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EBinary(x) => { IntExprResult::NotIntExpr }
+    ExprNode::ECall(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EIf(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EArray(xs) => { IntExprResult::NotIntExpr }
+    ExprNode::EIndex(x) => { IntExprResult::NotIntExpr }
+    ExprNode::ETupleIndex(x) => { IntExprResult::NotIntExpr }
+    ExprNode::ERecord(xs) => { IntExprResult::NotIntExpr }
+    ExprNode::EField(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EEnumConstruct(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EMatch(x) => { IntExprResult::NotIntExpr }
+  }
+}
+
+fn stmt_as_final_int(stmt: StmtNode) -> IntExprResult {
+  match stmt {
+    StmtNode::SLet(x) => { IntExprResult::NotIntExpr }
+    StmtNode::SExpr(x) => { IntExprResult::NotIntExpr }
+    StmtNode::SFinal(x) => { expr_as_int(x) }
+    StmtNode::SAssign(x) => { IntExprResult::NotIntExpr }
+    StmtNode::SIndexAssign(x) => { IntExprResult::NotIntExpr }
+    StmtNode::SReturn(x) => { IntExprResult::NotIntExpr }
+    StmtNode::SWhile(x) => { IntExprResult::NotIntExpr }
+    StmtNode::SBreak => { IntExprResult::NotIntExpr }
+    StmtNode::SContinue => { IntExprResult::NotIntExpr }
+  }
+}
+
+fn compile_integer_main(module: ModuleNode) -> BackendResult {
+  match module {
+    ModuleNode::Module(m) => {
+      let mut i = 0;
+      let mut result = BackendResult::BackendError("missing main function");
+      while i < len(m.functions) {
+        match m.functions[i] {
+          FunctionNode::Function(f) => {
+            if f.name == "main" {
+              if len(f.body) == 1 {
+                match stmt_as_final_int(f.body[0]) {
+                  IntExprResult::IntExpr(value) => { result = BackendResult::BackendOk(emit_exit_i32(value)); }
+                  IntExprResult::NotIntExpr => { result = BackendResult::BackendError("backend currently supports only an integer literal main body"); }
+                };
+              } else {
+                result = BackendResult::BackendError("backend currently requires one statement in main");
+              };
+            } else {
+            };
+          }
+        };
+        i = i + 1;
+      }
+      result
+    }
+  }
+}

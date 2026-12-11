@@ -1,0 +1,6 @@
+fn main() -> i32 with fs {
+  let packed = bytepack([72, 101, 109, 101, 0]);
+  write_file("bytepack-output.bin", packed);
+  let reread = read_file("bytepack-output.bin");
+  len(reread) + reread[0] - 67
+}

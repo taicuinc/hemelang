@@ -1,0 +1,7 @@
+fn main() -> i32 with args {
+  if arg_count() < 2 {
+    1
+  } else {
+    len(arg(0)) + arg(1)[0]
+  }
+}

@@ -44,8 +44,10 @@ Status: started.
 
 - `selfhost/lexer.heme` implements the Heme lexer in Heme, including keywords, fixed-width integer tokens, strings/escapes, comments, operators, and structured token/result enums. It is compiled by the bootstrap into validated WASM and a native ELF test executable.
 - `selfhost/parser.heme` now parses the current executable language into a recursive typed AST written in Heme: modules, imports, enum declarations, composite types, functions, precedence-aware expressions, arrays, records, tuples, indexing/field access, enum construction, pattern matching, loops, mutable bindings, assignments, returns, parameters, and effects. Its regression fixture parses all checked-in examples plus `selfhost/lexer.heme` and `selfhost/parser.heme` itself.
-- `selfhost/typecheck.heme` implements the first Heme-written type/effect checker: structural type equality and slice compatibility, lexical scoping through persistent environments, function calls and signatures, primitive `console`/`fs` capabilities, recursive module loading with an import-depth guard, arrays/slices, tuples, records, enum construction, exhaustive matching, mutation rules, loops, returns, and control-flow validation. It accepts all checked-in examples plus the self-hosted lexer/parser/type checker and rejects negative type/effect fixtures.
+- `selfhost/typecheck.heme` implements the first Heme-written type/effect checker: structural type equality and slice compatibility, lexical scoping through persistent environments, function calls and signatures, primitive `console`/`fs`/`args` capabilities, recursive module loading with an import-depth guard, arrays/slices, tuples, records, enum construction, exhaustive matching, mutation rules, loops, returns, and control-flow validation. It accepts all checked-in examples plus the self-hosted lexer/parser/type checker and rejects negative type/effect fixtures.
 - The self-hosted lexer uses a dynamically growing token buffer rather than quadratic token-vector appends. Native executables now reserve a larger bootstrap arena so these compiler-sized workloads can run before ownership/freeing exists.
+- `selfhost/backend.heme` implements an amortized binary byte buffer, little-endian ELF64/program-header emission, and the first direct x86-64 machine-code emission written in Heme. It currently supports the deliberately narrow but end-to-end case of `fn main() -> i32 { <integer literal> }`.
+- `selfhost/compiler_driver.heme` is the first Heme-written compiler driver. It uses `args` and `fs`, parses and type-checks source through the Heme-written frontend, writes the emitted ELF through `bytepack`/`write_file`, and has a regression test proving the emitted executable exits with the requested integer.
 
 Still to write in Heme:
 
@@ -53,7 +55,7 @@ Still to write in Heme:
 - canonical AST and semantic hashing;
 - duplicate-definition validation, complete type-validation edge cases, and richer diagnostics in the self-hosted checker;
 - WASM emitter;
-- x86-64 emitter;
+- the general x86-64 emitter beyond the integer-literal entry path;
 - SQLite codebase reader/writer through a narrow runtime capability.
 
 The Rust bootstrap compiles this Heme compiler once into `heme-stage1`.
@@ -85,5 +87,5 @@ Required acceptance checks:
 4. ~~file/console effects~~;
 5. ~~Heme lexer in Heme~~;
 6. ~~Heme parser/type checker in Heme~~ (first versions work; hardening continues);
-7. direct backend port to Heme;
+7. direct backend port to Heme (started: integer-literal ELF emission works end to end; general codegen remains);
 8. stage1/stage2 reproduction gate.

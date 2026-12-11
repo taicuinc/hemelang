@@ -202,7 +202,7 @@ impl<'a> FunctionEmitter<'a> {
                 Type::MutSlice(Box::new(self.infer_expr_type(&args[1])))
             } else if name == "i64" {
                 Type::I64
-            } else if name == "concat" || name == "byte_string" || name == "substring" {
+            } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" {
                 Type::Str
             } else {
                 self.signatures[name].result.clone()
@@ -661,6 +661,93 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xc8"); // mov rax,r9
     }
 
+    fn emit_arg_count(&mut self) {
+        self.emit(b"\x8b\x04\x25"); // mov eax,[ABS argc]
+        self.emit(&(0x500000u32).to_le_bytes());
+    }
+
+    fn emit_arg(&mut self) {
+        self.emit(b"\x89\xc1"); // mov ecx,eax (index)
+        self.emit(b"\x85\xc9"); // test ecx,ecx
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x3b\x0c\x25"); // cmp ecx,[ABS argc]
+        self.emit(&(0x500000u32).to_le_bytes());
+        self.emit(b"\x72\x02"); // jb +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x63\xc9"); // movsxd rcx,ecx
+        self.emit(b"\x48\x8b\x14\x25"); // mov rdx,[ABS argv]
+        self.emit(&(0x500008u32).to_le_bytes());
+        self.emit(b"\x48\x8b\x04\xca"); // mov rax,[rdx+rcx*8]
+        self.emit(b"\x48\x89\xc3"); // mov rbx,rax (source bytes)
+        self.emit(b"\x31\xc9"); // xor ecx,ecx
+        let len_loop = self.buf.len();
+        self.emit(b"\x80\x3c\x0b\x00"); // cmp byte [rbx+rcx],0
+        self.emit(b"\x0f\x84");
+        let len_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x48\x83\xc1\x01"); // add rcx,1
+        self.emit(b"\xe9");
+        let len_back = len_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(len_back));
+        let len_done = self.buf.len();
+        self.patch_rel32(len_done_patch, len_done);
+
+        self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+        self.emit(b"\x83\xc0\x05"); // add eax,5
+        self.emit(b"\x4d\x89\xf9"); // mov r9,r15
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x45\x89\x01"); // mov [r9],r8d
+        self.emit(b"\x49\x8d\x79\x04"); // lea rdi,[r9+4]
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        let copy_loop = self.buf.len();
+        self.emit(b"\x4d\x39\xc2"); // cmp r10,r8
+        self.emit(b"\x0f\x83");
+        let copy_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x46\x8a\x1c\x13"); // mov r11b,[rbx+r10]
+        self.emit(b"\x46\x88\x1c\x17"); // mov [rdi+r10],r11b
+        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+        self.emit(b"\xe9");
+        let copy_back = copy_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(copy_back));
+        let copy_done = self.buf.len();
+        self.patch_rel32(copy_done_patch, copy_done);
+        self.emit(b"\x4b\x8d\x44\x01\x04"); // lea rax,[r9+r8+4]
+        self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
+        self.emit(b"\x4c\x89\xc8"); // mov rax,r9
+    }
+
+    fn emit_bytepack(&mut self) {
+        self.emit(b"\x48\x89\xc3"); // mov rbx,rax (source array)
+        self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (byte count)
+        self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+        self.emit(b"\x83\xc0\x05"); // add eax,5 (header + NUL)
+        self.emit(b"\x4d\x89\xf9"); // mov r9,r15
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x45\x89\x01"); // mov [r9],r8d
+        self.emit(b"\x49\x8d\x79\x04"); // lea rdi,[r9+4]
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        let loop_start = self.buf.len();
+        self.emit(b"\x4d\x39\xc2"); // cmp r10,r8
+        self.emit(b"\x0f\x83");
+        let done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x46\x8b\x5c\x93\x04"); // mov r11d,[rbx+r10*4+4]
+        self.emit(b"\x46\x88\x1c\x17"); // mov [rdi+r10],r11b
+        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+        self.emit(b"\xe9");
+        let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(back));
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
+        self.emit(b"\x4b\x8d\x44\x01\x04"); // lea rax,[r9+r8+4]
+        self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
+        self.emit(b"\x4c\x89\xc8"); // mov rax,r9
+    }
+
     fn emit_dynamic_array_alloc(&mut self, element_type: &Type) {
         self.emit(b"\x48\x85\xc9"); // test rcx,rcx
         self.emit(b"\x79\x02"); // jns +2
@@ -1025,6 +1112,26 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\xc6\x40\x05\x00"); // mov byte [rax+5],0
                     return Ok(());
                 }
+                if name == "arg_count" {
+                    if !args.is_empty() {
+                        return err("native arg_count expects no arguments");
+                    }
+                    self.emit_arg_count();
+                    return Ok(());
+                }
+                if name == "arg" {
+                    if args.len() != 1 {
+                        return err("native arg expects one index argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_arg();
+                    return Ok(());
+                }
+                if name == "bytepack" {
+                    self.encode_expr(&args[0])?;
+                    self.emit_bytepack();
+                    return Ok(());
+                }
                 if name == "concat" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x50"); // push left string pointer
@@ -1184,7 +1291,7 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
         bodies.push((f.name.clone(), body));
     }
 
-    let entry_len = 21usize;
+    let entry_len = 37usize;
     let mut offsets = HashMap::new();
     let mut cursor = entry_len;
     for (name, body) in &bodies {
@@ -1193,13 +1300,17 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     }
 
     let mut image = Vec::new();
-    image.extend_from_slice(b"\x41\xbf\x00\x00\x00\x00"); // mov r15,heap_base_imm32
+    image.extend_from_slice(b"\x41\xbf\x00\x00\x00\x00"); // mov r15,heap_data_base_imm32
+    image.extend_from_slice(b"\x8b\x04\x24"); // mov eax,[rsp] (argc)
+    image.extend_from_slice(b"\x41\x89\x47\xf0"); // mov [r15-16],eax
+    image.extend_from_slice(b"\x48\x8d\x44\x24\x08"); // lea rax,[rsp+8] (argv)
+    image.extend_from_slice(b"\x49\x89\x47\xf8"); // mov [r15-8],rax
     image.extend_from_slice(b"\xe8\x00\x00\x00\x00");
     image.extend_from_slice(b"\x48\x89\xc7");
     image.extend_from_slice(b"\xb8\x3c\x00\x00\x00");
     image.extend_from_slice(b"\x0f\x05");
     let entry_heap_patch_pos = 2usize;
-    let entry_patch_pos = 7usize;
+    let entry_patch_pos = 23usize;
 
     let mut starts = HashMap::new();
     for (name, body) in &bodies {
@@ -1243,10 +1354,10 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     }
 
     let heap_size = 64 * 1024 * 1024u64;
-    let heap_base = (base_vaddr + code_offset as u64 + image.len() as u64 + 15) & !15;
-    image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&(heap_base as u32).to_le_bytes());
+    let heap_base = 0x500000u64;
+    image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&((heap_base + 16) as u32).to_le_bytes());
     let total_size = (code_offset + image.len()) as u64;
-    let memory_size = total_size + heap_size + 4096;
+    let memory_size = (heap_base - base_vaddr) + heap_size + 4096;
 
     let mut ident = b"\x7fELF".to_vec();
     ident.extend([2, 1, 1, 0]);

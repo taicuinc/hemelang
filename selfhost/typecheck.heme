@@ -523,6 +523,19 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         return InferResult::Inferred(TypeNode::TStr);
       } else {
       };
+      if name == "bytepack" {
+        if len(types) != 1 {
+          return InferResult::InferenceError("bytepack expects one i32 slice");
+        } else {
+        };
+        let k = type_kind(types[0]);
+        if (k == 6 || k == 7 || k == 8) && type_kind(type_elem(types[0])) == 0 {
+          return InferResult::Inferred(TypeNode::TStr);
+        } else {
+          return InferResult::InferenceError("bytepack expects i32 array or slice memory");
+        };
+      } else {
+      };
       if name == "byte_string" {
         if len(types) == 1 && type_kind(types[0]) == 0 {
           return InferResult::Inferred(TypeNode::TStr);
@@ -564,6 +577,30 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           };
         } else {
           return InferResult::InferenceError("write_file expects path and contents strings");
+        };
+      } else {
+      };
+      if name == "arg_count" {
+        if len(types) == 0 {
+          if string_in(ctx_effects(ctx), "args") {
+            return InferResult::Inferred(TypeNode::TI32);
+          } else {
+            return InferResult::InferenceError("arg_count requires effect args");
+          };
+        } else {
+          return InferResult::InferenceError("arg_count expects no arguments");
+        };
+      } else {
+      };
+      if name == "arg" {
+        if len(types) == 1 && type_kind(types[0]) == 0 {
+          if string_in(ctx_effects(ctx), "args") {
+            return InferResult::Inferred(TypeNode::TStr);
+          } else {
+            return InferResult::InferenceError("arg requires effect args");
+          };
+        } else {
+          return InferResult::InferenceError("arg expects one i32 index");
         };
       } else {
       };

@@ -696,7 +696,7 @@ fn self_hosted_parser_parses_examples_and_itself() {
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("OK ").count(), 14);
+    assert_eq!(stdout.matches("OK ").count(), 18);
     assert!(stdout.contains("OK selfhost/parser.heme"));
 }
 
@@ -725,6 +725,71 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     assert_eq!(stdout.matches("EXPECTED ").count(), 7);
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
+}
+
+
+#[test]
+fn bytepack_packs_binary_output_and_args_read_process_arguments() {
+    let output = temp_path("bytepack-output.bin");
+    let source = format!(r#"
+fn main() -> i32 with fs {{
+  let packed = bytepack([72, 0, 255]);
+  write_file("{}", packed);
+  let reread = read_file("{}");
+  len(reread) + reread[0] + reread[1] + reread[2] - 255
+}}
+"#, output.display(), output.display());
+    let module = parse(&source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("bytepack-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    assert_eq!(fs::read(&output).unwrap(), vec![72, 0, 255]);
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(75));
+
+    let args_module = parse("fn main() -> i32 with args { arg_count() + len(arg(1)) + arg(1)[0] }
+").unwrap();
+    typecheck(&args_module).unwrap();
+    let wasm = compile_wasm(&args_module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let args_path = temp_path("args-native");
+    write_native_executable(&args_module, &args_path).unwrap();
+    let output = Command::new(&args_path).arg("A").output().unwrap();
+    let _ = fs::remove_file(&args_path);
+    assert_eq!(output.status.code(), Some(68));
+
+    let missing_effect = parse("fn main() -> i32 { arg_count() }
+").unwrap();
+    assert!(typecheck(&missing_effect).unwrap_err().to_string().contains("requires effect args"));
+}
+
+
+#[test]
+fn self_hosted_backend_compiles_integer_literal_programs() {
+    let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let stage1 = temp_path("heme-stage1");
+    write_native_executable(&module, &stage1).unwrap();
+
+    let input = temp_path("integer-input.heme");
+    let output = temp_path("integer-output");
+    fs::write(&input, "fn main() -> i32 { 42 }
+").unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let emitted = run_executable(&output);
+    assert_eq!(emitted.code(), Some(42));
+    assert_eq!(fs::metadata(&output).unwrap().len(), 134);
+
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
 }
 
 #[test]

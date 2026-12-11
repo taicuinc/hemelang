@@ -462,8 +462,8 @@ Implemented now:
 - type checker for fixed-width signed `i32`/`i64`, `bool`, length-prefixed `str`, homogeneous fixed-size `[T; N]` arrays, read-only `[T]` slices, allocated mutable `[mut T]` slices, structural tuple and record types, recursive nominal enum types, and `unit`;
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
 - type-polymorphic homogeneous arrays and read-only slice parameters plus primitive `len` and runtime-sized `array(len, initial)` allocation;
-- string length, byte indexing, deep equality, `concat`, `byte_string`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
-- effect annotations enforced across function calls, including primitive `print` requiring `console` plus native `read_file`/`write_file` requiring `fs` (general operations/handlers are not implemented yet);
+- string length, byte indexing, deep equality, `concat`, `byte_string`, binary byte-vector packing through `bytepack`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
+- effect annotations enforced across function calls, including primitive `print` requiring `console`, native `read_file`/`write_file` requiring `fs`, and native `arg_count`/`arg` requiring `args` (general operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission, including direct open/read/write/close syscalls for file effects (bootstrap `read_file` reads at most 1MiB);
 - exported WASM functions validated as well-formed MVP modules;
@@ -472,11 +472,12 @@ Implemented now:
 - semantic three-way merge at definition granularity plus simple independent statement edits;
 - wrapping fixed-width `i32` arithmetic in the native backend, `i64` literals/arithmetic/comparisons, explicit `i32`/`i64` conversions, and heterogeneous nested tuples plus order-normalized structural records plus recursive nominal enums stored directly in memory, with exhaustive compile-time `match` checking;
 - relative file imports loaded once with circular-import rejection;
-- tests proving both WASM and native execution.
+- tests proving both WASM validation and native execution;
+- a first Heme-written backend/driver that compiles integer-literal `main` programs directly into executable static ELF files end to end.
 
 Not implemented yet:
 
-- full effects, laws/proofs, dependent types, metaprogramming, generalized ADT patterns, ownership/freeing, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or self-hosting.
+- full effects, laws/proofs, dependent types, metaprogramming, generalized ADT patterns, ownership/freeing, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or full compiler self-hosting.
 
 ## 16. Roadmap
 

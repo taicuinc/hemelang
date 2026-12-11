@@ -1,0 +1,35 @@
+import "typecheck";
+import "backend";
+
+fn compile_source(source: str) -> BackendResult {
+  match parse_module_source(source) {
+    ModuleResult::Error(message) => { BackendResult::BackendError(message) }
+    ModuleResult::ModuleOk(parsed) => {
+      match check_module(parsed.value) {
+        CheckResult::CheckError(message) => { BackendResult::BackendError(message) }
+        CheckResult::CheckOk => { compile_integer_main(parsed.value) }
+      }
+    }
+  }
+}
+
+fn main() -> i32 with args, fs, console {
+  if arg_count() < 3 {
+    print("usage: heme-stage1 INPUT.heme OUTPUT\n");
+    2
+  } else {
+    let input = arg(1);
+    let output = arg(2);
+    match compile_source(read_file(input)) {
+      BackendResult::BackendError(message) => {
+        print(concat("error: ", concat(message, "\n")));
+        1
+      }
+      BackendResult::BackendOk(binary) => {
+        write_file(output, binary);
+        print(concat("wrote ", concat(output, "\n")));
+        0
+      }
+    }
+  }
+}

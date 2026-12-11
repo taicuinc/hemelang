@@ -902,6 +902,16 @@ impl<'a> TypeChecker<'a> {
             result: Type::Unit,
             effects: vec!["fs".to_string()],
         });
+        functions.insert("arg_count".to_string(), Signature {
+            params: vec![],
+            result: Type::I32,
+            effects: vec!["args".to_string()],
+        });
+        functions.insert("arg".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::Str,
+            effects: vec!["args".to_string()],
+        });
         let mut enums = HashMap::new();
         for declaration in &module.enums {
             if declaration.variants.is_empty() {
@@ -1153,6 +1163,19 @@ impl<'a> TypeChecker<'a> {
                     let actual = self.check_expr(&args[0], env, f)?;
                     if actual != Type::I32 {
                         return err(format!("type error in {}: byte_string argument must be i32, got {}", f.name, actual.as_str()));
+                    }
+                    return Ok(Type::Str);
+                }
+                if name == "bytepack" {
+                    if args.len() != 1 {
+                        return err(format!("type error in {}: bytepack expects exactly one i32 slice argument", f.name));
+                    }
+                    let actual = self.check_expr(&args[0], env, f)?;
+                    let Some(element) = array_element_type(&actual) else {
+                        return err(format!("type error in {}: bytepack expects array or slice memory, got {}", f.name, actual.as_str()));
+                    };
+                    if element != Type::I32 {
+                        return err(format!("type error in {}: bytepack elements must be i32, got {}", f.name, element.as_str()));
                     }
                     return Ok(Type::Str);
                 }
@@ -1461,6 +1484,16 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
         result: Type::Unit,
         effects: vec!["fs".to_string()],
     });
+    out.insert("arg_count".to_string(), Signature {
+            params: vec![],
+            result: Type::I32,
+            effects: vec!["args".to_string()],
+        });
+    out.insert("arg".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::Str,
+            effects: vec!["args".to_string()],
+        });
     out
 }
 
@@ -1777,6 +1810,73 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_bytepack(&mut self, arg: &Expr) -> Vec<u8> {
+        let src_temp = self.alloc_temp();
+        let len_temp = self.alloc_temp();
+        let out_temp = self.alloc_temp();
+        let index_temp = self.alloc_temp();
+        let mut out = self.encode_expr(arg);
+        out.extend(Self::local_set(src_temp));
+        out.extend(Self::local_get(src_temp));
+        out.extend(Self::i32_load(0));
+        out.extend(Self::local_set(len_temp));
+
+        out.extend([0x23, 0x00]); // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::local_get(len_temp));
+        out.extend(Self::i32_const(5));
+        out.push(0x6a); // i32.add
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(out_temp));
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(len_temp));
+        out.extend(Self::i32_store(0));
+
+        out.extend(Self::i32_const(0));
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x4e); // i32.ge_s
+        out.extend([0x0d, 0x01]); // br_if done
+
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_get(src_temp));
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::i32_const(4));
+        out.push(0x6c); // i32.mul
+        out.push(0x6a); // i32.add
+        out.extend(Self::i32_load(4));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::i32_const(1));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x0c, 0x00]); // br loop
+        out.extend([0x0b, 0x0b]); // end loop; end block
+
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::i32_const(0));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.extend(Self::local_get(out_temp));
+
+        self.release_temp(index_temp);
+        self.release_temp(out_temp);
+        self.release_temp(len_temp);
+        self.release_temp(src_temp);
+        out
+    }
+
     fn encode_byte_string(&mut self, arg: &Expr) -> Vec<u8> {
         let byte_temp = self.alloc_temp();
         let ptr_temp = self.alloc_temp();
@@ -2081,7 +2181,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 Type::MutSlice(Box::new(self.infer_expr(&args[1])))
             } else if name == "i64" {
                 Type::I64
-            } else if name == "concat" || name == "byte_string" || name == "substring" {
+            } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" {
                 Type::Str
             } else {
                 self.signatures[name].result.clone()
@@ -2316,6 +2416,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 if name == "substring" {
                     return self.encode_substring(args);
+                }
+                if name == "bytepack" {
+                    return self.encode_bytepack(&args[0]);
                 }
                 if name == "byte_string" {
                     return self.encode_byte_string(&args[0]);
@@ -2666,6 +2769,12 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     }
     if module_uses_function(module, "write_file") {
         import_specs.push(("write_file", vec![Type::Str, Type::Str], Type::Unit));
+    }
+    if module_uses_function(module, "arg_count") {
+        import_specs.push(("arg_count", vec![], Type::I32));
+    }
+    if module_uses_function(module, "arg") {
+        import_specs.push(("arg", vec![Type::I32], Type::Str));
     }
     let imported_functions = import_specs.len();
     let mut function_indices: HashMap<String, usize> = HashMap::new();
