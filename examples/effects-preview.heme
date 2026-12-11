@@ -1,9 +1,10 @@
 # Effect annotations are part of function signatures and are enforced across calls.
-# Algebraic effect operations/handlers are still ahead.
+# `print` is the first primitive effectful operation; handlers and user-defined operations are ahead.
 fn pure_add(a: i32, b: i32) -> i32 {
   a + b
 }
 
-fn main() -> i32 with io {
+fn main() -> i32 with console {
+  print("effectful hello\n");
   pure_add(40, 2)
 }

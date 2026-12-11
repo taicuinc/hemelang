@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{Block, CompileError, Expr, Function, ModuleAst, Stmt};
+use crate::compiler::{collect_string_literals, Block, CompileError, Expr, Function, ModuleAst, Stmt};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -56,6 +56,7 @@ struct FunctionEmitter<'a> {
     scopes: Vec<HashMap<String, (usize, bool)>>,
     next_slot: usize,
     call_patches: Vec<(usize, String)>,
+    string_patches: Vec<(usize, String)>,
     frame_patch_pos: usize,
     saved_r12_slot: Option<usize>,
     loop_contexts: Vec<(usize, Vec<usize>)>,
@@ -69,6 +70,7 @@ impl<'a> FunctionEmitter<'a> {
             scopes: vec![HashMap::new()],
             next_slot: 0,
             call_patches: Vec::new(),
+            string_patches: Vec::new(),
             frame_patch_pos: 0,
             saved_r12_slot: None,
             loop_contexts: Vec::new(),
@@ -206,7 +208,7 @@ impl<'a> FunctionEmitter<'a> {
         Ok(patch)
     }
 
-    fn compile(mut self) -> Result<(Vec<u8>, Vec<(usize, String)>)> {
+    fn compile(mut self) -> Result<(Vec<u8>, Vec<(usize, String)>, Vec<(usize, String)>)> {
         self.emit(b"\x55");
         self.emit(b"\x48\x89\xe5");
         self.emit(b"\x48\x81\xec");
@@ -236,7 +238,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_epilogue();
         let frame_size = ((self.next_slot * 8 + 15) / 16) * 16;
         self.buf[self.frame_patch_pos..self.frame_patch_pos + 4].copy_from_slice(&i32bytes(frame_size as i32));
-        Ok((self.buf, self.call_patches))
+        Ok((self.buf, self.call_patches, self.string_patches))
     }
 
     fn encode_block(&mut self, block: &Block) -> Result<()> {
@@ -305,10 +307,35 @@ impl<'a> FunctionEmitter<'a> {
         Ok(())
     }
 
+    fn emit_print_console(&mut self) {
+        self.emit(b"\x48\x89\xc6"); // mov rsi,rax
+        self.emit(b"\x31\xd2"); // xor edx,edx
+        let scan_start = self.buf.len();
+        self.emit(b"\x80\x3c\x16\x00"); // cmp byte [rsi+rdx],0
+        self.emit(b"\x74");
+        let done_patch = self.buf.len();
+        self.emit(b"\x00");
+        self.emit(b"\x48\xff\xc2"); // inc rdx
+        self.emit(b"\xeb");
+        let back = scan_start as i8 - (self.buf.len() as i8 + 1);
+        self.emit(&[back as u8]);
+        let done = self.buf.len() as i32;
+        self.buf[done_patch] = (done - (done_patch as i32 + 1)) as u8;
+        self.emit(b"\x48\xc7\xc7\x01\x00\x00\x00"); // mov rdi,1
+        self.emit(b"\x48\xc7\xc0\x01\x00\x00\x00"); // mov rax,1 (write)
+        self.emit(b"\x0f\x05"); // syscall
+    }
+
     fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
             Expr::IntLit(value) => self.mov_rax_imm(*value),
             Expr::BoolLit(value) => self.mov_rax_imm(if *value { 1 } else { 0 }),
+            Expr::StringLit(value) => {
+                self.emit(b"\xb8"); // mov eax,imm32 (zero-extended string address)
+                let patch = self.buf.len();
+                self.emit(b"\x00\x00\x00\x00");
+                self.string_patches.push((patch, value.clone()));
+            }
             Expr::Var(name) => {
                 if self.is_cached_param(name) {
                     self.emit(b"\x4c\x89\xe0"); // mov rax,r12
@@ -415,6 +442,14 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "print" {
+                    if args.len() != 1 {
+                        return err("print expects exactly one string argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_print_console();
+                    return Ok(());
+                }
                 if args.len() > ARG_REGS.len() {
                     return err("native bootstrap backend supports at most six integer arguments");
                 }
@@ -462,8 +497,8 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     let mut patches = Vec::new();
     for f in &module.functions {
         let emitter = FunctionEmitter::new(f);
-        let (body, fn_patches) = emitter.compile()?;
-        patches.push((f.name.clone(), fn_patches));
+        let (body, fn_patches, string_patches) = emitter.compile()?;
+        patches.push((f.name.clone(), fn_patches, string_patches));
         bodies.push((f.name.clone(), body));
     }
 
@@ -494,10 +529,10 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     }
 
     patch_at(&mut image, entry_patch_pos, offsets["main"]);
-    for (fn_name, fn_patches) in patches {
-        let base = starts[&fn_name];
+    for (fn_name, fn_patches, _) in &patches {
+        let base = starts[fn_name];
         for (patch_pos, target_name) in fn_patches {
-            patch_at(&mut image, base + patch_pos, offsets[&target_name]);
+            patch_at(&mut image, base + patch_pos, offsets[target_name]);
         }
     }
 
@@ -505,6 +540,22 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     let phdr_size = 56usize;
     let code_offset = elf_header_size + phdr_size;
     let base_vaddr = 0x400000u64;
+
+    let mut string_offsets = HashMap::new();
+    for value in collect_string_literals(module) {
+        string_offsets.insert(value.clone(), image.len());
+        image.extend(value.as_bytes());
+        image.push(0);
+    }
+    for (fn_name, _, fn_string_patches) in &patches {
+        let base = starts[fn_name];
+        for (patch_pos, value) in fn_string_patches {
+            let address = base_vaddr + code_offset as u64 + string_offsets[value] as u64;
+            let pos = base + patch_pos;
+            image[pos..pos + 4].copy_from_slice(&(address as u32).to_le_bytes());
+        }
+    }
+
     let total_size = (code_offset + image.len()) as u64;
 
     let mut ident = b"\x7fELF".to_vec();

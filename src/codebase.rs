@@ -166,6 +166,7 @@ fn pretty_expr(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(v) => v.to_string(),
         Expr::BoolLit(v) => v.to_string(),
+        Expr::StringLit(v) => format!("{v:?}"),
         Expr::Var(name) => name.clone(),
         Expr::Unary(op, inner) => format!("({op}{})", pretty_expr(inner)),
         Expr::Binary(op, left, right) => format!("({} {op} {})", pretty_expr(left), pretty_expr(right)),

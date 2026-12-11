@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::compiler::{compile_source_wasm, parse, typecheck};
@@ -9,6 +9,18 @@ use heme::native::write_native_executable;
 fn run_executable(path: &PathBuf) -> ExitStatus {
     for attempt in 0..50 {
         match Command::new(path).status() {
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    unreachable!()
+}
+
+fn run_executable_output(path: &PathBuf) -> Output {
+    for attempt in 0..50 {
+        match Command::new(path).output() {
             Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -136,6 +148,35 @@ fn main() -> i32 {
 
     let invalid = parse("fn main() -> i32 { break; }\n").unwrap();
     assert!(typecheck(&invalid).unwrap_err().to_string().contains("outside a loop"));
+}
+
+#[test]
+fn console_print_is_effectful_and_executes_natively() {
+    let rejected_source = r#"
+fn main() -> i32 {
+  print("hello\n");
+  0
+}
+"#;
+    let rejected = parse(rejected_source).unwrap();
+    assert!(typecheck(&rejected).unwrap_err().to_string().contains("requires effect console"));
+
+    let source = r#"
+fn main() -> i32 with console {
+  print("hello from heme\n");
+  7
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("print-native");
+    write_native_executable(&module, &path).unwrap();
+    let output = run_executable_output(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"hello from heme\n");
 }
 
 #[test]

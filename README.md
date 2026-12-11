@@ -11,9 +11,9 @@ The current compiler is a temporary Rust bootstrap. It exists only because a fir
 Implemented in `src/`:
 
 - handwritten lexer/parser/type checker;
-- `i32`, `bool`, `unit`;
+- `i32`, `bool`, static `str`, `unit`;
 - functions, recursion, mutable locals, assignment, `while`, `break`, `continue`, `if/else`, arithmetic/comparison/logical/bitwise/shift operators;
-- effect annotations checked as part of function signatures;
+- effect annotations checked as part of function signatures, including the primitive `console` effect for `print`;
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission without libc, assembler text, C, or another language intermediate;
 - SQLite content-addressed definition store;

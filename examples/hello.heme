@@ -1,0 +1,5 @@
+# Static strings and the console effect compile to direct syscalls on native Linux.
+fn main() -> i32 with console {
+  print("hello from heme\n");
+  7
+}

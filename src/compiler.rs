@@ -73,6 +73,50 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             tokens.push(Token { kind, value, pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
+        if c == '"' {
+            i += 1;
+            col += 1;
+            let mut value = String::new();
+            loop {
+                if i >= bytes.len() {
+                    return err(format!("lex error at {start_line}:{start_col}: unterminated string literal"));
+                }
+                let ch = bytes[i] as char;
+                if ch == '"' {
+                    i += 1;
+                    col += 1;
+                    break;
+                }
+                if ch == '\\' {
+                    i += 1;
+                    col += 1;
+                    if i >= bytes.len() {
+                        return err(format!("lex error at {start_line}:{start_col}: unterminated string escape"));
+                    }
+                    let escaped = match bytes[i] {
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'0' => '\0',
+                        b'\\' => '\\',
+                        b'"' => '"',
+                        other => return err(format!("lex error at {line}:{col}: unknown string escape \\{}", other as char)),
+                    };
+                    value.push(escaped);
+                    i += 1;
+                    col += 1;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    return err(format!("lex error at {line}:{col}: newline in string literal"));
+                }
+                value.push(ch);
+                i += 1;
+                col += 1;
+            }
+            tokens.push(Token { kind: "string".to_string(), value, pos: start, end: i, line: start_line, col: start_col });
+            continue;
+        }
         if c.is_ascii_digit() {
             while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
                 i += 1;
@@ -113,6 +157,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
 pub enum Type {
     I32,
     Bool,
+    Str,
     Unit,
     Never,
 }
@@ -122,6 +167,7 @@ impl Type {
         match text {
             "i32" => Ok(Type::I32),
             "bool" => Ok(Type::Bool),
+            "str" => Ok(Type::Str),
             "unit" => Ok(Type::Unit),
             _ => err(format!("parse error at {line}:{col}: unknown type {text:?} in bootstrap compiler")),
         }
@@ -131,6 +177,7 @@ impl Type {
         match self {
             Type::I32 => "i32",
             Type::Bool => "bool",
+            Type::Str => "str",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -147,6 +194,7 @@ pub struct Param {
 pub enum Expr {
     IntLit(i32),
     BoolLit(bool),
+    StringLit(String),
     Var(String),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
@@ -458,6 +506,7 @@ impl<'a> Parser<'a> {
             let value = tok.value.parse::<i32>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i32 literal", tok.line, tok.col)))?;
             return Ok(Expr::IntLit(value));
         }
+        if self.accept("string") { return Ok(Expr::StringLit(tok.value)); }
         if self.accept("true") { return Ok(Expr::BoolLit(true)); }
         if self.accept("false") { return Ok(Expr::BoolLit(false)); }
         if self.accept("ident") { return Ok(Expr::Var(tok.value)); }
@@ -496,6 +545,11 @@ pub struct TypeChecker<'a> {
 impl<'a> TypeChecker<'a> {
     pub fn new(module: &'a ModuleAst) -> Result<Self> {
         let mut functions = HashMap::new();
+        functions.insert("print".to_string(), Signature {
+            params: vec![Type::Str],
+            result: Type::Unit,
+            effects: vec!["console".to_string()],
+        });
         for f in &module.functions {
             if functions.insert(f.name.clone(), Signature {
                 params: f.params.iter().map(|p| p.typ).collect(),
@@ -604,6 +658,7 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::IntLit(_) => Ok(Type::I32),
             Expr::BoolLit(_) => Ok(Type::Bool),
+            Expr::StringLit(_) => Ok(Type::Str),
             Expr::Var(name) => {
                 if let Some((typ, _)) = self.lookup(env, name) {
                     Ok(typ)
@@ -735,10 +790,16 @@ pub fn typecheck(module: &ModuleAst) -> Result<()> {
 }
 
 pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
-    module.functions.iter().map(|f| (
+    let mut out: HashMap<String, Signature> = module.functions.iter().map(|f| (
         f.name.clone(),
         Signature { params: f.params.iter().map(|p| p.typ).collect(), result: f.return_type, effects: f.effects.clone() },
-    )).collect()
+    )).collect();
+    out.insert("print".to_string(), Signature {
+        params: vec![Type::Str],
+        result: Type::Unit,
+        effects: vec!["console".to_string()],
+    });
+    out
 }
 
 pub fn uleb(mut value: u64) -> Vec<u8> {
@@ -787,6 +848,7 @@ fn section(id: u8, payload: Vec<u8>) -> Vec<u8> {
 struct WasmFunctionCompiler<'a> {
     signatures: &'a HashMap<String, Signature>,
     function_indices: &'a HashMap<String, usize>,
+    string_offsets: &'a HashMap<String, u32>,
     locals: Vec<Type>,
     scopes: Vec<HashMap<String, (usize, Type, bool)>>,
     structured_depth: usize,
@@ -794,13 +856,13 @@ struct WasmFunctionCompiler<'a> {
 }
 
 impl<'a> WasmFunctionCompiler<'a> {
-    fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>) -> Self {
+    fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>, string_offsets: &'a HashMap<String, u32>) -> Self {
         let locals = f.params.iter().map(|p| p.typ).collect::<Vec<_>>();
         let mut root = HashMap::new();
         for (index, p) in f.params.iter().enumerate() {
             root.insert(p.name.clone(), (index, p.typ, false));
         }
-        Self { signatures, function_indices, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new() }
+        Self { signatures, function_indices, string_offsets, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new() }
     }
 
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
@@ -814,6 +876,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         match expr {
             Expr::IntLit(_) => Type::I32,
             Expr::BoolLit(_) => Type::Bool,
+            Expr::StringLit(_) => Type::Str,
             Expr::Var(name) => self.lookup(name).1,
             Expr::Unary(op, _) => if op == "!" { Type::Bool } else { Type::I32 },
             Expr::Binary(op, _, _) => match op.as_str() {
@@ -850,6 +913,11 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::BoolLit(value) => {
                 let mut out = vec![0x41];
                 out.extend(sleb(if *value { 1 } else { 0 }));
+                out
+            }
+            Expr::StringLit(value) => {
+                let mut out = vec![0x41];
+                out.extend(sleb(self.string_offsets[value] as i64));
                 out
             }
             Expr::Var(name) => {
@@ -1008,50 +1076,165 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 }
 
+pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
+    fn exprs(expr: &Expr, out: &mut Vec<String>) {
+        match expr {
+            Expr::StringLit(value) => {
+                if !out.contains(value) { out.push(value.clone()); }
+            }
+            Expr::Unary(_, inner) => exprs(inner, out),
+            Expr::Binary(_, left, right) => {
+                exprs(left, out);
+                exprs(right, out);
+            }
+            Expr::Call(_, args) => for arg in args { exprs(arg, out); },
+            Expr::If(cond, then_block, else_block) => {
+                exprs(cond, out);
+                block(then_block, out);
+                block(else_block, out);
+            }
+            _ => {}
+        }
+    }
+    fn block(stmts: &[Stmt], out: &mut Vec<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
+                Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, out),
+                Stmt::While { cond, body } => {
+                    exprs(cond, out);
+                    block(body, out);
+                }
+                Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for f in &module.functions { block(&f.body, &mut out); }
+    out
+}
+
+pub fn module_uses_print(module: &ModuleAst) -> bool {
+    fn exprs(expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(name, args) => name == "print" || args.iter().any(exprs),
+            Expr::Unary(_, inner) => exprs(inner),
+            Expr::Binary(_, left, right) => exprs(left) || exprs(right),
+            Expr::If(cond, then_block, else_block) => exprs(cond) || block(then_block) || block(else_block),
+            _ => false,
+        }
+    }
+    fn block(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr),
+            Stmt::While { cond, body } => exprs(cond) || block(body),
+            Stmt::Break | Stmt::Continue => false,
+        })
+    }
+    module.functions.iter().any(|f| block(&f.body))
+}
+
+fn wasm_type_entry(params: &[Type], result: Type) -> Vec<u8> {
+    let mut entry = vec![0x60];
+    entry.extend(uleb(params.len() as u64));
+    entry.extend(std::iter::repeat(0x7f).take(params.len()));
+    if result == Type::Unit {
+        entry.extend(uleb(0));
+    } else {
+        entry.extend(uleb(1));
+        entry.push(0x7f);
+    }
+    entry
+}
+
 pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
-    let function_indices: HashMap<String, usize> = module.functions.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
+    let uses_print = module_uses_print(module);
+    let imported_functions = usize::from(uses_print);
+    let mut function_indices: HashMap<String, usize> = HashMap::new();
+    if uses_print {
+        function_indices.insert("print".to_string(), 0);
+    }
+    for (index, f) in module.functions.iter().enumerate() {
+        function_indices.insert(f.name.clone(), index + imported_functions);
+    }
     let sigs = signatures(module);
+
+    let strings = collect_string_literals(module);
+    let mut string_offsets = HashMap::new();
+    let mut string_data = Vec::new();
+    let mut next_string_offset = 16u32;
+    for value in strings {
+        string_offsets.insert(value.clone(), next_string_offset);
+        let len = value.len() as u32 + 1;
+        string_data.push((next_string_offset, value.into_bytes()));
+        next_string_offset += len;
+    }
+
     let mut type_entries: Vec<Vec<u8>> = Vec::new();
     let mut type_indices = Vec::new();
     let mut type_map: HashMap<(Vec<Type>, Type), usize> = HashMap::new();
+    let print_key = (vec![Type::Str], Type::Unit);
+    if uses_print {
+        type_map.insert(print_key.clone(), 0);
+        type_entries.push(wasm_type_entry(&print_key.0, print_key.1));
+    }
     for f in &module.functions {
         let key = (f.params.iter().map(|p| p.typ).collect::<Vec<_>>(), f.return_type);
         if !type_map.contains_key(&key) {
             let index = type_entries.len();
             type_map.insert(key.clone(), index);
-            let mut entry = vec![0x60];
-            entry.extend(uleb(key.0.len() as u64));
-            entry.extend(std::iter::repeat(0x7f).take(key.0.len()));
-            if key.1 == Type::Unit {
-                entry.extend(uleb(0));
-            } else {
-                entry.extend(uleb(1));
-                entry.push(0x7f);
-            }
-            type_entries.push(entry);
+            type_entries.push(wasm_type_entry(&key.0, key.1));
         }
         type_indices.push(type_map[&key]);
     }
 
     let types_section = section(1, vec_bytes(&type_entries));
+    let import_section = if uses_print {
+        let mut print_import = name_bytes("env");
+        print_import.extend(name_bytes("print"));
+        print_import.push(0);
+        print_import.extend(uleb(type_map[&print_key] as u64));
+        Some(section(2, vec_bytes(&[print_import])))
+    } else {
+        None
+    };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
+    let memory_section = section(5, vec_bytes(&[vec![0x00, 0x01]]));
     let exports = module.functions.iter().enumerate().map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
-        out.extend(uleb(index as u64));
+        out.extend(uleb((index + imported_functions) as u64));
         out
     }).collect::<Vec<_>>();
     let export_section = section(7, vec_bytes(&exports));
     let codes = module.functions.iter().map(|f| {
-        WasmFunctionCompiler::new(f, &sigs, &function_indices).finish(f)
+        WasmFunctionCompiler::new(f, &sigs, &function_indices, &string_offsets).finish(f)
     }).collect::<Vec<_>>();
     let code_section = section(10, vec_bytes(&codes));
+    let data_entries = string_data.iter().map(|(offset, bytes)| {
+        let mut out = uleb(0);
+        out.push(0x41);
+        out.extend(sleb(*offset as i64));
+        out.push(0x0b);
+        let mut with_nul = bytes.clone();
+        with_nul.push(0);
+        out.extend(uleb(with_nul.len() as u64));
+        out.extend(with_nul);
+        out
+    }).collect::<Vec<_>>();
+    let data_section = section(11, vec_bytes(&data_entries));
 
     let mut out = b"\x00asm\x01\x00\x00\x00".to_vec();
     out.extend(types_section);
+    if let Some(import_section) = import_section {
+        out.extend(import_section);
+    }
     out.extend(function_section);
+    out.extend(memory_section);
     out.extend(export_section);
     out.extend(code_section);
+    out.extend(data_section);
     Ok(out)
 }
 
@@ -1082,6 +1265,7 @@ pub fn canonical_expr(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(v) => format!("[\"int\",{v}]"),
         Expr::BoolLit(v) => format!("[\"bool\",{v}]"),
+        Expr::StringLit(v) => format!("[\"string\",{}]", json_quote(v)),
         Expr::Var(n) => format!("[\"var\",{}]", json_quote(n)),
         Expr::Unary(op, e) => format!("[\"unary\",{},{}]", json_quote(op), canonical_expr(e)),
         Expr::Binary(op, l, r) => format!("[\"binary\",{},{},{}]", json_quote(op), canonical_expr(l), canonical_expr(r)),

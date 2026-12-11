@@ -459,8 +459,8 @@ Methodology: fixed machine metadata, warm/cold cache separation, interleaved ABB
 Implemented now:
 
 - lexer/parser for functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions;
-- type checker for `i32`, `bool`, `unit`;
-- effect annotations enforced across function calls (operations/handlers are not implemented yet);
+- type checker for `i32`, `bool`, static `str`, `unit`;
+- effect annotations enforced across function calls, including primitive `print` requiring `console` (general operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission;
 - exported WASM functions callable through wasmtime;
