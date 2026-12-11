@@ -1,1 +1,6 @@
 /target
+.heme/
+__pycache__/
+*.pyc
+*.wasm
+fib-native
