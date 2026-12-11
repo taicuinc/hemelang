@@ -25,22 +25,28 @@ Status: implemented.
 
 ### Stage 1 — self-hosting language subset
 
-Required next language features:
+Status: mostly implemented in bootstrap form.
 
-- `u8`, `usize`, `i64` and exact-width integer operations;
-- arrays, slices, strings/byte strings, indexing, length;
-- heap/arena allocation and ownership intrinsics;
-- records and variants/pattern matching;
-- modules/imports;
-- file IO as a typed effect/capability;
-- enough string formatting/hashing for compiler data structures;
-- branching/jump-table-friendly control flow.
+Implemented enough for the first compiler components:
+
+- exact-width `i32`, signed `i64`, and conversions (`u8`/`usize` are still missing);
+- homogeneous arrays, slices, strings/byte strings, indexing, length, concatenation, equality, and substring extraction;
+- heap allocation through a deliberately simple bump arena (ownership/freeing intrinsics are still missing);
+- structural tuples/records, recursive nominal enums, and exhaustive pattern matching;
+- relative modules/imports;
+- file and console IO as typed primitive capabilities;
+- integer formatting written in Heme itself;
+- direct branching and recursion suitable for compiler control flow.
 
 ### Stage 2 — compiler written in Heme
 
-Write these components in Heme itself:
+Status: started.
 
-- lexer and lossless parser;
+- `selfhost/lexer.heme` implements the Heme lexer in Heme, including keywords, fixed-width integer tokens, strings/escapes, comments, operators, and structured token/result enums. It is compiled by the bootstrap into validated WASM and a native ELF test executable.
+
+Still to write in Heme:
+
+- lossless parser;
 - canonical AST and semantic hashing;
 - type/effect checker;
 - WASM emitter;
@@ -70,11 +76,11 @@ Required acceptance checks:
 
 ## Immediate engineering order
 
-1. arrays/slices/strings and memory model;
-2. records/variants and pattern matching;
-3. modules and content-addressed imports;
-4. file/console effects;
-5. Heme lexer in Heme;
+1. ~~arrays/slices/strings and memory model~~;
+2. ~~records/variants and pattern matching~~;
+3. ~~modules and content-addressed imports~~;
+4. ~~file/console effects~~;
+5. ~~Heme lexer in Heme~~;
 6. Heme parser/type checker in Heme;
 7. direct backend port to Heme;
 8. stage1/stage2 reproduction gate.

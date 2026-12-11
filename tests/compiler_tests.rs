@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
-use heme::compiler::{compile_source_wasm, load_module, parse, typecheck};
+use heme::compiler::{compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
 use heme::native::write_native_executable;
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
@@ -653,6 +653,22 @@ fn main() -> i32 {
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(39));
+}
+
+#[test]
+fn self_hosted_lexer_lexes_fibonacci_fixture() {
+    let module = load_module(&PathBuf::from("selfhost/lexer_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("selfhost-lexer-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let expected = lex(&fs::read_to_string("examples/fib.heme").unwrap())
+        .unwrap()
+        .len() as i32;
+    assert_eq!(status.code(), Some(expected));
 }
 
 #[test]

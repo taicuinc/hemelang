@@ -1,0 +1,266 @@
+# Heme lexer written in Heme. This is the first self-hosted compiler component.
+enum TokenKind {
+  Eof,
+  Ident,
+  Int,
+  Int64,
+  String,
+  Fn,
+  Let,
+  Mut,
+  Return,
+  If,
+  Else,
+  While,
+  True,
+  False,
+  With,
+  Break,
+  Continue,
+  Import,
+  Tuple,
+  Enum,
+  Match,
+  LParen,
+  RParen,
+  LBrace,
+  RBrace,
+  LBracket,
+  RBracket,
+  Comma,
+  Colon,
+  Semicolon,
+  Plus,
+  Minus,
+  Star,
+  Slash,
+  Percent,
+  Less,
+  LessEq,
+  Greater,
+  GreaterEq,
+  Eq,
+  EqEq,
+  NotEq,
+  Bang,
+  Amp,
+  Pipe,
+  Caret,
+  Dot,
+  AmpAmp,
+  PipePipe,
+  Arrow,
+  ShiftLeft,
+  ShiftRight,
+  ColonColon,
+  FatArrow
+}
+
+enum Token {
+  Tok({ kind: TokenKind, start: i32, end: i32, text: str })
+}
+
+enum LexResult {
+  Tokens([mut Token]),
+  Error(str)
+}
+
+fn token(kind: TokenKind, start: i32, end: i32, text: str) -> Token {
+  Token::Tok({ end: end, kind: kind, start: start, text: text })
+}
+
+fn push_token(xs: [mut Token], value: Token) -> [mut Token] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn is_alpha(c: i32) -> bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_digit(c: i32) -> bool {
+  c >= 48 && c <= 57
+}
+
+fn is_alnum(c: i32) -> bool {
+  is_alpha(c) || is_digit(c)
+}
+
+fn is_space(c: i32) -> bool {
+  c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn keyword_kind(text: str) -> TokenKind {
+  if text == "fn" { TokenKind::Fn } else {
+  if text == "let" { TokenKind::Let } else {
+  if text == "mut" { TokenKind::Mut } else {
+  if text == "return" { TokenKind::Return } else {
+  if text == "if" { TokenKind::If } else {
+  if text == "else" { TokenKind::Else } else {
+  if text == "while" { TokenKind::While } else {
+  if text == "true" { TokenKind::True } else {
+  if text == "false" { TokenKind::False } else {
+  if text == "with" { TokenKind::With } else {
+  if text == "break" { TokenKind::Break } else {
+  if text == "continue" { TokenKind::Continue } else {
+  if text == "import" { TokenKind::Import } else {
+  if text == "tuple" { TokenKind::Tuple } else {
+  if text == "enum" { TokenKind::Enum } else {
+  if text == "match" { TokenKind::Match } else {
+    TokenKind::Ident
+  }}}}}}}}}}}}}}}}
+}
+
+fn one_operator_kind(text: str) -> TokenKind {
+  if text == "(" { TokenKind::LParen } else {
+  if text == ")" { TokenKind::RParen } else {
+  if text == "{" { TokenKind::LBrace } else {
+  if text == "}" { TokenKind::RBrace } else {
+  if text == "[" { TokenKind::LBracket } else {
+  if text == "]" { TokenKind::RBracket } else {
+  if text == "," { TokenKind::Comma } else {
+  if text == ":" { TokenKind::Colon } else {
+  if text == ";" { TokenKind::Semicolon } else {
+  if text == "+" { TokenKind::Plus } else {
+  if text == "-" { TokenKind::Minus } else {
+  if text == "*" { TokenKind::Star } else {
+  if text == "/" { TokenKind::Slash } else {
+  if text == "%" { TokenKind::Percent } else {
+  if text == "<" { TokenKind::Less } else {
+  if text == ">" { TokenKind::Greater } else {
+  if text == "=" { TokenKind::Eq } else {
+  if text == "!" { TokenKind::Bang } else {
+  if text == "&" { TokenKind::Amp } else {
+  if text == "|" { TokenKind::Pipe } else {
+  if text == "^" { TokenKind::Caret } else {
+  if text == "." { TokenKind::Dot } else {
+    TokenKind::Eof
+  }}}}}}}}}}}}}}}}}}}}}}
+}
+
+fn two_operator_kind(text: str) -> TokenKind {
+  if text == "==" { TokenKind::EqEq } else {
+  if text == "!=" { TokenKind::NotEq } else {
+  if text == "<=" { TokenKind::LessEq } else {
+  if text == ">=" { TokenKind::GreaterEq } else {
+  if text == "&&" { TokenKind::AmpAmp } else {
+  if text == "||" { TokenKind::PipePipe } else {
+  if text == "->" { TokenKind::Arrow } else {
+  if text == "<<" { TokenKind::ShiftLeft } else {
+  if text == ">>" { TokenKind::ShiftRight } else {
+  if text == "::" { TokenKind::ColonColon } else {
+  if text == "=>" { TokenKind::FatArrow } else {
+    TokenKind::Eof
+  }}}}}}}}}}}
+}
+
+fn is_two_operator(text: str) -> bool {
+  text == "==" || text == "!=" || text == "<=" || text == ">=" || text == "&&" || text == "||" || text == "->" || text == "<<" || text == ">>" || text == "::" || text == "=>"
+}
+
+fn is_one_operator(c: i32) -> bool {
+  c == 40 || c == 41 || c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 59 || c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 60 || c == 62 || c == 61 || c == 33 || c == 38 || c == 124 || c == 94 || c == 46
+}
+
+fn escaped_byte(c: i32) -> i32 {
+  if c == 110 { 10 } else {
+  if c == 114 { 13 } else {
+  if c == 116 { 9 } else {
+  if c == 48 { 0 } else {
+    c
+  }}}}
+}
+
+fn lex_source(src: str) -> LexResult {
+  let eof_token = token(TokenKind::Eof, 0, 0, "");
+  let mut tokens = array(0, eof_token);
+  let mut i = 0;
+  while i < len(src) {
+    let c = src[i];
+    if is_space(c) {
+      i = i + 1;
+    } else {
+    if c == 35 {
+      while i < len(src) && src[i] != 10 {
+        i = i + 1;
+      }
+    } else {
+    if is_alpha(c) {
+      let start = i;
+      while i < len(src) && is_alnum(src[i]) {
+        i = i + 1;
+      }
+      let text = substring(src, start, i - start);
+      tokens = push_token(tokens, token(keyword_kind(text), start, i, text));
+    } else {
+    if is_digit(c) {
+      let start = i;
+      while i < len(src) && is_digit(src[i]) {
+        i = i + 1;
+      }
+      let mut kind = TokenKind::Int;
+      if i + 2 < len(src) && src[i] == 105 && src[i + 1] == 54 && src[i + 2] == 52 {
+        if i + 3 == len(src) || !is_alnum(src[i + 3]) {
+          kind = TokenKind::Int64;
+          i = i + 3;
+        } else {
+        }
+      } else {
+      };
+      tokens = push_token(tokens, token(kind, start, i, substring(src, start, i - start)));
+    } else {
+    if c == 34 {
+      let start = i;
+      i = i + 1;
+      let mut text = "";
+      let mut closed = false;
+      while i < len(src) && !closed {
+        let ch = src[i];
+        if ch == 34 {
+          closed = true;
+          i = i + 1;
+        } else {
+        if ch == 10 {
+          return LexResult::Error("newline in string literal");
+        } else {
+        if ch == 92 {
+          if i + 1 >= len(src) {
+            return LexResult::Error("unterminated string escape");
+          } else {
+          };
+          text = concat(text, byte_string(escaped_byte(src[i + 1])));
+          i = i + 2;
+        } else {
+          text = concat(text, byte_string(ch));
+          i = i + 1;
+        }}};
+      }
+      if !closed {
+        return LexResult::Error("unterminated string literal");
+      } else {
+      };
+      tokens = push_token(tokens, token(TokenKind::String, start, i, text));
+    } else {
+    if is_one_operator(c) {
+      let start = i;
+      let mut size = 1;
+      if i + 1 < len(src) && is_two_operator(substring(src, i, 2)) {
+        size = 2;
+      } else {
+      };
+      let text = substring(src, start, size);
+      let kind = if size == 2 { two_operator_kind(text) } else { one_operator_kind(text) };
+      tokens = push_token(tokens, token(kind, start, start + size, text));
+      i = i + size;
+    } else {
+      return LexResult::Error("unexpected character");
+    }}}}}}
+  }
+  tokens = push_token(tokens, token(TokenKind::Eof, len(src), len(src), ""));
+  LexResult::Tokens(tokens)
+}

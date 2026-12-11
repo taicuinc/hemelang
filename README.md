@@ -10,8 +10,8 @@ The current compiler is a temporary Rust bootstrap. It exists only because a fir
 
 Implemented in `src/`:
 
-- handwritten lexer/parser/type checker;
-- `i32`, `bool`, static `str`, `unit`;
+- handwritten bootstrap lexer/parser/type checker plus the first self-hosted lexer written in Heme;
+- `i32`, `i64`, `bool`, static `str`, arrays/slices, tuples, records, recursive enums, `unit`;
 - functions, recursion, mutable locals, assignment, `while`, `break`, `continue`, `if/else`, arithmetic/comparison/logical/bitwise/shift operators;
 - effect annotations checked as part of function signatures, including the primitive `console` effect for `print`;
 - direct WebAssembly binary emission;
@@ -61,9 +61,10 @@ The resulting native executable is not a Heme bytecode interpreter or wrapper bi
 - `src/codebase.rs` — SQLite content-addressed definitions, worktrees, semantic merge prototype
 - `src/main.rs` — command-line interface
 - `examples/` — Heme examples
-- `tests/` — Rust integration tests for WASM/native/codebase behavior
+- `selfhost/` — compiler components being rewritten in Heme, currently the lexer
+- `tests/` — Rust integration tests for WASM/native/codebase/self-hosting behavior
 - `LANGUAGE_SPEC.md` — target language specification
 
 ## Honest status
 
-This is an early compiler seed, not the full language. The direct compilation pipeline is real and tested. Exact-width wrapping `i32` arithmetic, signed `i64` values and conversions, homogeneous fixed-size arrays of any value type, allocated mutable `[mut T]` slices via `array(len, initial)`, read-only `[T]` slices, `len`, length-prefixed strings with byte indexing, deep equality, `concat`, `byte_string`, and bounds-checked `substring`, heterogeneous nested structural tuples, order-normalized structural records, recursive nominal enums with exhaustive pattern matching, relative file imports with cycle detection, direct WASM memory, direct native heap memory, and typed native `fs` file read/write capabilities now work. Full effects, proofs, dependent/refinement types, ownership/freeing, generalized patterns, string formatting utilities, metaprogramming, parallel runtime, GPU, full WASI, optimization, complete semantic merge, and self-hosting are still ahead.
+This is an early compiler seed, not the full language. The direct compilation pipeline is real and tested. Exact-width wrapping `i32` arithmetic, signed `i64` values and conversions, homogeneous fixed-size arrays of any value type, allocated mutable `[mut T]` slices via `array(len, initial)`, read-only `[T]` slices, `len`, length-prefixed strings with byte indexing, deep equality, `concat`, `byte_string`, and bounds-checked `substring`, heterogeneous nested structural tuples, order-normalized structural records, recursive nominal enums with exhaustive pattern matching, relative file imports with cycle detection, direct WASM memory, direct native heap memory, and typed native `fs` file read/write capabilities now work. The first self-hosted compiler component, `selfhost/lexer.heme`, tokenizes Heme source and is compiled both to validating WASM and an executable native ELF by the bootstrap compiler. Full effects, proofs, dependent/refinement types, ownership/freeing, generalized patterns, string formatting utilities, metaprogramming, parallel runtime, GPU, full WASI, optimization, complete semantic merge, and full compiler self-hosting are still ahead.
