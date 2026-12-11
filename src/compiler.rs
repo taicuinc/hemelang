@@ -794,6 +794,16 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "byte_string" {
+                    if args.len() != 1 {
+                        return err(format!("type error in {}: byte_string expects exactly one i32 byte argument", f.name));
+                    }
+                    let actual = self.check_expr(&args[0], env, f)?;
+                    if actual != Type::I32 {
+                        return err(format!("type error in {}: byte_string argument must be i32, got {}", f.name, actual.as_str()));
+                    }
+                    return Ok(Type::Str);
+                }
                 if name == "concat" {
                     if args.len() != 2 {
                         return err(format!("type error in {}: concat expects exactly two string arguments", f.name));
@@ -1237,6 +1247,36 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_byte_string(&mut self, arg: &Expr) -> Vec<u8> {
+        let byte_temp = self.alloc_temp();
+        let ptr_temp = self.alloc_temp();
+        let mut out = self.encode_expr(arg);
+        out.extend(Self::local_set(byte_temp));
+        out.extend([0x23, 0x00]); // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::i32_const(6)); // header + one byte + NUL
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(ptr_temp));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::i32_const(1));
+        out.extend(Self::i32_store(0));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::local_get(byte_temp));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::i32_const(0));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(5));
+        out.extend(Self::local_get(ptr_temp));
+        self.release_temp(ptr_temp);
+        self.release_temp(byte_temp);
+        out
+    }
+
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
             if let Some(value) = scope.get(name) { return *value; }
@@ -1261,7 +1301,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
-            } else if name == "concat" {
+            } else if name == "concat" || name == "byte_string" {
                 Type::Str
             } else {
                 self.signatures[name].result
@@ -1412,6 +1452,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Call(name, args) => {
+                if name == "byte_string" {
+                    return self.encode_byte_string(&args[0]);
+                }
                 if name == "concat" {
                     return self.encode_string_concat(&args[0], &args[1]);
                 }

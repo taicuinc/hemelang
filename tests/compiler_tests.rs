@@ -288,6 +288,37 @@ fn main() -> i32 {
 }
 
 #[test]
+fn byte_strings_enable_integer_formatting_in_heme() {
+    let source = r#"
+fn int_to_string(n: i32) -> str {
+  if n < 0 {
+    concat("-", int_to_string(0 - n))
+  } else {
+    if n < 10 {
+      byte_string(48 + n)
+    } else {
+      concat(int_to_string(n / 10), byte_string(48 + (n % 10)))
+    }
+  }
+}
+fn main() -> i32 with console {
+  print(concat(int_to_string(12345), "\n"));
+  len(int_to_string(0 - 678))
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("int-to-string-native");
+    write_native_executable(&module, &path).unwrap();
+    let output = run_executable_output(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stdout, b"12345\n");
+}
+
+#[test]
 fn allocated_slices_support_dynamic_lengths_and_mutation() {
     let source = r#"
 fn sum(xs: [i32]) -> i32 {

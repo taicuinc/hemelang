@@ -157,7 +157,7 @@ impl<'a> FunctionEmitter<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
-            } else if name == "concat" {
+            } else if name == "concat" || name == "byte_string" {
                 Type::Str
             } else {
                 self.signatures[name].result
@@ -689,6 +689,15 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "byte_string" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x48\x89\xc2"); // mov rdx,rax (byte value)
+                    self.emit_bump_alloc(6);
+                    self.emit(b"\xc7\x00\x01\x00\x00\x00"); // mov dword [rax],1
+                    self.emit(b"\x88\x50\x04"); // mov [rax+4],dl
+                    self.emit(b"\xc6\x40\x05\x00"); // mov byte [rax+5],0
+                    return Ok(());
+                }
                 if name == "concat" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x50"); // push left string pointer

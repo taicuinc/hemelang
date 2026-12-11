@@ -462,7 +462,7 @@ Implemented now:
 - type checker for `i32`, `bool`, length-prefixed `str`, fixed-size `[i32; N]` arrays, read-only `[i32]` slices, allocated mutable `[mut i32]` slices, and `unit`;
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
 - polymorphic read-only slice parameters over arrays plus primitive `len` and runtime-sized `array(len, initial)` allocation;
-- string length, byte indexing, deep equality, and `concat` string construction with the same bounds-checked memory discipline as arrays;
+- string length, byte indexing, deep equality, `concat`, and `byte_string` construction with the same bounds-checked memory discipline as arrays;
 - effect annotations enforced across function calls, including primitive `print` requiring `console` (general operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission;
@@ -474,7 +474,7 @@ Implemented now:
 
 Not implemented yet:
 
-- full effects, laws/proofs, dependent types, metaprogramming, ADTs, ownership/freeing, generalized string formatting/slicing, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or self-hosting.
+- full effects, laws/proofs, dependent types, metaprogramming, ADTs, ownership/freeing, generalized string slicing, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or self-hosting.
 
 ## 16. Roadmap
 
@@ -486,7 +486,7 @@ Not implemented yet:
 
 ### M1 — real core language
 
-- integer widths, tuples/records/variants, generalized string formatting/slicing;
+- integer widths, tuples/records/variants, generalized string slicing;
 - ownership/freeing, aliasing control, and memory import/export in WASM;
 - object-file/native linking;
 - formatter, LSP-friendly lossless syntax tree;
