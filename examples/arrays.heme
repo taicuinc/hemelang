@@ -1,0 +1,6 @@
+# Fixed-size i32 arrays use direct mutable memory with runtime bounds checks.
+fn main() -> i32 {
+  let mut values: [i32; 4] = [4, 8, 15, 16];
+  values[1] = values[1] + 1;
+  values[0] + values[1] + values[2] + values[3]
+}

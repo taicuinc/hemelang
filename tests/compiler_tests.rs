@@ -180,6 +180,29 @@ fn main() -> i32 with console {
 }
 
 #[test]
+fn arrays_execute_natively_and_validate_for_wasm() {
+    let source = r#"
+fn main() -> i32 {
+  let mut a: [i32; 3] = [1, 2, 3];
+  a[1] = 7;
+  a[0] + a[1] + a[2]
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("arrays-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(11));
+
+    let immutable = parse("fn main() -> i32 { let a = [1]; a[0] = 2; 0 }\n").unwrap();
+    assert!(typecheck(&immutable).unwrap_err().to_string().contains("immutable array"));
+}
+
+#[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";
     let ours = "fn main() -> i32 { 1 }\n\nfn ours() -> i32 { 2 }\n";

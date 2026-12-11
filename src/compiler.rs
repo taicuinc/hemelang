@@ -158,6 +158,7 @@ pub enum Type {
     I32,
     Bool,
     Str,
+    I32Array(usize),
     Unit,
     Never,
 }
@@ -173,11 +174,19 @@ impl Type {
         }
     }
 
+    pub fn canonical_name(self) -> String {
+        match self {
+            Type::I32Array(len) => format!("[i32; {len}]"),
+            _ => self.as_str().to_string(),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Type::I32 => "i32",
             Type::Bool => "bool",
             Type::Str => "str",
+            Type::I32Array(_) => "[i32]",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -200,6 +209,8 @@ pub enum Expr {
     Binary(String, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
     If(Box<Expr>, Block, Block),
+    ArrayLit(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +221,7 @@ pub enum Stmt {
     ExprStmt(Expr),
     FinalExpr(Expr),
     While { cond: Expr, body: Block },
+    IndexAssign { array: Expr, index: Expr, expr: Expr },
     Break,
     Continue,
 }
@@ -311,6 +323,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Type> {
+        if self.accept("[") {
+            let tok = self.take(Some("ident"))?;
+            if tok.value != "i32" {
+                return err(format!("parse error at {}:{}: bootstrap arrays currently support only i32", tok.line, tok.col));
+            }
+            self.take(Some(";"))?;
+            let len_tok = self.take(Some("int"))?;
+            let len = len_tok.value.parse::<usize>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid array length", len_tok.line, len_tok.col)))?;
+            self.take(Some("]"))?;
+            return Ok(Type::I32Array(len));
+        }
         let tok = self.take(Some("ident"))?;
         Type::parse(&tok.value, tok.line, tok.col)
     }
@@ -363,6 +386,14 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Assign { name, expr });
         }
         let expr = self.parse_expr()?;
+        if self.accept("=") {
+            let value = self.parse_expr()?;
+            self.take(Some(";"))?;
+            if let Expr::Index(array, index) = expr {
+                return Ok(Stmt::IndexAssign { array: *array, index: *index, expr: value });
+            }
+            return err("parse error: assignment target must be a variable or array index");
+        }
         if self.accept(";") {
             return Ok(Stmt::ExprStmt(expr));
         }
@@ -481,21 +512,29 @@ impl<'a> Parser<'a> {
 
     fn parse_call(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
-        while self.at("(") {
-            let name = match expr {
-                Expr::Var(name) => name,
-                _ => return err("parse error: only direct function calls are supported in the bootstrap compiler"),
-            };
-            self.take(Some("("))?;
-            let mut args = Vec::new();
-            if !self.at(")") {
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.accept(",") { break; }
+        loop {
+            if self.at("(") {
+                let name = match expr {
+                    Expr::Var(name) => name,
+                    _ => return err("parse error: only direct function calls are supported in the bootstrap compiler"),
+                };
+                self.take(Some("("))?;
+                let mut args = Vec::new();
+                if !self.at(")") {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        if !self.accept(",") { break; }
+                    }
                 }
+                self.take(Some(")"))?;
+                expr = Expr::Call(name, args);
+            } else if self.accept("[") {
+                let index = self.parse_expr()?;
+                self.take(Some("]"))?;
+                expr = Expr::Index(Box::new(expr), Box::new(index));
+            } else {
+                break;
             }
-            self.take(Some(")"))?;
-            expr = Expr::Call(name, args);
         }
         Ok(expr)
     }
@@ -507,6 +546,17 @@ impl<'a> Parser<'a> {
             return Ok(Expr::IntLit(value));
         }
         if self.accept("string") { return Ok(Expr::StringLit(tok.value)); }
+        if self.accept("[") {
+            let mut items = Vec::new();
+            if !self.at("]") {
+                loop {
+                    items.push(self.parse_expr()?);
+                    if !self.accept(",") { break; }
+                }
+            }
+            self.take(Some("]"))?;
+            return Ok(Expr::ArrayLit(items));
+        }
         if self.accept("true") { return Ok(Expr::BoolLit(true)); }
         if self.accept("false") { return Ok(Expr::BoolLit(false)); }
         if self.accept("ident") { return Ok(Expr::Var(tok.value)); }
@@ -637,6 +687,26 @@ impl<'a> TypeChecker<'a> {
                 Stmt::FinalExpr(expr) => {
                     result = self.check_expr(expr, env, f)?;
                 }
+                Stmt::IndexAssign { array, index, expr } => {
+                    if let Expr::Var(name) = array {
+                        if let Some((_, false)) = self.lookup(env, name) {
+                            return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
+                        }
+                    }
+                    let array_type = self.check_expr(array, env, f)?;
+                    if !matches!(array_type, Type::I32Array(_)) {
+                        return err(format!("type error in {}: index assignment target must be an i32 array, got {}", f.name, array_type.as_str()));
+                    }
+                    let index_type = self.check_expr(index, env, f)?;
+                    if index_type != Type::I32 {
+                        return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
+                    }
+                    let value_type = self.check_expr(expr, env, f)?;
+                    if value_type != Type::I32 {
+                        return err(format!("type error in {}: i32 array element assignment got {}", f.name, value_type.as_str()));
+                    }
+                    result = Type::Unit;
+                }
                 Stmt::While { cond, body } => {
                     let cond_type = self.check_expr(cond, env, f)?;
                     if cond_type != Type::Bool {
@@ -727,6 +797,26 @@ impl<'a> TypeChecker<'a> {
                 }
                 Ok(sig.result)
             }
+            Expr::ArrayLit(items) => {
+                for item in items {
+                    let item_type = self.check_expr(item, env, f)?;
+                    if item_type != Type::I32 {
+                        return err(format!("type error in {}: array elements must be i32, got {}", f.name, item_type.as_str()));
+                    }
+                }
+                Ok(Type::I32Array(items.len()))
+            }
+            Expr::Index(array, index) => {
+                let array_type = self.check_expr(array, env, f)?;
+                if !matches!(array_type, Type::I32Array(_)) {
+                    return err(format!("type error in {}: indexing requires an i32 array, got {}", f.name, array_type.as_str()));
+                }
+                let index_type = self.check_expr(index, env, f)?;
+                if index_type != Type::I32 {
+                    return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
+                }
+                Ok(Type::I32)
+            }
             Expr::If(cond, then_block, else_block) => {
                 let cond_type = self.check_expr(cond, env, f)?;
                 if cond_type != Type::Bool {
@@ -776,6 +866,11 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
             }
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
             Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, loop_depth, function_name)?,
+            Stmt::IndexAssign { array, index, expr } => {
+                exprs(array, loop_depth, function_name)?;
+                exprs(index, loop_depth, function_name)?;
+                exprs(expr, loop_depth, function_name)?;
+            }
             _ => {}
         }
     }
@@ -853,6 +948,7 @@ struct WasmFunctionCompiler<'a> {
     scopes: Vec<HashMap<String, (usize, Type, bool)>>,
     structured_depth: usize,
     loop_bases: Vec<usize>,
+    free_temps: Vec<usize>,
 }
 
 impl<'a> WasmFunctionCompiler<'a> {
@@ -862,7 +958,63 @@ impl<'a> WasmFunctionCompiler<'a> {
         for (index, p) in f.params.iter().enumerate() {
             root.insert(p.name.clone(), (index, p.typ, false));
         }
-        Self { signatures, function_indices, string_offsets, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new() }
+        Self { signatures, function_indices, string_offsets, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new() }
+    }
+
+    fn alloc_temp(&mut self) -> usize {
+        if let Some(index) = self.free_temps.pop() { return index; }
+        let index = self.locals.len();
+        self.locals.push(Type::I32);
+        index
+    }
+
+    fn release_temp(&mut self, index: usize) {
+        self.free_temps.push(index);
+    }
+
+    fn local_get(index: usize) -> Vec<u8> {
+        let mut out = vec![0x20];
+        out.extend(uleb(index as u64));
+        out
+    }
+
+    fn local_set(index: usize) -> Vec<u8> {
+        let mut out = vec![0x21];
+        out.extend(uleb(index as u64));
+        out
+    }
+
+    fn i32_const(value: i32) -> Vec<u8> {
+        let mut out = vec![0x41];
+        out.extend(sleb(value as i64));
+        out
+    }
+
+    fn i32_load(offset: u32) -> Vec<u8> {
+        let mut out = vec![0x28];
+        out.extend(uleb(0));
+        out.extend(uleb(offset as u64));
+        out
+    }
+
+    fn i32_store(offset: u32) -> Vec<u8> {
+        let mut out = vec![0x36];
+        out.extend(uleb(0));
+        out.extend(uleb(offset as u64));
+        out
+    }
+
+    fn array_bounds_check(&self, ptr_temp: usize, index_temp: usize) -> Vec<u8> {
+        let mut out = Self::local_get(index_temp);
+        out.extend(Self::i32_const(0));
+        out.push(0x48); // i32.lt_s
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::i32_load(0));
+        out.push(0x4e); // i32.ge_s
+        out.push(0x72); // i32.or
+        out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+        out
     }
 
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
@@ -879,6 +1031,8 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::StringLit(_) => Type::Str,
             Expr::Var(name) => self.lookup(name).1,
             Expr::Unary(op, _) => if op == "!" { Type::Bool } else { Type::I32 },
+            Expr::ArrayLit(items) => Type::I32Array(items.len()),
+            Expr::Index(_, _) => Type::I32,
             Expr::Binary(op, _, _) => match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
                 _ => Type::Bool,
@@ -918,6 +1072,46 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::StringLit(value) => {
                 let mut out = vec![0x41];
                 out.extend(sleb(self.string_offsets[value] as i64));
+                out
+            }
+            Expr::ArrayLit(items) => {
+                let ptr_temp = self.alloc_temp();
+                let bytes = ((items.len() + 1) * 4) as i32;
+                let mut out = vec![0x23, 0x00]; // global.get heap pointer
+                out.extend([0x23, 0x00]);
+                out.extend(Self::i32_const(bytes));
+                out.push(0x6a); // i32.add
+                out.extend([0x24, 0x00]); // global.set heap pointer
+                out.extend(Self::local_set(ptr_temp));
+
+                out.extend(Self::local_get(ptr_temp));
+                out.extend(Self::i32_const(items.len() as i32));
+                out.extend(Self::i32_store(0));
+                for (index, item) in items.iter().enumerate() {
+                    out.extend(Self::local_get(ptr_temp));
+                    out.extend(self.encode_expr(item));
+                    out.extend(Self::i32_store(((index + 1) * 4) as u32));
+                }
+                out.extend(Self::local_get(ptr_temp));
+                self.release_temp(ptr_temp);
+                out
+            }
+            Expr::Index(array, index) => {
+                let ptr_temp = self.alloc_temp();
+                let index_temp = self.alloc_temp();
+                let mut out = self.encode_expr(array);
+                out.extend(Self::local_set(ptr_temp));
+                out.extend(self.encode_expr(index));
+                out.extend(Self::local_set(index_temp));
+                out.extend(self.array_bounds_check(ptr_temp, index_temp));
+                out.extend(Self::local_get(ptr_temp));
+                out.extend(Self::local_get(index_temp));
+                out.extend(Self::i32_const(4));
+                out.push(0x6c); // i32.mul
+                out.push(0x6a); // i32.add
+                out.extend(Self::i32_load(4));
+                self.release_temp(index_temp);
+                self.release_temp(ptr_temp);
                 out
             }
             Expr::Var(name) => {
@@ -1030,6 +1224,29 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Stmt::FinalExpr(expr) => self.encode_expr(expr),
+            Stmt::IndexAssign { array, index, expr } => {
+                let ptr_temp = self.alloc_temp();
+                let index_temp = self.alloc_temp();
+                let value_temp = self.alloc_temp();
+                let mut out = self.encode_expr(array);
+                out.extend(Self::local_set(ptr_temp));
+                out.extend(self.encode_expr(index));
+                out.extend(Self::local_set(index_temp));
+                out.extend(self.encode_expr(expr));
+                out.extend(Self::local_set(value_temp));
+                out.extend(self.array_bounds_check(ptr_temp, index_temp));
+                out.extend(Self::local_get(ptr_temp));
+                out.extend(Self::local_get(index_temp));
+                out.extend(Self::i32_const(4));
+                out.push(0x6c); // i32.mul
+                out.push(0x6a); // i32.add
+                out.extend(Self::local_get(value_temp));
+                out.extend(Self::i32_store(4));
+                self.release_temp(value_temp);
+                self.release_temp(index_temp);
+                self.release_temp(ptr_temp);
+                out
+            }
             Stmt::While { cond, body } => {
                 let mut out = vec![0x02, 0x40, 0x03, 0x40];
                 out.extend(self.encode_expr(cond));
@@ -1093,6 +1310,11 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
                 block(then_block, out);
                 block(else_block, out);
             }
+            Expr::ArrayLit(items) => for item in items { exprs(item, out); },
+            Expr::Index(array, index) => {
+                exprs(array, out);
+                exprs(index, out);
+            }
             _ => {}
         }
     }
@@ -1104,6 +1326,11 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
                 Stmt::While { cond, body } => {
                     exprs(cond, out);
                     block(body, out);
+                }
+                Stmt::IndexAssign { array, index, expr } => {
+                    exprs(array, out);
+                    exprs(index, out);
+                    exprs(expr, out);
                 }
                 Stmt::Break | Stmt::Continue => {}
             }
@@ -1121,6 +1348,8 @@ pub fn module_uses_print(module: &ModuleAst) -> bool {
             Expr::Unary(_, inner) => exprs(inner),
             Expr::Binary(_, left, right) => exprs(left) || exprs(right),
             Expr::If(cond, then_block, else_block) => exprs(cond) || block(then_block) || block(else_block),
+            Expr::ArrayLit(items) => items.iter().any(exprs),
+            Expr::Index(array, index) => exprs(array) || exprs(index),
             _ => false,
         }
     }
@@ -1129,6 +1358,7 @@ pub fn module_uses_print(module: &ModuleAst) -> bool {
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
             Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr),
             Stmt::While { cond, body } => exprs(cond) || block(body),
+            Stmt::IndexAssign { array, index, expr } => exprs(array) || exprs(index) || exprs(expr),
             Stmt::Break | Stmt::Continue => false,
         })
     }
@@ -1200,7 +1430,12 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
         None
     };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
-    let memory_section = section(5, vec_bytes(&[vec![0x00, 0x01]]));
+    let memory_section = section(5, vec_bytes(&[vec![0x00, 0x20]])); // 32 pages = 2MiB bootstrap heap
+    let heap_start = (next_string_offset + 3) & !3;
+    let mut heap_global = vec![0x7f, 0x01, 0x41];
+    heap_global.extend(sleb(heap_start as i64));
+    heap_global.push(0x0b);
+    let global_section = section(6, vec_bytes(&[heap_global]));
     let exports = module.functions.iter().enumerate().map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
@@ -1232,6 +1467,7 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     }
     out.extend(function_section);
     out.extend(memory_section);
+    out.extend(global_section);
     out.extend(export_section);
     out.extend(code_section);
     out.extend(data_section);
@@ -1271,6 +1507,8 @@ pub fn canonical_expr(expr: &Expr) -> String {
         Expr::Binary(op, l, r) => format!("[\"binary\",{},{},{}]", json_quote(op), canonical_expr(l), canonical_expr(r)),
         Expr::Call(n, args) => format!("[\"call\",{},[{}]]", json_quote(n), args.iter().map(canonical_expr).collect::<Vec<_>>().join(",")),
         Expr::If(c, t, e) => format!("[\"if\",{},{} ,{}]", canonical_expr(c), canonical_block(t), canonical_block(e)).replace(" ,", ","),
+        Expr::ArrayLit(items) => format!("[\"array\",[{}]]", items.iter().map(canonical_expr).collect::<Vec<_>>().join(",")),
+        Expr::Index(array, index) => format!("[\"index\",{},{}]", canonical_expr(array), canonical_expr(index)),
     }
 }
 
@@ -1279,7 +1517,7 @@ pub fn canonical_stmt(stmt: &Stmt) -> String {
         Stmt::Let { name, typ, expr, mutable, .. } => format!(
             "[\"let\",{},{},{},{}]",
             json_quote(name),
-            typ.map(|t| json_quote(t.as_str())).unwrap_or("null".into()),
+            typ.map(|t| json_quote(&t.canonical_name())).unwrap_or("null".into()),
             mutable,
             canonical_expr(expr)
         ),
@@ -1288,6 +1526,7 @@ pub fn canonical_stmt(stmt: &Stmt) -> String {
         Stmt::ExprStmt(expr) => format!("[\"expr\",{}]", canonical_expr(expr)),
         Stmt::FinalExpr(expr) => format!("[\"final\",{}]", canonical_expr(expr)),
         Stmt::While { cond, body } => format!("[\"while\",{},{}]", canonical_expr(cond), canonical_block(body)),
+        Stmt::IndexAssign { array, index, expr } => format!("[\"index_assign\",{},{},{}]", canonical_expr(array), canonical_expr(index), canonical_expr(expr)),
         Stmt::Break => "[\"break\"]".into(),
         Stmt::Continue => "[\"continue\"]".into(),
     }
@@ -1298,11 +1537,11 @@ pub fn canonical_block(block: &Block) -> String {
 }
 
 pub fn canonical_function(f: &Function) -> String {
-    let params = f.params.iter().map(|p| format!("[{},{}]", json_quote(&p.name), json_quote(p.typ.as_str()))).collect::<Vec<_>>().join(",");
+    let params = f.params.iter().map(|p| format!("[{},{}]", json_quote(&p.name), json_quote(&p.typ.canonical_name()))).collect::<Vec<_>>().join(",");
     let effects = f.effects.iter().map(|e| json_quote(e)).collect::<Vec<_>>().join(",");
     format!(
         "{{\"name\":{},\"params\":[{}],\"return_type\":{},\"effects\":[{}],\"body\":{}}}",
-        json_quote(&f.name), params, json_quote(f.return_type.as_str()), effects, canonical_block(&f.body)
+        json_quote(&f.name), params, json_quote(&f.return_type.canonical_name()), effects, canonical_block(&f.body)
     )
 }
 

@@ -67,8 +67,8 @@ pub fn connect(path: &Path) -> Result<Connection> {
 }
 
 pub fn type_signature(f: &Function) -> String {
-    let args = f.params.iter().map(|p| p.typ.as_str()).collect::<Vec<_>>().join(",");
-    let mut out = format!("({args})->{}", f.return_type.as_str());
+    let args = f.params.iter().map(|p| p.typ.canonical_name()).collect::<Vec<_>>().join(",");
+    let mut out = format!("({args})->{}", f.return_type.canonical_name());
     if !f.effects.is_empty() {
         out.push_str(" with ");
         out.push_str(&f.effects.join(","));
@@ -95,6 +95,11 @@ fn called_functions(f: &Function) -> HashSet<String> {
                 walk_block(then_block, names);
                 walk_block(else_block, names);
             }
+            Expr::ArrayLit(items) => for item in items { walk_expr(item, names); },
+            Expr::Index(array, index) => {
+                walk_expr(array, names);
+                walk_expr(index, names);
+            }
             _ => {}
         }
     }
@@ -105,6 +110,11 @@ fn called_functions(f: &Function) -> HashSet<String> {
             Stmt::While { cond, body } => {
                 walk_expr(cond, names);
                 walk_block(body, names);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                walk_expr(array, names);
+                walk_expr(index, names);
+                walk_expr(expr, names);
             }
             Stmt::Break | Stmt::Continue => {}
         }
@@ -175,6 +185,8 @@ fn pretty_expr(expr: &Expr) -> String {
             "if {} {{ {} }} else {{ {} }}",
             pretty_expr(cond), pretty_block(then_block), pretty_block(else_block)
         ),
+        Expr::ArrayLit(items) => format!("[{}]", items.iter().map(pretty_expr).collect::<Vec<_>>().join(", ")),
+        Expr::Index(array, index) => format!("{}[{}]", pretty_expr(array), pretty_expr(index)),
     }
 }
 
@@ -186,7 +198,7 @@ fn pretty_stmt(stmt: &Stmt) -> String {
             out.push_str(name);
             if let Some(typ) = typ {
                 out.push_str(": ");
-                out.push_str(typ.as_str());
+                out.push_str(&typ.canonical_name());
             }
             out.push_str(" = ");
             out.push_str(&pretty_expr(expr));
@@ -198,6 +210,7 @@ fn pretty_stmt(stmt: &Stmt) -> String {
         Stmt::ExprStmt(expr) => format!("{};", pretty_expr(expr)),
         Stmt::FinalExpr(expr) => pretty_expr(expr),
         Stmt::While { cond, body } => format!("while {} {{ {} }}", pretty_expr(cond), pretty_block(body)),
+        Stmt::IndexAssign { array, index, expr } => format!("{}[{}] = {};", pretty_expr(array), pretty_expr(index), pretty_expr(expr)),
         Stmt::Break => "break;".into(),
         Stmt::Continue => "continue;".into(),
     }
@@ -208,9 +221,9 @@ fn pretty_block(block: &[Stmt]) -> String {
 }
 
 fn pretty_function(f: &Function) -> String {
-    let params = f.params.iter().map(|p| format!("{}: {}", p.name, p.typ.as_str())).collect::<Vec<_>>().join(", ");
+    let params = f.params.iter().map(|p| format!("{}: {}", p.name, p.typ.canonical_name())).collect::<Vec<_>>().join(", ");
     let effects = if f.effects.is_empty() { String::new() } else { format!(" with {}", f.effects.join(", ")) };
-    format!("fn {}({}) -> {}{} {{ {} }}", f.name, params, f.return_type.as_str(), effects, pretty_block(&f.body))
+    format!("fn {}({}) -> {}{} {{ {} }}", f.name, params, f.return_type.canonical_name(), effects, pretty_block(&f.body))
 }
 
 fn same_signature(base: &Function, candidate: &Function) -> bool {

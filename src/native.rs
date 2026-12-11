@@ -268,6 +268,19 @@ impl<'a> FunctionEmitter<'a> {
             }
             Stmt::ExprStmt(expr) => self.encode_expr(expr)?,
             Stmt::FinalExpr(expr) => self.encode_expr(expr)?,
+            Stmt::IndexAssign { array, index, expr } => {
+                self.encode_expr(array)?;
+                self.emit(b"\x50"); // push array
+                self.encode_expr(index)?;
+                self.emit(b"\x50"); // push index
+                self.encode_expr(expr)?;
+                self.emit(b"\x59"); // pop rcx (index)
+                self.emit(b"\x5b"); // pop rbx (array)
+                self.emit_array_bounds_check_rcx();
+                self.emit(b"\x48\xc1\xe1\x02"); // shl rcx,2
+                self.emit(b"\x48\x01\xd9"); // add rcx,rbx
+                self.emit(b"\x89\x41\x04"); // mov [rcx+4],eax
+            }
             Stmt::While { cond, body } => {
                 let loop_start = self.buf.len();
                 let exit_patch = self.encode_false_jump(cond)?;
@@ -326,6 +339,37 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x0f\x05"); // syscall
     }
 
+    fn emit_array_bounds_check_rax(&mut self) {
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x3b\x03"); // cmp eax,[rbx]
+        self.emit(b"\x72\x02"); // jb +2
+        self.emit(b"\x0f\x0b"); // ud2
+    }
+
+    fn emit_array_bounds_check_rcx(&mut self) {
+        self.emit(b"\x48\x85\xc9"); // test rcx,rcx
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x3b\x0b"); // cmp ecx,[rbx]
+        self.emit(b"\x72\x02"); // jb +2
+        self.emit(b"\x0f\x0b"); // ud2
+    }
+
+    fn emit_bump_alloc(&mut self, bytes: usize) {
+        self.emit(b"\x4c\x89\xf8"); // mov rax,r15
+        if bytes > 0 {
+            if bytes <= 127 {
+                self.emit(b"\x49\x83\xc7"); // add r15,imm8
+                self.emit(&[bytes as u8]);
+            } else {
+                self.emit(b"\x49\x81\xc7"); // add r15,imm32
+                self.emit(&i32bytes(bytes as i32));
+            }
+        }
+    }
+
     fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
             Expr::IntLit(value) => self.mov_rax_imm(*value),
@@ -335,6 +379,31 @@ impl<'a> FunctionEmitter<'a> {
                 let patch = self.buf.len();
                 self.emit(b"\x00\x00\x00\x00");
                 self.string_patches.push((patch, value.clone()));
+            }
+            Expr::ArrayLit(items) => {
+                let bytes = (items.len() + 1) * 4;
+                self.emit_bump_alloc(bytes);
+                self.emit(b"\x50"); // push base
+                self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                self.emit(b"\xc7\x03"); // mov dword [rbx],len
+                self.emit(&i32bytes(items.len() as i32));
+                for (index, item) in items.iter().enumerate() {
+                    self.encode_expr(item)?;
+                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                    self.emit(&i32bytes(((index + 1) * 4) as i32));
+                }
+                self.emit(b"\x58"); // pop rax (base)
+            }
+            Expr::Index(array, index) => {
+                self.encode_expr(array)?;
+                self.emit(b"\x50"); // push array
+                self.encode_expr(index)?;
+                self.emit(b"\x5b"); // pop rbx (array)
+                self.emit_array_bounds_check_rax();
+                self.emit(b"\x48\xc1\xe0\x02"); // shl rax,2
+                self.emit(b"\x48\x01\xd8"); // add rax,rbx
+                self.emit(b"\x8b\x40\x04"); // mov eax,[rax+4]
             }
             Expr::Var(name) => {
                 if self.is_cached_param(name) {
@@ -502,7 +571,7 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
         bodies.push((f.name.clone(), body));
     }
 
-    let entry_len = 15usize;
+    let entry_len = 21usize;
     let mut offsets = HashMap::new();
     let mut cursor = entry_len;
     for (name, body) in &bodies {
@@ -511,11 +580,13 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     }
 
     let mut image = Vec::new();
+    image.extend_from_slice(b"\x41\xbf\x00\x00\x00\x00"); // mov r15,heap_base_imm32
     image.extend_from_slice(b"\xe8\x00\x00\x00\x00");
     image.extend_from_slice(b"\x48\x89\xc7");
     image.extend_from_slice(b"\xb8\x3c\x00\x00\x00");
     image.extend_from_slice(b"\x0f\x05");
-    let entry_patch_pos = 1usize;
+    let entry_heap_patch_pos = 2usize;
+    let entry_patch_pos = 7usize;
 
     let mut starts = HashMap::new();
     for (name, body) in &bodies {
@@ -556,7 +627,11 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
         }
     }
 
+    let heap_size = 2 * 1024 * 1024u64;
+    let heap_base = (base_vaddr + code_offset as u64 + image.len() as u64 + 15) & !15;
+    image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&(heap_base as u32).to_le_bytes());
     let total_size = (code_offset + image.len()) as u64;
+    let memory_size = total_size + heap_size + 4096;
 
     let mut ident = b"\x7fELF".to_vec();
     ident.extend([2, 1, 1, 0]);
@@ -580,12 +655,12 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
 
     let mut phdr = Vec::new();
     phdr.extend(1u32.to_le_bytes());
-    phdr.extend(5u32.to_le_bytes());
+    phdr.extend(7u32.to_le_bytes()); // RWX while the bootstrap uses one segment; split segments later
     phdr.extend(0u64.to_le_bytes());
     phdr.extend(base_vaddr.to_le_bytes());
     phdr.extend(base_vaddr.to_le_bytes());
     phdr.extend(total_size.to_le_bytes());
-    phdr.extend(total_size.to_le_bytes());
+    phdr.extend(memory_size.to_le_bytes());
     phdr.extend(0x1000u64.to_le_bytes());
 
     let mut out = ehdr;
