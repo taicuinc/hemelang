@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
-use crate::compiler::{canonical_function, parse, CompileError, Expr, Function, ModuleAst, Stmt};
+use crate::compiler::{canonical_function, canonical_stmt, parse, CompileError, Expr, Function, ModuleAst, Stmt};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -161,6 +161,103 @@ fn function_map(module: &ModuleAst) -> HashMap<String, Function> {
     module.functions.iter().cloned().map(|f| (f.name.clone(), f)).collect()
 }
 
+fn pretty_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::IntLit(v) => v.to_string(),
+        Expr::BoolLit(v) => v.to_string(),
+        Expr::Var(name) => name.clone(),
+        Expr::Unary(op, inner) => format!("({op}{})", pretty_expr(inner)),
+        Expr::Binary(op, left, right) => format!("({} {op} {})", pretty_expr(left), pretty_expr(right)),
+        Expr::Call(name, args) => format!("{}({})", name, args.iter().map(pretty_expr).collect::<Vec<_>>().join(", ")),
+        Expr::If(cond, then_block, else_block) => format!(
+            "if {} {{ {} }} else {{ {} }}",
+            pretty_expr(cond), pretty_block(then_block), pretty_block(else_block)
+        ),
+    }
+}
+
+fn pretty_stmt(stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::Let { name, typ, expr, mutable } => {
+            let mut out = String::from("let ");
+            if *mutable { out.push_str("mut "); }
+            out.push_str(name);
+            if let Some(typ) = typ {
+                out.push_str(": ");
+                out.push_str(typ.as_str());
+            }
+            out.push_str(" = ");
+            out.push_str(&pretty_expr(expr));
+            out.push(';');
+            out
+        }
+        Stmt::Assign { name, expr } => format!("{name} = {};", pretty_expr(expr)),
+        Stmt::Return(expr) => format!("return {};", pretty_expr(expr)),
+        Stmt::ExprStmt(expr) => format!("{};", pretty_expr(expr)),
+        Stmt::FinalExpr(expr) => pretty_expr(expr),
+        Stmt::While { cond, body } => format!("while {} {{ {} }}", pretty_expr(cond), pretty_block(body)),
+    }
+}
+
+fn pretty_block(block: &[Stmt]) -> String {
+    block.iter().map(pretty_stmt).collect::<Vec<_>>().join(" ")
+}
+
+fn pretty_function(f: &Function) -> String {
+    let params = f.params.iter().map(|p| format!("{}: {}", p.name, p.typ.as_str())).collect::<Vec<_>>().join(", ");
+    let effects = if f.effects.is_empty() { String::new() } else { format!(" with {}", f.effects.join(", ")) };
+    format!("fn {}({}) -> {}{} {{ {} }}", f.name, params, f.return_type.as_str(), effects, pretty_block(&f.body))
+}
+
+fn same_signature(base: &Function, candidate: &Function) -> bool {
+    base.name == candidate.name
+        && base.params.len() == candidate.params.len()
+        && base.params.iter().zip(&candidate.params).all(|(a, b)| a.name == b.name && a.typ == b.typ)
+        && base.return_type == candidate.return_type
+        && base.effects == candidate.effects
+}
+
+fn merge_statement(base: &Stmt, ours: &Stmt, theirs: &Stmt) -> Option<Stmt> {
+    let bh = canonical_stmt(base);
+    let oh = canonical_stmt(ours);
+    let th = canonical_stmt(theirs);
+    if oh == th { return Some(ours.clone()); }
+    if bh == oh { return Some(theirs.clone()); }
+    if bh == th { return Some(ours.clone()); }
+    match (base, ours, theirs) {
+        (
+            Stmt::While { cond: bc, body: bb },
+            Stmt::While { cond: oc, body: ob },
+            Stmt::While { cond: tc, body: tb },
+        ) if crate::compiler::canonical_expr(bc) == crate::compiler::canonical_expr(oc)
+            && crate::compiler::canonical_expr(bc) == crate::compiler::canonical_expr(tc) =>
+        {
+            merge_block(bb, ob, tb).map(|body| Stmt::While { cond: oc.clone(), body })
+        }
+        _ => None,
+    }
+}
+
+fn merge_block(base: &[Stmt], ours: &[Stmt], theirs: &[Stmt]) -> Option<Vec<Stmt>> {
+    if base.len() != ours.len() || base.len() != theirs.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for ((b, o), t) in base.iter().zip(ours).zip(theirs) {
+        out.push(merge_statement(b, o, t)?);
+    }
+    Some(out)
+}
+
+fn merge_function_body(base: &Function, ours: &Function, theirs: &Function) -> Option<Function> {
+    if !same_signature(base, ours) || !same_signature(base, theirs) {
+        return None;
+    }
+    let mut merged = ours.clone();
+    merged.body = merge_block(&base.body, &ours.body, &theirs.body)?;
+    Some(merged)
+}
+
 pub fn merge_sources(base_source: &str, ours_source: &str, theirs_source: &str) -> Result<(String, Vec<String>)> {
     let base = parse(base_source)?;
     let ours = parse(ours_source)?;
@@ -192,7 +289,16 @@ pub fn merge_sources(base_source: &str, ours_source: &str, theirs_source: &str) 
         } else if bh == th {
             o.map(|f| (f, ours_source))
         } else {
-            conflicts.push(name.clone());
+            match (b, o, t) {
+                (Some(base_fn), Some(ours_fn), Some(theirs_fn)) => {
+                    if let Some(merged_fn) = merge_function_body(base_fn, ours_fn, theirs_fn) {
+                        pieces.push(pretty_function(&merged_fn));
+                    } else {
+                        conflicts.push(name.clone());
+                    }
+                }
+                _ => conflicts.push(name.clone()),
+            }
             None
         };
         if let Some((f, src)) = winner {

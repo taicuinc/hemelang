@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -493,7 +494,18 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
 
 pub fn write_native_executable(module: &ModuleAst, output: &Path) -> Result<()> {
     let bytes = compile_native_elf(module)?;
-    fs::write(output, bytes).map_err(|e| CompileError(format!("failed to write {}: {e}", output.display())))?;
+    let temp_output = output.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_output)
+            .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_output.display())))?;
+        file.write_all(&bytes).map_err(|e| CompileError(format!("failed to write {}: {e}", temp_output.display())))?;
+        file.sync_all().map_err(|e| CompileError(format!("failed to sync {}: {e}", temp_output.display())))?;
+    }
+    fs::rename(&temp_output, output).map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
     let mut permissions = fs::metadata(output).map_err(|e| CompileError(e.to_string()))?.permissions();
     permissions.set_mode(permissions.mode() | 0o111);
     fs::set_permissions(output, permissions).map_err(|e| CompileError(e.to_string()))?;

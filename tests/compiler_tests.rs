@@ -72,6 +72,19 @@ fn semantic_merge_combines_independent_additions() {
 }
 
 #[test]
+fn semantic_merge_combines_independent_statement_edits() {
+    let base = "fn combined() -> i32 { let x = 1; let y = 10; x + y }\nfn main() -> i32 { combined() }\n";
+    let ours = "fn combined() -> i32 { let x = 2; let y = 10; x + y }\nfn main() -> i32 { combined() }\n";
+    let theirs = "fn combined() -> i32 { let x = 1; let y = 20; x + y }\nfn main() -> i32 { combined() }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty());
+    assert!(merged.contains("let x = 2;"));
+    assert!(merged.contains("let y = 20;"));
+    let module = parse(&merged).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
 fn sqlite_codebase_ingests_content_addressed_definitions() {
     let db = temp_path("codebase.db");
     let conn = connect(&db).unwrap();

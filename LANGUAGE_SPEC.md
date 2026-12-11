@@ -465,7 +465,7 @@ Implemented now:
 - exported WASM functions callable through wasmtime;
 - SQLite content-addressed definition ingestion;
 - zero-copy worktree metadata;
-- initial definition-level semantic three-way merge;
+- semantic three-way merge at definition granularity plus simple independent statement edits;
 - tests proving both WASM and native execution.
 
 Not implemented yet:
