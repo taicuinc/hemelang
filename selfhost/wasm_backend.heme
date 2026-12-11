@@ -234,13 +234,48 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
       }
     }
     ExprNode::EIf(x) => { 0 }
-    ExprNode::EArray(x) => { 0 }
-    ExprNode::EIndex(x) => { 0 }
+    ExprNode::EArray(x) => { 32 }
+    ExprNode::EIndex(x) => { 32 }
     ExprNode::ETupleIndex(x) => { 0 }
     ExprNode::ERecord(x) => { 0 }
     ExprNode::EField(x) => { 0 }
     ExprNode::EEnumConstruct(x) => { 0 }
     ExprNode::EMatch(x) => { 0 }
+  }
+}
+
+fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  match expr {
+    ExprNode::EInt(value) => { TypeNode::TI32 }
+    ExprNode::EI64(value) => { TypeNode::TI64 }
+    ExprNode::EBool(value) => { TypeNode::TBool }
+    ExprNode::EString(value) => { TypeNode::TStr }
+    ExprNode::EVar(name) => { wasm_env_type(env, name) }
+    ExprNode::EUnary(x) => { if x.op == "!" { TypeNode::TBool } else { wasm_expr_type_node(x.expr, env, fns) } }
+    ExprNode::EBinary(x) => {
+      if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" { TypeNode::TBool } else { wasm_expr_type_node(x.left, env, fns) }
+    }
+    ExprNode::ECall(x) => {
+      if x.name == "concat" || x.name == "substring" { TypeNode::TStr } else {
+        if x.name == "array" { TypeNode::TMutSlice({ elem: TypeNode::TI32 }) } else {
+          if x.name == "len" { TypeNode::TI32 } else {
+          if x.name == "i32" { TypeNode::TI32 } else {
+            if x.name == "i64" { TypeNode::TI64 } else { wasm_env_type(fns, x.name) }
+          }
+        }
+      }
+      }
+    }
+    ExprNode::EIf(x) => { TypeNode::TUnit }
+    ExprNode::EArray(items) => {
+      if len(items) == 0 { TypeNode::TArray({ elem: TypeNode::TI32, len: 0 }) } else { TypeNode::TArray({ elem: wasm_expr_type_node(items[0], env, fns), len: len(items) }) }
+    }
+    ExprNode::EIndex(x) => { TypeNode::TI32 }
+    ExprNode::ETupleIndex(x) => { TypeNode::TUnit }
+    ExprNode::ERecord(x) => { TypeNode::TUnit }
+    ExprNode::EField(x) => { TypeNode::TUnit }
+    ExprNode::EEnumConstruct(x) => { TypeNode::TUnit }
+    ExprNode::EMatch(x) => { TypeNode::TUnit }
   }
 }
 
@@ -490,6 +525,135 @@ fn wasm_body_result_width(body: [mut StmtNode], index: i32, env: WasmEnv, fns: W
   }
 }
 
+fn wasm_type_array_stride(typ: TypeNode) -> i32 {
+  match typ {
+    TypeNode::TI64 => { 0 }
+    TypeNode::TI32 => { 0 }
+    TypeNode::TBool => { 0 }
+    TypeNode::TUnit => { 0 }
+    TypeNode::TNever => { 0 }
+    TypeNode::TStr => { 0 }
+    TypeNode::TArray(x) => { if wasm_type_width(x.elem) == 64 { 8 } else { 4 } }
+    TypeNode::TSlice(x) => { if wasm_type_width(x.elem) == 64 { 8 } else { 4 } }
+    TypeNode::TMutSlice(x) => { if wasm_type_width(x.elem) == 64 { 8 } else { 4 } }
+    TypeNode::TTuple(x) => { 0 }
+    TypeNode::TRecord(x) => { 0 }
+    TypeNode::TEnum(x) => { 0 }
+  }
+}
+
+fn wasm_expr_array_stride(expr: ExprNode, env: WasmEnv) -> i32 {
+  match expr {
+    ExprNode::EInt(value) => { 0 }
+    ExprNode::EI64(value) => { 0 }
+    ExprNode::EBool(value) => { 0 }
+    ExprNode::EString(value) => { 0 }
+    ExprNode::EVar(name) => { wasm_type_array_stride(wasm_env_type(env, name)) }
+    ExprNode::EUnary(x) => { 0 }
+    ExprNode::EBinary(x) => { 0 }
+    ExprNode::ECall(x) => { wasm_type_array_stride(wasm_env_type(env, x.name)) }
+    ExprNode::EIf(x) => { 0 }
+    ExprNode::EArray(items) => {
+      if len(items) == 0 { 4 } else { if wasm_expr_width(items[0], env, WasmEnv::WEmpty) == 64 { 8 } else { 4 } }
+    }
+    ExprNode::EIndex(x) => { 0 }
+    ExprNode::ETupleIndex(x) => { 0 }
+    ExprNode::ERecord(x) => { 0 }
+    ExprNode::EField(x) => { 0 }
+    ExprNode::EEnumConstruct(x) => { 0 }
+    ExprNode::EMatch(x) => { 0 }
+  }
+}
+
+fn wasm_load_scalar(buf: { data: [mut i32], len: i32 }, width: i32) -> { data: [mut i32], len: i32 } {
+  if width == 64 { wbuf_bytes(buf, [41, 0, 0], 0) } else { wasm_load_i32(buf) }
+}
+
+fn wasm_store_scalar(buf: { data: [mut i32], len: i32 }, width: i32) -> { data: [mut i32], len: i32 } {
+  if width == 64 { wbuf_bytes(buf, [55, 0, 0], 0) } else { wasm_store_i32(buf) }
+}
+
+fn wasm_alloc_const_bytes(buf: { data: [mut i32], len: i32 }, env: WasmEnv, size: i32, result_slot: i32) -> { data: [mut i32], len: i32 } {
+  let size_slot = wasm_scratch(env, 5);
+  let out = wasm_local_set(push_sleb32(wbuf_push(buf, 65), size), size_slot);
+  wasm_alloc_bytes(out, env, size_slot, result_slot)
+}
+
+fn wasm_encode_array_items(buf: { data: [mut i32], len: i32 }, items: [mut ExprNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  let stride = if len(items) == 0 { 4 } else { if wasm_expr_width(items[0], env, fns) == 64 { 8 } else { 4 } };
+  let result_slot = wasm_scratch(env, 7);
+  if index >= len(items) {
+    WasmEmit::WOk(wasm_local_get(buf, result_slot))
+  } else {
+    match wasm_encode_expr(buf, items[index], env, next_slot, fns) {
+      WasmEmit::WError(message) => { WasmEmit::WError(message) }
+      WasmEmit::WOk(item_done) => {
+        let temp = wasm_scratch(env, 6);
+        let width = if stride == 8 { 64 } else { 32 };
+        let mut out = wasm_local_set(item_done, temp);
+        out = wasm_local_get(out, result_slot);
+        out = push_sleb32(wbuf_push(out, 65), 4 + index * stride);
+        out = wbuf_push(out, 106);
+        out = wasm_local_get(out, temp);
+        out = wasm_store_scalar(out, width);
+        wasm_encode_array_items(out, items, index + 1, env, next_slot, fns)
+      }
+    }
+  }
+}
+
+fn wasm_encode_array_alloc(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  let count_slot = wasm_scratch(env, 0);
+  let initial_slot = wasm_scratch(env, 1);
+  let size_slot = wasm_scratch(env, 2);
+  let result_slot = wasm_scratch(env, 3);
+  let index_slot = wasm_scratch(env, 4);
+  match wasm_encode_expr(buf, args[0], env, next_slot, fns) {
+    WasmEmit::WError(message) => { WasmEmit::WError(message) }
+    WasmEmit::WOk(count_done) => {
+      let count_stored = wasm_local_set(count_done, count_slot);
+      match wasm_encode_expr(count_stored, args[1], env, next_slot, fns) {
+        WasmEmit::WError(message) => { WasmEmit::WError(message) }
+        WasmEmit::WOk(initial_done) => {
+          let mut out = wasm_local_set(initial_done, initial_slot);
+          out = wasm_local_get(out, count_slot);
+          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = wbuf_push(out, 108);
+          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = wbuf_push(out, 106);
+          out = wasm_local_set(out, size_slot);
+          out = wasm_alloc_bytes(out, env, size_slot, result_slot);
+          out = wasm_local_set(out, result_slot);
+          out = wasm_local_get(out, result_slot);
+          out = wasm_local_get(out, count_slot);
+          out = wasm_store_i32(out);
+          out = push_sleb32(wbuf_push(out, 65), 0);
+          out = wasm_local_set(out, index_slot);
+          out = wbuf_bytes(out, [2, 64, 3, 64], 0);
+          out = wasm_local_get(out, index_slot);
+          out = wasm_local_get(out, count_slot);
+          out = wbuf_bytes(out, [72, 69, 13, 1], 0);
+          out = wasm_local_get(out, result_slot);
+          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = wbuf_push(out, 106);
+          out = wasm_local_get(out, index_slot);
+          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = wbuf_push(out, 108);
+          out = wbuf_push(out, 106);
+          out = wasm_local_get(out, initial_slot);
+          out = wasm_store_i32(out);
+          out = wasm_local_get(out, index_slot);
+          out = push_sleb32(wbuf_push(out, 65), 1);
+          out = wbuf_push(out, 106);
+          out = wasm_local_set(out, index_slot);
+          out = wbuf_bytes(out, [12, 0, 11, 11], 0);
+          WasmEmit::WOk(wasm_local_get(out, result_slot))
+        }
+      }
+    }
+  }
+}
+
 fn wasm_encode_concat(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
   let t0 = wasm_scratch(env, 0);
   let t1 = wasm_scratch(env, 1);
@@ -673,6 +837,9 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::ECall(x) => {
+      if x.name == "array" && len(x.args) == 2 {
+        wasm_encode_array_alloc(buf, x.args, env, next_slot, fns)
+      } else {
       if x.name == "concat" && len(x.args) == 2 {
         wasm_encode_concat(buf, x.args, env, next_slot, fns)
       } else {
@@ -718,6 +885,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
       }
       }
+      }
     }
     ExprNode::EIf(x) => {
       match wasm_encode_expr(buf, x.cond, env, next_slot, fns) {
@@ -737,16 +905,32 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
         }
       }
     }
-    ExprNode::EArray(x) => { wasm_error("wasm backend does not support arrays yet") }
+    ExprNode::EArray(x) => {
+      let stride = if len(x) == 0 { 4 } else { if wasm_expr_width(x[0], env, fns) == 64 { 8 } else { 4 } };
+      let result_slot = wasm_scratch(env, 7);
+      let out = wasm_alloc_const_bytes(buf, env, len(x) * stride + 4, result_slot);
+      let out2 = wasm_local_set(out, result_slot);
+      let out3 = wasm_local_get(out2, result_slot);
+      let out4 = wasm_store_i32(push_sleb32(wbuf_push(out3, 65), len(x)));
+      wasm_encode_array_items(out4, x, 0, env, next_slot, fns)
+    }
     ExprNode::EIndex(x) => {
+      let stride = wasm_expr_array_stride(x.target, env);
       match wasm_encode_expr(buf, x.target, env, next_slot, fns) {
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
         WasmEmit::WOk(target_done) => {
           match wasm_encode_expr(target_done, x.index, env, next_slot, fns) {
             WasmEmit::WError(message) => { WasmEmit::WError(message) }
             WasmEmit::WOk(index_done) => {
-              let added = push_sleb32(wbuf_push(wbuf_push(index_done, 106), 65), 4);
-              WasmEmit::WOk(wbuf_bytes(wbuf_push(added, 106), [45, 0, 0], 0))
+              if stride == 0 {
+                let added = push_sleb32(wbuf_push(wbuf_push(index_done, 106), 65), 4);
+                WasmEmit::WOk(wasm_load_u8(wbuf_push(added, 106)))
+              } else {
+                let scaled = push_sleb32(wbuf_push(index_done, 65), stride);
+                let offset = push_sleb32(wbuf_push(wbuf_push(scaled, 108), 65), 4);
+                let width = if stride == 8 { 64 } else { 32 };
+                WasmEmit::WOk(wasm_load_scalar(wbuf_push(wbuf_push(offset, 106), 106), width))
+              }
             }
           }
         }
@@ -766,7 +950,7 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
       match wasm_encode_expr(buf, x.value, env, next_slot, fns) {
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
         WasmEmit::WOk(done) => {
-          let local_type = if x.has_type { x.typ } else { wasm_scalar_type(x.value, env, fns) };
+          let local_type = if x.has_type { x.typ } else { wasm_expr_type_node(x.value, env, fns) };
           wasm_stmt_ok(wasm_local_set(done, next_slot), wasm_env_push(env, x.name, next_slot, local_type), next_slot + 1, false)
         }
       }
@@ -796,7 +980,41 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
         }
       }
     }
-    StmtNode::SIndexAssign(x) => { wasm_stmt_error("wasm backend does not support array assignment yet") }
+    StmtNode::SIndexAssign(x) => {
+      let stride = wasm_expr_array_stride(x.target, env);
+      if stride == 0 {
+        wasm_stmt_error("wasm backend only supports array assignment")
+      } else {
+        match wasm_encode_expr(buf, x.target, env, next_slot, fns) {
+          WasmEmit::WError(message) => { wasm_stmt_error(message) }
+          WasmEmit::WOk(target_done) => {
+            let target_stored = wasm_local_set(target_done, wasm_scratch(env, 0));
+            match wasm_encode_expr(target_stored, x.index, env, next_slot, fns) {
+              WasmEmit::WError(message) => { wasm_stmt_error(message) }
+              WasmEmit::WOk(index_done) => {
+                let index_stored = wasm_local_set(index_done, wasm_scratch(env, 1));
+                match wasm_encode_expr(index_stored, x.value, env, next_slot, fns) {
+                  WasmEmit::WError(message) => { wasm_stmt_error(message) }
+                  WasmEmit::WOk(value_done) => {
+                    let value_stored = wasm_local_set(value_done, wasm_scratch(env, 2));
+                    let mut out = wasm_local_get(value_stored, wasm_scratch(env, 0));
+                    out = wasm_local_get(out, wasm_scratch(env, 1));
+                    out = push_sleb32(wbuf_push(out, 65), stride);
+                    out = wbuf_push(out, 108);
+                    out = push_sleb32(wbuf_push(out, 65), 4);
+                    out = wbuf_push(out, 106);
+                    out = wbuf_push(out, 106);
+                    out = wasm_local_get(out, wasm_scratch(env, 2));
+                    out = wasm_store_scalar(out, if stride == 8 { 64 } else { 32 });
+                    wasm_stmt_ok(out, env, next_slot, false)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     StmtNode::SReturn(x) => {
       match wasm_encode_expr(buf, x, env, next_slot, fns) {
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
