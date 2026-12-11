@@ -458,7 +458,7 @@ Methodology: fixed machine metadata, warm/cold cache separation, interleaved ABB
 
 Implemented now:
 
-- lexer/parser for functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions, array literals, indexing, and index assignment;
+- lexer/parser for `import` declarations, functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions, array literals, indexing, and index assignment;
 - type checker for `i32`, `bool`, length-prefixed `str`, fixed-size `[i32; N]` arrays, read-only `[i32]` slices, allocated mutable `[mut i32]` slices, and `unit`;
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
 - polymorphic read-only slice parameters over arrays plus primitive `len` and runtime-sized `array(len, initial)` allocation;
@@ -470,6 +470,7 @@ Implemented now:
 - SQLite content-addressed definition ingestion;
 - zero-copy worktree metadata;
 - semantic three-way merge at definition granularity plus simple independent statement edits;
+- relative file imports loaded once with circular-import rejection;
 - tests proving both WASM and native execution.
 
 Not implemented yet:

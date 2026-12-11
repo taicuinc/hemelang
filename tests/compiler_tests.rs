@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
-use heme::compiler::{compile_source_wasm, parse, typecheck};
+use heme::compiler::{compile_source_wasm, load_module, parse, typecheck};
 use heme::native::write_native_executable;
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
@@ -50,6 +50,42 @@ fn main() -> i32 { fib(10) }
     assert_eq!(&wasm[..8], b"\0asm\x01\0\0\0");
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     assert!(wasm.len() < 200);
+}
+
+#[test]
+fn modules_import_relative_files_once() {
+    let dir = temp_path("module-dir");
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    fs::write(dir.join("lib/math.heme"), r#"
+fn square(x: i32) -> i32 { x * x }
+"#).unwrap();
+    fs::write(dir.join("main.heme"), r#"
+import "lib/math";
+import "lib/math.heme";
+
+fn main() -> i32 { square(4) + 5 }
+"#).unwrap();
+
+    let module = load_module(&dir.join("main.heme")).unwrap();
+    assert_eq!(module.functions.len(), 2);
+    typecheck(&module).unwrap();
+    let native = temp_path("module-native");
+    write_native_executable(&module, &native).unwrap();
+    let status = run_executable(&native);
+    let _ = fs::remove_file(&native);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(status.code(), Some(21));
+}
+
+#[test]
+fn circular_imports_are_rejected() {
+    let dir = temp_path("cycle-dir");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.heme"), "import \"b\";\nfn a() -> i32 { 1 }\n").unwrap();
+    fs::write(dir.join("b.heme"), "import \"a\";\nfn b() -> i32 { 2 }\n").unwrap();
+    let error = load_module(&dir.join("a.heme")).unwrap_err().to_string();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(error.contains("circular import"));
 }
 
 #[test]

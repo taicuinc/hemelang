@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use heme::codebase;
-use heme::compiler::{self, compile_wasm, parse, typecheck};
+use heme::compiler::{self, compile_wasm, load_module, typecheck};
 use heme::native::write_native_executable;
 
 fn usage() {
@@ -24,8 +24,7 @@ fn read_input(path: &str) -> Result<String, String> {
 }
 
 fn parse_checked(path: &str) -> Result<compiler::ModuleAst, String> {
-    let source = read_input(path)?;
-    let module = parse(&source).map_err(|e| e.to_string())?;
+    let module = load_module(std::path::Path::new(path)).map_err(|e| e.to_string())?;
     typecheck(&module).map_err(|e| e.to_string())?;
     Ok(module)
 }

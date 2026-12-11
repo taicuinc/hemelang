@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -29,7 +31,7 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue",
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import",
 ];
 const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>"];
 const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^";
@@ -248,6 +250,7 @@ pub struct Function {
 #[derive(Clone, Debug)]
 pub struct ModuleAst {
     pub functions: Vec<Function>,
+    pub imports: Vec<String>,
 }
 
 pub struct Parser<'a> {
@@ -291,11 +294,17 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_module(&mut self) -> Result<ModuleAst> {
+        let mut imports = Vec::new();
+        while self.accept("import") {
+            let path = self.take(Some("string"))?.value;
+            self.take(Some(";"))?;
+            imports.push(path);
+        }
         let mut functions = Vec::new();
         while !self.at("eof") {
             functions.push(self.parse_function()?);
         }
-        Ok(ModuleAst { functions })
+        Ok(ModuleAst { functions, imports })
     }
 
     fn parse_function(&mut self) -> Result<Function> {
@@ -591,6 +600,44 @@ impl<'a> Parser<'a> {
 
 pub fn parse(source: &str) -> Result<ModuleAst> {
     Parser::new(source)?.parse_module()
+}
+
+pub fn load_module(path: &Path) -> Result<ModuleAst> {
+    let mut visiting = HashSet::new();
+    let mut loaded = HashSet::new();
+    let mut functions = Vec::new();
+    load_module_into(path, &mut visiting, &mut loaded, &mut functions)?;
+    Ok(ModuleAst { functions, imports: Vec::new() })
+}
+
+fn load_module_into(
+    path: &Path,
+    visiting: &mut HashSet<PathBuf>,
+    loaded: &mut HashSet<PathBuf>,
+    functions: &mut Vec<Function>,
+) -> Result<()> {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if loaded.contains(&key) {
+        return Ok(());
+    }
+    if !visiting.insert(key.clone()) {
+        return err(format!("circular import involving {}", key.display()));
+    }
+    let source = fs::read_to_string(path)
+        .map_err(|e| CompileError(format!("failed to read {}: {e}", path.display())))?;
+    let module = parse(&source)?;
+    let base = key.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    for import in &module.imports {
+        let mut import_path = base.join(import);
+        if import_path.extension().is_none() {
+            import_path.set_extension("heme");
+        }
+        load_module_into(&import_path, visiting, loaded, functions)?;
+    }
+    visiting.remove(&key);
+    loaded.insert(key);
+    functions.extend(module.functions);
+    Ok(())
 }
 
 #[derive(Clone)]
