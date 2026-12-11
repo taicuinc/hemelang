@@ -1101,6 +1101,74 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
   InferResult::Inferred(result)
 }
 
+
+fn validate_type_node(typ: TypeNode, module: ModuleNode) -> CheckResult {
+  let k = type_kind(typ);
+  if k == 6 || k == 7 || k == 8 {
+    return validate_type_node(type_elem(typ), module);
+  } else {
+  };
+  if k == 9 {
+    let items = type_tuple_items(typ);
+    let mut i = 0;
+    while i < len(items) {
+      match validate_type_node(items[i], module) {
+        CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
+        CheckResult::CheckOk => {
+        }
+      };
+      i = i + 1;
+    }
+    return CheckResult::CheckOk;
+  } else {
+  };
+  if k == 10 {
+    let fields = type_record_fields(typ);
+    let mut i = 0;
+    while i < len(fields) {
+      match validate_type_node(type_field_type(fields[i]), module) {
+        CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
+        CheckResult::CheckOk => {
+        }
+      };
+      i = i + 1;
+    }
+    return CheckResult::CheckOk;
+  } else {
+  };
+  if k == 11 {
+    match lookup_enum(module_enums(module), type_enum_name(typ)) {
+      EnumLookup::EnumMissing => { return CheckResult::CheckError("unknown enum type"); }
+      EnumLookup::EnumFound(def) => {
+      }
+    };
+  } else {
+  };
+  CheckResult::CheckOk
+}
+
+fn validate_enum_declarations(module: ModuleNode) -> CheckResult {
+  let enums = module_enums(module);
+  let mut i = 0;
+  while i < len(enums) {
+    let variants = enum_variants(enums[i]);
+    let mut v = 0;
+    while v < len(variants) {
+      if variant_has_payload(variants[v]) {
+        match validate_type_node(variant_payload(variants[v]), module) {
+          CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
+          CheckResult::CheckOk => {
+          }
+        };
+      } else {
+      };
+      v = v + 1;
+    }
+    i = i + 1;
+  }
+  CheckResult::CheckOk
+}
+
 fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
   let mut env = Env::Empty;
   let params = function_params(function);
@@ -1109,6 +1177,20 @@ fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
     env = env_push(env, param_name(params[i]), param_type(params[i]), false);
     i = i + 1;
   }
+  let mut p = 0;
+  while p < len(params) {
+    match validate_type_node(param_type(params[p]), module) {
+      CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
+      CheckResult::CheckOk => {
+      }
+    };
+    p = p + 1;
+  }
+  match validate_type_node(function_return_type(function), module) {
+    CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
+    CheckResult::CheckOk => {
+    }
+  };
   let ctx = CheckCtx::Context({ effects: function_effects(function), loop_depth: 0, module: module, return_type: function_return_type(function) });
   match infer_block(function_body(function), env, ctx) {
     InferResult::InferenceError(message) => { CheckResult::CheckError(message) }
@@ -1123,6 +1205,11 @@ fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
 }
 
 fn check_module(module: ModuleNode) -> CheckResult {
+  match validate_enum_declarations(module) {
+    CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
+    CheckResult::CheckOk => {
+    }
+  };
   let functions = module_functions(module);
   let mut i = 0;
   while i < len(functions) {
@@ -1136,6 +1223,24 @@ fn check_module(module: ModuleNode) -> CheckResult {
   CheckResult::CheckOk
 }
 
+
+enum PathSet {
+  PathEmpty,
+  PathCons({ path: str, parent: PathSet })
+}
+
+fn pathset_contains(paths: PathSet, path: str) -> bool {
+  match paths {
+    PathSet::PathEmpty => { false }
+    PathSet::PathCons(x) => {
+      if x.path == path { true } else { pathset_contains(x.parent, path) }
+    }
+  }
+}
+
+fn pathset_push(paths: PathSet, path: str) -> PathSet {
+  PathSet::PathCons({ parent: paths, path: path })
+}
 
 enum ModuleLoadResult {
   ModuleLoadOk(ModuleNode),
@@ -1185,7 +1290,11 @@ fn resolve_import_path(current_path: str, import_path: str) -> str {
   concat(path_dir(current_path), file)
 }
 
-fn load_module_path(path: str, depth: i32) -> ModuleLoadResult with fs {
+fn load_module_path(path: str, depth: i32, visiting: PathSet) -> ModuleLoadResult with fs {
+  if pathset_contains(visiting, path) {
+    return ModuleLoadResult::ModuleLoadError("circular import");
+  } else {
+  };
   if depth > 16 {
     return ModuleLoadResult::ModuleLoadError("import depth limit reached");
   } else {
@@ -1198,7 +1307,7 @@ fn load_module_path(path: str, depth: i32) -> ModuleLoadResult with fs {
       let imports = module_imports(parsed.value);
       let mut i = 0;
       while i < len(imports) {
-        match load_module_path(resolve_import_path(path, imports[i]), depth + 1) {
+        match load_module_path(resolve_import_path(path, imports[i]), depth + 1, pathset_push(visiting, path)) {
           ModuleLoadResult::ModuleLoadError(message) => { return ModuleLoadResult::ModuleLoadError(message); }
           ModuleLoadResult::ModuleLoadOk(imported) => {
             functions = append_functions(functions, module_functions(imported));
@@ -1213,7 +1322,7 @@ fn load_module_path(path: str, depth: i32) -> ModuleLoadResult with fs {
 }
 
 fn check_file_module(path: str) -> CheckResult with fs {
-  match load_module_path(path, 0) {
+  match load_module_path(path, 0, PathSet::PathEmpty) {
     ModuleLoadResult::ModuleLoadError(message) => { CheckResult::CheckError(message) }
     ModuleLoadResult::ModuleLoadOk(module) => { check_module(module) }
   }

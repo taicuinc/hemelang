@@ -1,0 +1,2 @@
+import "cycle-b";
+fn a() -> i32 { 1 }

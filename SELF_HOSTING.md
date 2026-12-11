@@ -51,7 +51,7 @@ Still to write in Heme:
 
 - lossless trivia/comment preservation and exact source spans in the AST;
 - canonical AST and semantic hashing;
-- duplicate-definition validation, circular-import detection, complete type-validation edge cases, and richer diagnostics in the self-hosted checker;
+- duplicate-definition validation, complete type-validation edge cases, and richer diagnostics in the self-hosted checker;
 - WASM emitter;
 - x86-64 emitter;
 - SQLite codebase reader/writer through a narrow runtime capability.
