@@ -56,8 +56,67 @@ enum TokenKind {
   FatArrow
 }
 
+fn kind_code(kind: TokenKind) -> i32 {
+  match kind {
+    TokenKind::Eof => { 0 }
+    TokenKind::Ident => { 1 }
+    TokenKind::Int => { 2 }
+    TokenKind::Int64 => { 3 }
+    TokenKind::String => { 4 }
+    TokenKind::Fn => { 5 }
+    TokenKind::Let => { 6 }
+    TokenKind::Mut => { 7 }
+    TokenKind::Return => { 8 }
+    TokenKind::If => { 9 }
+    TokenKind::Else => { 10 }
+    TokenKind::While => { 11 }
+    TokenKind::True => { 12 }
+    TokenKind::False => { 13 }
+    TokenKind::With => { 14 }
+    TokenKind::Break => { 15 }
+    TokenKind::Continue => { 16 }
+    TokenKind::Import => { 17 }
+    TokenKind::Tuple => { 18 }
+    TokenKind::Enum => { 19 }
+    TokenKind::Match => { 20 }
+    TokenKind::LParen => { 21 }
+    TokenKind::RParen => { 22 }
+    TokenKind::LBrace => { 23 }
+    TokenKind::RBrace => { 24 }
+    TokenKind::LBracket => { 25 }
+    TokenKind::RBracket => { 26 }
+    TokenKind::Comma => { 27 }
+    TokenKind::Colon => { 28 }
+    TokenKind::Semicolon => { 29 }
+    TokenKind::Plus => { 30 }
+    TokenKind::Minus => { 31 }
+    TokenKind::Star => { 32 }
+    TokenKind::Slash => { 33 }
+    TokenKind::Percent => { 34 }
+    TokenKind::Less => { 35 }
+    TokenKind::LessEq => { 36 }
+    TokenKind::Greater => { 37 }
+    TokenKind::GreaterEq => { 38 }
+    TokenKind::Eq => { 39 }
+    TokenKind::EqEq => { 40 }
+    TokenKind::NotEq => { 41 }
+    TokenKind::Bang => { 42 }
+    TokenKind::Amp => { 43 }
+    TokenKind::Pipe => { 44 }
+    TokenKind::Caret => { 45 }
+    TokenKind::Dot => { 46 }
+    TokenKind::AmpAmp => { 47 }
+    TokenKind::PipePipe => { 48 }
+    TokenKind::Arrow => { 49 }
+    TokenKind::ShiftLeft => { 50 }
+    TokenKind::ShiftRight => { 51 }
+    TokenKind::ColonColon => { 52 }
+    TokenKind::FatArrow => { 53 }
+  }
+}
+
 enum Token {
-  Tok({ kind: TokenKind, start: i32, end: i32, text: str })
+  Tok({ code: i32, kind: TokenKind, start: i32, end: i32, text: str })
 }
 
 enum LexResult {
@@ -66,7 +125,7 @@ enum LexResult {
 }
 
 fn token(kind: TokenKind, start: i32, end: i32, text: str) -> Token {
-  Token::Tok({ end: end, kind: kind, start: start, text: text })
+  Token::Tok({ code: kind_code(kind), end: end, kind: kind, start: start, text: text })
 }
 
 fn push_token(xs: [mut Token], value: Token) -> [mut Token] {
