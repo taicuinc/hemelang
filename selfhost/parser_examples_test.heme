@@ -117,5 +117,6 @@ fn main() -> i32 with fs, console {
   total = total + check_source("examples/imports.heme");
   total = total + check_source("selfhost/lexer.heme");
   total = total + check_source("selfhost/parser.heme");
+  total = total + check_source("selfhost/typecheck.heme");
   total
 }

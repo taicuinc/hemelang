@@ -696,8 +696,35 @@ fn self_hosted_parser_parses_examples_and_itself() {
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("OK ").count(), 13);
+    assert_eq!(stdout.matches("OK ").count(), 14);
     assert!(stdout.contains("OK selfhost/parser.heme"));
+}
+
+#[test]
+fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
+    let module = load_module(&PathBuf::from("selfhost/typecheck_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("selfhost-typecheck-native");
+    write_native_executable(&module, &path).unwrap();
+    let output = run_executable_output(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("OK selfhost/typecheck.heme"));
+
+    let negative = load_module(&PathBuf::from("selfhost/typecheck_negative_test.heme")).unwrap();
+    typecheck(&negative).unwrap();
+    let negative_path = temp_path("selfhost-typecheck-negative-native");
+    write_native_executable(&negative, &negative_path).unwrap();
+    let output = run_executable_output(&negative_path);
+    let _ = fs::remove_file(&negative_path);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches("EXPECTED ").count(), 5);
+    assert!(stdout.contains("print requires effect console"));
+    assert!(stdout.contains("non-exhaustive match"));
 }
 
 #[test]

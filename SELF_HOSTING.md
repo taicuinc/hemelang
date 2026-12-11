@@ -44,13 +44,14 @@ Status: started.
 
 - `selfhost/lexer.heme` implements the Heme lexer in Heme, including keywords, fixed-width integer tokens, strings/escapes, comments, operators, and structured token/result enums. It is compiled by the bootstrap into validated WASM and a native ELF test executable.
 - `selfhost/parser.heme` now parses the current executable language into a recursive typed AST written in Heme: modules, imports, enum declarations, composite types, functions, precedence-aware expressions, arrays, records, tuples, indexing/field access, enum construction, pattern matching, loops, mutable bindings, assignments, returns, parameters, and effects. Its regression fixture parses all checked-in examples plus `selfhost/lexer.heme` and `selfhost/parser.heme` itself.
+- `selfhost/typecheck.heme` implements the first Heme-written type/effect checker: structural type equality and slice compatibility, lexical scoping through persistent environments, function calls and signatures, primitive `console`/`fs` capabilities, recursive module loading with an import-depth guard, arrays/slices, tuples, records, enum construction, exhaustive matching, mutation rules, loops, returns, and control-flow validation. It accepts all checked-in examples plus the self-hosted lexer/parser/type checker and rejects negative type/effect fixtures.
 - The self-hosted lexer uses a dynamically growing token buffer rather than quadratic token-vector appends. Native executables now reserve a larger bootstrap arena so these compiler-sized workloads can run before ownership/freeing exists.
 
 Still to write in Heme:
 
 - lossless trivia/comment preservation and exact source spans in the AST;
 - canonical AST and semantic hashing;
-- type/effect checker;
+- duplicate-definition validation, circular-import detection, complete type-validation edge cases, and richer diagnostics in the self-hosted checker;
 - WASM emitter;
 - x86-64 emitter;
 - SQLite codebase reader/writer through a narrow runtime capability.
@@ -83,6 +84,6 @@ Required acceptance checks:
 3. ~~modules and content-addressed imports~~;
 4. ~~file/console effects~~;
 5. ~~Heme lexer in Heme~~;
-6. Heme parser/type checker in Heme;
+6. ~~Heme parser/type checker in Heme~~ (first versions work; hardening continues);
 7. direct backend port to Heme;
 8. stage1/stage2 reproduction gate.

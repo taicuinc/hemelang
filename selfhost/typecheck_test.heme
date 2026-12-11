@@ -1,0 +1,32 @@
+import "typecheck";
+
+fn check_file(path: str) -> i32 with fs, console {
+  match check_file_module(path) {
+    CheckResult::CheckError(message) => {
+      print(concat("ERR ", concat(path, concat(": ", concat(message, "\n")))));
+      1
+    }
+    CheckResult::CheckOk => {
+      print(concat("OK ", concat(path, "\n")));
+      0
+    }
+  }
+}
+
+fn main() -> i32 with fs, console {
+  let mut errors = 0;
+  errors = errors + check_file("examples/fib.heme");
+  errors = errors + check_file("examples/arrays.heme");
+  errors = errors + check_file("examples/allocated-array.heme");
+  errors = errors + check_file("examples/records.heme");
+  errors = errors + check_file("examples/tuples.heme");
+  errors = errors + check_file("examples/variants.heme");
+  errors = errors + check_file("examples/typed-arrays.heme");
+  errors = errors + check_file("examples/int-to-string.heme");
+  errors = errors + check_file("examples/loop-control.heme");
+  errors = errors + check_file("examples/file-effects.heme");
+  errors = errors + check_file("selfhost/lexer.heme");
+  errors = errors + check_file("selfhost/parser.heme");
+  errors = errors + check_file("selfhost/typecheck.heme");
+  errors
+}

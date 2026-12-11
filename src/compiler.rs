@@ -2446,7 +2446,7 @@ impl<'a> WasmFunctionCompiler<'a> {
             }
             Stmt::ExprStmt(expr) => {
                 let mut out = self.encode_expr(expr);
-                if self.infer_expr(expr) != Type::Unit { out.push(0x1a); }
+                if self.infer_expr(expr) != Type::Unit && self.infer_expr(expr) != Type::Never { out.push(0x1a); }
                 out
             }
             Stmt::FinalExpr(expr) => self.encode_expr(expr),

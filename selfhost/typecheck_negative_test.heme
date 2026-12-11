@@ -1,0 +1,24 @@
+import "typecheck";
+
+fn expect_error(path: str) -> i32 with fs, console {
+  match check_file_module(path) {
+    CheckResult::CheckError(message) => {
+      print(concat("EXPECTED ", concat(path, concat(": ", concat(message, "\n")))));
+      0
+    }
+    CheckResult::CheckOk => {
+      print(concat("UNEXPECTED OK ", concat(path, "\n")));
+      1
+    }
+  }
+}
+
+fn main() -> i32 with fs, console {
+  let mut errors = 0;
+  errors = errors + expect_error("selfhost/testdata/missing-console.heme");
+  errors = errors + expect_error("selfhost/testdata/bad-let.heme");
+  errors = errors + expect_error("selfhost/testdata/non-exhaustive.heme");
+  errors = errors + expect_error("selfhost/testdata/bad-return.heme");
+  errors = errors + expect_error("selfhost/testdata/immutable-array.heme");
+  errors
+}

@@ -1,0 +1,6 @@
+enum Choice { Yes, No }
+fn main() -> i32 {
+  match Choice::Yes {
+    Choice::Yes => { 1 }
+  }
+}
