@@ -157,6 +157,8 @@ impl<'a> FunctionEmitter<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
+            } else if name == "concat" {
+                Type::Str
             } else {
                 self.signatures[name].result
             },
@@ -233,7 +235,10 @@ impl<'a> FunctionEmitter<'a> {
 
     fn encode_false_jump(&mut self, cond: &Expr) -> Result<usize> {
         if let Expr::Binary(op, left, right) = cond {
-            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+            let string_equality = matches!(op.as_str(), "==" | "!=")
+                && self.infer_expr_type(left) == Type::Str
+                && self.infer_expr_type(right) == Type::Str;
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") && !string_equality {
                 self.encode_compare_operands(left, right)?;
                 self.emit(&[0x0f, Self::inverse_jcc(op)?]);
                 let patch = self.buf.len();
@@ -402,6 +407,97 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    fn patch_rel32(&mut self, pos: usize, target: usize) {
+        let rel = target as i32 - (pos as i32 + 4);
+        self.buf[pos..pos + 4].copy_from_slice(&i32bytes(rel));
+    }
+
+    fn emit_string_eq(&mut self) {
+        self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (left length)
+        self.emit(b"\x3b\x08"); // cmp ecx,[rax] (right length)
+        self.emit(b"\x0f\x85");
+        let length_ne_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x31\xd2"); // xor edx,edx
+        let loop_start = self.buf.len();
+        self.emit(b"\x48\x39\xca"); // cmp rdx,rcx
+        self.emit(b"\x0f\x83");
+        let equal_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x44\x8a\x44\x13\x04"); // mov r8b,[rbx+rdx+4]
+        self.emit(b"\x44\x3a\x44\x10\x04"); // cmp r8b,[rax+rdx+4]
+        self.emit(b"\x0f\x85");
+        let byte_ne_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x48\xff\xc2"); // inc rdx
+        self.emit(b"\xe9");
+        let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(back));
+
+        let equal_target = self.buf.len();
+        self.patch_rel32(equal_patch, equal_target);
+        self.mov_rax_imm(1);
+        self.emit(b"\xe9");
+        let end_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let not_equal_target = self.buf.len();
+        self.patch_rel32(length_ne_patch, not_equal_target);
+        self.patch_rel32(byte_ne_patch, not_equal_target);
+        self.emit(b"\x48\x31\xc0"); // xor rax,rax
+
+        let end_target = self.buf.len();
+        self.patch_rel32(end_patch, end_target);
+    }
+
+    fn emit_string_concat(&mut self) {
+        self.emit(b"\x48\x89\xc6"); // mov rsi,rax (right string)
+        self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (left length)
+        self.emit(b"\x8b\x16"); // mov edx,[rsi] (right length)
+        self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
+        self.emit(b"\x41\x01\xd0"); // add r8d,edx (total length)
+        self.emit(b"\x44\x89\xc0"); // mov eax,r8d
+        self.emit(b"\x83\xc0\x05"); // add eax,5 (header + NUL)
+        self.emit(b"\x4d\x89\xf9"); // mov r9,r15
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x45\x89\x01"); // mov [r9],r8d
+        self.emit(b"\x49\x8d\x7c\x09\x04"); // lea rdi,[r9+rcx+4] (right destination)
+
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        let left_loop = self.buf.len();
+        self.emit(b"\x49\x39\xca"); // cmp r10,rcx
+        self.emit(b"\x0f\x83");
+        let left_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x46\x8a\x5c\x13\x04"); // mov r11b,[rbx+r10+4]
+        self.emit(b"\x47\x88\x5c\x11\x04"); // mov [r9+r10+4],r11b
+        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+        self.emit(b"\xe9");
+        let left_back = left_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(left_back));
+        let left_done = self.buf.len();
+        self.patch_rel32(left_done_patch, left_done);
+
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        let right_loop = self.buf.len();
+        self.emit(b"\x49\x39\xd2"); // cmp r10,rdx
+        self.emit(b"\x0f\x83");
+        let right_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x46\x8a\x5c\x16\x04"); // mov r11b,[rsi+r10+4]
+        self.emit(b"\x46\x88\x1c\x17"); // mov [rdi+r10],r11b
+        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+        self.emit(b"\xe9");
+        let right_back = right_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(right_back));
+        let right_done = self.buf.len();
+        self.patch_rel32(right_done_patch, right_done);
+
+        self.emit(b"\x4b\x8d\x44\x01\x04"); // lea rax,[r9+r8+4]
+        self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
+        self.emit(b"\x4c\x89\xc8"); // mov rax,r9
+    }
+
     fn emit_dynamic_array_alloc(&mut self) {
         self.emit(b"\x48\x85\xc9"); // test rcx,rcx
         self.emit(b"\x79\x02"); // jns +2
@@ -518,6 +614,20 @@ impl<'a> FunctionEmitter<'a> {
                     self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
                     return Ok(());
                 }
+                if matches!(op.as_str(), "==" | "!=")
+                    && self.infer_expr_type(left) == Type::Str
+                    && self.infer_expr_type(right) == Type::Str
+                {
+                    self.encode_expr(left)?;
+                    self.emit(b"\x50"); // push left string pointer
+                    self.encode_expr(right)?;
+                    self.emit(b"\x5b"); // pop rbx (left); rax is right
+                    self.emit_string_eq();
+                    if op == "!=" {
+                        self.emit(b"\x48\x83\xf0\x01"); // xor rax,1
+                    }
+                    return Ok(());
+                }
                 if let Expr::IntLit(value) = right.as_ref() {
                     match op.as_str() {
                         "+" => {
@@ -579,6 +689,14 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "concat" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x50"); // push left string pointer
+                    self.encode_expr(&args[1])?;
+                    self.emit(b"\x5b"); // pop rbx (left); rax is right
+                    self.emit_string_concat();
+                    return Ok(());
+                }
                 if name == "array" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x50"); // push length

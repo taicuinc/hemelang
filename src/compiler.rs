@@ -777,8 +777,12 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     "==" | "!=" => {
-                        if lt == rt { Ok(Type::Bool) } else {
+                        if lt != rt {
                             err(format!("type error in {}: equality operands differ: {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        } else if matches!(lt, Type::I32 | Type::Bool | Type::Str) {
+                            Ok(Type::Bool)
+                        } else {
+                            err(format!("type error in {}: equality is not implemented for {}", f.name, lt.as_str()))
                         }
                     }
                     "&&" | "||" => {
@@ -790,6 +794,18 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "concat" {
+                    if args.len() != 2 {
+                        return err(format!("type error in {}: concat expects exactly two string arguments", f.name));
+                    }
+                    for (index, arg) in args.iter().enumerate() {
+                        let actual = self.check_expr(arg, env, f)?;
+                        if actual != Type::Str {
+                            return err(format!("type error in {}: concat argument {} must be str, got {}", f.name, index + 1, actual.as_str()));
+                        }
+                    }
+                    return Ok(Type::Str);
+                }
                 if name == "array" {
                     if args.len() != 2 {
                         return err(format!("type error in {}: array expects length and initial element arguments", f.name));
@@ -1057,6 +1073,170 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_string_eq(&mut self, left: &Expr, right: &Expr) -> Vec<u8> {
+        let left_temp = self.alloc_temp();
+        let right_temp = self.alloc_temp();
+        let len_temp = self.alloc_temp();
+        let index_temp = self.alloc_temp();
+        let result_temp = self.alloc_temp();
+        let mut out = self.encode_expr(left);
+        out.extend(Self::local_set(left_temp));
+        out.extend(self.encode_expr(right));
+        out.extend(Self::local_set(right_temp));
+
+        out.extend(Self::i32_const(1));
+        out.extend(Self::local_set(result_temp));
+        out.extend(Self::local_get(left_temp));
+        out.extend(Self::i32_load(0));
+        out.extend(Self::local_set(len_temp));
+
+        out.extend(Self::local_get(left_temp));
+        out.extend(Self::i32_load(0));
+        out.extend(Self::local_get(right_temp));
+        out.extend(Self::i32_load(0));
+        out.push(0x47); // i32.ne
+        out.extend([0x04, 0x40]); // if void
+        out.extend(Self::i32_const(0));
+        out.extend(Self::local_set(result_temp));
+        out.push(0x05); // else
+        out.extend(Self::i32_const(0));
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x4e); // i32.ge_s
+        out.extend([0x0d, 0x01]); // br_if done
+
+        out.extend(Self::local_get(left_temp));
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        out.push(0x2c); // i32.load8_u
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.extend(Self::local_get(right_temp));
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        out.push(0x2c); // i32.load8_u
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.push(0x47); // i32.ne
+        out.extend([0x04, 0x40]); // if void
+        out.extend(Self::i32_const(0));
+        out.extend(Self::local_set(result_temp));
+        out.extend([0x0c, 0x02]); // br done
+        out.push(0x0b); // end byte-difference if
+
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::i32_const(1));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x0c, 0x00]); // br loop
+        out.extend([0x0b, 0x0b]); // end loop; end block
+        out.push(0x0b); // end length if
+        out.extend(Self::local_get(result_temp));
+
+        self.release_temp(result_temp);
+        self.release_temp(index_temp);
+        self.release_temp(len_temp);
+        self.release_temp(right_temp);
+        self.release_temp(left_temp);
+        out
+    }
+
+    fn encode_string_copy_loop(&self, dest_temp: usize, src_temp: usize, len_temp: usize, index_temp: usize, dest_offset_len: Option<usize>) -> Vec<u8> {
+        let mut out = Self::i32_const(0);
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x4e); // i32.ge_s
+        out.extend([0x0d, 0x01]); // br_if done
+
+        out.extend(Self::local_get(dest_temp));
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        if let Some(offset_len) = dest_offset_len {
+            out.extend(Self::local_get(offset_len));
+            out.push(0x6a); // i32.add
+        }
+        out.extend(Self::local_get(src_temp));
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        out.push(0x2c); // i32.load8_u
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::i32_const(1));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x0c, 0x00]); // br loop
+        out.extend([0x0b, 0x0b]); // end loop; end block
+        out
+    }
+
+    fn encode_string_concat(&mut self, left: &Expr, right: &Expr) -> Vec<u8> {
+        let left_temp = self.alloc_temp();
+        let right_temp = self.alloc_temp();
+        let left_len_temp = self.alloc_temp();
+        let right_len_temp = self.alloc_temp();
+        let total_len_temp = self.alloc_temp();
+        let out_temp = self.alloc_temp();
+        let index_temp = self.alloc_temp();
+
+        let mut out = self.encode_expr(left);
+        out.extend(Self::local_set(left_temp));
+        out.extend(self.encode_expr(right));
+        out.extend(Self::local_set(right_temp));
+
+        out.extend(Self::local_get(left_temp));
+        out.extend(Self::i32_load(0));
+        out.extend(Self::local_set(left_len_temp));
+        out.extend(Self::local_get(right_temp));
+        out.extend(Self::i32_load(0));
+        out.extend(Self::local_set(right_len_temp));
+        out.extend(Self::local_get(left_len_temp));
+        out.extend(Self::local_get(right_len_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_set(total_len_temp));
+
+        out.extend([0x23, 0x00]); // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::local_get(total_len_temp));
+        out.extend(Self::i32_const(5)); // length header + NUL terminator
+        out.push(0x6a); // i32.add
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(out_temp));
+
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(total_len_temp));
+        out.extend(Self::i32_store(0));
+        out.extend(self.encode_string_copy_loop(out_temp, left_temp, left_len_temp, index_temp, None));
+        out.extend(self.encode_string_copy_loop(out_temp, right_temp, right_len_temp, index_temp, Some(left_len_temp)));
+
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(total_len_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::i32_const(0));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.extend(Self::local_get(out_temp));
+
+        self.release_temp(index_temp);
+        self.release_temp(out_temp);
+        self.release_temp(total_len_temp);
+        self.release_temp(right_len_temp);
+        self.release_temp(left_len_temp);
+        self.release_temp(right_temp);
+        self.release_temp(left_temp);
+        out
+    }
+
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
             if let Some(value) = scope.get(name) { return *value; }
@@ -1081,6 +1261,8 @@ impl<'a> WasmFunctionCompiler<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
+            } else if name == "concat" {
+                Type::Str
             } else {
                 self.signatures[name].result
             },
@@ -1190,6 +1372,17 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Binary(op, left, right) => {
+                if matches!(op.as_str(), "==" | "!=")
+                    && self.infer_expr(left) == Type::Str
+                    && self.infer_expr(right) == Type::Str
+                {
+                    let mut out = self.encode_string_eq(left, right);
+                    if op == "!=" {
+                        out.extend(Self::i32_const(1));
+                        out.push(0x73); // i32.xor
+                    }
+                    return out;
+                }
                 if op == "&&" || op == "||" {
                     let mut out = self.encode_expr(left);
                     out.extend([0x04, 0x7f]);
@@ -1219,6 +1412,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Call(name, args) => {
+                if name == "concat" {
+                    return self.encode_string_concat(&args[0], &args[1]);
+                }
                 if name == "array" {
                     let len_temp = self.alloc_temp();
                     let init_temp = self.alloc_temp();

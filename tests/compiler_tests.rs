@@ -231,6 +231,60 @@ fn main() -> i32 {
     let output = run_executable_output(&print_path);
     let _ = fs::remove_file(&print_path);
     assert_eq!(output.stdout, b"a\0b");
+
+    let equality_source = r#"
+fn main() -> i32 {
+  (if "abc" == "abd" { 1 } else { 0 }) +
+  (if "abc" != "abd" { 2 } else { 0 }) +
+  (if "abc" == "abc" { 4 } else { 0 })
+}
+"#;
+    let equality_module = parse(equality_source).unwrap();
+    typecheck(&equality_module).unwrap();
+    let equality_wasm = compile_source_wasm(equality_source).unwrap();
+    wasmparser::Validator::new().validate_all(&equality_wasm).unwrap();
+    let equality_path = temp_path("string-equality-native");
+    write_native_executable(&equality_module, &equality_path).unwrap();
+    let equality_status = run_executable(&equality_path);
+    let _ = fs::remove_file(&equality_path);
+    assert_eq!(equality_status.code(), Some(6));
+
+    let array_equality = parse("fn main() -> i32 { if [1] == [1] { 1 } else { 0 } }\n").unwrap();
+    assert!(typecheck(&array_equality).unwrap_err().to_string().contains("equality is not implemented"));
+}
+
+#[test]
+fn concat_builds_dynamic_strings_with_correct_equality() {
+    let source = r#"
+fn main() -> i32 with console {
+  let s = concat("hello, ", "heme\n");
+  print(s);
+  len(s) + s[0] + s[11]
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("concat-native");
+    write_native_executable(&module, &path).unwrap();
+    let output = run_executable_output(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(126));
+    assert_eq!(output.stdout, b"hello, heme\n");
+
+    let equality_source = r#"
+fn main() -> i32 {
+  if concat("ab", "c") == "abc" { 7 } else { 9 }
+}
+"#;
+    let equality_module = parse(equality_source).unwrap();
+    typecheck(&equality_module).unwrap();
+    let equality_path = temp_path("concat-equality-native");
+    write_native_executable(&equality_module, &equality_path).unwrap();
+    let status = run_executable(&equality_path);
+    let _ = fs::remove_file(&equality_path);
+    assert_eq!(status.code(), Some(7));
 }
 
 #[test]

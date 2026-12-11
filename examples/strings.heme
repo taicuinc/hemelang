@@ -1,0 +1,10 @@
+# Strings are length-prefixed byte strings with concatenation, indexing, and deep equality.
+fn main() -> i32 with console {
+  let message = concat("hello, ", "heme\n");
+  print(message);
+  if concat("ab", "c") == "abc" {
+    len(message)
+  } else {
+    0
+  }
+}
