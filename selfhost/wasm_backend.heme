@@ -379,13 +379,27 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::ECall(x) => {
-      let index = wasm_env_slot(fns, x.name);
-      if index < 0 {
-        wasm_error("wasm backend only supports direct user function calls")
-      } else {
-        match wasm_encode_args(buf, x.args, 0, env, next_slot, fns) {
+      if (x.name == "i32" || x.name == "i64") && len(x.args) == 1 {
+        match wasm_encode_expr(buf, x.args[0], env, next_slot, fns) {
           WasmEmit::WError(message) => { WasmEmit::WError(message) }
-          WasmEmit::WOk(args_done) => { WasmEmit::WOk(push_uleb(wbuf_push(args_done, 16), index)) }
+          WasmEmit::WOk(done) => {
+            let from_width = wasm_expr_width(x.args[0], env, fns);
+            if x.name == "i64" && from_width == 32 {
+              WasmEmit::WOk(wbuf_push(done, 172))
+            } else {
+              if x.name == "i32" && from_width == 64 { WasmEmit::WOk(wbuf_push(done, 167)) } else { WasmEmit::WOk(done) }
+            }
+          }
+        }
+      } else {
+        let index = wasm_env_slot(fns, x.name);
+        if index < 0 {
+          wasm_error("wasm backend only supports direct user function calls")
+        } else {
+          match wasm_encode_args(buf, x.args, 0, env, next_slot, fns) {
+            WasmEmit::WError(message) => { WasmEmit::WError(message) }
+            WasmEmit::WOk(args_done) => { WasmEmit::WOk(push_uleb(wbuf_push(args_done, 16), index)) }
+          }
         }
       }
     }
