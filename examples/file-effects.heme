@@ -1,0 +1,4 @@
+# File IO is a typed fs capability in native executables.
+fn main() -> i32 with fs {
+  len(read_file("examples/fib.heme"))
+}

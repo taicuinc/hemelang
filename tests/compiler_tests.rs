@@ -571,6 +571,50 @@ fn main() -> i32 {
 }
 
 #[test]
+fn read_file_requires_fs_effect_and_reads_native_files() {
+    let input = temp_path("read-file-input.txt");
+    let contents = "heme compiler input\nwith exactly forty chars\n";
+    fs::write(&input, contents).unwrap();
+    let source = format!(r#"
+fn main() -> i32 with fs {{
+  len(read_file("{}"))
+}}
+"#, input.display());
+    let module = parse(&source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(&source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("read-file-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&input);
+    assert_eq!(status.code(), Some(contents.len() as i32));
+
+    let output = temp_path("write-file-output.bin");
+    let write_source = format!(r#"
+fn main() -> i32 with fs {{
+  write_file("{}", "abc123");
+  len(read_file("{}"))
+}}
+"#, output.display(), output.display());
+    let write_module = parse(&write_source).unwrap();
+    typecheck(&write_module).unwrap();
+    let wasm = compile_source_wasm(&write_source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let write_exe = temp_path("write-file-native");
+    write_native_executable(&write_module, &write_exe).unwrap();
+    let status = run_executable(&write_exe);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "abc123");
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&write_exe);
+    assert_eq!(status.code(), Some(6));
+
+    let missing_effect = parse("fn main() -> i32 { len(read_file(\"x\")) }\n").unwrap();
+    assert!(typecheck(&missing_effect).unwrap_err().to_string().contains("requires effect fs"));
+}
+
+#[test]
 fn homogeneous_arrays_support_records_enums_and_i64_elements() {
     let source = r#"
 enum Tree {

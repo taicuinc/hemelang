@@ -892,6 +892,16 @@ impl<'a> TypeChecker<'a> {
             result: Type::Unit,
             effects: vec!["console".to_string()],
         });
+        functions.insert("read_file".to_string(), Signature {
+            params: vec![Type::Str],
+            result: Type::Str,
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("write_file".to_string(), Signature {
+            params: vec![Type::Str, Type::Str],
+            result: Type::Unit,
+            effects: vec!["fs".to_string()],
+        });
         let mut enums = HashMap::new();
         for declaration in &module.enums {
             if declaration.variants.is_empty() {
@@ -1440,6 +1450,16 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
         params: vec![Type::Str],
         result: Type::Unit,
         effects: vec!["console".to_string()],
+    });
+    out.insert("read_file".to_string(), Signature {
+        params: vec![Type::Str],
+        result: Type::Str,
+        effects: vec!["fs".to_string()],
+    });
+    out.insert("write_file".to_string(), Signature {
+        params: vec![Type::Str, Type::Str],
+        result: Type::Unit,
+        effects: vec!["fs".to_string()],
     });
     out
 }
@@ -2534,32 +2554,32 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
     out
 }
 
-pub fn module_uses_print(module: &ModuleAst) -> bool {
-    fn exprs(expr: &Expr) -> bool {
+pub fn module_uses_function(module: &ModuleAst, wanted: &str) -> bool {
+    fn exprs(expr: &Expr, wanted: &str) -> bool {
         match expr {
-            Expr::Call(name, args) => name == "print" || args.iter().any(exprs),
-            Expr::Unary(_, inner) => exprs(inner),
-            Expr::Binary(_, left, right) => exprs(left) || exprs(right),
-            Expr::If(cond, then_block, else_block) => exprs(cond) || block(then_block) || block(else_block),
-            Expr::ArrayLit(items) => items.iter().any(exprs),
-            Expr::Index(array, index) => exprs(array) || exprs(index),
-            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple),
-            Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value)),
-            Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|payload| exprs(payload)),
-            Expr::Match(scrutinee, arms) => exprs(scrutinee) || arms.iter().any(|arm| block(&arm.body)),
+            Expr::Call(name, args) => name == wanted || args.iter().any(|arg| exprs(arg, wanted)),
+            Expr::Unary(_, inner) => exprs(inner, wanted),
+            Expr::Binary(_, left, right) => exprs(left, wanted) || exprs(right, wanted),
+            Expr::If(cond, then_block, else_block) => exprs(cond, wanted) || block(then_block, wanted) || block(else_block, wanted),
+            Expr::ArrayLit(items) => items.iter().any(|item| exprs(item, wanted)),
+            Expr::Index(array, index) => exprs(array, wanted) || exprs(index, wanted),
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, wanted),
+            Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value, wanted)),
+            Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|payload| exprs(payload, wanted)),
+            Expr::Match(scrutinee, arms) => exprs(scrutinee, wanted) || arms.iter().any(|arm| block(&arm.body, wanted)),
             _ => false,
         }
     }
-    fn block(stmts: &[Stmt]) -> bool {
+    fn block(stmts: &[Stmt], wanted: &str) -> bool {
         stmts.iter().any(|stmt| match stmt {
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
-            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr),
-            Stmt::While { cond, body } => exprs(cond) || block(body),
-            Stmt::IndexAssign { array, index, expr } => exprs(array) || exprs(index) || exprs(expr),
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, wanted),
+            Stmt::While { cond, body } => exprs(cond, wanted) || block(body, wanted),
+            Stmt::IndexAssign { array, index, expr } => exprs(array, wanted) || exprs(index, wanted) || exprs(expr, wanted),
             Stmt::Break | Stmt::Continue => false,
         })
     }
-    module.functions.iter().any(|f| block(&f.body))
+    module.functions.iter().any(|f| block(&f.body, wanted))
 }
 
 fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
@@ -2606,11 +2626,20 @@ fn wasm_type_entry(params: &[Type], result: Type) -> Vec<u8> {
 }
 
 pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
-    let uses_print = module_uses_print(module);
-    let imported_functions = usize::from(uses_print);
+    let mut import_specs: Vec<(&str, Vec<Type>, Type)> = Vec::new();
+    if module_uses_function(module, "print") {
+        import_specs.push(("print", vec![Type::Str], Type::Unit));
+    }
+    if module_uses_function(module, "read_file") {
+        import_specs.push(("read_file", vec![Type::Str], Type::Str));
+    }
+    if module_uses_function(module, "write_file") {
+        import_specs.push(("write_file", vec![Type::Str, Type::Str], Type::Unit));
+    }
+    let imported_functions = import_specs.len();
     let mut function_indices: HashMap<String, usize> = HashMap::new();
-    if uses_print {
-        function_indices.insert("print".to_string(), 0);
+    for (index, (name, _, _)) in import_specs.iter().enumerate() {
+        function_indices.insert(name.to_string(), index);
     }
     for (index, f) in module.functions.iter().enumerate() {
         function_indices.insert(f.name.clone(), index + imported_functions);
@@ -2632,10 +2661,13 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     let mut type_entries: Vec<Vec<u8>> = Vec::new();
     let mut type_indices = Vec::new();
     let mut type_map: HashMap<(Vec<Type>, Type), usize> = HashMap::new();
-    let print_key = (vec![Type::Str], Type::Unit);
-    if uses_print {
-        type_map.insert(print_key.clone(), 0);
-        type_entries.push(wasm_type_entry(&print_key.0, print_key.1.clone()));
+    for (_, params, result) in &import_specs {
+        let key = (params.clone(), result.clone());
+        if !type_map.contains_key(&key) {
+            let index = type_entries.len();
+            type_map.insert(key.clone(), index);
+            type_entries.push(wasm_type_entry(&key.0, key.1.clone()));
+        }
     }
     for f in &module.functions {
         let key = (f.params.iter().map(|p| p.typ.clone()).collect::<Vec<_>>(), f.return_type.clone());
@@ -2648,14 +2680,17 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     }
 
     let types_section = section(1, vec_bytes(&type_entries));
-    let import_section = if uses_print {
-        let mut print_import = name_bytes("env");
-        print_import.extend(name_bytes("print"));
-        print_import.push(0);
-        print_import.extend(uleb(type_map[&print_key] as u64));
-        Some(section(2, vec_bytes(&[print_import])))
-    } else {
+    let import_section = if import_specs.is_empty() {
         None
+    } else {
+        let imports = import_specs.iter().map(|(name, params, result)| {
+            let mut import = name_bytes("env");
+            import.extend(name_bytes(name));
+            import.push(0);
+            import.extend(uleb(type_map[&(params.clone(), result.clone())] as u64));
+            import
+        }).collect::<Vec<_>>();
+        Some(section(2, vec_bytes(&imports)))
     };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
     let memory_section = section(5, vec_bytes(&[vec![0x00, 0x20]])); // 32 pages = 2MiB bootstrap heap

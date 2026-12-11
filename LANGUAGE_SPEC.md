@@ -463,9 +463,9 @@ Implemented now:
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
 - type-polymorphic homogeneous arrays and read-only slice parameters plus primitive `len` and runtime-sized `array(len, initial)` allocation;
 - string length, byte indexing, deep equality, `concat`, `byte_string`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
-- effect annotations enforced across function calls, including primitive `print` requiring `console` (general operations/handlers are not implemented yet);
+- effect annotations enforced across function calls, including primitive `print` requiring `console` plus native `read_file`/`write_file` requiring `fs` (general operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;
-- direct static x86-64 Linux ELF machine-code emission;
+- direct static x86-64 Linux ELF machine-code emission, including direct open/read/write/close syscalls for file effects (bootstrap `read_file` reads at most 1MiB);
 - exported WASM functions validated as well-formed MVP modules;
 - SQLite content-addressed definition ingestion;
 - zero-copy worktree metadata;

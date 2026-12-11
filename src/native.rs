@@ -435,6 +435,69 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x0f\x05"); // syscall
     }
 
+    fn emit_read_file(&mut self) {
+        const CAPACITY: usize = 1024 * 1024;
+        self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
+        self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
+        self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (NUL-terminated path bytes)
+        self.emit(b"\x31\xd2"); // xor edx,edx (O_RDONLY)
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (openat)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
+
+        self.emit_bump_alloc(CAPACITY + 5);
+        self.emit(b"\x48\x89\xc3"); // mov rbx,rax (output string)
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13 (fd)
+        self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4]
+        self.emit(b"\xba");
+        self.emit(&i32bytes(CAPACITY as i32)); // mov edx,CAPACITY
+        self.emit(b"\x31\xc0"); // xor eax,eax (read)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x49\x89\xc6"); // mov r14,rax (bytes read)
+
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13 (fd)
+        self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (close)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x44\x89\x33"); // mov [rbx],r14d (string length)
+        self.emit(b"\x4a\x8d\x44\x33\x04"); // lea rax,[rbx+r14+4]
+        self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
+        self.emit(b"\x48\x89\xd8"); // mov rax,rbx
+    }
+
+    fn emit_write_file(&mut self) {
+        self.emit(b"\x49\x89\xc6"); // mov r14,rax (data object)
+        self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
+        self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (path bytes)
+        self.emit(b"\xba\x41\x02\x00\x00"); // mov edx,577 (O_WRONLY|O_CREAT|O_TRUNC)
+        self.emit(b"\x41\xba\xed\x01\x00\x00"); // mov r10d,493 (0755)
+        self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (openat)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
+
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13
+        self.emit(b"\x49\x8d\x76\x04"); // lea rsi,[r14+4] (data bytes)
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14] (data length)
+        self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (write)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13
+        self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (close)
+        self.emit(b"\x0f\x05"); // syscall
+    }
+
     fn emit_array_bounds_check_rax(&mut self) {
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
@@ -983,6 +1046,19 @@ impl<'a> FunctionEmitter<'a> {
                 if name == "len" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x8b\x00"); // mov eax,[rax] (array length header)
+                    return Ok(());
+                }
+                if name == "read_file" {
+                    self.encode_expr(&args[0])?;
+                    self.emit_read_file();
+                    return Ok(());
+                }
+                if name == "write_file" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x50"); // push path
+                    self.encode_expr(&args[1])?;
+                    self.emit(b"\x5b"); // pop rbx (path); rax is data
+                    self.emit_write_file();
                     return Ok(());
                 }
                 if name == "print" {
