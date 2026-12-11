@@ -851,6 +851,7 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
         ("fn main() -> i32 { let p = tuple(1, \"a\"); if p.1 == \"a\" { 7 } else { 1 } }\n", 7),
         ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::Some(41); match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 0 } } }\n", 42),
         ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::None; match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 7 } } }\n", 7),
+        ("enum E { A(str), B }\nfn main() -> i32 { let x = E::A(\"a\"); match x { E::A(s) => { if s == \"a\" { 7 } else { 1 } } E::B => { 2 } } }\n", 7),
         ("fn side() -> i32 { 1 / 0 }\nfn main() -> i32 { if false && side() == 0 { 1 } else { if true || side() == 0 { 9 } else { 2 } } }\n", 9),
         ("fn main() -> i32 with fs { write_file(\"/tmp/heme-stage1-bytes\", bytepack([65, 66, 67])); 0 }\n", 0),
     ] {

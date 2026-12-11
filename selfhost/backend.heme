@@ -1083,7 +1083,11 @@ fn emit_match_arms(input: { buf: { data: [mut i32], len: i32 }, arms: [mut Match
           prepared = push_le32(payload_loaded, 0 - input.scrut_slot * 8);
           prepared = emit4(prepared, 72, 139, 64, 8);
           prepared = emit_store_slot(prepared, arm_next);
-          arm_env = backend_env_push_typed(input.env, arm.binding, arm_next, 0);
+          let payload_key = concat(concat(arm.enum_name, "::"), arm.variant);
+          match backend_env_exact_type(input.fns, payload_key) {
+            ExactTypeResult::TypeUnknown => { arm_env = backend_env_push_typed(input.env, arm.binding, arm_next, 0); }
+            ExactTypeResult::TypeKnown(payload_type) => { arm_env = backend_env_push_exact(input.env, arm.binding, arm_next, payload_type); }
+          };
           arm_next = arm_next + 1;
         } else {
         };
@@ -1812,6 +1816,33 @@ fn emit_jump_table_entries(buf: { data: [mut i32], len: i32 }, functions: [mut F
   }
 }
 
+
+fn register_module_enums(enums: [mut EnumNode], enum_index: i32, env: BackendEnv) -> BackendEnv {
+  if enum_index >= len(enums) {
+    env
+  } else {
+    match enums[enum_index] {
+      EnumNode::EnumDef(e) => {
+        let mut out = env;
+        let mut i = 0;
+        while i < len(e.variants) {
+          match e.variants[i] {
+            EnumVariantNode::EnumVariant(v) => {
+              if v.has_payload {
+                let key = concat(concat(e.name, "::"), v.name);
+                out = BackendEnv::BCons({ name: key, slot: 0, aux: type_code(v.payload), typ: v.payload, parent: out });
+              } else {
+              };
+            }
+          };
+          i = i + 1;
+        }
+        register_module_enums(enums, enum_index + 1, out)
+      }
+    }
+  }
+}
+
 fn register_module_functions(functions: [mut FunctionNode], index: i32, table_start: i32, table_index: i32, env: BackendEnv) -> BackendEnv {
   if index >= len(functions) {
     env
@@ -2056,7 +2087,7 @@ fn compile_integer_main(module: ModuleNode) -> BackendResult {
       let header = emit_elf_header();
       let table_start = buf_len(header);
       let tabled = emit_jump_table_entries(header, m.functions, 0);
-      let registered = register_module_functions(m.functions, 0, table_start, 0, BackendEnv::BEmpty);
+      let registered = register_module_enums(m.enums, 0, register_module_functions(m.functions, 0, table_start, 0, BackendEnv::BEmpty));
       match emit_module_functions(tabled, m.functions, 0, registered) {
         FunctionEmitResult::FunctionEmitError(message) => { BackendResult::BackendError(message) }
         FunctionEmitResult::FunctionEmitOk(compiled) => {
