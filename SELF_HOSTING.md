@@ -89,3 +89,6 @@ Required acceptance checks:
 6. ~~Heme parser/type checker in Heme~~ (first versions work; hardening continues);
 7. direct backend port to Heme (started: integer-literal ELF emission works end to end; general codegen remains);
 8. stage1/stage2 reproduction gate.
+
+
+The Heme-written WASM backend currently covers scalar `i32`/`bool` expressions, locals, mutation, `if`, `while`, direct calls, and recursion; generated recursive fib modules validate and execute correctly.

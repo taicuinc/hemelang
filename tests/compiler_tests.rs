@@ -829,6 +829,16 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     assert_eq!(wasm.len(), 37);
 
+    fs::write(&input, "fn main() -> i32 { let mut x = 40; x = x + 2; if x == 42 { x } else { 1 } }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { fib(10) }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
     let _ = fs::remove_file(stage);
     let _ = fs::remove_file(input);
     let _ = fs::remove_file(output);

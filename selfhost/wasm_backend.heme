@@ -110,67 +110,394 @@ fn wasm_main_body(value: i32) -> { data: [mut i32], len: i32 } {
   append_buf(sized, body)
 }
 
+
+enum WasmEnv {
+  WEmpty,
+  WCons({ name: str, slot: i32, parent: WasmEnv })
+}
+
+enum WasmEmit {
+  WOk({ data: [mut i32], len: i32 }),
+  WError(str)
+}
+
+enum WasmStmtEmit {
+  WSOk({ buf: { data: [mut i32], len: i32 }, env: WasmEnv, next_slot: i32, has_final: bool }),
+  WSError(str)
+}
+
+fn wasm_error(message: str) -> WasmEmit {
+  WasmEmit::WError(message)
+}
+
+fn wasm_stmt_error(message: str) -> WasmStmtEmit {
+  WasmStmtEmit::WSError(message)
+}
+
+fn wasm_stmt_ok(buf: { data: [mut i32], len: i32 }, env: WasmEnv, next_slot: i32, has_final: bool) -> WasmStmtEmit {
+  WasmStmtEmit::WSOk({ buf: buf, env: env, next_slot: next_slot, has_final: has_final })
+}
+
+fn wasm_env_push(env: WasmEnv, name: str, slot: i32) -> WasmEnv {
+  WasmEnv::WCons({ name: name, slot: slot, parent: env })
+}
+
+fn wasm_env_slot(env: WasmEnv, name: str) -> i32 {
+  match env {
+    WasmEnv::WEmpty => { 0 - 1 }
+    WasmEnv::WCons(x) => {
+      if x.name == name { x.slot } else { wasm_env_slot(x.parent, name) }
+    }
+  }
+}
+
+fn wasm_local_get(buf: { data: [mut i32], len: i32 }, slot: i32) -> { data: [mut i32], len: i32 } {
+  push_uleb(wbuf_push(buf, 32), slot)
+}
+
+fn wasm_local_set(buf: { data: [mut i32], len: i32 }, slot: i32) -> { data: [mut i32], len: i32 } {
+  push_uleb(wbuf_push(buf, 33), slot)
+}
+
+fn wasm_binary_opcode(op: str) -> i32 {
+  let mut opcode = 0 - 1;
+  if op == "+" { opcode = 106; } else {
+  };
+  if op == "-" { opcode = 107; } else {
+  };
+  if op == "*" { opcode = 108; } else {
+  };
+  if op == "/" { opcode = 109; } else {
+  };
+  if op == "%" { opcode = 111; } else {
+  };
+  if op == "&" { opcode = 113; } else {
+  };
+  if op == "|" { opcode = 114; } else {
+  };
+  if op == "^" { opcode = 115; } else {
+  };
+  if op == "<<" { opcode = 116; } else {
+  };
+  if op == ">>" { opcode = 117; } else {
+  };
+  if op == "==" { opcode = 70; } else {
+  };
+  if op == "!=" { opcode = 71; } else {
+  };
+  if op == "<" { opcode = 72; } else {
+  };
+  if op == "<=" { opcode = 76; } else {
+  };
+  if op == ">" { opcode = 74; } else {
+  };
+  if op == ">=" { opcode = 78; } else {
+  };
+  if op == "&&" { opcode = 113; } else {
+  };
+  if op == "||" { opcode = 114; } else {
+  };
+  opcode
+}
+
+fn append_wasm_part(buf: { data: [mut i32], len: i32 }, part: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  append_buf(buf, part)
+}
+
+fn wasm_encode_args(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  if index >= len(args) {
+    WasmEmit::WOk(buf)
+  } else {
+    match wasm_encode_expr(buf, args[index], env, next_slot, fns) {
+      WasmEmit::WError(message) => { WasmEmit::WError(message) }
+      WasmEmit::WOk(done) => { wasm_encode_args(done, args, index + 1, env, next_slot, fns) }
+    }
+  }
+}
+
+fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  match expr {
+    ExprNode::EInt(value) => { WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), value)) }
+    ExprNode::EI64(value) => { wasm_error("wasm backend does not support i64 yet") }
+    ExprNode::EBool(value) => {
+      if value { WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), 1)) } else { WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), 0)) }
+    }
+    ExprNode::EString(value) => { wasm_error("wasm backend does not support strings yet") }
+    ExprNode::EVar(name) => {
+      let slot = wasm_env_slot(env, name);
+      if slot < 0 { wasm_error("wasm backend unknown variable") } else { WasmEmit::WOk(wasm_local_get(buf, slot)) }
+    }
+    ExprNode::EUnary(x) => {
+      if x.op == "-" {
+        let zeroed = push_sleb32(wbuf_push(buf, 65), 0);
+        match wasm_encode_expr(zeroed, x.expr, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(done) => { WasmEmit::WOk(wbuf_push(done, 107)) }
+        }
+      } else {
+        if x.op == "!" {
+          match wasm_encode_expr(buf, x.expr, env, next_slot, fns) {
+            WasmEmit::WError(message) => { WasmEmit::WError(message) }
+            WasmEmit::WOk(done) => { WasmEmit::WOk(wbuf_push(done, 69)) }
+          }
+        } else {
+          wasm_error("wasm backend does not support this unary operator")
+        }
+      }
+    }
+    ExprNode::EBinary(x) => {
+      let opcode = wasm_binary_opcode(x.op);
+      if opcode < 0 {
+        wasm_error("wasm backend does not support this binary operator")
+      } else {
+        match wasm_encode_expr(buf, x.left, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(left_done) => {
+            match wasm_encode_expr(left_done, x.right, env, next_slot, fns) {
+              WasmEmit::WError(message) => { WasmEmit::WError(message) }
+              WasmEmit::WOk(right_done) => { WasmEmit::WOk(wbuf_push(right_done, opcode)) }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::ECall(x) => {
+      let index = wasm_env_slot(fns, x.name);
+      if index < 0 {
+        wasm_error("wasm backend only supports direct user function calls")
+      } else {
+        match wasm_encode_args(buf, x.args, 0, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(args_done) => { WasmEmit::WOk(push_uleb(wbuf_push(args_done, 16), index)) }
+        }
+      }
+    }
+    ExprNode::EIf(x) => {
+      match wasm_encode_expr(buf, x.cond, env, next_slot, fns) {
+        WasmEmit::WError(message) => { WasmEmit::WError(message) }
+        WasmEmit::WOk(cond_done) => {
+          let if_done = wbuf_push(wbuf_push(cond_done, 4), 127);
+          match wasm_encode_stmt_list(if_done, x.then_body, 0, env, next_slot, fns) {
+            WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
+            WasmStmtEmit::WSOk(then_done) => {
+              let else_started = wbuf_push(then_done.buf, 5);
+              match wasm_encode_stmt_list(else_started, x.else_body, 0, env, next_slot, fns) {
+                WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
+                WasmStmtEmit::WSOk(else_done) => { WasmEmit::WOk(wbuf_push(else_done.buf, 11)) }
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EArray(x) => { wasm_error("wasm backend does not support arrays yet") }
+    ExprNode::EIndex(x) => { wasm_error("wasm backend does not support arrays yet") }
+    ExprNode::ETupleIndex(x) => { wasm_error("wasm backend does not support tuples yet") }
+    ExprNode::ERecord(x) => { wasm_error("wasm backend does not support records yet") }
+    ExprNode::EField(x) => { wasm_error("wasm backend does not support records yet") }
+    ExprNode::EEnumConstruct(x) => { wasm_error("wasm backend does not support enums yet") }
+    ExprNode::EMatch(x) => { wasm_error("wasm backend does not support matches yet") }
+  }
+}
+
+fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmStmtEmit {
+  match stmt {
+    StmtNode::SLet(x) => {
+      match wasm_encode_expr(buf, x.value, env, next_slot, fns) {
+        WasmEmit::WError(message) => { wasm_stmt_error(message) }
+        WasmEmit::WOk(done) => {
+          wasm_stmt_ok(wasm_local_set(done, next_slot), wasm_env_push(env, x.name, next_slot), next_slot + 1, false)
+        }
+      }
+    }
+    StmtNode::SExpr(x) => {
+      match wasm_encode_expr(buf, x, env, next_slot, fns) {
+        WasmEmit::WError(message) => { wasm_stmt_error(message) }
+        WasmEmit::WOk(done) => { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
+      }
+    }
+    StmtNode::SFinal(x) => {
+      match wasm_encode_expr(buf, x, env, next_slot, fns) {
+        WasmEmit::WError(message) => { wasm_stmt_error(message) }
+        WasmEmit::WOk(done) => { wasm_stmt_ok(done, env, next_slot, true) }
+      }
+    }
+    StmtNode::SAssign(x) => {
+      let slot = wasm_env_slot(env, x.name);
+      if slot < 0 {
+        wasm_stmt_error("wasm backend unknown assignment variable")
+      } else {
+        match wasm_encode_expr(buf, x.value, env, next_slot, fns) {
+          WasmEmit::WError(message) => { wasm_stmt_error(message) }
+          WasmEmit::WOk(done) => { wasm_stmt_ok(wasm_local_set(done, slot), env, next_slot, false) }
+        }
+      }
+    }
+    StmtNode::SIndexAssign(x) => { wasm_stmt_error("wasm backend does not support array assignment yet") }
+    StmtNode::SReturn(x) => {
+      match wasm_encode_expr(buf, x, env, next_slot, fns) {
+        WasmEmit::WError(message) => { wasm_stmt_error(message) }
+        WasmEmit::WOk(done) => { wasm_stmt_ok(wbuf_push(done, 15), env, next_slot, true) }
+      }
+    }
+    StmtNode::SWhile(x) => {
+      let opened = wbuf_bytes(buf, [2, 64, 3, 64], 0);
+      match wasm_encode_expr(opened, x.cond, env, next_slot, fns) {
+        WasmEmit::WError(message) => { wasm_stmt_error(message) }
+        WasmEmit::WOk(cond_done) => {
+          let tested = wbuf_bytes(cond_done, [69, 13, 1], 0);
+          match wasm_encode_stmt_list(tested, x.body, 0, env, next_slot, fns) {
+            WasmStmtEmit::WSError(message) => { wasm_stmt_error(message) }
+            WasmStmtEmit::WSOk(done) => {
+              wasm_stmt_ok(wbuf_bytes(done.buf, [12, 0, 11, 11], 0), env, done.next_slot, false)
+            }
+          }
+        }
+      }
+    }
+    StmtNode::SBreak => { wasm_stmt_error("wasm backend does not support break yet") }
+    StmtNode::SContinue => { wasm_stmt_error("wasm backend does not support continue yet") }
+  }
+}
+
+fn wasm_encode_stmt_list(buf: { data: [mut i32], len: i32 }, body: [mut StmtNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmStmtEmit {
+  if index >= len(body) {
+    wasm_stmt_ok(buf, env, next_slot, false)
+  } else {
+    match wasm_encode_stmt(buf, body[index], env, next_slot, fns) {
+      WasmStmtEmit::WSError(message) => { WasmStmtEmit::WSError(message) }
+      WasmStmtEmit::WSOk(done) => {
+        if done.has_final && index + 1 >= len(body) {
+          wasm_stmt_ok(done.buf, done.env, done.next_slot, true)
+        } else {
+          match wasm_encode_stmt_list(done.buf, body, index + 1, done.env, done.next_slot, fns) {
+            WasmStmtEmit::WSError(message) => { WasmStmtEmit::WSError(message) }
+            WasmStmtEmit::WSOk(rest) => { wasm_stmt_ok(rest.buf, rest.env, rest.next_slot, rest.has_final) }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn wasm_locals_prefix(count: i32) -> { data: [mut i32], len: i32 } {
+  if count == 0 {
+    push_uleb(wbuf_new(8), 0)
+  } else {
+    let mut out = push_uleb(wbuf_new(8), 1);
+    out = push_uleb(out, count);
+    wbuf_push(out, 127)
+  }
+}
+
+fn wasm_params_env(params: [mut ParamNode], index: i32, env: WasmEnv) -> WasmEnv {
+  if index >= len(params) {
+    env
+  } else {
+    match params[index] {
+      ParamNode::Param(p) => { wasm_params_env(params, index + 1, wasm_env_push(env, p.name, index)) }
+    }
+  }
+}
+
+fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }, fns: WasmEnv) -> WasmEmit {
+  let param_count = len(f.params);
+  match wasm_encode_stmt_list(wbuf_new(256), f.body, 0, wasm_params_env(f.params, 0, WasmEnv::WEmpty), param_count, fns) {
+    WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
+    WasmStmtEmit::WSOk(done) => {
+      if done.has_final {
+        let locals = wasm_locals_prefix(done.next_slot - param_count);
+        let mut content = append_buf(locals, done.buf);
+        content = wbuf_push(content, 11);
+        let sized = push_uleb(wbuf_new(16), content.len);
+        WasmEmit::WOk(append_buf(sized, content))
+      } else {
+        wasm_error("wasm function body has no final value")
+      }
+    }
+  }
+}
+
+fn wasm_type_entry_i32(param_count: i32) -> { data: [mut i32], len: i32 } {
+  let mut out = wbuf_push(wbuf_new(16), 96);
+  out = push_uleb(out, param_count);
+  let mut i = 0;
+  while i < param_count {
+    out = wbuf_push(out, 127);
+    i = i + 1;
+  }
+  out = push_uleb(out, 1);
+  wbuf_push(out, 127)
+}
+
+fn wasm_function_env(functions: [mut FunctionNode], index: i32, env: WasmEnv) -> WasmEnv {
+  if index >= len(functions) {
+    env
+  } else {
+    match functions[index] {
+      FunctionNode::Function(f) => { wasm_function_env(functions, index + 1, wasm_env_push(env, f.name, index)) }
+    }
+  }
+}
+
 fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
   match module {
     ModuleNode::Module(m) => {
-      let mut result = WasmResult::WasmError("missing integer main");
-      let mut i = 0;
-      while i < len(m.functions) {
-        match m.functions[i] {
-          FunctionNode::Function(f) => {
-            if f.name == "main" && len(f.params) == 0 {
-              if len(f.body) == 1 {
-                match f.body[0] {
-                  StmtNode::SFinal(expr) => {
-                    match expr {
-                      ExprNode::EInt(value) => {
-                        let types = wasm_section(1, wasm_vec_of(wasm_type_i32_result()));
-                        let funcs = wasm_section(3, wasm_vec_of(push_uleb(wbuf_new(8), 0)));
-                        let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), 0));
-                        let exports = wasm_section(7, wasm_vec_of(export_entry));
-                        let code = wasm_section(10, wasm_vec_of(wasm_main_body(value)));
-                        let out0 = wbuf_bytes(wbuf_new(128), [0, 97, 115, 109, 1, 0, 0, 0], 0);
-                        let out1 = append_buf(out0, types);
-                        let out2 = append_buf(out1, funcs);
-                        let out3 = append_buf(out2, exports);
-                        let out4 = append_buf(out3, code);
-                        result = WasmResult::WasmOk(wbuf_finish(out4));
-                      }
-                      ExprNode::EI64(value) => { }
-                      ExprNode::EBool(value) => { }
-                      ExprNode::EString(value) => { }
-                      ExprNode::EVar(value) => { }
-                      ExprNode::EUnary(value) => { }
-                      ExprNode::EBinary(value) => { }
-                      ExprNode::ECall(value) => { }
-                      ExprNode::EIf(value) => { }
-                      ExprNode::EArray(value) => { }
-                      ExprNode::EIndex(value) => { }
-                      ExprNode::ETupleIndex(value) => { }
-                      ExprNode::ERecord(value) => { }
-                      ExprNode::EField(value) => { }
-                      ExprNode::EEnumConstruct(value) => { }
-                      ExprNode::EMatch(value) => { }
-                    }
+      let function_count = len(m.functions);
+      if function_count == 0 {
+        WasmResult::WasmError("missing integer main")
+      } else {
+        let fns = wasm_function_env(m.functions, 0, WasmEnv::WEmpty);
+        let mut types_payload = push_uleb(wbuf_new(64), function_count);
+        let mut funcs_payload = push_uleb(wbuf_new(64), function_count);
+        let mut codes_payload = push_uleb(wbuf_new(256), function_count);
+        let mut main_index = 0 - 1;
+        let mut failed = false;
+        let mut error = "";
+        let mut i = 0;
+        while i < function_count {
+          match m.functions[i] {
+            FunctionNode::Function(f) => {
+              if f.name == "main" { main_index = i; } else {
+              };
+              types_payload = append_buf(types_payload, wasm_type_entry_i32(len(f.params)));
+              funcs_payload = push_uleb(funcs_payload, i);
+              if !failed {
+                match wasm_encode_function_body(f, fns) {
+                  WasmEmit::WError(message) => {
+                    failed = true;
+                    error = message;
                   }
-                  StmtNode::SLet(x) => { }
-                  StmtNode::SExpr(x) => { }
-                  StmtNode::SAssign(x) => { }
-                  StmtNode::SIndexAssign(x) => { }
-                  StmtNode::SReturn(x) => { }
-                  StmtNode::SWhile(x) => { }
-                  StmtNode::SBreak => { }
-                  StmtNode::SContinue => { }
+                  WasmEmit::WOk(code_bytes) => {
+                    codes_payload = append_buf(codes_payload, code_bytes);
+                  }
                 }
               } else {
               };
-            } else {
-            };
+            }
+          };
+          i = i + 1;
+        }
+        if failed {
+          WasmResult::WasmError(error)
+        } else {
+          if main_index < 0 {
+            WasmResult::WasmError("missing main function")
+          } else {
+            let types = wasm_section(1, types_payload);
+            let funcs = wasm_section(3, funcs_payload);
+            let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index));
+            let exports = wasm_section(7, wasm_vec_of(export_entry));
+            let code = wasm_section(10, codes_payload);
+            let out0 = wbuf_bytes(wbuf_new(128), [0, 97, 115, 109, 1, 0, 0, 0], 0);
+            let out1 = append_buf(out0, types);
+            let out2 = append_buf(out1, funcs);
+            let out3 = append_buf(out2, exports);
+            let out4 = append_buf(out3, code);
+            WasmResult::WasmOk(wbuf_finish(out4))
           }
-        };
-        i = i + 1;
+        }
       }
-      result
     }
   }
 }
