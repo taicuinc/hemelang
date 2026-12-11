@@ -459,8 +459,9 @@ Methodology: fixed machine metadata, warm/cold cache separation, interleaved ABB
 Implemented now:
 
 - lexer/parser for functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions, array literals, indexing, and index assignment;
-- type checker for `i32`, `bool`, static `str`, fixed-size `[i32; N]` arrays, and `unit`;
+- type checker for `i32`, `bool`, static `str`, fixed-size `[i32; N]` arrays, read-only `[i32]` slices, and `unit`;
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
+- polymorphic read-only slice parameters over any fixed array length plus primitive `len`;
 - effect annotations enforced across function calls, including primitive `print` requiring `console` (general operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission;
@@ -472,7 +473,7 @@ Implemented now:
 
 Not implemented yet:
 
-- full effects, laws/proofs, dependent types, metaprogramming, ADTs, ownership/freeing, slices, dynamic strings, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or self-hosting.
+- full effects, laws/proofs, dependent types, metaprogramming, ADTs, ownership/freeing, mutable slices, dynamic strings, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or self-hosting.
 
 ## 16. Roadmap
 
@@ -484,7 +485,7 @@ Not implemented yet:
 
 ### M1 — real core language
 
-- integer widths, slices, tuples/records/variants, dynamic strings;
+- integer widths, mutable slices, tuples/records/variants, dynamic strings;
 - ownership/freeing and memory import/export in WASM;
 - object-file/native linking;
 - formatter, LSP-friendly lossless syntax tree;

@@ -159,6 +159,7 @@ pub enum Type {
     Bool,
     Str,
     I32Array(usize),
+    I32Slice,
     Unit,
     Never,
 }
@@ -177,6 +178,7 @@ impl Type {
     pub fn canonical_name(self) -> String {
         match self {
             Type::I32Array(len) => format!("[i32; {len}]"),
+            Type::I32Slice => "[i32]".to_string(),
             _ => self.as_str().to_string(),
         }
     }
@@ -186,7 +188,8 @@ impl Type {
             Type::I32 => "i32",
             Type::Bool => "bool",
             Type::Str => "str",
-            Type::I32Array(_) => "[i32]",
+            Type::I32Array(_) => "[i32; N]",
+            Type::I32Slice => "[i32]",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -327,6 +330,9 @@ impl<'a> Parser<'a> {
             let tok = self.take(Some("ident"))?;
             if tok.value != "i32" {
                 return err(format!("parse error at {}:{}: bootstrap arrays currently support only i32", tok.line, tok.col));
+            }
+            if self.accept("]") {
+                return Ok(Type::I32Slice);
             }
             self.take(Some(";"))?;
             let len_tok = self.take(Some("int"))?;
@@ -587,6 +593,10 @@ pub struct Signature {
     pub effects: Vec<String>,
 }
 
+fn types_compatible(expected: Type, actual: Type) -> bool {
+    expected == actual || (expected == Type::I32Slice && matches!(actual, Type::I32Array(_)))
+}
+
 pub struct TypeChecker<'a> {
     module: &'a ModuleAst,
     functions: HashMap<String, Signature>,
@@ -627,7 +637,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let body_type = self.check_block(&f.body, &mut env, f)?;
-        if body_type != Type::Never && body_type != f.return_type {
+        if body_type != Type::Never && !types_compatible(f.return_type, body_type) {
             return err(format!(
                 "type error in {}: body returns {}, declared return type is {}",
                 f.name, body_type.as_str(), f.return_type.as_str()
@@ -648,7 +658,7 @@ impl<'a> TypeChecker<'a> {
                 Stmt::Let { name, typ, expr, mutable, .. } => {
                     let expr_type = self.check_expr(expr, env, f)?;
                     let resolved = typ.unwrap_or(expr_type);
-                    if resolved != expr_type {
+                    if !types_compatible(resolved, expr_type) {
                         return err(format!("type error in {}: let {name} is {}, initializer is {}",
                             f.name, resolved.as_str(), expr_type.as_str()));
                     }
@@ -666,7 +676,7 @@ impl<'a> TypeChecker<'a> {
                         return err(format!("type error in {}: cannot assign immutable variable {name}", f.name));
                     }
                     let expr_type = self.check_expr(expr, env, f)?;
-                    if expr_type != typ {
+                    if !types_compatible(typ, expr_type) {
                         return err(format!("type error in {}: assignment to {name} expects {}, got {}",
                             f.name, typ.as_str(), expr_type.as_str()));
                     }
@@ -674,7 +684,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Stmt::Return(expr) => {
                     let expr_type = self.check_expr(expr, env, f)?;
-                    if expr_type != f.return_type {
+                    if expr_type != Type::Never && !types_compatible(f.return_type, expr_type) {
                         return err(format!("type error in {}: return expects {}, got {}",
                             f.name, f.return_type.as_str(), expr_type.as_str()));
                     }
@@ -695,7 +705,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     let array_type = self.check_expr(array, env, f)?;
                     if !matches!(array_type, Type::I32Array(_)) {
-                        return err(format!("type error in {}: index assignment target must be an i32 array, got {}", f.name, array_type.as_str()));
+                        return err(format!("type error in {}: index assignment target must be a fixed-size mutable i32 array, got {}", f.name, array_type.as_str()));
                     }
                     let index_type = self.check_expr(index, env, f)?;
                     if index_type != Type::I32 {
@@ -772,6 +782,16 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "len" {
+                    if args.len() != 1 {
+                        return err(format!("type error in {}: len expects exactly one array argument", f.name));
+                    }
+                    let array_type = self.check_expr(&args[0], env, f)?;
+                    if !matches!(array_type, Type::I32Array(_) | Type::I32Slice) {
+                        return err(format!("type error in {}: len expects an i32 array or slice, got {}", f.name, array_type.as_str()));
+                    }
+                    return Ok(Type::I32);
+                }
                 let Some(sig) = self.functions.get(name) else {
                     return err(format!("type error in {}: unknown function {name}", f.name));
                 };
@@ -790,7 +810,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
                     let actual = self.check_expr(arg, env, f)?;
-                    if actual != *expected {
+                    if !types_compatible(*expected, actual) {
                         return err(format!("type error in {}: argument {} to {name} expects {}, got {}",
                             f.name, index + 1, expected.as_str(), actual.as_str()));
                     }
@@ -808,8 +828,8 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Index(array, index) => {
                 let array_type = self.check_expr(array, env, f)?;
-                if !matches!(array_type, Type::I32Array(_)) {
-                    return err(format!("type error in {}: indexing requires an i32 array, got {}", f.name, array_type.as_str()));
+                if !matches!(array_type, Type::I32Array(_) | Type::I32Slice) {
+                    return err(format!("type error in {}: indexing requires an i32 array or slice, got {}", f.name, array_type.as_str()));
                 }
                 let index_type = self.check_expr(index, env, f)?;
                 if index_type != Type::I32 {
@@ -1037,7 +1057,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
                 _ => Type::Bool,
             },
-            Expr::Call(name, _) => self.signatures[name].result,
+            Expr::Call(name, _) => if name == "len" { Type::I32 } else { self.signatures[name].result },
             Expr::If(_, then_block, else_block) => {
                 let tt = self.infer_block(then_block);
                 let et = self.infer_block(else_block);
@@ -1164,6 +1184,11 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Call(name, args) => {
+                if name == "len" {
+                    let mut out = self.encode_expr(&args[0]);
+                    out.extend(Self::i32_load(0));
+                    return out;
+                }
                 let mut out = Vec::new();
                 for arg in args { out.extend(self.encode_expr(arg)); }
                 out.push(0x10);

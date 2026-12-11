@@ -511,6 +511,11 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "len" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x8b\x00"); // mov eax,[rax] (array length header)
+                    return Ok(());
+                }
                 if name == "print" {
                     if args.len() != 1 {
                         return err("print expects exactly one string argument");

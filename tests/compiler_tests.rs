@@ -182,10 +182,13 @@ fn main() -> i32 with console {
 #[test]
 fn arrays_execute_natively_and_validate_for_wasm() {
     let source = r#"
+fn total(xs: [i32; 3]) -> i32 {
+  len(xs) + xs[0] + xs[1] + xs[2]
+}
 fn main() -> i32 {
   let mut a: [i32; 3] = [1, 2, 3];
   a[1] = 7;
-  a[0] + a[1] + a[2]
+  total(a)
 }
 "#;
     let module = parse(source).unwrap();
@@ -196,10 +199,42 @@ fn main() -> i32 {
     write_native_executable(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
-    assert_eq!(status.code(), Some(11));
+    assert_eq!(status.code(), Some(14));
 
     let immutable = parse("fn main() -> i32 { let a = [1]; a[0] = 2; 0 }\n").unwrap();
     assert!(typecheck(&immutable).unwrap_err().to_string().contains("immutable array"));
+}
+
+#[test]
+fn slices_accept_any_fixed_array_and_support_len_indexing() {
+    let source = r#"
+fn sum(xs: [i32]) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < len(xs) {
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc
+}
+fn main() -> i32 {
+  let a = [1, 2, 3];
+  let b = [4, 5, 6, 7];
+  sum(a) + sum(b)
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("slices-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(28));
+
+    let mutate_slice = parse("fn bad(xs: [i32]) -> i32 { let mut ys = xs; ys[0] = 9; 0 }\nfn main() -> i32 { bad([1]) }\n").unwrap();
+    assert!(typecheck(&mutate_slice).unwrap_err().to_string().contains("fixed-size mutable i32 array"));
 }
 
 #[test]
