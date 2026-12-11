@@ -825,7 +825,20 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(status.code(), Some(0));
     let emitted = run_executable(&output);
     assert_eq!(emitted.code(), Some(42));
-    assert_eq!(fs::metadata(&output).unwrap().len(), 134);
+    assert_eq!(fs::metadata(&output).unwrap().len(), 150);
+
+    for (source, expected) in [
+        ("fn main() -> i32 { 40 + 2 }\n", 42),
+        ("fn main() -> i32 { let mut x = 40; x = x + 2; x }\n", 42),
+        ("fn add3(a: i32, b: i32, c: i32) -> i32 { a + b + c }\nfn main() -> i32 { add3(10, 20, 12) }\n", 42),
+        ("fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { fib(10) }\n", 55),
+        ("fn sum_to(n: i32) -> i32 { let mut i = 0; let mut out = 0; while i < n { out = out + i; i = i + 1; } out }\nfn main() -> i32 { sum_to(10) + 3 }\n", 48),
+    ] {
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(run_executable(&output).code(), Some(expected));
+    }
 
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
