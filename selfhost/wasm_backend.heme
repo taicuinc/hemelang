@@ -310,16 +310,16 @@ fn wasm_composite_child_env(env: WasmEnv) -> WasmEnv {
 }
 
 fn wasm_scratch(env: WasmEnv, index: i32) -> i32 {
-  wasm_env_slot(env, "$scratch") + wasm_composite_depth(env) * 16 + index
+  wasm_env_slot(env, "$scratch") + wasm_composite_depth(env) * 12 + index
 }
 
 fn wasm_local_type_at_slot(env: WasmEnv, slot: i32) -> TypeNode {
   let base = wasm_env_slot(env, "$scratch");
   let rel = slot - base;
-  if rel >= 0 && rel < 128 && rel % 16 == 8 {
+  if rel >= 0 && rel < 96 && rel % 12 == 8 {
     TypeNode::TI64
   } else {
-    if rel >= 0 && rel < 128 && rel % 16 == 10 { TypeNode::TI64 } else { wasm_env_type_at_slot(env, slot) }
+    if rel >= 0 && rel < 96 && rel % 12 == 10 { TypeNode::TI64 } else { wasm_env_type_at_slot(env, slot) }
   }
 }
 
@@ -1648,7 +1648,7 @@ fn wasm_initial_env(params: [mut ParamNode], param_count: i32) -> WasmEnv {
 
 fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }, fns: WasmEnv) -> WasmEmit {
   let param_count = len(f.params);
-  match wasm_encode_stmt_list(wbuf_new(256), f.body, 0, wasm_initial_env(f.params, param_count), param_count + 128, fns) {
+  match wasm_encode_stmt_list(wbuf_new(256), f.body, 0, wasm_initial_env(f.params, param_count), param_count + 96, fns) {
     WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
     WasmStmtEmit::WSOk(done) => {
       if done.has_final {
