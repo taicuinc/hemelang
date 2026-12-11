@@ -1943,7 +1943,7 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
             let types = wasm_section(1, types_payload);
             let imports = wasm_section(2, wasm_host_imports());
             let funcs = wasm_section(3, funcs_payload);
-            let memory = wasm_section(5, wasm_vec_of(wbuf_bytes(wbuf_new(4), [0, 1], 0)));
+            let memory = wasm_section(5, wasm_vec_of(wbuf_bytes(wbuf_new(4), [0, 32], 0)));
             let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index + 5));
             let memory_export = append_buf(wasm_name("memory"), wbuf_bytes(wbuf_new(4), [2, 0], 0));
             let exports_payload = append_buf(push_uleb(wbuf_new(32), 2), export_entry);
