@@ -459,9 +459,9 @@ Methodology: fixed machine metadata, warm/cold cache separation, interleaved ABB
 Implemented now:
 
 - lexer/parser for `import` declarations, functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions, array literals, tuple construction and numeric field access, record literals and named field access, enum construction, exhaustive `match` expressions, indexing, and index assignment;
-- type checker for fixed-width signed `i32`/`i64`, `bool`, length-prefixed `str`, fixed-size `[i32; N]` arrays, read-only `[i32]` slices, allocated mutable `[mut i32]` slices, structural tuple and record types, recursive nominal enum types, and `unit`;
+- type checker for fixed-width signed `i32`/`i64`, `bool`, length-prefixed `str`, homogeneous fixed-size `[T; N]` arrays, read-only `[T]` slices, allocated mutable `[mut T]` slices, structural tuple and record types, recursive nominal enum types, and `unit`;
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
-- polymorphic read-only slice parameters over arrays plus primitive `len` and runtime-sized `array(len, initial)` allocation;
+- type-polymorphic homogeneous arrays and read-only slice parameters plus primitive `len` and runtime-sized `array(len, initial)` allocation;
 - string length, byte indexing, deep equality, `concat`, `byte_string`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
 - effect annotations enforced across function calls, including primitive `print` requiring `console` (general operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;

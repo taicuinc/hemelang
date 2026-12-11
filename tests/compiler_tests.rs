@@ -567,7 +567,48 @@ fn main() -> i32 {
     assert_eq!(status.code(), Some(28));
 
     let mutate_slice = parse("fn bad(xs: [i32]) -> i32 { let mut ys = xs; ys[0] = 9; 0 }\nfn main() -> i32 { bad([1]) }\n").unwrap();
-    assert!(typecheck(&mutate_slice).unwrap_err().to_string().contains("mutable i32 memory"));
+    assert!(typecheck(&mutate_slice).unwrap_err().to_string().contains("mutable array memory"));
+}
+
+#[test]
+fn homogeneous_arrays_support_records_enums_and_i64_elements() {
+    let source = r#"
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn tag(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { tag(n.left) + tag(n.right) }
+  }
+}
+
+fn first_tree(xs: [Tree]) -> Tree {
+  xs[0]
+}
+
+fn main() -> i32 {
+  let mut trees = array(2, Tree::Leaf(0));
+  trees[0] = Tree::Leaf(20);
+  trees[1] = Tree::Node({ left: Tree::Leaf(3), right: Tree::Leaf(4) });
+  let records = [{ v: 2 }, { v: 5 }];
+  let mut wide = array(2, 0i64);
+  wide[0] = 2i64;
+  wide[1] = 3i64;
+  tag(first_tree(trees)) + tag(trees[1]) + records[0].v + records[1].v + i32(wide[0] + wide[1])
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("typed-arrays-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(39));
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{collect_string_literals, enum_map, record_layout, signatures, tuple_layout, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{array_element_type, collect_string_literals, enum_map, record_layout, signatures, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -161,8 +161,14 @@ impl<'a> FunctionEmitter<'a> {
             Expr::I64Lit(_) => Type::I64,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::Str,
-            Expr::ArrayLit(items) => Type::I32Array(items.len()),
-            Expr::Index(_, _) => Type::I32,
+            Expr::ArrayLit(items) => {
+                let elem = items.first().map(|item| self.infer_expr_type(item)).unwrap_or(Type::I32);
+                Type::Array(Box::new(elem), items.len())
+            }
+            Expr::Index(array, _) => {
+                let array_type = self.infer_expr_type(array);
+                if array_type == Type::Str { Type::I32 } else { array_element_type(&array_type).unwrap_or(Type::I32) }
+            }
             Expr::RecordLit(fields) => {
                 let mut typed = fields.iter().map(|(name, value)| (name.clone(), self.infer_expr_type(value))).collect::<Vec<_>>();
                 typed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -193,7 +199,7 @@ impl<'a> FunctionEmitter<'a> {
             } else if name == "len" || name == "i32" {
                 Type::I32
             } else if name == "array" {
-                Type::I32MutSlice
+                Type::MutSlice(Box::new(self.infer_expr_type(&args[1])))
             } else if name == "i64" {
                 Type::I64
             } else if name == "concat" || name == "byte_string" || name == "substring" {
@@ -363,6 +369,8 @@ impl<'a> FunctionEmitter<'a> {
             Stmt::ExprStmt(expr) => self.encode_expr(expr)?,
             Stmt::FinalExpr(expr) => self.encode_expr(expr)?,
             Stmt::IndexAssign { array, index, expr } => {
+                let array_type = self.infer_expr_type(array);
+                let element_type = array_element_type(&array_type).unwrap_or(Type::I32);
                 self.encode_expr(array)?;
                 self.emit(b"\x50"); // push array
                 self.encode_expr(index)?;
@@ -371,9 +379,13 @@ impl<'a> FunctionEmitter<'a> {
                 self.emit(b"\x59"); // pop rcx (index)
                 self.emit(b"\x5b"); // pop rbx (array)
                 self.emit_array_bounds_check_rcx();
-                self.emit(b"\x48\xc1\xe1\x02"); // shl rcx,2
+                self.emit(if type_width(&element_type) == 8 { b"\x48\xc1\xe1\x03" } else { b"\x48\xc1\xe1\x02" }); // shl rcx,log2(element width)
                 self.emit(b"\x48\x01\xd9"); // add rcx,rbx
-                self.emit(b"\x89\x41\x04"); // mov [rcx+4],eax
+                if element_type == Type::I64 {
+                    self.emit(b"\x48\x89\x41\x04"); // mov [rcx+4],rax
+                } else {
+                    self.emit(b"\x89\x41\x04"); // mov [rcx+4],eax
+                }
             }
             Stmt::While { cond, body } => {
                 let loop_start = self.buf.len();
@@ -586,12 +598,12 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xc8"); // mov rax,r9
     }
 
-    fn emit_dynamic_array_alloc(&mut self) {
+    fn emit_dynamic_array_alloc(&mut self, element_type: &Type) {
         self.emit(b"\x48\x85\xc9"); // test rcx,rcx
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
         self.emit(b"\x48\x89\xc8"); // mov rax,rcx
-        self.emit(b"\x48\xc1\xe0\x02"); // shl rax,2
+        self.emit(if type_width(element_type) == 8 { b"\x48\xc1\xe0\x03" } else { b"\x48\xc1\xe0\x02" }); // shl rax,log2(element width)
         self.emit(b"\x48\x83\xc0\x04"); // add rax,4
         self.emit(b"\x4d\x89\xf8"); // mov r8,r15
         self.emit(b"\x49\x01\xc7"); // add r15,rax
@@ -603,8 +615,13 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x0f\x83");
         let done_patch = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
-        self.emit(b"\x41\x89\x11"); // mov [r9],edx
-        self.emit(b"\x49\x83\xc1\x04"); // add r9,4
+        if type_width(element_type) == 8 {
+            self.emit(b"\x49\x89\x11"); // mov [r9],rdx
+            self.emit(b"\x49\x83\xc1\x08"); // add r9,8
+        } else {
+            self.emit(b"\x41\x89\x11"); // mov [r9],edx
+            self.emit(b"\x49\x83\xc1\x04"); // add r9,4
+        }
         self.emit(b"\x49\x83\xc2\x01"); // add r10,1
         self.emit(b"\xe9");
         let back = loop_start as i32 - (self.buf.len() as i32 + 4);
@@ -630,7 +647,9 @@ impl<'a> FunctionEmitter<'a> {
                 self.string_patches.push((patch, value.clone()));
             }
             Expr::ArrayLit(items) => {
-                let bytes = (items.len() + 1) * 4;
+                let element_type = items.first().map(|item| self.infer_expr_type(item)).unwrap_or(Type::I32);
+                let width = type_width(&element_type) as usize;
+                let bytes = 4 + items.len() * width;
                 self.emit_bump_alloc(bytes);
                 self.emit(b"\x50"); // push base
                 self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
@@ -639,26 +658,32 @@ impl<'a> FunctionEmitter<'a> {
                 for (index, item) in items.iter().enumerate() {
                     self.encode_expr(item)?;
                     self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
-                    self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
-                    self.emit(&i32bytes(((index + 1) * 4) as i32));
+                    if element_type == Type::I64 {
+                        self.emit(b"\x48\x89\x83"); // mov [rbx+disp32],rax
+                    } else {
+                        self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                    }
+                    self.emit(&i32bytes((4 + index * width) as i32));
                 }
                 self.emit(b"\x58"); // pop rax (base)
             }
             Expr::Index(array, index) => {
-                let target_is_string = self.infer_expr_type(array) == Type::Str;
+                let array_type = self.infer_expr_type(array);
+                let target_is_string = array_type == Type::Str;
+                let element_type = if target_is_string { Type::I32 } else { array_element_type(&array_type).unwrap_or(Type::I32) };
                 self.encode_expr(array)?;
                 self.emit(b"\x50"); // push array
                 self.encode_expr(index)?;
                 self.emit(b"\x5b"); // pop rbx (array)
                 self.emit_array_bounds_check_rax();
                 if !target_is_string {
-                    self.emit(b"\x48\xc1\xe0\x02"); // shl rax,2
+                    self.emit(if type_width(&element_type) == 8 { b"\x48\xc1\xe0\x03" } else { b"\x48\xc1\xe0\x02" }); // shl rax,log2(element width)
                 }
                 self.emit(b"\x48\x01\xd8"); // add rax,rbx
                 if target_is_string {
                     self.emit(b"\x0f\xb6\x40\x04"); // movzx eax,byte [rax+4]
                 } else {
-                    self.emit(b"\x48\x63\x40\x04"); // movsxd rax,dword [rax+4]
+                    self.load_typed_from_rax(&element_type, 4);
                 }
             }
             Expr::RecordLit(fields) => {
@@ -946,12 +971,13 @@ impl<'a> FunctionEmitter<'a> {
                     return Ok(());
                 }
                 if name == "array" {
+                    let element_type = self.infer_expr_type(&args[1]);
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x50"); // push length
                     self.encode_expr(&args[1])?;
                     self.emit(b"\x59"); // pop rcx (length)
                     self.emit(b"\x48\x89\xc2"); // mov rdx,rax (initial element)
-                    self.emit_dynamic_array_alloc();
+                    self.emit_dynamic_array_alloc(&element_type);
                     return Ok(());
                 }
                 if name == "len" {

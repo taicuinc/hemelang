@@ -1,0 +1,27 @@
+# Homogeneous arrays can hold any compiler value type, including enums, records, strings, and i64.
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn tag(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { tag(n.left) + tag(n.right) }
+  }
+}
+
+fn first_tree(xs: [Tree]) -> Tree {
+  xs[0]
+}
+
+fn main() -> i32 {
+  let mut trees = array(2, Tree::Leaf(0));
+  trees[0] = Tree::Leaf(20);
+  trees[1] = Tree::Node({ left: Tree::Leaf(3), right: Tree::Leaf(4) });
+  let records = [{ v: 2 }, { v: 5 }];
+  let mut wide = array(2, 0i64);
+  wide[0] = 2i64;
+  wide[1] = 3i64;
+  tag(first_tree(trees)) + tag(trees[1]) + records[0].v + records[1].v + i32(wide[0] + wide[1])
+}
