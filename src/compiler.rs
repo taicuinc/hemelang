@@ -31,10 +31,10 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import",
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple",
 ];
 const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>"];
-const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^";
+const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.";
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
     let bytes = source.as_bytes();
@@ -165,7 +165,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     I32,
     I64,
@@ -174,6 +174,7 @@ pub enum Type {
     I32Array(usize),
     I32Slice,
     I32MutSlice,
+    Tuple(Vec<Type>),
     Unit,
     Never,
 }
@@ -190,16 +191,17 @@ impl Type {
         }
     }
 
-    pub fn canonical_name(self) -> String {
+    pub fn canonical_name(&self) -> String {
         match self {
             Type::I32Array(len) => format!("[i32; {len}]"),
             Type::I32Slice => "[i32]".to_string(),
             Type::I32MutSlice => "[mut i32]".to_string(),
+            Type::Tuple(items) => format!("({})", items.iter().map(Type::canonical_name).collect::<Vec<_>>().join(", ")),
             _ => self.as_str().to_string(),
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Type::I32 => "i32",
             Type::I64 => "i64",
@@ -208,10 +210,25 @@ impl Type {
             Type::I32Array(_) => "[i32; N]",
             Type::I32Slice => "[i32]",
             Type::I32MutSlice => "[mut i32]",
+            Type::Tuple(_) => "tuple",
             Type::Unit => "unit",
             Type::Never => "never",
         }
     }
+}
+
+pub fn type_width(typ: &Type) -> u32 {
+    if *typ == Type::I64 { 8 } else { 4 }
+}
+
+pub fn tuple_layout(types: &[Type]) -> (Vec<u32>, u32) {
+    let mut offset = 4u32;
+    let mut offsets = Vec::new();
+    for typ in types {
+        offsets.push(offset);
+        offset += type_width(typ);
+    }
+    (offsets, offset)
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +250,7 @@ pub enum Expr {
     If(Box<Expr>, Block, Block),
     ArrayLit(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    TupleIndex(Box<Expr>, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +370,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Type> {
+        if self.accept("(") {
+            let mut items = vec![self.parse_type()?];
+            while self.accept(",") {
+                items.push(self.parse_type()?);
+            }
+            self.take(Some(")"))?;
+            if items.len() < 2 {
+                let tok = self.peek(0);
+                return err(format!("parse error at {}:{}: tuple types need at least two elements", tok.line, tok.col));
+            }
+            return Ok(Type::Tuple(items));
+        }
         if self.accept("[") {
             let mutable_slice = self.accept("mut");
             let tok = self.take(Some("ident"))?;
@@ -564,6 +594,10 @@ impl<'a> Parser<'a> {
                 }
                 self.take(Some(")"))?;
                 expr = Expr::Call(name, args);
+            } else if self.accept(".") {
+                let tok = self.take(Some("int"))?;
+                let index = tok.value.parse::<usize>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid tuple field index", tok.line, tok.col)))?;
+                expr = Expr::TupleIndex(Box::new(expr), index);
             } else if self.accept("[") {
                 let index = self.parse_expr()?;
                 self.take(Some("]"))?;
@@ -599,6 +633,18 @@ impl<'a> Parser<'a> {
         }
         if self.accept("true") { return Ok(Expr::BoolLit(true)); }
         if self.accept("false") { return Ok(Expr::BoolLit(false)); }
+        if self.accept("tuple") {
+            self.take(Some("("))?;
+            let mut args = Vec::new();
+            if !self.at(")") {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.accept(",") { break; }
+                }
+            }
+            self.take(Some(")"))?;
+            return Ok(Expr::Call("tuple".to_string(), args));
+        }
         if self.accept("ident") { return Ok(Expr::Var(tok.value)); }
         if self.accept("(") {
             let expr = self.parse_expr()?;
@@ -665,9 +711,9 @@ pub struct Signature {
     pub effects: Vec<String>,
 }
 
-fn types_compatible(expected: Type, actual: Type) -> bool {
+fn types_compatible(expected: &Type, actual: &Type) -> bool {
     expected == actual
-        || (expected == Type::I32Slice && matches!(actual, Type::I32Array(_) | Type::I32MutSlice))
+        || (*expected == Type::I32Slice && matches!(actual, Type::I32Array(_) | Type::I32MutSlice))
 }
 
 pub struct TypeChecker<'a> {
@@ -685,8 +731,8 @@ impl<'a> TypeChecker<'a> {
         });
         for f in &module.functions {
             if functions.insert(f.name.clone(), Signature {
-                params: f.params.iter().map(|p| p.typ).collect(),
-                result: f.return_type,
+                params: f.params.iter().map(|p| p.typ.clone()).collect(),
+                result: f.return_type.clone(),
                 effects: f.effects.clone(),
             }).is_some() {
                 return err("type error: duplicate function name");
@@ -705,12 +751,12 @@ impl<'a> TypeChecker<'a> {
     fn check_function(&self, f: &Function) -> Result<()> {
         let mut env = vec![HashMap::new()];
         for p in &f.params {
-            if env.last_mut().unwrap().insert(p.name.clone(), (p.typ, false)).is_some() {
+            if env.last_mut().unwrap().insert(p.name.clone(), (p.typ.clone(), false)).is_some() {
                 return err(format!("type error in {}: duplicate parameter {}", f.name, p.name));
             }
         }
         let body_type = self.check_block(&f.body, &mut env, f)?;
-        if body_type != Type::Never && !types_compatible(f.return_type, body_type) {
+        if body_type != Type::Never && !types_compatible(&f.return_type, &body_type) {
             return err(format!(
                 "type error in {}: body returns {}, declared return type is {}",
                 f.name, body_type.as_str(), f.return_type.as_str()
@@ -720,7 +766,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn lookup(&self, env: &[HashMap<String, (Type, bool)>], name: &str) -> Option<(Type, bool)> {
-        env.iter().rev().find_map(|scope| scope.get(name).copied())
+        env.iter().rev().find_map(|scope| scope.get(name).cloned())
     }
 
     fn check_block(&self, block: &Block, env: &mut Vec<HashMap<String, (Type, bool)>>, f: &Function) -> Result<Type> {
@@ -730,8 +776,8 @@ impl<'a> TypeChecker<'a> {
             match stmt {
                 Stmt::Let { name, typ, expr, mutable, .. } => {
                     let expr_type = self.check_expr(expr, env, f)?;
-                    let resolved = typ.unwrap_or(expr_type);
-                    if !types_compatible(resolved, expr_type) {
+                    let resolved = typ.clone().unwrap_or_else(|| expr_type.clone());
+                    if !types_compatible(&resolved, &expr_type) {
                         return err(format!("type error in {}: let {name} is {}, initializer is {}",
                             f.name, resolved.as_str(), expr_type.as_str()));
                     }
@@ -749,7 +795,7 @@ impl<'a> TypeChecker<'a> {
                         return err(format!("type error in {}: cannot assign immutable variable {name}", f.name));
                     }
                     let expr_type = self.check_expr(expr, env, f)?;
-                    if !types_compatible(typ, expr_type) {
+                    if !types_compatible(&typ, &expr_type) {
                         return err(format!("type error in {}: assignment to {name} expects {}, got {}",
                             f.name, typ.as_str(), expr_type.as_str()));
                     }
@@ -757,7 +803,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Stmt::Return(expr) => {
                     let expr_type = self.check_expr(expr, env, f)?;
-                    if expr_type != Type::Never && !types_compatible(f.return_type, expr_type) {
+                    if expr_type != Type::Never && !types_compatible(&f.return_type, &expr_type) {
                         return err(format!("type error in {}: return expects {}, got {}",
                             f.name, f.return_type.as_str(), expr_type.as_str()));
                     }
@@ -822,7 +868,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Unary(op, inner) => {
                 let inner_type = self.check_expr(inner, env, f)?;
-                match (op.as_str(), inner_type) {
+                match (op.as_str(), &inner_type) {
                     ("-", Type::I32) => Ok(Type::I32),
                     ("-", Type::I64) => Ok(Type::I64),
                     ("!", Type::Bool) => Ok(Type::Bool),
@@ -834,7 +880,7 @@ impl<'a> TypeChecker<'a> {
                 let rt = self.check_expr(right, env, f)?;
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
-                        if lt == rt && matches!(lt, Type::I32 | Type::I64) { Ok(lt) } else {
+                        if lt == rt && matches!(lt, Type::I32 | Type::I64) { Ok(lt.clone()) } else {
                             err(format!("type error in {}: arithmetic requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
                     }
@@ -861,6 +907,16 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "tuple" {
+                    if args.len() < 2 {
+                        return err(format!("type error in {}: tuple expects at least two elements", f.name));
+                    }
+                    let mut items = Vec::new();
+                    for arg in args {
+                        items.push(self.check_expr(arg, env, f)?);
+                    }
+                    return Ok(Type::Tuple(items));
+                }
                 if name == "i64" || name == "i32" {
                     if args.len() != 1 {
                         return err(format!("type error in {}: {name} expects exactly one integer argument", f.name));
@@ -950,12 +1006,12 @@ impl<'a> TypeChecker<'a> {
                 }
                 for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
                     let actual = self.check_expr(arg, env, f)?;
-                    if !types_compatible(*expected, actual) {
+                    if !types_compatible(expected, &actual) {
                         return err(format!("type error in {}: argument {} to {name} expects {}, got {}",
                             f.name, index + 1, expected.as_str(), actual.as_str()));
                     }
                 }
-                Ok(sig.result)
+                Ok(sig.result.clone())
             }
             Expr::ArrayLit(items) => {
                 for item in items {
@@ -965,6 +1021,17 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 Ok(Type::I32Array(items.len()))
+            }
+            Expr::TupleIndex(tuple, field) => {
+                let tuple_type = self.check_expr(tuple, env, f)?;
+                let type_name = tuple_type.canonical_name();
+                let Type::Tuple(items) = tuple_type else {
+                    return err(format!("type error in {}: field access requires a tuple, got {}", f.name, type_name));
+                };
+                if *field >= items.len() {
+                    return err(format!("type error in {}: tuple field .{field} is out of range for {}", f.name, type_name));
+                }
+                Ok(items[*field].clone())
             }
             Expr::Index(array, index) => {
                 let array_type = self.check_expr(array, env, f)?;
@@ -1011,6 +1078,7 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
                 for arg in args { exprs(arg, loop_depth, function_name)?; }
                 Ok(())
             }
+            Expr::TupleIndex(tuple, _) => exprs(tuple, loop_depth, function_name),
             _ => Ok(()),
         }
     }
@@ -1047,7 +1115,7 @@ pub fn typecheck(module: &ModuleAst) -> Result<()> {
 pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
     let mut out: HashMap<String, Signature> = module.functions.iter().map(|f| (
         f.name.clone(),
-        Signature { params: f.params.iter().map(|p| p.typ).collect(), result: f.return_type, effects: f.effects.clone() },
+        Signature { params: f.params.iter().map(|p| p.typ.clone()).collect(), result: f.return_type.clone(), effects: f.effects.clone() },
     )).collect();
     out.insert("print".to_string(), Signature {
         params: vec![Type::Str],
@@ -1113,10 +1181,10 @@ struct WasmFunctionCompiler<'a> {
 
 impl<'a> WasmFunctionCompiler<'a> {
     fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>, string_offsets: &'a HashMap<String, u32>) -> Self {
-        let locals = f.params.iter().map(|p| p.typ).collect::<Vec<_>>();
+        let locals = f.params.iter().map(|p| p.typ.clone()).collect::<Vec<_>>();
         let mut root = HashMap::new();
         for (index, p) in f.params.iter().enumerate() {
-            root.insert(p.name.clone(), (index, p.typ, false));
+            root.insert(p.name.clone(), (index, p.typ.clone(), false));
         }
         Self { signatures, function_indices, string_offsets, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new() }
     }
@@ -1162,6 +1230,28 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(uleb(0));
         out.extend(uleb(offset as u64));
         out
+    }
+
+    fn i64_load(offset: u32) -> Vec<u8> {
+        let mut out = vec![0x29];
+        out.extend(uleb(0));
+        out.extend(uleb(offset as u64));
+        out
+    }
+
+    fn i64_store(offset: u32) -> Vec<u8> {
+        let mut out = vec![0x37];
+        out.extend(uleb(0));
+        out.extend(uleb(offset as u64));
+        out
+    }
+
+    fn typed_load(typ: &Type, offset: u32) -> Vec<u8> {
+        if *typ == Type::I64 { Self::i64_load(offset) } else { Self::i32_load(offset) }
+    }
+
+    fn typed_store(typ: &Type, offset: u32) -> Vec<u8> {
+        if *typ == Type::I64 { Self::i64_store(offset) } else { Self::i32_store(offset) }
     }
 
     fn array_bounds_check(&self, ptr_temp: usize, index_temp: usize) -> Vec<u8> {
@@ -1458,9 +1548,34 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_tuple(&mut self, args: &[Expr]) -> Vec<u8> {
+        let types = args.iter().map(|arg| self.infer_expr(arg)).collect::<Vec<_>>();
+        let (offsets, total_bytes) = tuple_layout(&types);
+        let ptr_temp = self.alloc_temp();
+
+        let mut out = vec![0x23, 0x00]; // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::i32_const(total_bytes as i32));
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(ptr_temp));
+
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::i32_const(args.len() as i32));
+        out.extend(Self::i32_store(0));
+        for ((arg, typ), offset) in args.iter().zip(&types).zip(&offsets) {
+            out.extend(Self::local_get(ptr_temp));
+            out.extend(self.encode_expr(arg));
+            out.extend(Self::typed_store(typ, *offset));
+        }
+        out.extend(Self::local_get(ptr_temp));
+        self.release_temp(ptr_temp);
+        out
+    }
+
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) { return *value; }
+            if let Some(value) = scope.get(name) { return value.clone(); }
         }
         panic!("internal wasm backend error: unbound variable {name}")
     }
@@ -1475,11 +1590,20 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr(inner) },
             Expr::ArrayLit(items) => Type::I32Array(items.len()),
             Expr::Index(_, _) => Type::I32,
+            Expr::TupleIndex(tuple, field) => {
+                if let Type::Tuple(items) = self.infer_expr(tuple) {
+                    items.get(*field).cloned().unwrap_or(Type::I32)
+                } else {
+                    Type::I32
+                }
+            }
             Expr::Binary(op, left, _) => match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr(left),
                 _ => Type::Bool,
             },
-            Expr::Call(name, _) => if name == "len" || name == "i32" {
+            Expr::Call(name, args) => if name == "tuple" {
+                Type::Tuple(args.iter().map(|arg| self.infer_expr(arg)).collect())
+            } else if name == "len" || name == "i32" {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
@@ -1488,7 +1612,7 @@ impl<'a> WasmFunctionCompiler<'a> {
             } else if name == "concat" || name == "byte_string" || name == "substring" {
                 Type::Str
             } else {
-                self.signatures[name].result
+                self.signatures[name].result.clone()
             },
             Expr::If(_, then_block, else_block) => {
                 let tt = self.infer_block(then_block);
@@ -1580,6 +1704,16 @@ impl<'a> WasmFunctionCompiler<'a> {
                 self.release_temp(ptr_temp);
                 out
             }
+            Expr::TupleIndex(tuple, field) => {
+                let tuple_type = self.infer_expr(tuple);
+                let Type::Tuple(items) = tuple_type else {
+                    panic!("internal wasm backend error: field access on non-tuple");
+                };
+                let (offsets, _) = tuple_layout(&items);
+                let mut out = self.encode_expr(tuple);
+                out.extend(Self::typed_load(&items[*field], offsets[*field]));
+                out
+            }
             Expr::Var(name) => {
                 let (index, _, _) = self.lookup(name);
                 let mut out = vec![0x20];
@@ -1635,6 +1769,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Call(name, args) => {
+                if name == "tuple" {
+                    return self.encode_tuple(args);
+                }
                 if name == "i64" || name == "i32" {
                     let mut out = self.encode_expr(&args[0]);
                     out.push(if name == "i64" { 0xac } else { 0xa7 }); // extend_i32_s / wrap_i64
@@ -1721,7 +1858,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let result_type = self.infer_expr(expr);
                 let mut out = self.encode_expr(cond);
                 out.push(0x04);
-                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { wasm_valtype(result_type) });
+                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { wasm_valtype(&result_type) });
                 self.structured_depth += 1;
                 out.extend(self.encode_block(then_block));
                 out.push(0x05);
@@ -1747,7 +1884,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let mut out = self.encode_expr(expr);
                 let typ = self.infer_expr(expr);
                 let index = self.locals.len();
-                self.locals.push(typ);
+                self.locals.push(typ.clone());
                 self.scopes.last_mut().unwrap().insert(name.clone(), (index, typ, *mutable));
                 out.push(0x21);
                 out.extend(uleb(index as u64));
@@ -1826,7 +1963,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let extra = &self.locals[f.params.len()..];
         let mut groups: Vec<(usize, u8)> = Vec::new();
         for typ in extra {
-            let valtype = wasm_valtype(*typ);
+            let valtype = wasm_valtype(typ);
             if let Some((count, last)) = groups.last_mut() {
                 if *last == valtype {
                     *count += 1;
@@ -1871,6 +2008,7 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
                 exprs(array, out);
                 exprs(index, out);
             }
+            Expr::TupleIndex(tuple, _) => exprs(tuple, out),
             _ => {}
         }
     }
@@ -1906,6 +2044,7 @@ pub fn module_uses_print(module: &ModuleAst) -> bool {
             Expr::If(cond, then_block, else_block) => exprs(cond) || block(then_block) || block(else_block),
             Expr::ArrayLit(items) => items.iter().any(exprs),
             Expr::Index(array, index) => exprs(array) || exprs(index),
+            Expr::TupleIndex(tuple, _) => exprs(tuple),
             _ => false,
         }
     }
@@ -1944,7 +2083,7 @@ fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
     }
 }
 
-fn wasm_valtype(typ: Type) -> u8 {
+fn wasm_valtype(typ: &Type) -> u8 {
     match typ {
         Type::I64 => 0x7e,
         _ => 0x7f,
@@ -1954,12 +2093,12 @@ fn wasm_valtype(typ: Type) -> u8 {
 fn wasm_type_entry(params: &[Type], result: Type) -> Vec<u8> {
     let mut entry = vec![0x60];
     entry.extend(uleb(params.len() as u64));
-    for param in params { entry.push(wasm_valtype(*param)); }
+    for param in params { entry.push(wasm_valtype(param)); }
     if result == Type::Unit {
         entry.extend(uleb(0));
     } else {
         entry.extend(uleb(1));
-        entry.push(wasm_valtype(result));
+        entry.push(wasm_valtype(&result));
     }
     entry
 }
@@ -1994,14 +2133,14 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     let print_key = (vec![Type::Str], Type::Unit);
     if uses_print {
         type_map.insert(print_key.clone(), 0);
-        type_entries.push(wasm_type_entry(&print_key.0, print_key.1));
+        type_entries.push(wasm_type_entry(&print_key.0, print_key.1.clone()));
     }
     for f in &module.functions {
-        let key = (f.params.iter().map(|p| p.typ).collect::<Vec<_>>(), f.return_type);
+        let key = (f.params.iter().map(|p| p.typ.clone()).collect::<Vec<_>>(), f.return_type.clone());
         if !type_map.contains_key(&key) {
             let index = type_entries.len();
             type_map.insert(key.clone(), index);
-            type_entries.push(wasm_type_entry(&key.0, key.1));
+            type_entries.push(wasm_type_entry(&key.0, key.1.clone()));
         }
         type_indices.push(type_map[&key]);
     }
@@ -2098,6 +2237,7 @@ pub fn canonical_expr(expr: &Expr) -> String {
         Expr::If(c, t, e) => format!("[\"if\",{},{} ,{}]", canonical_expr(c), canonical_block(t), canonical_block(e)).replace(" ,", ","),
         Expr::ArrayLit(items) => format!("[\"array\",[{}]]", items.iter().map(canonical_expr).collect::<Vec<_>>().join(",")),
         Expr::Index(array, index) => format!("[\"index\",{},{}]", canonical_expr(array), canonical_expr(index)),
+        Expr::TupleIndex(tuple, field) => format!("[\"tuple_index\",{},{}]", canonical_expr(tuple), field),
     }
 }
 
@@ -2106,7 +2246,7 @@ pub fn canonical_stmt(stmt: &Stmt) -> String {
         Stmt::Let { name, typ, expr, mutable, .. } => format!(
             "[\"let\",{},{},{},{}]",
             json_quote(name),
-            typ.map(|t| json_quote(&t.canonical_name())).unwrap_or("null".into()),
+            typ.as_ref().map(|t| json_quote(&t.canonical_name())).unwrap_or("null".into()),
             mutable,
             canonical_expr(expr)
         ),

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{collect_string_literals, signatures, Block, CompileError, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{collect_string_literals, signatures, tuple_layout, Block, CompileError, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -89,7 +89,7 @@ impl<'a> FunctionEmitter<'a> {
 
     fn lookup(&self, name: &str) -> Result<(usize, bool, Type)> {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) { return Ok(*value); }
+            if let Some(value) = scope.get(name) { return Ok(value.clone()); }
         }
         err(format!("internal native backend error: unbound variable {name}"))
     }
@@ -148,13 +148,22 @@ impl<'a> FunctionEmitter<'a> {
             Expr::StringLit(_) => Type::Str,
             Expr::ArrayLit(items) => Type::I32Array(items.len()),
             Expr::Index(_, _) => Type::I32,
+            Expr::TupleIndex(tuple, field) => {
+                if let Type::Tuple(items) = self.infer_expr_type(tuple) {
+                    items.get(*field).cloned().unwrap_or(Type::I32)
+                } else {
+                    Type::I32
+                }
+            }
             Expr::Var(name) => self.lookup(name).map(|v| v.2).unwrap_or(Type::I32),
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr_type(inner) },
             Expr::Binary(op, left, _) => match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr_type(left),
                 _ => Type::Bool,
             },
-            Expr::Call(name, _) => if name == "len" || name == "i32" {
+            Expr::Call(name, args) => if name == "tuple" {
+                Type::Tuple(args.iter().map(|arg| self.infer_expr_type(arg)).collect())
+            } else if name == "len" || name == "i32" {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
@@ -163,7 +172,7 @@ impl<'a> FunctionEmitter<'a> {
             } else if name == "concat" || name == "byte_string" || name == "substring" {
                 Type::Str
             } else {
-                self.signatures[name].result
+                self.signatures[name].result.clone()
             },
             Expr::If(_, then_block, else_block) => {
                 let tt = self.infer_block_type(then_block);
@@ -277,7 +286,7 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(&i32bytes(-(slot as i32) * 8));
         }
         for (index, (param, reg)) in self.f.params.iter().zip(ARG_REGS.iter()).enumerate() {
-            let slot = self.allocate(&param.name, param.typ, false);
+            let slot = self.allocate(&param.name, param.typ.clone(), false);
             if index == 0 {
                 self.emit(b"\x49\x89\xfc"); // mov r12,rdi
             } else {
@@ -620,6 +629,26 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\x48\x63\x40\x04"); // movsxd rax,dword [rax+4]
                 }
             }
+            Expr::TupleIndex(tuple, field) => {
+                let tuple_type = self.infer_expr_type(tuple);
+                let Type::Tuple(items) = tuple_type else {
+                    return err("internal native backend error: field access on non-tuple");
+                };
+                let (offsets, _) = tuple_layout(&items);
+                self.encode_expr(tuple)?;
+                let offset = offsets[*field] as i32;
+                let field_type = &items[*field];
+                if *field_type == Type::I64 {
+                    self.emit(b"\x48\x8b\x80"); // mov rax,[rax+disp32]
+                    self.emit(&i32bytes(offset));
+                } else if *field_type == Type::I32 {
+                    self.emit(b"\x48\x63\x80"); // movsxd rax,dword [rax+disp32]
+                    self.emit(&i32bytes(offset));
+                } else {
+                    self.emit(b"\x8b\x80"); // mov eax,[rax+disp32]
+                    self.emit(&i32bytes(offset));
+                }
+            }
             Expr::Var(name) => {
                 if self.is_cached_param(name) {
                     self.emit(b"\x4c\x89\xe0"); // mov rax,r12
@@ -784,6 +813,27 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "tuple" {
+                    let types = args.iter().map(|arg| self.infer_expr_type(arg)).collect::<Vec<_>>();
+                    let (offsets, total_bytes) = tuple_layout(&types);
+                    self.emit_bump_alloc(total_bytes as usize);
+                    self.emit(b"\x50"); // push tuple base
+                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    self.emit(b"\xc7\x03"); // mov dword [rbx],field_count
+                    self.emit(&i32bytes(args.len() as i32));
+                    for ((arg, typ), offset) in args.iter().zip(&types).zip(&offsets) {
+                        self.encode_expr(arg)?;
+                        self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                        if *typ == Type::I64 {
+                            self.emit(b"\x48\x89\x83"); // mov [rbx+disp32],rax
+                        } else {
+                            self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                        }
+                        self.emit(&i32bytes(*offset as i32));
+                    }
+                    self.emit(b"\x58"); // pop rax (tuple base)
+                    return Ok(());
+                }
                 if name == "i64" || name == "i32" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x48\x63\xc0"); // movsxd rax,eax: sign-extend the low 32 bits

@@ -343,6 +343,30 @@ fn main() -> i32 {
 }
 
 #[test]
+fn heterogeneous_nested_tuple_fields_execute_natively() {
+    let source = r#"
+fn pair(x: i32) -> (i32, i64, str) {
+  tuple(x, 40i64, "hi")
+}
+
+fn main() -> i32 {
+  let p: (i32, i64, str) = pair(5);
+  let nested: ((i32, i64, str), i32) = tuple(p, 2);
+  nested.0.0 + i32(nested.0.1) + len(nested.0.2) + nested.1
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("tuple-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(49));
+}
+
+#[test]
 fn i64_values_compile_to_native_and_valid_wasm() {
     let source = r#"
 fn big(n: i64) -> i64 {

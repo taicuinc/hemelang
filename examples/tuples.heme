@@ -1,0 +1,10 @@
+# Structural tuples support heterogeneous and nested values.
+fn pair(x: i32) -> (i32, i64, str) {
+  tuple(x, 40i64, "hi")
+}
+
+fn main() -> i32 {
+  let p: (i32, i64, str) = pair(5);
+  let nested: ((i32, i64, str), i32) = tuple(p, 2);
+  nested.0.0 + i32(nested.0.1) + len(nested.0.2) + nested.1
+}

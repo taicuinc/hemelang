@@ -100,6 +100,7 @@ fn called_functions(f: &Function) -> HashSet<String> {
                 walk_expr(array, names);
                 walk_expr(index, names);
             }
+            Expr::TupleIndex(tuple, _) => walk_expr(tuple, names),
             _ => {}
         }
     }
@@ -188,6 +189,7 @@ fn pretty_expr(expr: &Expr) -> String {
         ),
         Expr::ArrayLit(items) => format!("[{}]", items.iter().map(pretty_expr).collect::<Vec<_>>().join(", ")),
         Expr::Index(array, index) => format!("{}[{}]", pretty_expr(array), pretty_expr(index)),
+        Expr::TupleIndex(tuple, field) => format!("{}.{field}", pretty_expr(tuple)),
     }
 }
 
