@@ -1,0 +1,9 @@
+# Structural records normalize field order and store heterogeneous fields.
+fn token(kind: i32, start: i32, len: i32) -> { kind: i32, start: i32, len: i32, wide: i64, tag: str } {
+  { len: len, wide: 30i64, kind: kind, tag: "id", start: start }
+}
+
+fn main() -> i32 {
+  let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64 } = token(7, 20, 3);
+  t.kind + i32(t.wide) + len(t.tag) + t.start + t.len
+}

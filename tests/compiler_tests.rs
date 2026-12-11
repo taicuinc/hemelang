@@ -367,6 +367,30 @@ fn main() -> i32 {
 }
 
 #[test]
+fn structural_records_normalize_field_order_and_execute() {
+    let source = r#"
+fn token(kind: i32, start: i32, len: i32) -> { kind: i32, start: i32, len: i32, wide: i64, tag: str } {
+  { len: len, wide: 30i64, kind: kind, tag: "id", start: start }
+}
+
+fn main() -> i32 {
+  let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64 } = token(7, 20, 3);
+  let pair: ({ tag: str, start: i32, kind: i32, len: i32, wide: i64 }, i32) = tuple(t, 4);
+  pair.0.kind + i32(pair.0.wide) + len(pair.0.tag) + pair.0.start + pair.0.len + pair.1
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("record-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(66));
+}
+
+#[test]
 fn i64_values_compile_to_native_and_valid_wasm() {
     let source = r#"
 fn big(n: i64) -> i64 {

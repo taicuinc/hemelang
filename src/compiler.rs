@@ -175,6 +175,7 @@ pub enum Type {
     I32Slice,
     I32MutSlice,
     Tuple(Vec<Type>),
+    Record(Vec<(String, Type)>),
     Unit,
     Never,
 }
@@ -197,6 +198,7 @@ impl Type {
             Type::I32Slice => "[i32]".to_string(),
             Type::I32MutSlice => "[mut i32]".to_string(),
             Type::Tuple(items) => format!("({})", items.iter().map(Type::canonical_name).collect::<Vec<_>>().join(", ")),
+            Type::Record(fields) => format!("{{ {} }}", fields.iter().map(|(name, typ)| format!("{name}: {}", typ.canonical_name())).collect::<Vec<_>>().join(", ")),
             _ => self.as_str().to_string(),
         }
     }
@@ -211,6 +213,7 @@ impl Type {
             Type::I32Slice => "[i32]",
             Type::I32MutSlice => "[mut i32]",
             Type::Tuple(_) => "tuple",
+            Type::Record(_) => "record",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -219,6 +222,11 @@ impl Type {
 
 pub fn type_width(typ: &Type) -> u32 {
     if *typ == Type::I64 { 8 } else { 4 }
+}
+
+pub fn record_layout(fields: &[(String, Type)]) -> (Vec<u32>, u32) {
+    let types = fields.iter().map(|(_, typ)| typ.clone()).collect::<Vec<_>>();
+    tuple_layout(&types)
 }
 
 pub fn tuple_layout(types: &[Type]) -> (Vec<u32>, u32) {
@@ -251,6 +259,8 @@ pub enum Expr {
     ArrayLit(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     TupleIndex(Box<Expr>, usize),
+    RecordLit(Vec<(String, Expr)>),
+    Field(Box<Expr>, String),
 }
 
 #[derive(Clone, Debug)]
@@ -370,6 +380,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Type> {
+        if self.accept("{") {
+            let mut fields = Vec::new();
+            if !self.at("}") {
+                loop {
+                    let name = self.take(Some("ident"))?.value;
+                    self.take(Some(":"))?;
+                    let typ = self.parse_type()?;
+                    fields.push((name, typ));
+                    if !self.accept(",") { break; }
+                }
+            }
+            self.take(Some("}"))?;
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            return Ok(Type::Record(fields));
+        }
         if self.accept("(") {
             let mut items = vec![self.parse_type()?];
             while self.accept(",") {
@@ -595,9 +620,14 @@ impl<'a> Parser<'a> {
                 self.take(Some(")"))?;
                 expr = Expr::Call(name, args);
             } else if self.accept(".") {
-                let tok = self.take(Some("int"))?;
-                let index = tok.value.parse::<usize>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid tuple field index", tok.line, tok.col)))?;
-                expr = Expr::TupleIndex(Box::new(expr), index);
+                if self.at("int") {
+                    let tok = self.take(Some("int"))?;
+                    let index = tok.value.parse::<usize>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid tuple field index", tok.line, tok.col)))?;
+                    expr = Expr::TupleIndex(Box::new(expr), index);
+                } else {
+                    let field = self.take(Some("ident"))?.value;
+                    expr = Expr::Field(Box::new(expr), field);
+                }
             } else if self.accept("[") {
                 let index = self.parse_expr()?;
                 self.take(Some("]"))?;
@@ -620,6 +650,21 @@ impl<'a> Parser<'a> {
             return Ok(Expr::I64Lit(value));
         }
         if self.accept("string") { return Ok(Expr::StringLit(tok.value)); }
+        if self.accept("{") {
+            let mut fields = Vec::new();
+            if self.at("}") {
+                return err(format!("parse error at {}:{}: records need at least one field", tok.line, tok.col));
+            }
+            loop {
+                let name = self.take(Some("ident"))?.value;
+                self.take(Some(":"))?;
+                let value = self.parse_expr()?;
+                fields.push((name, value));
+                if !self.accept(",") { break; }
+            }
+            self.take(Some("}"))?;
+            return Ok(Expr::RecordLit(fields));
+        }
         if self.accept("[") {
             let mut items = Vec::new();
             if !self.at("]") {
@@ -1022,6 +1067,29 @@ impl<'a> TypeChecker<'a> {
                 }
                 Ok(Type::I32Array(items.len()))
             }
+            Expr::RecordLit(fields) => {
+                let mut typed_fields = Vec::new();
+                for (name, value) in fields {
+                    if typed_fields.iter().any(|(existing, _)| existing == name) {
+                        return err(format!("type error in {}: duplicate record field {name}", f.name));
+                    }
+                    let typ = self.check_expr(value, env, f)?;
+                    typed_fields.push((name.clone(), typ));
+                }
+                typed_fields.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(Type::Record(typed_fields))
+            }
+            Expr::Field(record, field) => {
+                let record_type = self.check_expr(record, env, f)?;
+                let type_name = record_type.canonical_name();
+                let Type::Record(fields) = record_type else {
+                    return err(format!("type error in {}: field access requires a record, got {}", f.name, type_name));
+                };
+                let Some((_, typ)) = fields.iter().find(|(name, _)| name == field) else {
+                    return err(format!("type error in {}: record {} has no field {field}", f.name, type_name));
+                };
+                Ok(typ.clone())
+            }
             Expr::TupleIndex(tuple, field) => {
                 let tuple_type = self.check_expr(tuple, env, f)?;
                 let type_name = tuple_type.canonical_name();
@@ -1078,7 +1146,11 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
                 for arg in args { exprs(arg, loop_depth, function_name)?; }
                 Ok(())
             }
-            Expr::TupleIndex(tuple, _) => exprs(tuple, loop_depth, function_name),
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, loop_depth, function_name),
+            Expr::RecordLit(fields) => {
+                for (_, value) in fields { exprs(value, loop_depth, function_name)?; }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -1573,6 +1645,36 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_record(&mut self, fields: &[(String, Expr)]) -> Vec<u8> {
+        let mut typed = fields.iter()
+            .map(|(name, value)| (name.clone(), self.infer_expr(value)))
+            .collect::<Vec<_>>();
+        typed.sort_by(|a, b| a.0.cmp(&b.0));
+        let (offsets, total_bytes) = record_layout(&typed);
+        let ptr_temp = self.alloc_temp();
+
+        let mut out = vec![0x23, 0x00]; // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::i32_const(total_bytes as i32));
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(ptr_temp));
+
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::i32_const(fields.len() as i32));
+        out.extend(Self::i32_store(0));
+        for (name, value) in fields {
+            let index = typed.iter().position(|(field_name, _)| field_name == name).unwrap();
+            let (_, typ) = &typed[index];
+            out.extend(Self::local_get(ptr_temp));
+            out.extend(self.encode_expr(value));
+            out.extend(Self::typed_store(typ, offsets[index]));
+        }
+        out.extend(Self::local_get(ptr_temp));
+        self.release_temp(ptr_temp);
+        out
+    }
+
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
             if let Some(value) = scope.get(name) { return value.clone(); }
@@ -1590,6 +1692,18 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr(inner) },
             Expr::ArrayLit(items) => Type::I32Array(items.len()),
             Expr::Index(_, _) => Type::I32,
+            Expr::RecordLit(fields) => {
+                let mut typed = fields.iter().map(|(name, value)| (name.clone(), self.infer_expr(value))).collect::<Vec<_>>();
+                typed.sort_by(|a, b| a.0.cmp(&b.0));
+                Type::Record(typed)
+            }
+            Expr::Field(record, field) => {
+                if let Type::Record(fields) = self.infer_expr(record) {
+                    fields.iter().find(|(name, _)| name == field).map(|(_, typ)| typ.clone()).unwrap_or(Type::I32)
+                } else {
+                    Type::I32
+                }
+            }
             Expr::TupleIndex(tuple, field) => {
                 if let Type::Tuple(items) = self.infer_expr(tuple) {
                     items.get(*field).cloned().unwrap_or(Type::I32)
@@ -1702,6 +1816,18 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 self.release_temp(index_temp);
                 self.release_temp(ptr_temp);
+                out
+            }
+            Expr::RecordLit(fields) => self.encode_record(fields),
+            Expr::Field(record, field) => {
+                let record_type = self.infer_expr(record);
+                let Type::Record(fields) = record_type else {
+                    panic!("internal wasm backend error: field access on non-record");
+                };
+                let index = fields.iter().position(|(name, _)| name == field).unwrap();
+                let (offsets, _) = record_layout(&fields);
+                let mut out = self.encode_expr(record);
+                out.extend(Self::typed_load(&fields[index].1, offsets[index]));
                 out
             }
             Expr::TupleIndex(tuple, field) => {
@@ -2008,7 +2134,8 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
                 exprs(array, out);
                 exprs(index, out);
             }
-            Expr::TupleIndex(tuple, _) => exprs(tuple, out),
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, out),
+            Expr::RecordLit(fields) => for (_, value) in fields { exprs(value, out); },
             _ => {}
         }
     }
@@ -2044,7 +2171,8 @@ pub fn module_uses_print(module: &ModuleAst) -> bool {
             Expr::If(cond, then_block, else_block) => exprs(cond) || block(then_block) || block(else_block),
             Expr::ArrayLit(items) => items.iter().any(exprs),
             Expr::Index(array, index) => exprs(array) || exprs(index),
-            Expr::TupleIndex(tuple, _) => exprs(tuple),
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple),
+            Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value)),
             _ => false,
         }
     }
@@ -2238,6 +2366,12 @@ pub fn canonical_expr(expr: &Expr) -> String {
         Expr::ArrayLit(items) => format!("[\"array\",[{}]]", items.iter().map(canonical_expr).collect::<Vec<_>>().join(",")),
         Expr::Index(array, index) => format!("[\"index\",{},{}]", canonical_expr(array), canonical_expr(index)),
         Expr::TupleIndex(tuple, field) => format!("[\"tuple_index\",{},{}]", canonical_expr(tuple), field),
+        Expr::RecordLit(fields) => {
+            let mut normalized = fields.clone();
+            normalized.sort_by(|a, b| a.0.cmp(&b.0));
+            format!("[\"record\",[{}]]", normalized.iter().map(|(name, value)| format!("[{},{}]", json_quote(name), canonical_expr(value))).collect::<Vec<_>>().join(","))
+        }
+        Expr::Field(record, field) => format!("[\"field\",{},{}]", canonical_expr(record), json_quote(field)),
     }
 }
 

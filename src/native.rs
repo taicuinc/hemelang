@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{collect_string_literals, signatures, tuple_layout, Block, CompileError, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{collect_string_literals, record_layout, signatures, tuple_layout, Block, CompileError, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -148,6 +148,18 @@ impl<'a> FunctionEmitter<'a> {
             Expr::StringLit(_) => Type::Str,
             Expr::ArrayLit(items) => Type::I32Array(items.len()),
             Expr::Index(_, _) => Type::I32,
+            Expr::RecordLit(fields) => {
+                let mut typed = fields.iter().map(|(name, value)| (name.clone(), self.infer_expr_type(value))).collect::<Vec<_>>();
+                typed.sort_by(|a, b| a.0.cmp(&b.0));
+                Type::Record(typed)
+            }
+            Expr::Field(record, field) => {
+                if let Type::Record(fields) = self.infer_expr_type(record) {
+                    fields.iter().find(|(name, _)| name == field).map(|(_, typ)| typ.clone()).unwrap_or(Type::I32)
+                } else {
+                    Type::I32
+                }
+            }
             Expr::TupleIndex(tuple, field) => {
                 if let Type::Tuple(items) = self.infer_expr_type(tuple) {
                     items.get(*field).cloned().unwrap_or(Type::I32)
@@ -627,6 +639,52 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\x0f\xb6\x40\x04"); // movzx eax,byte [rax+4]
                 } else {
                     self.emit(b"\x48\x63\x40\x04"); // movsxd rax,dword [rax+4]
+                }
+            }
+            Expr::RecordLit(fields) => {
+                let mut typed = fields.iter()
+                    .map(|(name, value)| (name.clone(), self.infer_expr_type(value)))
+                    .collect::<Vec<_>>();
+                typed.sort_by(|a, b| a.0.cmp(&b.0));
+                let (offsets, total_bytes) = record_layout(&typed);
+                self.emit_bump_alloc(total_bytes as usize);
+                self.emit(b"\x50"); // push record base
+                self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                self.emit(b"\xc7\x03"); // mov dword [rbx],field_count
+                self.emit(&i32bytes(fields.len() as i32));
+                for (name, value) in fields {
+                    let index = typed.iter().position(|(field_name, _)| field_name == name).unwrap();
+                    let (_, typ) = &typed[index];
+                    self.encode_expr(value)?;
+                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    if *typ == Type::I64 {
+                        self.emit(b"\x48\x89\x83"); // mov [rbx+disp32],rax
+                    } else {
+                        self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                    }
+                    self.emit(&i32bytes(offsets[index] as i32));
+                }
+                self.emit(b"\x58"); // pop rax (record base)
+            }
+            Expr::Field(record, field) => {
+                let record_type = self.infer_expr_type(record);
+                let Type::Record(fields) = record_type else {
+                    return err("internal native backend error: field access on non-record");
+                };
+                let index = fields.iter().position(|(name, _)| name == field).unwrap();
+                let (offsets, _) = record_layout(&fields);
+                self.encode_expr(record)?;
+                let offset = offsets[index] as i32;
+                let field_type = &fields[index].1;
+                if *field_type == Type::I64 {
+                    self.emit(b"\x48\x8b\x80"); // mov rax,[rax+disp32]
+                    self.emit(&i32bytes(offset));
+                } else if *field_type == Type::I32 {
+                    self.emit(b"\x48\x63\x80"); // movsxd rax,dword [rax+disp32]
+                    self.emit(&i32bytes(offset));
+                } else {
+                    self.emit(b"\x8b\x80"); // mov eax,[rax+disp32]
+                    self.emit(&i32bytes(offset));
                 }
             }
             Expr::TupleIndex(tuple, field) => {
