@@ -201,9 +201,9 @@ fn wasm_type_width(typ: TypeNode) -> i32 {
     TypeNode::TArray(x) => { 0 }
     TypeNode::TSlice(x) => { 0 }
     TypeNode::TMutSlice(x) => { 0 }
-    TypeNode::TTuple(x) => { 0 }
-    TypeNode::TRecord(x) => { 0 }
-    TypeNode::TEnum(x) => { 0 }
+    TypeNode::TTuple(x) => { 32 }
+    TypeNode::TRecord(x) => { 32 }
+    TypeNode::TEnum(x) => { 32 }
   }
 }
 
@@ -236,9 +236,9 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     ExprNode::EIf(x) => { 0 }
     ExprNode::EArray(x) => { 32 }
     ExprNode::EIndex(x) => { 32 }
-    ExprNode::ETupleIndex(x) => { 0 }
-    ExprNode::ERecord(x) => { 0 }
-    ExprNode::EField(x) => { 0 }
+    ExprNode::ETupleIndex(x) => { wasm_type_width(wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index)) }
+    ExprNode::ERecord(x) => { 32 }
+    ExprNode::EField(x) => { wasm_type_width(wasm_record_field_type(x.target, x.name, env, fns)) }
     ExprNode::EEnumConstruct(x) => { 0 }
     ExprNode::EMatch(x) => { 0 }
   }
@@ -275,7 +275,7 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
       if len(items) == 0 { TypeNode::TArray({ elem: TypeNode::TI32, len: 0 }) } else { TypeNode::TArray({ elem: wasm_expr_type_node(items[0], env, fns), len: len(items) }) }
     }
     ExprNode::EIndex(x) => { TypeNode::TI32 }
-    ExprNode::ETupleIndex(x) => { TypeNode::TUnit }
+    ExprNode::ETupleIndex(x) => { wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index) }
     ExprNode::ERecord(x) => { TypeNode::TUnit }
     ExprNode::EField(x) => { TypeNode::TUnit }
     ExprNode::EEnumConstruct(x) => { TypeNode::TUnit }
@@ -591,6 +591,247 @@ fn wasm_alloc_const_bytes(buf: { data: [mut i32], len: i32 }, env: WasmEnv, size
   let size_slot = wasm_scratch(env, 5);
   let out = wasm_local_set(push_sleb32(wbuf_push(buf, 65), size), size_slot);
   wasm_alloc_bytes(out, env, size_slot, result_slot)
+}
+
+fn wasm_store_composite_value(buf: { data: [mut i32], len: i32 }, width: i32) -> { data: [mut i32], len: i32 } {
+  let widened = if width == 64 { buf } else { wbuf_push(buf, 172) };
+  wbuf_bytes(widened, [55, 0, 0], 0)
+}
+
+fn wasm_load_composite_value(buf: { data: [mut i32], len: i32 }, width: i32) -> { data: [mut i32], len: i32 } {
+  let loaded = wbuf_bytes(buf, [41, 0, 0], 0);
+  if width == 64 { loaded } else { wbuf_push(loaded, 167) }
+}
+
+fn wasm_encode_tuple_items(buf: { data: [mut i32], len: i32 }, items: [mut ExprNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  let result_slot = wasm_scratch(env, 7);
+  if index >= len(items) {
+    WasmEmit::WOk(wasm_local_get(buf, result_slot))
+  } else {
+    match wasm_encode_expr(buf, items[index], env, next_slot, fns) {
+      WasmEmit::WError(message) => { WasmEmit::WError(message) }
+      WasmEmit::WOk(item_done) => {
+        let temp = wasm_scratch(env, 8);
+        let prepared = if wasm_expr_width(items[index], env, fns) == 64 { item_done } else { wbuf_push(item_done, 172) };
+        let mut out = wasm_local_set(prepared, temp);
+        out = wasm_local_get(out, result_slot);
+        out = push_sleb32(wbuf_push(out, 65), 4 + index * 8);
+        out = wbuf_push(out, 106);
+        out = wasm_local_get(out, temp);
+        out = wasm_store_composite_value(out, 64);
+        wasm_encode_tuple_items(out, items, index + 1, env, next_slot, fns)
+      }
+    }
+  }
+}
+
+fn wasm_encode_tuple(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  let result_slot = wasm_scratch(env, 7);
+  let out = wasm_alloc_const_bytes(buf, env, len(args) * 8 + 4, result_slot);
+  let out2 = wasm_local_set(out, result_slot);
+  let out3 = wasm_local_get(out2, result_slot);
+  let out4 = wasm_store_i32(push_sleb32(wbuf_push(out3, 65), len(args)));
+  wasm_encode_tuple_items(out4, args, 0, env, next_slot, fns)
+}
+
+fn wasm_tuple_type_at(typ: TypeNode, index: i32) -> TypeNode {
+  match typ {
+    TypeNode::TI64 => { TypeNode::TUnit }
+    TypeNode::TI32 => { TypeNode::TUnit }
+    TypeNode::TBool => { TypeNode::TUnit }
+    TypeNode::TUnit => { TypeNode::TUnit }
+    TypeNode::TNever => { TypeNode::TUnit }
+    TypeNode::TStr => { TypeNode::TUnit }
+    TypeNode::TArray(x) => { TypeNode::TUnit }
+    TypeNode::TSlice(x) => { TypeNode::TUnit }
+    TypeNode::TMutSlice(x) => { TypeNode::TUnit }
+    TypeNode::TTuple(items) => { items[index] }
+    TypeNode::TRecord(x) => { TypeNode::TUnit }
+    TypeNode::TEnum(x) => { TypeNode::TUnit }
+  }
+}
+
+fn wasm_string_less(a: str, b: str) -> bool {
+  let mut i = 0;
+  let mut decided = false;
+  let mut answer = false;
+  while !decided && i < len(a) && i < len(b) {
+    if a[i] < b[i] {
+      decided = true;
+      answer = true;
+    } else {
+      if a[i] > b[i] { decided = true; answer = false; } else {
+      };
+    };
+    i = i + 1;
+  }
+  if decided { answer } else { len(a) < len(b) }
+}
+
+fn wasm_record_literal_rank(fields: [mut RecordFieldNode], name: str, index: i32, count: i32) -> i32 {
+  if index >= len(fields) {
+    count
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => {
+        if wasm_string_less(f.name, name) { wasm_record_literal_rank(fields, name, index + 1, count + 1) } else { wasm_record_literal_rank(fields, name, index + 1, count) }
+      }
+    }
+  }
+}
+
+fn wasm_record_type_rank(fields: [mut TypeFieldNode], name: str, index: i32, count: i32) -> i32 {
+  if index >= len(fields) {
+    count
+  } else {
+    match fields[index] {
+      TypeFieldNode::TypeField(f) => {
+        if wasm_string_less(f.name, name) { wasm_record_type_rank(fields, name, index + 1, count + 1) } else { wasm_record_type_rank(fields, name, index + 1, count) }
+      }
+    }
+  }
+}
+
+fn wasm_record_literal_index(fields: [mut RecordFieldNode], name: str, index: i32) -> i32 {
+  if index >= len(fields) {
+    0 - 1
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => {
+        if f.name == name { wasm_record_literal_rank(fields, name, 0, 0) } else { wasm_record_literal_index(fields, name, index + 1) }
+      }
+    }
+  }
+}
+
+fn wasm_record_type_index(fields: [mut TypeFieldNode], name: str, index: i32) -> i32 {
+  if index >= len(fields) {
+    0 - 1
+  } else {
+    match fields[index] {
+      TypeFieldNode::TypeField(f) => {
+        if f.name == name { wasm_record_type_rank(fields, name, 0, 0) } else { wasm_record_type_index(fields, name, index + 1) }
+      }
+    }
+  }
+}
+
+fn wasm_type_record_index(typ: TypeNode, name: str) -> i32 {
+  match typ {
+    TypeNode::TI64 => { 0 - 1 }
+    TypeNode::TI32 => { 0 - 1 }
+    TypeNode::TBool => { 0 - 1 }
+    TypeNode::TUnit => { 0 - 1 }
+    TypeNode::TNever => { 0 - 1 }
+    TypeNode::TStr => { 0 - 1 }
+    TypeNode::TArray(x) => { 0 - 1 }
+    TypeNode::TSlice(x) => { 0 - 1 }
+    TypeNode::TMutSlice(x) => { 0 - 1 }
+    TypeNode::TTuple(x) => { 0 - 1 }
+    TypeNode::TRecord(fields) => { wasm_record_type_index(fields, name, 0) }
+    TypeNode::TEnum(x) => { 0 - 1 }
+  }
+}
+
+fn wasm_record_index(expr: ExprNode, name: str, env: WasmEnv, fns: WasmEnv) -> i32 {
+  match expr {
+    ExprNode::EInt(value) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EI64(value) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EBool(value) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EString(value) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EVar(v) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EUnary(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EBinary(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::ECall(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EIf(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EArray(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EIndex(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::ETupleIndex(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::ERecord(fields) => { wasm_record_literal_index(fields, name, 0) }
+    ExprNode::EField(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EEnumConstruct(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EMatch(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+  }
+}
+
+fn wasm_record_type_field_type(fields: [mut TypeFieldNode], name: str, index: i32) -> TypeNode {
+  match fields[index] {
+    TypeFieldNode::TypeField(f) => {
+      if f.name == name { f.typ } else { wasm_record_type_field_type(fields, name, index + 1) }
+    }
+  }
+}
+
+fn wasm_type_record_field_type(typ: TypeNode, name: str) -> TypeNode {
+  match typ {
+    TypeNode::TI64 => { TypeNode::TUnit }
+    TypeNode::TI32 => { TypeNode::TUnit }
+    TypeNode::TBool => { TypeNode::TUnit }
+    TypeNode::TUnit => { TypeNode::TUnit }
+    TypeNode::TNever => { TypeNode::TUnit }
+    TypeNode::TStr => { TypeNode::TUnit }
+    TypeNode::TArray(x) => { TypeNode::TUnit }
+    TypeNode::TSlice(x) => { TypeNode::TUnit }
+    TypeNode::TMutSlice(x) => { TypeNode::TUnit }
+    TypeNode::TTuple(x) => { TypeNode::TUnit }
+    TypeNode::TRecord(fields) => { wasm_record_type_field_type(fields, name, 0) }
+    TypeNode::TEnum(x) => { TypeNode::TUnit }
+  }
+}
+
+fn wasm_record_literal_type(fields: [mut RecordFieldNode], name: str, index: i32, env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  match fields[index] {
+    RecordFieldNode::RecordField(f) => {
+      if f.name == name { wasm_expr_type_node(f.value, env, fns) } else { wasm_record_literal_type(fields, name, index + 1, env, fns) }
+    }
+  }
+}
+
+fn wasm_record_field_type(expr: ExprNode, name: str, env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  match expr {
+    ExprNode::ERecord(fields) => { wasm_record_literal_type(fields, name, 0, env, fns) }
+    ExprNode::EInt(value) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EI64(value) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EBool(value) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EString(value) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EVar(v) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EUnary(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EBinary(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::ECall(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EIf(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EArray(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EIndex(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::ETupleIndex(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EField(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EEnumConstruct(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EMatch(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+  }
+}
+
+fn wasm_encode_record_items(buf: { data: [mut i32], len: i32 }, fields: [mut RecordFieldNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  let result_slot = wasm_scratch(env, 7);
+  if index >= len(fields) {
+    WasmEmit::WOk(wasm_local_get(buf, result_slot))
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => {
+        match wasm_encode_expr(buf, f.value, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(item_done) => {
+            let temp = wasm_scratch(env, 8);
+            let prepared = if wasm_expr_width(f.value, env, fns) == 64 { item_done } else { wbuf_push(item_done, 172) };
+            let mut out = wasm_local_set(prepared, temp);
+            out = wasm_local_get(out, result_slot);
+            out = push_sleb32(wbuf_push(out, 65), 4 + wasm_record_literal_rank(fields, f.name, 0, 0) * 8);
+            out = wbuf_push(out, 106);
+            out = wasm_local_get(out, temp);
+            out = wasm_store_composite_value(out, 64);
+            wasm_encode_record_items(out, fields, index + 1, env, next_slot, fns)
+          }
+        }
+      }
+    }
+  }
 }
 
 fn wasm_encode_array_items(buf: { data: [mut i32], len: i32 }, items: [mut ExprNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
@@ -922,6 +1163,9 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::ECall(x) => {
+      if x.name == "tuple" {
+        wasm_encode_tuple(buf, x.args, env, next_slot, fns)
+      } else {
       if x.name == "array" && len(x.args) == 2 {
         wasm_encode_array_alloc(buf, x.args, env, next_slot, fns)
       } else {
@@ -996,6 +1240,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
       }
       }
+      }
     }
     ExprNode::EIf(x) => {
       match wasm_encode_expr(buf, x.cond, env, next_slot, fns) {
@@ -1056,9 +1301,41 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
         }
       }
     }
-    ExprNode::ETupleIndex(x) => { wasm_error("wasm backend does not support tuples yet") }
-    ExprNode::ERecord(x) => { wasm_error("wasm backend does not support records yet") }
-    ExprNode::EField(x) => { wasm_error("wasm backend does not support records yet") }
+    ExprNode::ETupleIndex(x) => {
+      match wasm_encode_expr(buf, x.target, env, next_slot, fns) {
+        WasmEmit::WError(message) => { WasmEmit::WError(message) }
+        WasmEmit::WOk(target_done) => {
+          let field_type = wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index);
+          let mut out = push_sleb32(wbuf_push(target_done, 65), 4 + x.index * 8);
+          out = wbuf_push(out, 106);
+          WasmEmit::WOk(wasm_load_composite_value(out, wasm_type_width(field_type)))
+        }
+      }
+    }
+    ExprNode::ERecord(x) => {
+      let result_slot = wasm_scratch(env, 7);
+      let out = wasm_alloc_const_bytes(buf, env, len(x) * 8 + 4, result_slot);
+      let out2 = wasm_local_set(out, result_slot);
+      let out3 = wasm_local_get(out2, result_slot);
+      let out4 = wasm_store_i32(push_sleb32(wbuf_push(out3, 65), len(x)));
+      wasm_encode_record_items(out4, x, 0, env, next_slot, fns)
+    }
+    ExprNode::EField(x) => {
+      let index = wasm_record_index(x.target, x.name, env, fns);
+      if index < 0 {
+        wasm_error("wasm backend unknown record field")
+      } else {
+        match wasm_encode_expr(buf, x.target, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(target_done) => {
+            let field_type = wasm_record_field_type(x.target, x.name, env, fns);
+            let mut out = push_sleb32(wbuf_push(target_done, 65), 4 + index * 8);
+            out = wbuf_push(out, 106);
+            WasmEmit::WOk(wasm_load_composite_value(out, wasm_type_width(field_type)))
+          }
+        }
+      }
+    }
     ExprNode::EEnumConstruct(x) => { wasm_error("wasm backend does not support enums yet") }
     ExprNode::EMatch(x) => { wasm_error("wasm backend does not support matches yet") }
   }
@@ -1216,9 +1493,15 @@ fn wasm_params_env(params: [mut ParamNode], index: i32, env: WasmEnv) -> WasmEnv
   }
 }
 
+fn wasm_initial_env(params: [mut ParamNode], param_count: i32) -> WasmEnv {
+  let base = wasm_params_env(params, 0, WasmEnv::WEmpty);
+  let with_scratch = wasm_env_push(base, "$scratch", param_count, TypeNode::TI32);
+  wasm_env_push(with_scratch, "$scratch64", param_count + 8, TypeNode::TI64)
+}
+
 fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }, fns: WasmEnv) -> WasmEmit {
   let param_count = len(f.params);
-  match wasm_encode_stmt_list(wbuf_new(256), f.body, 0, wasm_env_push(wasm_params_env(f.params, 0, WasmEnv::WEmpty), "$scratch", param_count, TypeNode::TI32), param_count + 8, fns) {
+  match wasm_encode_stmt_list(wbuf_new(256), f.body, 0, wasm_initial_env(f.params, param_count), param_count + 10, fns) {
     WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
     WasmStmtEmit::WSOk(done) => {
       if done.has_final {

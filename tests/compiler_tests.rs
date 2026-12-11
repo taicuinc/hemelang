@@ -827,7 +827,7 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     assert_eq!(status.code(), Some(0));
     let wasm = fs::read(&output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
-    assert_eq!(wasm.len(), 176);
+    assert_eq!(wasm.len(), 180);
 
     fs::write(&input, "fn main() -> i32 { let mut x = 40; x = x + 2; if x == 42 { x } else { 1 } }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
@@ -875,6 +875,16 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
 
     fs::write(&input, "fn main() -> i32 with fs { len(read_file(\"examples/fib.heme\")) }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "fn pair(x: i32) -> (i32, i64, str) { tuple(x, 40i64, \"hi\") }\nfn main() -> i32 { let p: (i32, i64, str) = pair(5); let nested: ((i32, i64, str), i32) = tuple(p, 2); nested.0.0 + i32(nested.0.1) + len(nested.0.2) + nested.1 }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "fn token(kind: i32, start: i32, len: i32) -> { kind: i32, start: i32, len: i32, wide: i64, tag: str } { { len: len, wide: 30i64, kind: kind, tag: \"id\", start: start } }\nfn main() -> i32 { let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64 } = token(7, 20, 3); t.kind + i32(t.wide) + len(t.tag) + t.start + t.len }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
