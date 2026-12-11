@@ -1,4 +1,5 @@
-# Syntax reservation only: bootstrap parses effect annotations but does not yet implement handlers.
+# Effect annotations are part of function signatures and are enforced across calls.
+# Algebraic effect operations/handlers are still ahead.
 fn pure_add(a: i32, b: i32) -> i32 {
   a + b
 }

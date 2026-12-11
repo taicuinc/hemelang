@@ -13,6 +13,7 @@ Implemented in `src/`:
 - handwritten lexer/parser/type checker;
 - `i32`, `bool`, `unit`;
 - functions, recursion, mutable locals, assignment, `while`, `if/else`, arithmetic/comparison/logical/bitwise/shift operators;
+- effect annotations checked as part of function signatures;
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission without libc, assembler text, C, or another language intermediate;
 - SQLite content-addressed definition store;

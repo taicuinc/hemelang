@@ -460,6 +460,7 @@ Implemented now:
 
 - lexer/parser for functions, `let`, mutable locals, assignment, `return`, `while`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions;
 - type checker for `i32`, `bool`, `unit`;
+- effect annotations enforced across function calls (operations/handlers are not implemented yet);
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission;
 - exported WASM functions callable through wasmtime;

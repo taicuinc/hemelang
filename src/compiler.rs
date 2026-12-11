@@ -473,6 +473,7 @@ pub fn parse(source: &str) -> Result<ModuleAst> {
 pub struct Signature {
     pub params: Vec<Type>,
     pub result: Type,
+    pub effects: Vec<String>,
 }
 
 pub struct TypeChecker<'a> {
@@ -487,6 +488,7 @@ impl<'a> TypeChecker<'a> {
             if functions.insert(f.name.clone(), Signature {
                 params: f.params.iter().map(|p| p.typ).collect(),
                 result: f.return_type,
+                effects: f.effects.clone(),
             }).is_some() {
                 return err("type error: duplicate function name");
             }
@@ -636,6 +638,16 @@ impl<'a> TypeChecker<'a> {
                 if args.len() != sig.params.len() {
                     return err(format!("type error in {}: {name} expects {} args, got {}", f.name, sig.params.len(), args.len()));
                 }
+                for effect in &sig.effects {
+                    if !f.effects.contains(effect) {
+                        return err(format!(
+                            "type error in {}: call to {name} requires effect {effect}, but {} only declares {}",
+                            f.name,
+                            f.name,
+                            if f.effects.is_empty() { "no effects".to_string() } else { f.effects.join(",") }
+                        ));
+                    }
+                }
                 for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
                     let actual = self.check_expr(arg, env, f)?;
                     if actual != *expected {
@@ -670,7 +682,7 @@ pub fn typecheck(module: &ModuleAst) -> Result<()> {
 pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
     module.functions.iter().map(|f| (
         f.name.clone(),
-        Signature { params: f.params.iter().map(|p| p.typ).collect(), result: f.return_type },
+        Signature { params: f.params.iter().map(|p| p.typ).collect(), result: f.return_type, effects: f.effects.clone() },
     )).collect()
 }
 

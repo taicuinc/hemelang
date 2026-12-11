@@ -45,6 +45,24 @@ fn main() -> i32 { fib(10) }
 }
 
 #[test]
+fn effect_annotations_are_enforced_across_calls() {
+    let rejected = r#"
+fn io_action() -> i32 with io { 1 }
+fn main() -> i32 { io_action() }
+"#;
+    let module = parse(rejected).unwrap();
+    let error = typecheck(&module).unwrap_err().to_string();
+    assert!(error.contains("requires effect io"));
+
+    let accepted = r#"
+fn io_action() -> i32 with io { 1 }
+fn main() -> i32 with io { io_action() }
+"#;
+    let module = parse(accepted).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
 fn native_backend_executes_bitwise_and_shift_operators() {
     let source = r#"
 fn main() -> i32 {
