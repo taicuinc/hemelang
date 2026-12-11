@@ -868,6 +868,11 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(run_executable(&output).code(), Some(30));
     assert_eq!(fs::read("/tmp/heme-stage1-bytes").unwrap(), b"ABC");
 
+    fs::write(&input, "fn main() -> i32 { let x = 4294967297i64; let y = (x >> 32i64) + (x % 4294967296i64); i32(y) }\n").unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(run_executable(&output).code(), Some(2));
+
     let stage2 = temp_path("heme-stage2");
     let status = Command::new(&stage1)
         .arg("selfhost/compiler_driver.heme")
