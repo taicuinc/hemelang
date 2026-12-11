@@ -1,0 +1,859 @@
+import "lexer";
+
+enum TypeNode {
+  TI32,
+  TI64,
+  TBool,
+  TStr,
+  TUnit,
+  TNever,
+  TArray({ elem: TypeNode, len: i32 }),
+  TSlice({ elem: TypeNode }),
+  TMutSlice({ elem: TypeNode }),
+  TTuple([mut TypeNode]),
+  TRecord([mut TypeFieldNode]),
+  TEnum(str)
+}
+
+enum TypeFieldNode {
+  TypeField({ name: str, typ: TypeNode })
+}
+
+enum ExprNode {
+  EInt(i32),
+  EI64(i64),
+  EBool(bool),
+  EString(str),
+  EVar(str),
+  EUnary({ op: str, expr: ExprNode }),
+  EBinary({ left: ExprNode, op: str, right: ExprNode }),
+  ECall({ name: str, args: [mut ExprNode] }),
+  EIf({ cond: ExprNode, then_body: [mut StmtNode], else_body: [mut StmtNode] }),
+  EArray([mut ExprNode]),
+  EIndex({ target: ExprNode, index: ExprNode }),
+  ETupleIndex({ target: ExprNode, index: i32 }),
+  ERecord([mut RecordFieldNode]),
+  EField({ target: ExprNode, name: str }),
+  EEnumConstruct({ enum_name: str, variant: str, has_payload: bool, payload: ExprNode }),
+  EMatch({ scrutinee: ExprNode, arms: [mut MatchArmNode] })
+}
+
+enum RecordFieldNode {
+  RecordField({ name: str, value: ExprNode })
+}
+
+enum MatchArmNode {
+  Arm({ enum_name: str, variant: str, binding: str, has_binding: bool, body: [mut StmtNode] })
+}
+
+enum StmtNode {
+  SLet({ name: str, mutable: bool, has_type: bool, typ: TypeNode, value: ExprNode }),
+  SExpr(ExprNode),
+  SFinal(ExprNode),
+  SAssign({ name: str, value: ExprNode }),
+  SIndexAssign({ target: ExprNode, index: ExprNode, value: ExprNode }),
+  SReturn(ExprNode),
+  SWhile({ cond: ExprNode, body: [mut StmtNode] }),
+  SBreak,
+  SContinue
+}
+
+enum ParamNode {
+  Param({ name: str, typ: TypeNode })
+}
+
+enum FunctionNode {
+  Function({ name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] })
+}
+
+enum EnumVariantNode {
+  EnumVariant({ name: str, has_payload: bool, payload: TypeNode })
+}
+
+enum EnumNode {
+  EnumDef({ name: str, variants: [mut EnumVariantNode] })
+}
+
+enum ModuleNode {
+  Module({ functions: [mut FunctionNode], enums: [mut EnumNode], imports: [mut str] })
+}
+
+enum ExprResult {
+  ExprOk({ value: ExprNode, next: i32 }),
+  Error(str)
+}
+
+enum TypeResult {
+  TypeOk({ value: TypeNode, next: i32 }),
+  Error(str)
+}
+
+enum StmtResult {
+  StmtOk({ value: StmtNode, next: i32 }),
+  Error(str)
+}
+
+enum BlockResult {
+  BlockOk({ body: [mut StmtNode], next: i32 }),
+  Error(str)
+}
+
+enum FunctionResult {
+  FunctionOk({ value: FunctionNode, next: i32 }),
+  Error(str)
+}
+
+enum ModuleResult {
+  ModuleOk({ value: ModuleNode, next: i32 }),
+  Error(str)
+}
+
+fn token_code(value: Token) -> i32 {
+  match value {
+    Token::Tok(t) => { t.code }
+  }
+}
+
+fn token_text(value: Token) -> str {
+  match value {
+    Token::Tok(t) => { t.text }
+  }
+}
+
+fn code_at(tokens: [Token], index: i32) -> i32 {
+  if index < len(tokens) { token_code(tokens[index]) } else { 0 }
+}
+
+fn text_at(tokens: [Token], index: i32) -> str {
+  token_text(tokens[index])
+}
+
+fn dummy_expr() -> ExprNode { ExprNode::EBool(false) }
+fn dummy_stmt() -> StmtNode { StmtNode::SBreak }
+fn dummy_type() -> TypeNode { TypeNode::TUnit }
+fn dummy_param() -> ParamNode { ParamNode::Param({ name: "", typ: dummy_type() }) }
+fn dummy_function() -> FunctionNode {
+  FunctionNode::Function({ body: array(0, dummy_stmt()), effects: array(0, ""), name: "", params: array(0, dummy_param()), return_type: dummy_type() })
+}
+fn dummy_enum() -> EnumNode { EnumNode::EnumDef({ name: "", variants: array(0, EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type() })) }) }
+
+fn push_expr(xs: [mut ExprNode], value: ExprNode) -> [mut ExprNode] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn push_stmt(xs: [mut StmtNode], value: StmtNode) -> [mut StmtNode] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn push_param(xs: [mut ParamNode], value: ParamNode) -> [mut ParamNode] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn push_function(xs: [mut FunctionNode], value: FunctionNode) -> [mut FunctionNode] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn push_string(xs: [mut str], value: str) -> [mut str] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn empty_exprs() -> [mut ExprNode] { array(0, dummy_expr()) }
+fn empty_stmts() -> [mut StmtNode] { array(0, dummy_stmt()) }
+fn empty_params() -> [mut ParamNode] { array(0, dummy_param()) }
+fn empty_functions() -> [mut FunctionNode] { array(0, dummy_function()) }
+fn empty_strings() -> [mut str] { array(0, "") }
+fn empty_enums() -> [mut EnumNode] { array(0, dummy_enum()) }
+
+fn parse_i32_text(text: str) -> i32 {
+  let mut out = 0;
+  let mut i = 0;
+  while i < len(text) {
+    out = out * 10 + text[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn parse_i64_text(text: str) -> i64 {
+  let mut out = 0i64;
+  let mut i = 0;
+  while i + 3 < len(text) {
+    out = out * 10i64 + i64(text[i] - 48);
+    i = i + 1;
+  }
+  out
+}
+
+fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
+  if code_at(tokens, index) != 1 {
+    return TypeResult::Error("expected type");
+  } else {
+  };
+  let name = text_at(tokens, index);
+  let value = if name == "i32" { TypeNode::TI32 } else {
+  if name == "i64" { TypeNode::TI64 } else {
+  if name == "bool" { TypeNode::TBool } else {
+  if name == "str" { TypeNode::TStr } else {
+  if name == "unit" { TypeNode::TUnit } else {
+    TypeNode::TEnum(name)
+  }}}}};
+  TypeResult::TypeOk({ next: index + 1, value: value })
+}
+
+fn parse_expr(tokens: [mut Token], index: i32) -> ExprResult {
+  parse_or(tokens, index)
+}
+
+fn parse_or(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_and(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 48 {
+        let op = token_text(tokens[pos]);
+        match parse_and(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_and(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_bit_or(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 47 {
+        let op = token_text(tokens[pos]);
+        match parse_bit_or(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_bit_or(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_bit_xor(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 44 {
+        let op = token_text(tokens[pos]);
+        match parse_bit_xor(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_bit_xor(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_bit_and(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 45 {
+        let op = token_text(tokens[pos]);
+        match parse_bit_and(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_bit_and(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_equality(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 43 {
+        let op = token_text(tokens[pos]);
+        match parse_equality(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_equality(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_comparison(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 40 || c == 41 {
+        let op = token_text(tokens[pos]);
+        match parse_comparison(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_comparison(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_shift(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 35 || c == 36 || c == 37 || c == 38 {
+        let op = token_text(tokens[pos]);
+        match parse_shift(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_shift(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_additive(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 50 || c == 51 {
+        let op = token_text(tokens[pos]);
+        match parse_additive(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_additive(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_multiplicative(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 30 || c == 31 {
+        let op = token_text(tokens[pos]);
+        match parse_multiplicative(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_multiplicative(tokens: [mut Token], index: i32) -> ExprResult {
+  match parse_unary(tokens, index) {
+    ExprResult::Error(message) => { ExprResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let mut expr = first.value;
+      let mut pos = first.next;
+      let mut c = code_at(tokens, pos);
+      while c == 32 || c == 33 || c == 34 {
+        let op = token_text(tokens[pos]);
+        match parse_unary(tokens, pos + 1) {
+          ExprResult::Error(message) => { return ExprResult::Error(message); }
+          ExprResult::ExprOk(right) => {
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            pos = right.next;
+          }
+        };
+        c = code_at(tokens, pos);
+      }
+      ExprResult::ExprOk({ next: pos, value: expr })
+    }
+  }
+}
+
+fn parse_unary(tokens: [mut Token], index: i32) -> ExprResult {
+  let c = code_at(tokens, index);
+  if c == 31 || c == 42 {
+    match parse_unary(tokens, index + 1) {
+      ExprResult::Error(message) => { ExprResult::Error(message) }
+      ExprResult::ExprOk(inner) => {
+        ExprResult::ExprOk({ next: inner.next, value: ExprNode::EUnary({ expr: inner.value, op: token_text(tokens[index]) }) })
+      }
+    }
+  } else {
+    parse_primary(tokens, index)
+  }
+}
+
+fn parse_args(tokens: [mut Token], index: i32) -> ExprResult {
+  let mut args = empty_exprs();
+  let mut pos = index;
+  if code_at(tokens, pos) == 22 {
+    return ExprResult::ExprOk({ next: pos, value: ExprNode::EArray(args) });
+  } else {
+  };
+  let mut done = false;
+  let mut failed = "";
+  while !done {
+    match parse_expr(tokens, pos) {
+      ExprResult::Error(message) => {
+        failed = message;
+        done = true;
+      }
+      ExprResult::ExprOk(arg) => {
+        args = push_expr(args, arg.value);
+        pos = arg.next;
+        if code_at(tokens, pos) == 27 {
+          pos = pos + 1;
+        } else {
+          done = true;
+        }
+      }
+    }
+  }
+  if len(failed) > 0 {
+    ExprResult::Error(failed)
+  } else {
+    ExprResult::ExprOk({ next: pos, value: ExprNode::EArray(args) })
+  }
+}
+
+fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
+  let c = code_at(tokens, index);
+  if c == 2 {
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EInt(parse_i32_text(text_at(tokens, index))) });
+  } else {
+  };
+  if c == 3 {
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EI64(parse_i64_text(text_at(tokens, index))) });
+  } else {
+  };
+  if c == 12 {
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EBool(true) });
+  } else {
+  };
+  if c == 13 {
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EBool(false) });
+  } else {
+  };
+  if c == 4 {
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EString(text_at(tokens, index)) });
+  } else {
+  };
+  if c == 21 {
+    match parse_expr(tokens, index + 1) {
+      ExprResult::Error(message) => { return ExprResult::Error(message); }
+      ExprResult::ExprOk(inner) => {
+        if code_at(tokens, inner.next) != 22 {
+          return ExprResult::Error("expected )");
+        } else {
+        };
+        return ExprResult::ExprOk({ next: inner.next + 1, value: inner.value });
+      }
+    }
+  } else {
+  };
+  if c == 9 {
+    match parse_expr(tokens, index + 1) {
+      ExprResult::Error(message) => { return ExprResult::Error(message); }
+      ExprResult::ExprOk(cond) => {
+        match parse_block(tokens, cond.next) {
+          BlockResult::Error(message) => { return ExprResult::Error(message); }
+          BlockResult::BlockOk(then_part) => {
+            if code_at(tokens, then_part.next) != 10 {
+              return ExprResult::Error("expected else");
+            } else {
+            };
+            match parse_block(tokens, then_part.next + 1) {
+              BlockResult::Error(message) => { return ExprResult::Error(message); }
+              BlockResult::BlockOk(else_part) => {
+                return ExprResult::ExprOk({ next: else_part.next, value: ExprNode::EIf({ cond: cond.value, else_body: else_part.body, then_body: then_part.body }) });
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+  };
+  if c == 1 {
+    let name = text_at(tokens, index);
+    if code_at(tokens, index + 1) == 21 {
+      match parse_args(tokens, index + 2) {
+        ExprResult::Error(message) => { return ExprResult::Error(message); }
+        ExprResult::ExprOk(packed) => {
+          match packed.value {
+            ExprNode::EArray(args) => {
+              if code_at(tokens, packed.next) != 22 {
+                return ExprResult::Error("expected ) after arguments");
+              } else {
+              };
+              return ExprResult::ExprOk({ next: packed.next + 1, value: ExprNode::ECall({ args: args, name: name }) });
+            }
+            ExprNode::EInt(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EI64(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EBool(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EString(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EVar(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EUnary(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EBinary(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::ECall(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EIf(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EIndex(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::ETupleIndex(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::ERecord(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EField(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EEnumConstruct(x) => { return ExprResult::Error("internal argument parser error"); }
+            ExprNode::EMatch(x) => { return ExprResult::Error("internal argument parser error"); }
+          }
+        }
+      }
+    } else {
+    };
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EVar(name) });
+  } else {
+  };
+  ExprResult::Error("expected expression")
+}
+
+fn parse_block(tokens: [mut Token], index: i32) -> BlockResult {
+  if code_at(tokens, index) != 23 {
+    return BlockResult::Error("expected block");
+  } else {
+  };
+  let mut pos = index + 1;
+  let mut body = empty_stmts();
+  while code_at(tokens, pos) != 24 {
+    if code_at(tokens, pos) == 0 {
+      return BlockResult::Error("unterminated block");
+    } else {
+    };
+    match parse_statement(tokens, pos) {
+      StmtResult::Error(message) => { return BlockResult::Error(message); }
+      StmtResult::StmtOk(stmt) => {
+        body = push_stmt(body, stmt.value);
+        pos = stmt.next;
+      }
+    }
+  }
+  BlockResult::BlockOk({ body: body, next: pos + 1 })
+}
+
+fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
+  let c = code_at(tokens, index);
+  if c == 6 {
+    let mutable = code_at(tokens, index + 1) == 7;
+    let name_pos = if mutable { index + 2 } else { index + 1 };
+    if code_at(tokens, name_pos) != 1 {
+      return StmtResult::Error("expected variable name");
+    } else {
+    };
+    let name = text_at(tokens, name_pos);
+    let mut pos = name_pos + 1;
+    let mut typ = dummy_type();
+    let mut has_type = false;
+    if code_at(tokens, pos) == 28 {
+      match parse_type(tokens, pos + 1) {
+        TypeResult::Error(message) => { return StmtResult::Error(message); }
+        TypeResult::TypeOk(parsed) => {
+          typ = parsed.value;
+          has_type = true;
+          pos = parsed.next;
+        }
+      }
+    } else {
+    };
+    if code_at(tokens, pos) != 39 {
+      return StmtResult::Error("expected = in let");
+    } else {
+    };
+    match parse_expr(tokens, pos + 1) {
+      ExprResult::Error(message) => { return StmtResult::Error(message); }
+      ExprResult::ExprOk(value) => {
+        if code_at(tokens, value.next) != 29 {
+          return StmtResult::Error("expected ; after let");
+        } else {
+        };
+        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SLet({ has_type: has_type, mutable: mutable, name: name, typ: typ, value: value.value }) });
+      }
+    }
+  } else {
+  };
+  if c == 8 {
+    match parse_expr(tokens, index + 1) {
+      ExprResult::Error(message) => { return StmtResult::Error(message); }
+      ExprResult::ExprOk(value) => {
+        if code_at(tokens, value.next) != 29 {
+          return StmtResult::Error("expected ; after return");
+        } else {
+        };
+        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SReturn(value.value) });
+      }
+    }
+  } else {
+  };
+  if c == 11 {
+    match parse_expr(tokens, index + 1) {
+      ExprResult::Error(message) => { return StmtResult::Error(message); }
+      ExprResult::ExprOk(cond) => {
+        match parse_block(tokens, cond.next) {
+          BlockResult::Error(message) => { return StmtResult::Error(message); }
+          BlockResult::BlockOk(body) => {
+            let next = if code_at(tokens, body.next) == 29 { body.next + 1 } else { body.next };
+            return StmtResult::StmtOk({ next: next, value: StmtNode::SWhile({ body: body.body, cond: cond.value }) });
+          }
+        }
+      }
+    }
+  } else {
+  };
+  if c == 15 {
+    if code_at(tokens, index + 1) != 29 {
+      return StmtResult::Error("expected ; after break");
+    } else {
+    };
+    return StmtResult::StmtOk({ next: index + 2, value: StmtNode::SBreak });
+  } else {
+  };
+  if c == 16 {
+    if code_at(tokens, index + 1) != 29 {
+      return StmtResult::Error("expected ; after continue");
+    } else {
+    };
+    return StmtResult::StmtOk({ next: index + 2, value: StmtNode::SContinue });
+  } else {
+  };
+  if c == 1 && code_at(tokens, index + 1) == 39 {
+    match parse_expr(tokens, index + 2) {
+      ExprResult::Error(message) => { return StmtResult::Error(message); }
+      ExprResult::ExprOk(value) => {
+        if code_at(tokens, value.next) != 29 {
+          return StmtResult::Error("expected ; after assignment");
+        } else {
+        };
+        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SAssign({ name: text_at(tokens, index), value: value.value }) });
+      }
+    }
+  } else {
+  };
+  match parse_expr(tokens, index) {
+    ExprResult::Error(message) => { StmtResult::Error(message) }
+    ExprResult::ExprOk(expr) => {
+      if code_at(tokens, expr.next) == 29 {
+        StmtResult::StmtOk({ next: expr.next + 1, value: StmtNode::SExpr(expr.value) })
+      } else {
+      if code_at(tokens, expr.next) == 24 {
+        StmtResult::StmtOk({ next: expr.next, value: StmtNode::SFinal(expr.value) })
+      } else {
+        StmtResult::Error("expected ; or end of block")
+      }}
+    }
+  }
+}
+
+fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
+  if code_at(tokens, index) != 5 {
+    return FunctionResult::Error("expected fn");
+  } else {
+  };
+  if code_at(tokens, index + 1) != 1 {
+    return FunctionResult::Error("expected function name");
+  } else {
+  };
+  let name = text_at(tokens, index + 1);
+  if code_at(tokens, index + 2) != 21 {
+    return FunctionResult::Error("expected parameter list");
+  } else {
+  };
+  let mut pos = index + 3;
+  let mut params = empty_params();
+  while code_at(tokens, pos) != 22 {
+    if code_at(tokens, pos) != 1 {
+      return FunctionResult::Error("expected parameter name");
+    } else {
+    };
+    let pname = text_at(tokens, pos);
+    if code_at(tokens, pos + 1) != 28 {
+      return FunctionResult::Error("expected parameter type");
+    } else {
+    };
+    match parse_type(tokens, pos + 2) {
+      TypeResult::Error(message) => { return FunctionResult::Error(message); }
+      TypeResult::TypeOk(ptype) => {
+        params = push_param(params, ParamNode::Param({ name: pname, typ: ptype.value }));
+        pos = ptype.next;
+      }
+    };
+    if code_at(tokens, pos) == 27 {
+      pos = pos + 1;
+    } else {
+    if code_at(tokens, pos) != 22 {
+      return FunctionResult::Error("expected , or ) in parameters");
+    } else {
+    }};
+  }
+  pos = pos + 1;
+  if code_at(tokens, pos) != 49 {
+    return FunctionResult::Error("expected ->");
+  } else {
+  };
+  let mut return_type = dummy_type();
+  match parse_type(tokens, pos + 1) {
+    TypeResult::Error(message) => { return FunctionResult::Error(message); }
+    TypeResult::TypeOk(parsed) => {
+      return_type = parsed.value;
+      pos = parsed.next;
+    }
+  };
+  let mut effects = empty_strings();
+  if code_at(tokens, pos) == 14 {
+    pos = pos + 1;
+    while code_at(tokens, pos) == 1 {
+      effects = push_string(effects, text_at(tokens, pos));
+      pos = pos + 1;
+      if code_at(tokens, pos) == 27 {
+        pos = pos + 1;
+      } else {
+      }
+    }
+  } else {
+  };
+  match parse_block(tokens, pos) {
+    BlockResult::Error(message) => { FunctionResult::Error(message) }
+    BlockResult::BlockOk(body) => {
+      FunctionResult::FunctionOk({ next: body.next, value: FunctionNode::Function({ body: body.body, effects: effects, name: name, params: params, return_type: return_type }) })
+    }
+  }
+}
+
+fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
+  let mut pos = 0;
+  let mut functions = empty_functions();
+  let mut imports = empty_strings();
+  while code_at(tokens, pos) != 0 {
+    if code_at(tokens, pos) == 17 {
+      if code_at(tokens, pos + 1) != 4 {
+        return ModuleResult::Error("expected import path string");
+      } else {
+      };
+      imports = push_string(imports, text_at(tokens, pos + 1));
+      if code_at(tokens, pos + 2) != 29 {
+        return ModuleResult::Error("expected ; after import");
+      } else {
+      };
+      pos = pos + 3;
+    } else {
+    if code_at(tokens, pos) == 5 {
+      match parse_function(tokens, pos) {
+        FunctionResult::Error(message) => { return ModuleResult::Error(message); }
+        FunctionResult::FunctionOk(function) => {
+          functions = push_function(functions, function.value);
+          pos = function.next;
+        }
+      }
+    } else {
+      return ModuleResult::Error("expected import or function");
+    }};
+  }
+  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ enums: empty_enums(), functions: functions, imports: imports }) })
+}
+
+fn parse_module_source(source: str) -> ModuleResult {
+  match lex_source(source) {
+    LexResult::Error(message) => { ModuleResult::Error(message) }
+    LexResult::Tokens(tokens) => { parse_module_tokens(tokens) }
+  }
+}
