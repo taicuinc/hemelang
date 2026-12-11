@@ -1,0 +1,16 @@
+# Recursive nominal enums support compiler-style tree data and exhaustive matching.
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn sum_tree(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { sum_tree(n.left) + sum_tree(n.right) }
+  }
+}
+
+fn main() -> i32 {
+  sum_tree(Tree::Node({ right: Tree::Node({ right: Tree::Leaf(7), left: Tree::Leaf(3) }), left: Tree::Leaf(20) }))
+}

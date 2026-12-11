@@ -102,6 +102,11 @@ fn called_functions(f: &Function) -> HashSet<String> {
             }
             Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => walk_expr(tuple, names),
             Expr::RecordLit(fields) => for (_, value) in fields { walk_expr(value, names); },
+            Expr::EnumConstruct { payload, .. } => if let Some(payload) = payload { walk_expr(payload, names); },
+            Expr::Match(scrutinee, arms) => {
+                walk_expr(scrutinee, names);
+                for arm in arms { walk_block(&arm.body, names); }
+            }
             _ => {}
         }
     }
@@ -193,6 +198,24 @@ fn pretty_expr(expr: &Expr) -> String {
         Expr::TupleIndex(tuple, field) => format!("{}.{field}", pretty_expr(tuple)),
         Expr::RecordLit(fields) => format!("{{ {} }}", fields.iter().map(|(name, value)| format!("{name}: {}", pretty_expr(value))).collect::<Vec<_>>().join(", ")),
         Expr::Field(record, field) => format!("{}.{field}", pretty_expr(record)),
+        Expr::EnumConstruct { enum_name, variant, payload } => {
+            if let Some(payload) = payload {
+                format!("{enum_name}::{variant}({})", pretty_expr(payload))
+            } else {
+                format!("{enum_name}::{variant}")
+            }
+        }
+        Expr::Match(scrutinee, arms) => format!(
+            "match {} {{ {} }}",
+            pretty_expr(scrutinee),
+            arms.iter().map(|arm| format!(
+                "{}::{}{} => {{ {} }}",
+                arm.enum_name,
+                arm.variant,
+                arm.binding.as_ref().map(|name| format!("({name})")).unwrap_or_default(),
+                pretty_block(&arm.body)
+            )).collect::<Vec<_>>().join(" ")
+        ),
     }
 }
 

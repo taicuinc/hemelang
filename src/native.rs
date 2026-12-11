@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{collect_string_literals, record_layout, signatures, tuple_layout, Block, CompileError, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{collect_string_literals, enum_map, record_layout, signatures, tuple_layout, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -53,6 +53,7 @@ fn setcc(op: &str) -> u8 {
 struct FunctionEmitter<'a> {
     f: &'a Function,
     signatures: &'a HashMap<String, Signature>,
+    enums: &'a HashMap<String, EnumDecl>,
     buf: Vec<u8>,
     scopes: Vec<HashMap<String, (usize, bool, Type)>>,
     next_slot: usize,
@@ -61,13 +62,15 @@ struct FunctionEmitter<'a> {
     frame_patch_pos: usize,
     saved_r12_slot: Option<usize>,
     loop_contexts: Vec<(usize, Vec<usize>)>,
+    temp_counter: usize,
 }
 
 impl<'a> FunctionEmitter<'a> {
-    fn new(f: &'a Function, signatures: &'a HashMap<String, Signature>) -> Self {
+    fn new(f: &'a Function, signatures: &'a HashMap<String, Signature>, enums: &'a HashMap<String, EnumDecl>) -> Self {
         Self {
             f,
             signatures,
+            enums,
             buf: Vec::new(),
             scopes: vec![HashMap::new()],
             next_slot: 0,
@@ -76,6 +79,7 @@ impl<'a> FunctionEmitter<'a> {
             frame_patch_pos: 0,
             saved_r12_slot: None,
             loop_contexts: Vec::new(),
+            temp_counter: 0,
         }
     }
 
@@ -102,6 +106,17 @@ impl<'a> FunctionEmitter<'a> {
     fn store_slot(&mut self, slot: usize) {
         self.emit(b"\x48\x89\x85");
         self.emit(&i32bytes(-(slot as i32) * 8));
+    }
+
+    fn load_typed_from_rax(&mut self, typ: &Type, offset: i32) {
+        if *typ == Type::I64 {
+            self.emit(b"\x48\x8b\x80"); // mov rax,[rax+disp32]
+        } else if *typ == Type::I32 {
+            self.emit(b"\x48\x63\x80"); // movsxd rax,dword [rax+disp32]
+        } else {
+            self.emit(b"\x8b\x80"); // mov eax,[rax+disp32]
+        }
+        self.emit(&i32bytes(offset));
     }
 
     fn mov_rax_imm(&mut self, value: i32) {
@@ -186,6 +201,11 @@ impl<'a> FunctionEmitter<'a> {
             } else {
                 self.signatures[name].result.clone()
             },
+            Expr::EnumConstruct { enum_name, .. } => Type::Enum(enum_name.clone()),
+            Expr::Match(_, arms) => arms.iter()
+                .map(|arm| self.infer_block_type(&arm.body))
+                .find(|typ| *typ != Type::Never)
+                .unwrap_or(Type::Never),
             Expr::If(_, then_block, else_block) => {
                 let tt = self.infer_block_type(then_block);
                 let et = self.infer_block_type(else_block);
@@ -966,6 +986,67 @@ impl<'a> FunctionEmitter<'a> {
                 self.call_patches.push((self.buf.len(), name.clone()));
                 self.emit(b"\x00\x00\x00\x00");
             }
+            Expr::EnumConstruct { enum_name, variant, payload } => {
+                let declaration = self.enums.get(enum_name).expect("typechecked enum").clone();
+                let variant_index = declaration.variants.iter().position(|item| item.name == *variant).unwrap();
+                let payload_type = declaration.variants[variant_index].payload.clone();
+                let total_bytes = 4 + payload_type.as_ref().map(|typ| crate::compiler::type_width(typ)).unwrap_or(0) as usize;
+                self.emit_bump_alloc(total_bytes);
+                self.emit(b"\x50"); // push enum base
+                self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                self.emit(b"\xc7\x03"); // mov dword [rbx],tag
+                self.emit(&i32bytes(variant_index as i32));
+                if let (Some(typ), Some(value)) = (payload_type, payload) {
+                    self.encode_expr(value)?;
+                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    if typ == Type::I64 {
+                        self.emit(b"\x48\x89\x43\x04"); // mov [rbx+4],rax
+                    } else {
+                        self.emit(b"\x89\x43\x04"); // mov [rbx+4],eax
+                    }
+                }
+                self.emit(b"\x58"); // pop rax (enum base)
+            }
+            Expr::Match(scrutinee, arms) => {
+                let enum_name = match self.infer_expr_type(scrutinee) {
+                    Type::Enum(name) => name,
+                    _ => return err("internal native backend error: match scrutinee is not an enum"),
+                };
+                let declaration = self.enums.get(&enum_name).expect("typechecked enum").clone();
+                self.encode_expr(scrutinee)?;
+                self.temp_counter += 1;
+                let temp_name = format!("$heme_match_{}", self.temp_counter);
+                let temp_slot = self.allocate(&temp_name, Type::Enum(enum_name.clone()), false);
+                self.store_slot(temp_slot);
+                let mut end_patches = Vec::new();
+                for arm in arms {
+                    let tag = declaration.variants.iter().position(|item| item.name == arm.variant).unwrap();
+                    let variant = declaration.variants[tag].clone();
+                    self.load_slot(temp_slot);
+                    self.emit(b"\x8b\x00"); // mov eax,[rax] (tag)
+                    self.cmp_rax_imm(tag as i32);
+                    self.emit(b"\x0f\x85"); // jne next arm
+                    let next_patch = self.buf.len();
+                    self.emit(b"\x00\x00\x00\x00");
+                    self.scopes.push(HashMap::new());
+                    if let (Some(payload_type), Some(binding)) = (&variant.payload, &arm.binding) {
+                        let binding_slot = self.allocate(binding, payload_type.clone(), false);
+                        self.load_slot(temp_slot);
+                        self.load_typed_from_rax(payload_type, 4);
+                        self.store_slot(binding_slot);
+                    }
+                    self.encode_block(&arm.body)?;
+                    self.scopes.pop();
+                    self.emit(b"\xe9");
+                    end_patches.push(self.buf.len());
+                    self.emit(b"\x00\x00\x00\x00");
+                    let next = self.buf.len();
+                    self.patch_rel32(next_patch, next);
+                }
+                self.emit(b"\x0f\x0b"); // ud2; type checking proves this is unreachable
+                let end = self.buf.len();
+                for patch in end_patches { self.patch_rel32(patch, end); }
+            }
             Expr::If(cond, then_block, else_block) => {
                 let else_patch = self.encode_false_jump(cond)?;
                 self.encode_block(then_block)?;
@@ -994,7 +1075,8 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
     let mut bodies = Vec::new();
     let mut patches = Vec::new();
     for f in &module.functions {
-        let emitter = FunctionEmitter::new(f, &sigs);
+        let enums = enum_map(module);
+        let emitter = FunctionEmitter::new(f, &sigs, &enums);
         let (body, fn_patches, string_patches) = emitter.compile()?;
         patches.push((f.name.clone(), fn_patches, string_patches));
         bodies.push((f.name.clone(), body));

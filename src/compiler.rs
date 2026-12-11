@@ -31,9 +31,9 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple",
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match",
 ];
-const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>"];
+const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>"];
 const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.";
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
@@ -176,6 +176,7 @@ pub enum Type {
     I32MutSlice,
     Tuple(Vec<Type>),
     Record(Vec<(String, Type)>),
+    Enum(String),
     Unit,
     Never,
 }
@@ -188,7 +189,7 @@ impl Type {
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "unit" => Ok(Type::Unit),
-            _ => err(format!("parse error at {line}:{col}: unknown type {text:?} in bootstrap compiler")),
+            _ => Ok(Type::Enum(text.to_string())),
         }
     }
 
@@ -199,6 +200,7 @@ impl Type {
             Type::I32MutSlice => "[mut i32]".to_string(),
             Type::Tuple(items) => format!("({})", items.iter().map(Type::canonical_name).collect::<Vec<_>>().join(", ")),
             Type::Record(fields) => format!("{{ {} }}", fields.iter().map(|(name, typ)| format!("{name}: {}", typ.canonical_name())).collect::<Vec<_>>().join(", ")),
+            Type::Enum(name) => name.clone(),
             _ => self.as_str().to_string(),
         }
     }
@@ -214,6 +216,7 @@ impl Type {
             Type::I32MutSlice => "[mut i32]",
             Type::Tuple(_) => "tuple",
             Type::Record(_) => "record",
+            Type::Enum(_) => "enum",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -261,6 +264,8 @@ pub enum Expr {
     TupleIndex(Box<Expr>, usize),
     RecordLit(Vec<(String, Expr)>),
     Field(Box<Expr>, String),
+    EnumConstruct { enum_name: String, variant: String, payload: Option<Box<Expr>> },
+    Match(Box<Expr>, Vec<MatchArm>),
 }
 
 #[derive(Clone, Debug)]
@@ -290,8 +295,29 @@ pub struct Function {
 }
 
 #[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: String,
+    pub payload: Option<Type>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<VariantDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub enum_name: String,
+    pub variant: String,
+    pub binding: Option<String>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
 pub struct ModuleAst {
     pub functions: Vec<Function>,
+    pub enums: Vec<EnumDecl>,
     pub imports: Vec<String>,
 }
 
@@ -343,10 +369,36 @@ impl<'a> Parser<'a> {
             imports.push(path);
         }
         let mut functions = Vec::new();
+        let mut enums = Vec::new();
         while !self.at("eof") {
-            functions.push(self.parse_function()?);
+            if self.at("enum") {
+                enums.push(self.parse_enum()?);
+            } else {
+                functions.push(self.parse_function()?);
+            }
         }
-        Ok(ModuleAst { functions, imports })
+        Ok(ModuleAst { functions, enums, imports })
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDecl> {
+        self.take(Some("enum"))?;
+        let name = self.take(Some("ident"))?.value;
+        self.take(Some("{"))?;
+        let mut variants = Vec::new();
+        while !self.at("}") {
+            let variant_name = self.take(Some("ident"))?.value;
+            let payload = if self.accept("(") {
+                let typ = self.parse_type()?;
+                self.take(Some(")"))?;
+                Some(typ)
+            } else {
+                None
+            };
+            variants.push(VariantDecl { name: variant_name, payload });
+            if !self.accept(",") { break; }
+        }
+        self.take(Some("}"))?;
+        Ok(EnumDecl { name, variants })
     }
 
     fn parse_function(&mut self) -> Result<Function> {
@@ -690,6 +742,42 @@ impl<'a> Parser<'a> {
             self.take(Some(")"))?;
             return Ok(Expr::Call("tuple".to_string(), args));
         }
+        if self.accept("match") {
+            let scrutinee = self.parse_expr()?;
+            self.take(Some("{"))?;
+            let mut arms = Vec::new();
+            while !self.at("}") {
+                let enum_name = self.take(Some("ident"))?.value;
+                self.take(Some("::"))?;
+                let variant = self.take(Some("ident"))?.value;
+                let binding = if self.accept("(") {
+                    let name = self.take(Some("ident"))?.value;
+                    self.take(Some(")"))?;
+                    Some(name)
+                } else {
+                    None
+                };
+                self.take(Some("=>"))?;
+                let body = self.parse_block()?;
+                arms.push(MatchArm { enum_name, variant, binding, body });
+                self.accept(",");
+            }
+            self.take(Some("}"))?;
+            return Ok(Expr::Match(Box::new(scrutinee), arms));
+        }
+        if self.at("ident") && self.peek(1).kind == "::" {
+            let enum_name = self.take(Some("ident"))?.value;
+            self.take(Some("::"))?;
+            let variant = self.take(Some("ident"))?.value;
+            let payload = if self.accept("(") {
+                let value = self.parse_expr()?;
+                self.take(Some(")"))?;
+                Some(Box::new(value))
+            } else {
+                None
+            };
+            return Ok(Expr::EnumConstruct { enum_name, variant, payload });
+        }
         if self.accept("ident") { return Ok(Expr::Var(tok.value)); }
         if self.accept("(") {
             let expr = self.parse_expr()?;
@@ -715,8 +803,9 @@ pub fn load_module(path: &Path) -> Result<ModuleAst> {
     let mut visiting = HashSet::new();
     let mut loaded = HashSet::new();
     let mut functions = Vec::new();
-    load_module_into(path, &mut visiting, &mut loaded, &mut functions)?;
-    Ok(ModuleAst { functions, imports: Vec::new() })
+    let mut enums = Vec::new();
+    load_module_into(path, &mut visiting, &mut loaded, &mut functions, &mut enums)?;
+    Ok(ModuleAst { functions, enums, imports: Vec::new() })
 }
 
 fn load_module_into(
@@ -724,6 +813,7 @@ fn load_module_into(
     visiting: &mut HashSet<PathBuf>,
     loaded: &mut HashSet<PathBuf>,
     functions: &mut Vec<Function>,
+    enums: &mut Vec<EnumDecl>,
 ) -> Result<()> {
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if loaded.contains(&key) {
@@ -741,11 +831,12 @@ fn load_module_into(
         if import_path.extension().is_none() {
             import_path.set_extension("heme");
         }
-        load_module_into(&import_path, visiting, loaded, functions)?;
+        load_module_into(&import_path, visiting, loaded, functions, enums)?;
     }
     visiting.remove(&key);
     loaded.insert(key);
     functions.extend(module.functions);
+    enums.extend(module.enums);
     Ok(())
 }
 
@@ -761,9 +852,26 @@ fn types_compatible(expected: &Type, actual: &Type) -> bool {
         || (*expected == Type::I32Slice && matches!(actual, Type::I32Array(_) | Type::I32MutSlice))
 }
 
+fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>) -> Result<()> {
+    match typ {
+        Type::Tuple(items) => {
+            for item in items { validate_type(item, enums)?; }
+        }
+        Type::Record(fields) => {
+            for (_, item) in fields { validate_type(item, enums)?; }
+        }
+        Type::Enum(name) if !enums.contains_key(name) => {
+            return err(format!("type error: unknown enum type {name}"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub struct TypeChecker<'a> {
     module: &'a ModuleAst,
     functions: HashMap<String, Signature>,
+    enums: HashMap<String, EnumDecl>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -774,7 +882,33 @@ impl<'a> TypeChecker<'a> {
             result: Type::Unit,
             effects: vec!["console".to_string()],
         });
+        let mut enums = HashMap::new();
+        for declaration in &module.enums {
+            if declaration.variants.is_empty() {
+                return err(format!("type error: enum {} has no variants", declaration.name));
+            }
+            let mut variants = HashSet::new();
+            for variant in &declaration.variants {
+                if !variants.insert(variant.name.clone()) {
+                    return err(format!("type error: duplicate variant {} in enum {}", variant.name, declaration.name));
+                }
+            }
+            if enums.insert(declaration.name.clone(), declaration.clone()).is_some() {
+                return err(format!("type error: duplicate enum {}", declaration.name));
+            }
+        }
+        for declaration in &module.enums {
+            for variant in &declaration.variants {
+                if let Some(payload) = &variant.payload {
+                    validate_type(payload, &enums)?;
+                }
+            }
+        }
         for f in &module.functions {
+            for param in &f.params {
+                validate_type(&param.typ, &enums)?;
+            }
+            validate_type(&f.return_type, &enums)?;
             if functions.insert(f.name.clone(), Signature {
                 params: f.params.iter().map(|p| p.typ.clone()).collect(),
                 result: f.return_type.clone(),
@@ -783,7 +917,7 @@ impl<'a> TypeChecker<'a> {
                 return err("type error: duplicate function name");
             }
         }
-        Ok(Self { module, functions })
+        Ok(Self { module, functions, enums })
     }
 
     pub fn check(&self) -> Result<()> {
@@ -821,6 +955,9 @@ impl<'a> TypeChecker<'a> {
             match stmt {
                 Stmt::Let { name, typ, expr, mutable, .. } => {
                     let expr_type = self.check_expr(expr, env, f)?;
+                    if let Some(annotation) = typ {
+                        validate_type(annotation, &self.enums)?;
+                    }
                     let resolved = typ.clone().unwrap_or_else(|| expr_type.clone());
                     if !types_compatible(&resolved, &expr_type) {
                         return err(format!("type error in {}: let {name} is {}, initializer is {}",
@@ -1112,6 +1249,85 @@ impl<'a> TypeChecker<'a> {
                 }
                 Ok(Type::I32)
             }
+            Expr::EnumConstruct { enum_name, variant, payload } => {
+                let Some(declaration) = self.enums.get(enum_name) else {
+                    return err(format!("type error in {}: unknown enum type {enum_name}", f.name));
+                };
+                let Some(declared) = declaration.variants.iter().find(|item| item.name == *variant) else {
+                    return err(format!("type error in {}: enum {enum_name} has no variant {variant}", f.name));
+                };
+                match (&declared.payload, payload) {
+                    (Some(expected), Some(actual)) => {
+                        let actual_type = self.check_expr(actual, env, f)?;
+                        if !types_compatible(expected, &actual_type) {
+                            return err(format!("type error in {}: variant {enum_name}::{variant} expects {}, got {}", f.name, expected.as_str(), actual_type.as_str()));
+                        }
+                    }
+                    (Some(expected), None) => {
+                        return err(format!("type error in {}: variant {enum_name}::{variant} expects a {} payload", f.name, expected.as_str()));
+                    }
+                    (None, Some(_)) => {
+                        return err(format!("type error in {}: variant {enum_name}::{variant} does not take a payload", f.name));
+                    }
+                    (None, None) => {}
+                }
+                Ok(Type::Enum(enum_name.clone()))
+            }
+            Expr::Match(scrutinee, arms) => {
+                let scrutinee_type = self.check_expr(scrutinee, env, f)?;
+                let type_name = scrutinee_type.canonical_name();
+                let Type::Enum(enum_name) = scrutinee_type else {
+                    return err(format!("type error in {}: match requires an enum, got {}", f.name, type_name));
+                };
+                let declaration = self.enums.get(&enum_name).expect("validated enum type").clone();
+                let mut seen = HashSet::new();
+                let mut result: Option<Type> = None;
+                for arm in arms {
+                    if arm.enum_name != enum_name {
+                        return err(format!("type error in {}: match arm {}::{} does not match scrutinee enum {}", f.name, arm.enum_name, arm.variant, enum_name));
+                    }
+                    if !seen.insert(arm.variant.clone()) {
+                        return err(format!("type error in {}: duplicate match arm {}", f.name, arm.variant));
+                    }
+                    let Some(variant) = declaration.variants.iter().find(|item| item.name == arm.variant) else {
+                        return err(format!("type error in {}: enum {} has no variant {}", f.name, enum_name, arm.variant));
+                    };
+                    match (&variant.payload, &arm.binding) {
+                        (Some(_), None) => {
+                            return err(format!("type error in {}: match arm {}::{} must bind its payload", f.name, enum_name, arm.variant));
+                        }
+                        (None, Some(_)) => {
+                            return err(format!("type error in {}: match arm {}::{} has no payload to bind", f.name, enum_name, arm.variant));
+                        }
+                        _ => {}
+                    }
+                    env.push(HashMap::new());
+                    if let (Some(payload), Some(binding)) = (&variant.payload, &arm.binding) {
+                        env.last_mut().unwrap().insert(binding.clone(), (payload.clone(), false));
+                    }
+                    let arm_type = self.check_block(&arm.body, env, f);
+                    env.pop();
+                    let arm_type = arm_type?;
+                    if arm_type != Type::Never {
+                        if let Some(existing) = &result {
+                            if *existing != arm_type {
+                                return err(format!("type error in {}: match arms return {} and {}", f.name, existing.as_str(), arm_type.as_str()));
+                            }
+                        } else {
+                            result = Some(arm_type);
+                        }
+                    }
+                }
+                if seen.len() != declaration.variants.len() {
+                    let missing = declaration.variants.iter()
+                        .filter(|variant| !seen.contains(&variant.name))
+                        .map(|variant| variant.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return err(format!("type error in {}: non-exhaustive match on {}; missing {}", f.name, enum_name, missing));
+                }
+                Ok(result.unwrap_or(Type::Never))
+            }
             Expr::If(cond, then_block, else_block) => {
                 let cond_type = self.check_expr(cond, env, f)?;
                 if cond_type != Type::Bool {
@@ -1136,6 +1352,11 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
             validate_loop_control_block(then_block, loop_depth, function_name)?;
             validate_loop_control_block(else_block, loop_depth, function_name)?;
         }
+        if let Expr::Match(_, arms) = expr {
+            for arm in arms {
+                validate_loop_control_block(&arm.body, loop_depth, function_name)?;
+            }
+        }
         match expr {
             Expr::Unary(_, inner) => exprs(inner, loop_depth, function_name),
             Expr::Binary(_, left, right) => {
@@ -1151,6 +1372,11 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
                 for (_, value) in fields { exprs(value, loop_depth, function_name)?; }
                 Ok(())
             }
+            Expr::EnumConstruct { payload, .. } => {
+                if let Some(payload) = payload { exprs(payload, loop_depth, function_name)?; }
+                Ok(())
+            }
+            Expr::Match(scrutinee, _) => exprs(scrutinee, loop_depth, function_name),
             _ => Ok(()),
         }
     }
@@ -1175,6 +1401,10 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
         }
     }
     Ok(())
+}
+
+pub fn enum_map(module: &ModuleAst) -> HashMap<String, EnumDecl> {
+    module.enums.iter().map(|declaration| (declaration.name.clone(), declaration.clone())).collect()
 }
 
 pub fn typecheck(module: &ModuleAst) -> Result<()> {
@@ -1244,6 +1474,7 @@ struct WasmFunctionCompiler<'a> {
     signatures: &'a HashMap<String, Signature>,
     function_indices: &'a HashMap<String, usize>,
     string_offsets: &'a HashMap<String, u32>,
+    enums: &'a HashMap<String, EnumDecl>,
     locals: Vec<Type>,
     scopes: Vec<HashMap<String, (usize, Type, bool)>>,
     structured_depth: usize,
@@ -1252,13 +1483,13 @@ struct WasmFunctionCompiler<'a> {
 }
 
 impl<'a> WasmFunctionCompiler<'a> {
-    fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>, string_offsets: &'a HashMap<String, u32>) -> Self {
+    fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>, string_offsets: &'a HashMap<String, u32>, enums: &'a HashMap<String, EnumDecl>) -> Self {
         let locals = f.params.iter().map(|p| p.typ.clone()).collect::<Vec<_>>();
         let mut root = HashMap::new();
         for (index, p) in f.params.iter().enumerate() {
             root.insert(p.name.clone(), (index, p.typ.clone(), false));
         }
-        Self { signatures, function_indices, string_offsets, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new() }
+        Self { signatures, function_indices, string_offsets, enums, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new() }
     }
 
     fn alloc_temp(&mut self) -> usize {
@@ -1675,6 +1906,84 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_enum_construct(&mut self, enum_name: &str, variant: &str, payload: Option<&Expr>) -> Vec<u8> {
+        let declaration = self.enums[enum_name].clone();
+        let tag = declaration.variants.iter().position(|item| item.name == variant).unwrap() as i32;
+        let payload_type = declaration.variants.iter().find(|item| item.name == variant).and_then(|item| item.payload.clone());
+        let total_bytes = 4 + payload_type.as_ref().map(|typ| type_width(typ)).unwrap_or(0);
+        let ptr_temp = self.alloc_temp();
+
+        let mut out = vec![0x23, 0x00]; // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::i32_const(total_bytes as i32));
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(ptr_temp));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::i32_const(tag));
+        out.extend(Self::i32_store(0));
+        if let (Some(typ), Some(value)) = (payload_type, payload) {
+            out.extend(Self::local_get(ptr_temp));
+            out.extend(self.encode_expr(value));
+            out.extend(Self::typed_store(&typ, 4));
+        }
+        out.extend(Self::local_get(ptr_temp));
+        self.release_temp(ptr_temp);
+        out
+    }
+
+    fn encode_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) -> Vec<u8> {
+        let scrutinee_temp = self.alloc_temp();
+        let result_type = self.infer_expr(&Expr::Match(Box::new(scrutinee.clone()), arms.to_vec()));
+        let enum_name = match self.infer_expr(scrutinee) {
+            Type::Enum(name) => name,
+            _ => panic!("internal wasm backend error: match scrutinee is not an enum"),
+        };
+        let declaration = self.enums[&enum_name].clone();
+        let mut out = self.encode_expr(scrutinee);
+        out.extend(Self::local_set(scrutinee_temp));
+        out.extend(self.encode_match_arms(scrutinee_temp, arms, &declaration, &result_type, 0));
+        self.release_temp(scrutinee_temp);
+        out
+    }
+
+    fn encode_match_arms(&mut self, scrutinee_temp: usize, arms: &[MatchArm], declaration: &EnumDecl, result_type: &Type, index: usize) -> Vec<u8> {
+        if index == arms.len() { return vec![0x00]; } // unreachable; type checking proves exhaustiveness
+        let arm = &arms[index];
+        let tag = declaration.variants.iter().position(|item| item.name == arm.variant).unwrap() as i32;
+        let variant = declaration.variants.iter().find(|item| item.name == arm.variant).unwrap().clone();
+        let mut out = Self::local_get(scrutinee_temp);
+        out.extend(Self::i32_load(0));
+        out.extend(Self::i32_const(tag));
+        out.push(0x46); // i32.eq
+        out.push(0x04); // if
+        out.push(if *result_type == Type::Unit || *result_type == Type::Never { 0x40 } else { wasm_valtype(result_type) });
+        self.structured_depth += 1;
+
+        let binding_index = if let (Some(payload_type), Some(binding)) = (&variant.payload, &arm.binding) {
+            let local = self.locals.len();
+            self.locals.push(payload_type.clone());
+            out.extend(Self::local_get(scrutinee_temp));
+            out.extend(Self::typed_load(payload_type, 4));
+            out.push(0x21);
+            out.extend(uleb(local as u64));
+            Some((binding.clone(), local, payload_type.clone()))
+        } else {
+            None
+        };
+        self.scopes.push(HashMap::new());
+        if let Some((binding, local, payload_type)) = binding_index {
+            self.scopes.last_mut().unwrap().insert(binding, (local, payload_type, false));
+        }
+        out.extend(self.encode_block(&arm.body));
+        self.scopes.pop();
+        out.push(0x05); // else
+        out.extend(self.encode_match_arms(scrutinee_temp, arms, declaration, result_type, index + 1));
+        self.structured_depth -= 1;
+        out.push(0x0b); // end
+        out
+    }
+
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
             if let Some(value) = scope.get(name) { return value.clone(); }
@@ -1682,7 +1991,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         panic!("internal wasm backend error: unbound variable {name}")
     }
 
-    fn infer_expr(&self, expr: &Expr) -> Type {
+    fn infer_expr(&mut self, expr: &Expr) -> Type {
         match expr {
             Expr::IntLit(_) => Type::I32,
             Expr::I64Lit(_) => Type::I64,
@@ -1728,6 +2037,24 @@ impl<'a> WasmFunctionCompiler<'a> {
             } else {
                 self.signatures[name].result.clone()
             },
+            Expr::EnumConstruct { enum_name, .. } => Type::Enum(enum_name.clone()),
+            Expr::Match(scrutinee, arms) => {
+                let Type::Enum(enum_name) = self.infer_expr(scrutinee) else { return Type::I32; };
+                let Some(declaration) = self.enums.get(&enum_name).cloned() else { return Type::I32; };
+                let mut result = Type::Never;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    if let (Some(variant), Some(binding)) = (declaration.variants.iter().find(|item| item.name == arm.variant), &arm.binding) {
+                        if let Some(payload) = &variant.payload {
+                            self.scopes.last_mut().unwrap().insert(binding.clone(), (usize::MAX, payload.clone(), false));
+                        }
+                    }
+                    let arm_type = self.infer_block(&arm.body);
+                    self.scopes.pop();
+                    if result == Type::Never { result = arm_type; }
+                }
+                result
+            }
             Expr::If(_, then_block, else_block) => {
                 let tt = self.infer_block(then_block);
                 let et = self.infer_block(else_block);
@@ -1736,7 +2063,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         }
     }
 
-    fn infer_block(&self, block: &Block) -> Type {
+    fn infer_block(&mut self, block: &Block) -> Type {
         for stmt in block.iter().rev() {
             return match stmt {
                 Stmt::FinalExpr(expr) => self.infer_expr(expr),
@@ -1980,6 +2307,10 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(uleb(self.function_indices[name] as u64));
                 out
             }
+            Expr::EnumConstruct { enum_name, variant, payload } => {
+                self.encode_enum_construct(enum_name, variant, payload.as_ref().map(|value| value.as_ref()))
+            }
+            Expr::Match(scrutinee, arms) => self.encode_match(scrutinee, arms),
             Expr::If(cond, then_block, else_block) => {
                 let result_type = self.infer_expr(expr);
                 let mut out = self.encode_expr(cond);
@@ -2136,6 +2467,11 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
             }
             Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, out),
             Expr::RecordLit(fields) => for (_, value) in fields { exprs(value, out); },
+            Expr::EnumConstruct { payload, .. } => if let Some(payload) = payload { exprs(payload, out); },
+            Expr::Match(scrutinee, arms) => {
+                exprs(scrutinee, out);
+                for arm in arms { block(&arm.body, out); }
+            }
             _ => {}
         }
     }
@@ -2173,6 +2509,8 @@ pub fn module_uses_print(module: &ModuleAst) -> bool {
             Expr::Index(array, index) => exprs(array) || exprs(index),
             Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple),
             Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value)),
+            Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|payload| exprs(payload)),
+            Expr::Match(scrutinee, arms) => exprs(scrutinee) || arms.iter().any(|arm| block(&arm.body)),
             _ => false,
         }
     }
@@ -2297,8 +2635,9 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
         out
     }).collect::<Vec<_>>();
     let export_section = section(7, vec_bytes(&exports));
+    let enums = enum_map(module);
     let codes = module.functions.iter().map(|f| {
-        WasmFunctionCompiler::new(f, &sigs, &function_indices, &string_offsets).finish(f)
+        WasmFunctionCompiler::new(f, &sigs, &function_indices, &string_offsets, &enums).finish(f)
     }).collect::<Vec<_>>();
     let code_section = section(10, vec_bytes(&codes));
     let data_entries = string_data.iter().map(|(offset, bytes)| {
@@ -2372,6 +2711,23 @@ pub fn canonical_expr(expr: &Expr) -> String {
             format!("[\"record\",[{}]]", normalized.iter().map(|(name, value)| format!("[{},{}]", json_quote(name), canonical_expr(value))).collect::<Vec<_>>().join(","))
         }
         Expr::Field(record, field) => format!("[\"field\",{},{}]", canonical_expr(record), json_quote(field)),
+        Expr::EnumConstruct { enum_name, variant, payload } => format!(
+            "[\"enum_construct\",{},{},{}]",
+            json_quote(enum_name),
+            json_quote(variant),
+            payload.as_ref().map(|value| canonical_expr(value)).unwrap_or_else(|| "null".to_string())
+        ),
+        Expr::Match(scrutinee, arms) => format!(
+            "[\"match\",{},[{}]]",
+            canonical_expr(scrutinee),
+            arms.iter().map(|arm| format!(
+                "[{},{},{},{}]",
+                json_quote(&arm.enum_name),
+                json_quote(&arm.variant),
+                arm.binding.as_ref().map(|name| json_quote(name)).unwrap_or_else(|| "null".to_string()),
+                canonical_block(&arm.body)
+            )).collect::<Vec<_>>().join(",")
+        ),
     }
 }
 

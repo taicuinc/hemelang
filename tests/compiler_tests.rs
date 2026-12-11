@@ -391,6 +391,46 @@ fn main() -> i32 {
 }
 
 #[test]
+fn recursive_enums_and_exhaustive_match_execute_natively() {
+    let source = r#"
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn sum_tree(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { sum_tree(n.left) + sum_tree(n.right) }
+  }
+}
+
+fn main() -> i32 {
+  sum_tree(Tree::Node({ right: Tree::Node({ right: Tree::Leaf(7), left: Tree::Leaf(3) }), left: Tree::Leaf(20) }))
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("enum-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(30));
+
+    let missing = parse(r#"
+enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }
+fn main() -> i32 {
+  match Tree::Leaf(1) {
+    Tree::Leaf(x) => { x }
+  }
+}
+"#).unwrap();
+    assert!(typecheck(&missing).unwrap_err().to_string().contains("non-exhaustive match"));
+}
+
+#[test]
 fn i64_values_compile_to_native_and_valid_wasm() {
     let source = r#"
 fn big(n: i64) -> i64 {
