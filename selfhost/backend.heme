@@ -190,12 +190,12 @@ fn backend_env_lookup(env: BackendEnv, name: str) -> SlotResult {
 }
 
 enum FunctionSlotResult {
-  FunctionSlotFound({ position: i32, arity: i32 }),
+  FunctionSlotFound({ position: i32, arity: i32, typ: i32 }),
   FunctionSlotMissing
 }
 
-fn function_env_push(env: BackendEnv, name: str, position: i32, arity: i32) -> BackendEnv {
-  BackendEnv::BCons({ name: name, slot: position, aux: arity, parent: env })
+fn function_env_push(env: BackendEnv, name: str, position: i32, arity: i32, typ: i32) -> BackendEnv {
+  BackendEnv::BCons({ name: name, slot: position, aux: arity + typ * 16, parent: env })
 }
 
 fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
@@ -203,7 +203,7 @@ fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
     BackendEnv::BEmpty => { FunctionSlotResult::FunctionSlotMissing }
     BackendEnv::BCons(x) => {
       if x.name == name {
-        FunctionSlotResult::FunctionSlotFound({ position: x.slot, arity: x.aux })
+        FunctionSlotResult::FunctionSlotFound({ position: x.slot, arity: x.aux % 16, typ: x.aux / 16 })
       } else {
         function_env_lookup(x.parent, name)
       }
@@ -518,32 +518,51 @@ fn backend_env_type(env: BackendEnv, name: str) -> i32 {
   }
 }
 
-fn expr_type_code(expr: ExprNode, env: BackendEnv) -> i32 {
+fn block_type_code(body: [mut StmtNode], env: BackendEnv, fns: BackendEnv) -> i32 {
+  match block_as_final_expr(body) {
+    FinalExprResult::NoFinalExpr => { 0 }
+    FinalExprResult::FinalExpr(expr) => { expr_type_code(expr, env, fns) }
+  }
+}
+
+fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
   match expr {
     ExprNode::EInt(x) => { 0 }
     ExprNode::EI64(x) => { 5 }
     ExprNode::EBool(x) => { 6 }
     ExprNode::EString(x) => { 1 }
     ExprNode::EVar(x) => { backend_env_type(env, x) }
-    ExprNode::EUnary(x) => { expr_type_code(x.expr, env) }
+    ExprNode::EUnary(x) => { expr_type_code(x.expr, env, fns) }
     ExprNode::EBinary(x) => {
       if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" {
         6
       } else {
-        expr_type_code(x.left, env)
+        expr_type_code(x.left, env, fns)
       }
     }
     ExprNode::ECall(x) => {
-      if x.name == "read_file" || x.name == "arg" || x.name == "concat" || x.name == "substring" || x.name == "bytepack" || x.name == "byte_string" || x.name == "text_at" || x.name == "token_text" || x.name == "arm_binding" || x.name == "arm_enum_name" || x.name == "arm_variant_name" || x.name == "ast_record_field_name" || x.name == "buf_finish" || x.name == "emit_exit_i32" || x.name == "enum_name" || x.name == "expr_var_name" || x.name == "function_name" || x.name == "join_token_text" || x.name == "param_name" || x.name == "path_dir" || x.name == "resolve_import_path" || x.name == "type_enum_name" || x.name == "type_field_name" || x.name == "variant_name" {
+      if x.name == "read_file" || x.name == "arg" || x.name == "concat" || x.name == "substring" || x.name == "bytepack" || x.name == "byte_string" {
         1
       } else {
-        if x.name == "array" { 2 + (expr_type_code(x.args[1], env) + 1) * 10 } else { 0 }
+        if x.name == "array" {
+        2 + (expr_type_code(x.args[1], env, fns) + 1) * 10
+      } else {
+        match function_env_lookup(fns, x.name) {
+          FunctionSlotResult::FunctionSlotMissing => { 0 }
+          FunctionSlotResult::FunctionSlotFound(target) => { target.typ }
+        }
+      }
       }
     }
-    ExprNode::EIf(x) => { 0 }
-    ExprNode::EArray(xs) => { 2 }
+    ExprNode::EIf(x) => {
+      let then_type = block_type_code(x.then_body, env, fns);
+      if then_type == 0 { block_type_code(x.else_body, env, fns) } else { then_type }
+    }
+    ExprNode::EArray(xs) => {
+      if len(xs) == 0 { 2 } else { 2 + (expr_type_code(xs[0], env, fns) + 1) * 10 }
+    }
     ExprNode::EIndex(x) => {
-      let target_type = expr_type_code(x.target, env);
+      let target_type = expr_type_code(x.target, env, fns);
       if target_type >= 12 { target_type / 10 - 1 } else { 0 }
     }
     ExprNode::ETupleIndex(x) => { 0 }
@@ -873,7 +892,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
       match emit_expr(buf, x.expr, env, next_slot, fns) {
         EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
         EmitResult::EmitOk(done) => {
-          if expr_type_code(x.expr, env) == 5 && x.op == "-" {
+          if expr_type_code(x.expr, env, fns) == 5 && x.op == "-" {
             EmitResult::EmitOk(emit3(done, 72, 247, 216))
           } else {
             emit_unary_op(done, x.op)
@@ -910,7 +929,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
             }
           }
       } else {
-        if (x.op == "==" || x.op == "!=") && expr_type_code(x.left, env) == 1 {
+        if (x.op == "==" || x.op == "!=") && expr_type_code(x.left, env, fns) == 1 {
           match emit_expr(buf, x.left, env, next_slot, fns) {
             EmitResult::EmitError(message) => { return EmitResult::EmitError(message); }
             EmitResult::EmitOk(left_done) => {
@@ -934,7 +953,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
             match emit_expr(pushed, x.right, env, next_slot, fns) {
               EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
               EmitResult::EmitOk(right_done) => {
-                if expr_type_code(x.left, env) == 5 {
+                if expr_type_code(x.left, env, fns) == 5 {
                   emit_binary_op64(buf_push(right_done, 91), x.op)
                 } else {
                   emit_binary_op(buf_push(right_done, 91), x.op)
@@ -1096,8 +1115,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
                     }
                   } else {
                     let end_target = buf_len(else_done.buf);
-                    let patched_end = buf_patch32(else_done.buf, end_patch, end_target - (end_patch + 4));
-                    EmitResult::EmitOk(emit_mov_i32(patched_end, 0))
+                    EmitResult::EmitOk(buf_patch32(else_done.buf, end_patch, end_target - (end_patch + 4)))
                   }
                 }
               }
@@ -1114,7 +1132,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
       emit_array_literal_items(kept, xs, 0, env, next_slot, fns)
     }
     ExprNode::EIndex(x) => {
-      if expr_type_code(x.target, env) == 1 {
+      if expr_type_code(x.target, env, fns) == 1 {
         match emit_expr(buf, x.target, env, next_slot, fns) {
           EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
           EmitResult::EmitOk(target_done) => {
@@ -1262,7 +1280,7 @@ fn emit_elf_header() -> { data: [mut i32], len: i32 } {
   out = push_le64_low(out, 4096);
   out = buf_push(out, 65);
   out = buf_push(out, 191);
-  out = push_le32(out, 5242896);
+  out = push_le32(out, 5308432);
   out = emit_bytes(out, [139, 4, 36, 137, 4, 37, 0, 0, 80, 0, 72, 141, 68, 36, 8, 72, 137, 4, 37, 8, 0, 80, 0]);
   push_le32(buf_push(out, 233), 0)
 }
@@ -1306,7 +1324,7 @@ fn emit_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: BackendEnv
       match emit_expr(buf, x.value, env, next_slot, fns) {
         EmitResult::EmitError(message) => { stmt_emit_error(message) }
         EmitResult::EmitOk(done) => {
-          stmt_emit_ok(emit_store_slot(done, next_slot), backend_env_push_typed(env, x.name, next_slot, expr_type_code(x.value, env)), next_slot + 1, false)
+          stmt_emit_ok(emit_store_slot(done, next_slot), backend_env_push_typed(env, x.name, next_slot, expr_type_code(x.value, env, fns)), next_slot + 1, false)
         }
       }
     }
@@ -1540,10 +1558,175 @@ fn register_module_functions(functions: [mut FunctionNode], index: i32, table_st
         if f.name == "main" {
           register_module_functions(functions, index + 1, table_start, table_index, env)
         } else {
-          register_module_functions(functions, index + 1, table_start, table_index + 1, function_env_push(env, f.name, table_start + table_index * 5, len(f.params)))
+          register_module_functions(functions, index + 1, table_start, table_index + 1, function_env_push(env, f.name, table_start + table_index * 5, len(f.params), type_code(f.return_type)))
         }
       }
     }
+  }
+}
+
+
+
+fn expr_list_has_return(xs: [mut ExprNode], index: i32) -> bool {
+  if index >= len(xs) {
+    false
+  } else {
+    if expr_has_return(xs[index]) { true } else { expr_list_has_return(xs, index + 1) }
+  }
+}
+
+fn record_exprs_have_return(xs: [mut RecordFieldNode], index: i32) -> bool {
+  if index >= len(xs) {
+    false
+  } else {
+    match xs[index] {
+      RecordFieldNode::RecordField(field) => {
+        if expr_has_return(field.value) { true } else { record_exprs_have_return(xs, index + 1) }
+      }
+    }
+  }
+}
+
+fn match_arms_have_return(xs: [mut MatchArmNode], index: i32) -> bool {
+  if index >= len(xs) {
+    false
+  } else {
+    match xs[index] {
+      MatchArmNode::Arm(arm) => {
+        if stmt_list_has_return(arm.body, 0) { true } else { match_arms_have_return(xs, index + 1) }
+      }
+    }
+  }
+}
+
+fn expr_has_return(expr: ExprNode) -> bool {
+  match expr {
+    ExprNode::EInt(x) => { false }
+    ExprNode::EI64(x) => { false }
+    ExprNode::EBool(x) => { false }
+    ExprNode::EString(x) => { false }
+    ExprNode::EVar(x) => { false }
+    ExprNode::EUnary(x) => { expr_has_return(x.expr) }
+    ExprNode::EBinary(x) => {
+      if expr_has_return(x.left) { true } else { expr_has_return(x.right) }
+    }
+    ExprNode::ECall(x) => { expr_list_has_return(x.args, 0) }
+    ExprNode::EIf(x) => {
+      if expr_has_return(x.cond) { true } else {
+        if stmt_list_has_return(x.then_body, 0) { true } else { stmt_list_has_return(x.else_body, 0) }
+      }
+    }
+    ExprNode::EArray(xs) => { expr_list_has_return(xs, 0) }
+    ExprNode::EIndex(x) => {
+      if expr_has_return(x.target) { true } else { expr_has_return(x.index) }
+    }
+    ExprNode::ETupleIndex(x) => { expr_has_return(x.target) }
+    ExprNode::ERecord(xs) => { record_exprs_have_return(xs, 0) }
+    ExprNode::EField(x) => { expr_has_return(x.target) }
+    ExprNode::EEnumConstruct(x) => {
+      if x.has_payload { expr_has_return(x.payload) } else { false }
+    }
+    ExprNode::EMatch(x) => {
+      if expr_has_return(x.scrutinee) { true } else { match_arms_have_return(x.arms, 0) }
+    }
+  }
+}
+
+fn stmt_list_has_return(body: [mut StmtNode], index: i32) -> bool {
+  if index >= len(body) {
+    false
+  } else {
+    match body[index] {
+      StmtNode::SLet(x) => { if expr_has_return(x.value) { true } else { stmt_list_has_return(body, index + 1) } }
+      StmtNode::SExpr(x) => { if expr_has_return(x) { true } else { stmt_list_has_return(body, index + 1) } }
+      StmtNode::SFinal(x) => { if expr_has_return(x) { true } else { stmt_list_has_return(body, index + 1) } }
+      StmtNode::SAssign(x) => { if expr_has_return(x.value) { true } else { stmt_list_has_return(body, index + 1) } }
+      StmtNode::SIndexAssign(x) => { if expr_has_return(x.target) || expr_has_return(x.index) || expr_has_return(x.value) { true } else { stmt_list_has_return(body, index + 1) } }
+      StmtNode::SReturn(x) => { true }
+      StmtNode::SWhile(x) => {
+        if stmt_list_has_return(x.body, 0) { true } else { stmt_list_has_return(body, index + 1) }
+      }
+      StmtNode::SBreak => { stmt_list_has_return(body, index + 1) }
+      StmtNode::SContinue => { stmt_list_has_return(body, index + 1) }
+    }
+  }
+}
+
+fn memo_probe_patch(buf: { data: [mut i32], len: i32 }, patch: i32, target: i32) -> { data: [mut i32], len: i32 } {
+  buf_patch32(buf, patch, target - (patch + 4))
+}
+
+fn emit_memo_probe(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { data: [mut i32], len: i32 } {
+  let hashed = emit_bytes(buf, [137, 248, 37, 255, 3, 0, 0, 193, 224, 4, 186, 16, 0, 80, 0, 72, 1, 194, 131, 58, 0]);
+  let empty_jump = emit2(hashed, 15, 132);
+  let empty_patch = buf_len(empty_jump);
+  let empty_space = push_le32(empty_jump, 0);
+  let key_check = emit3(empty_space, 57, 122, 4);
+  let collision_jump = emit2(key_check, 15, 133);
+  let collision_patch = buf_len(collision_jump);
+  let collision_space = push_le32(collision_jump, 0);
+  let function_check = emit3(collision_space, 129, 122, 8);
+  let function_imm = push_le32(function_check, function_id);
+  let function_jump = emit2(function_imm, 15, 133);
+  let function_patch = buf_len(function_jump);
+  let function_space = push_le32(function_jump, 0);
+  let hit = emit3(function_space, 139, 66, 12);
+  let hit_done = emit2(hit, 201, 195);
+  let miss_target = buf_len(hit_done);
+  let saved = emit2(hit_done, 65, 86);
+  let slot_saved = emit3(saved, 73, 137, 214);
+  let invalidated = emit_bytes(slot_saved, [65, 199, 6, 0, 0, 0, 0, 65, 137, 126, 4, 65, 199, 70, 8]);
+  let ready = push_le32(invalidated, function_id);
+  let patched_empty = memo_probe_patch(ready, empty_patch, miss_target);
+  let patched_collision = memo_probe_patch(patched_empty, collision_patch, miss_target);
+  memo_probe_patch(patched_collision, function_patch, miss_target)
+}
+
+fn emit_memo_epilogue(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  emit_bytes(buf, [65, 137, 70, 12, 65, 199, 6, 1, 0, 0, 0, 65, 94])
+}
+
+fn param_is_i32(param: ParamNode) -> bool {
+  match param {
+    ParamNode::Param(p) => {
+      match p.typ {
+        TypeNode::TI32 => { true }
+        TypeNode::TI64 => { false }
+        TypeNode::TBool => { false }
+        TypeNode::TStr => { false }
+        TypeNode::TUnit => { false }
+        TypeNode::TNever => { false }
+        TypeNode::TArray(x) => { false }
+        TypeNode::TSlice(x) => { false }
+        TypeNode::TMutSlice(x) => { false }
+        TypeNode::TTuple(x) => { false }
+        TypeNode::TRecord(x) => { false }
+        TypeNode::TEnum(x) => { false }
+      }
+    }
+  }
+}
+
+fn memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }) -> bool {
+  if len(f.params) == 1 && len(f.effects) == 0 && !stmt_list_has_return(f.body, 0) {
+    match f.return_type {
+      TypeNode::TI32 => {
+param_is_i32(f.params[0])
+      }
+      TypeNode::TI64 => { false }
+      TypeNode::TBool => { false }
+      TypeNode::TStr => { false }
+      TypeNode::TUnit => { false }
+      TypeNode::TNever => { false }
+      TypeNode::TArray(x) => { false }
+      TypeNode::TSlice(x) => { false }
+      TypeNode::TMutSlice(x) => { false }
+      TypeNode::TTuple(x) => { false }
+      TypeNode::TRecord(x) => { false }
+      TypeNode::TEnum(x) => { false }
+    }
+  } else {
+    false
   }
 }
 
@@ -1553,24 +1736,28 @@ fn emit_function(buf: { data: [mut i32], len: i32 }, node: FunctionNode, fns: Ba
       if len(f.params) > 6 {
         function_emit_error("backend supports at most six function arguments")
       } else {
-        let start = buf_len(buf);
-        let frame_pos = buf_len(buf) + 7;
-        let framed = emit_param_moves(emit_prologue(buf), len(f.params));
-        match emit_stmt_list(framed, f.body, 0, params_env(f.params), len(f.params) + 1, fns) {
-          StmtEmitResult::StmtEmitError(message) => { function_emit_error(message) }
-          StmtEmitResult::StmtEmitOk(done) => {
-            if done.has_final {
-              let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
-              let body_done = emit2(buf_patch32(done.buf, frame_pos, frame_size), 201, 195);
-              match function_env_lookup(fns, f.name) {
-                FunctionSlotResult::FunctionSlotMissing => { function_emit_error("backend missing jump-table entry") }
-                FunctionSlotResult::FunctionSlotFound(target) => {
+        match function_env_lookup(fns, f.name) {
+          FunctionSlotResult::FunctionSlotMissing => { function_emit_error("backend missing jump-table entry") }
+          FunctionSlotResult::FunctionSlotFound(target) => {
+            let start = buf_len(buf);
+            let frame_pos = buf_len(buf) + 7;
+            let framed = emit_param_moves(emit_prologue(buf), len(f.params));
+            let memoized = memoizable_function(f);
+            let prepared = if memoized { emit_memo_probe(framed, target.position) } else { framed };
+            match emit_stmt_list(prepared, f.body, 0, params_env(f.params), len(f.params) + 1, fns) {
+              StmtEmitResult::StmtEmitError(message) => { function_emit_error(message) }
+              StmtEmitResult::StmtEmitOk(done) => {
+                if done.has_final {
+                  let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
+                  let frame_done = buf_patch32(done.buf, frame_pos, frame_size);
+                  let memo_done = if memoized { emit_memo_epilogue(frame_done) } else { frame_done };
+                  let body_done = emit2(memo_done, 201, 195);
                   let patch_pos = target.position + 1;
                   function_emit_ok(buf_patch32(body_done, patch_pos, start - (patch_pos + 4)), fns)
+                } else {
+                  function_emit_error("backend function body has no final value")
                 }
               }
-            } else {
-              function_emit_error("backend function body has no final value")
             }
           }
         }
