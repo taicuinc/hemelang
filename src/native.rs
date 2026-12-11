@@ -1,0 +1,501 @@
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use crate::compiler::{Block, CompileError, Expr, Function, ModuleAst, Stmt};
+
+type Result<T> = std::result::Result<T, CompileError>;
+
+const ARG_REGS: &[&str] = &["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+
+fn i32bytes(value: i32) -> [u8; 4] { value.to_le_bytes() }
+
+fn err<T>(message: impl Into<String>) -> Result<T> { Err(CompileError(message.into())) }
+
+fn pop_reg(reg: &str) -> &'static [u8] {
+    match reg {
+        "rdi" => b"\x5f",
+        "rsi" => b"\x5e",
+        "rdx" => b"\x5a",
+        "rcx" => b"\x59",
+        "r8" => b"\x41\x58",
+        "r9" => b"\x41\x59",
+        _ => unreachable!(),
+    }
+}
+
+fn mov_rax_from(reg: &str) -> &'static [u8] {
+    match reg {
+        "rdi" => b"\x48\x89\xf8",
+        "rsi" => b"\x48\x89\xf0",
+        "rdx" => b"\x48\x89\xd0",
+        "rcx" => b"\x48\x89\xc8",
+        "r8" => b"\x4c\x89\xc0",
+        "r9" => b"\x4c\x89\xc8",
+        _ => unreachable!(),
+    }
+}
+
+fn setcc(op: &str) -> u8 {
+    match op {
+        "==" => 0x94,
+        "!=" => 0x95,
+        "<" => 0x9c,
+        "<=" => 0x9e,
+        ">" => 0x9f,
+        ">=" => 0x9d,
+        _ => unreachable!(),
+    }
+}
+
+struct FunctionEmitter<'a> {
+    f: &'a Function,
+    buf: Vec<u8>,
+    scopes: Vec<HashMap<String, (usize, bool)>>,
+    next_slot: usize,
+    call_patches: Vec<(usize, String)>,
+    frame_patch_pos: usize,
+    saved_r12_slot: Option<usize>,
+}
+
+impl<'a> FunctionEmitter<'a> {
+    fn new(f: &'a Function) -> Self {
+        Self {
+            f,
+            buf: Vec::new(),
+            scopes: vec![HashMap::new()],
+            next_slot: 0,
+            call_patches: Vec::new(),
+            frame_patch_pos: 0,
+            saved_r12_slot: None,
+        }
+    }
+
+    fn emit(&mut self, data: &[u8]) { self.buf.extend_from_slice(data); }
+
+    fn allocate(&mut self, name: &str, mutable: bool) -> usize {
+        self.next_slot += 1;
+        self.scopes.last_mut().unwrap().insert(name.to_string(), (self.next_slot, mutable));
+        self.next_slot
+    }
+
+    fn lookup(&self, name: &str) -> Result<(usize, bool)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(value) = scope.get(name) { return Ok(*value); }
+        }
+        err(format!("internal native backend error: unbound variable {name}"))
+    }
+
+    fn load_slot(&mut self, slot: usize) {
+        self.emit(b"\x48\x8b\x85");
+        self.emit(&i32bytes(-(slot as i32) * 8));
+    }
+
+    fn store_slot(&mut self, slot: usize) {
+        self.emit(b"\x48\x89\x85");
+        self.emit(&i32bytes(-(slot as i32) * 8));
+    }
+
+    fn mov_rax_imm(&mut self, value: i32) {
+        self.emit(b"\x48\xc7\xc0");
+        self.emit(&i32bytes(value));
+    }
+
+    fn is_cached_param(&self, name: &str) -> bool {
+        if self.f.params.first().map(|p| p.name.as_str()) != Some(name) {
+            return false;
+        }
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains_key(name) {
+                return index == 0;
+            }
+        }
+        false
+    }
+
+    fn emit_epilogue(&mut self) {
+        if let Some(slot) = self.saved_r12_slot {
+            self.emit(b"\x4c\x8b\xa5"); // mov r12,[rbp-disp32]
+            self.emit(&i32bytes(-(slot as i32) * 8));
+        }
+        self.emit(b"\xc9\xc3");
+    }
+
+    fn cmp_rax_zero(&mut self) { self.emit(b"\x48\x83\xf8\x00"); }
+
+    fn cmp_rax_imm(&mut self, value: i32) {
+        if (-128..=127).contains(&value) {
+            self.emit(b"\x48\x83\xf8");
+            self.emit(&[value as u8]);
+        } else {
+            self.emit(b"\x48\x3d");
+            self.emit(&i32bytes(value));
+        }
+    }
+
+    fn add_rax_imm(&mut self, value: i32) {
+        if (-128..=127).contains(&value) {
+            self.emit(b"\x48\x83\xc0");
+            self.emit(&[value as u8]);
+        } else {
+            self.emit(b"\x48\x05");
+            self.emit(&i32bytes(value));
+        }
+    }
+
+    fn sub_rax_imm(&mut self, value: i32) {
+        if (-128..=127).contains(&value) {
+            self.emit(b"\x48\x83\xe8");
+            self.emit(&[value as u8]);
+        } else {
+            self.emit(b"\x48\x2d");
+            self.emit(&i32bytes(value));
+        }
+    }
+
+    fn imul_rax_imm(&mut self, value: i32) {
+        self.emit(b"\x48\x69\xc0");
+        self.emit(&i32bytes(value));
+    }
+
+    fn inverse_jcc(op: &str) -> Result<u8> {
+        Ok(match op {
+            "==" => 0x85, // jne
+            "!=" => 0x84, // je
+            "<" => 0x8d,  // jge
+            "<=" => 0x8f, // jg
+            ">" => 0x8e,  // jle
+            ">=" => 0x8c, // jl
+            _ => return err(format!("internal native backend error: cannot invert {op}")),
+        })
+    }
+
+    fn encode_compare_operands(&mut self, left: &Expr, right: &Expr) -> Result<()> {
+        if let Expr::IntLit(value) = right {
+            self.encode_expr(left)?;
+            self.cmp_rax_imm(*value);
+            return Ok(());
+        }
+        self.encode_expr(left)?;
+        self.emit(b"\x50");
+        self.encode_expr(right)?;
+        self.emit(b"\x5b");
+        self.emit(b"\x48\x39\xc3");
+        Ok(())
+    }
+
+    fn encode_false_jump(&mut self, cond: &Expr) -> Result<usize> {
+        if let Expr::Binary(op, left, right) = cond {
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                self.encode_compare_operands(left, right)?;
+                self.emit(&[0x0f, Self::inverse_jcc(op)?]);
+                let patch = self.buf.len();
+                self.emit(b"\x00\x00\x00\x00");
+                return Ok(patch);
+            }
+        }
+        self.encode_expr(cond)?;
+        self.cmp_rax_zero();
+        self.emit(b"\x0f\x84");
+        let patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        Ok(patch)
+    }
+
+    fn compile(mut self) -> Result<(Vec<u8>, Vec<(usize, String)>)> {
+        self.emit(b"\x55");
+        self.emit(b"\x48\x89\xe5");
+        self.emit(b"\x48\x81\xec");
+        self.frame_patch_pos = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        if self.f.params.len() > ARG_REGS.len() {
+            return err("native bootstrap backend supports at most six integer arguments");
+        }
+        if self.f.params.first().is_some() {
+            let slot = self.allocate("$heme_saved_r12", false);
+            self.saved_r12_slot = Some(slot);
+            self.emit(b"\x4c\x89\xa5"); // mov [rbp-disp32],r12
+            self.emit(&i32bytes(-(slot as i32) * 8));
+        }
+        for (index, (param, reg)) in self.f.params.iter().zip(ARG_REGS.iter()).enumerate() {
+            let slot = self.allocate(&param.name, false);
+            if index == 0 {
+                self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+            } else {
+                self.emit(mov_rax_from(reg));
+                self.store_slot(slot);
+            }
+        }
+
+        self.encode_block(&self.f.body)?;
+        self.emit_epilogue();
+        let frame_size = ((self.next_slot * 8 + 15) / 16) * 16;
+        self.buf[self.frame_patch_pos..self.frame_patch_pos + 4].copy_from_slice(&i32bytes(frame_size as i32));
+        Ok((self.buf, self.call_patches))
+    }
+
+    fn encode_block(&mut self, block: &Block) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        for stmt in block {
+            self.encode_stmt(stmt)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn encode_stmt(&mut self, stmt: &Stmt) -> Result<()> {
+        match stmt {
+            Stmt::Let { name, expr, mutable, .. } => {
+                self.encode_expr(expr)?;
+                let slot = self.allocate(name, *mutable);
+                self.store_slot(slot);
+            }
+            Stmt::Assign { name, expr } => {
+                let (slot, _) = self.lookup(name)?;
+                self.encode_expr(expr)?;
+                self.store_slot(slot);
+            }
+            Stmt::Return(expr) => {
+                self.encode_expr(expr)?;
+                self.emit_epilogue();
+            }
+            Stmt::ExprStmt(expr) => self.encode_expr(expr)?,
+            Stmt::FinalExpr(expr) => self.encode_expr(expr)?,
+            Stmt::While { cond, body } => {
+                let loop_start = self.buf.len();
+                let exit_patch = self.encode_false_jump(cond)?;
+                self.encode_block(body)?;
+                self.emit(b"\xe9");
+                let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+                self.emit(&i32bytes(back));
+                let exit_target = self.buf.len() as i32;
+                let rel = exit_target - (exit_patch as i32 + 4);
+                self.buf[exit_patch..exit_patch + 4].copy_from_slice(&i32bytes(rel));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
+        match expr {
+            Expr::IntLit(value) => self.mov_rax_imm(*value),
+            Expr::BoolLit(value) => self.mov_rax_imm(if *value { 1 } else { 0 }),
+            Expr::Var(name) => {
+                if self.is_cached_param(name) {
+                    self.emit(b"\x4c\x89\xe0"); // mov rax,r12
+                } else {
+                    let (slot, _) = self.lookup(name)?;
+                    self.load_slot(slot);
+                }
+            }
+            Expr::Unary(op, inner) => {
+                self.encode_expr(inner)?;
+                match op.as_str() {
+                    "-" => self.emit(b"\x48\xf7\xd8"),
+                    "!" => {
+                        self.cmp_rax_zero();
+                        self.emit(b"\x0f\x94\xc0\x48\x0f\xb6\xc0");
+                    }
+                    _ => return err(format!("internal native backend error: unknown unary {op}")),
+                }
+            }
+            Expr::Binary(op, left, right) => {
+                if let Expr::IntLit(value) = right.as_ref() {
+                    match op.as_str() {
+                        "+" => {
+                            self.encode_expr(left)?;
+                            self.add_rax_imm(*value);
+                            return Ok(());
+                        }
+                        "-" => {
+                            self.encode_expr(left)?;
+                            self.sub_rax_imm(*value);
+                            return Ok(());
+                        }
+                        "*" => {
+                            self.encode_expr(left)?;
+                            self.imul_rax_imm(*value);
+                            return Ok(());
+                        }
+                        "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                            self.encode_expr(left)?;
+                            self.cmp_rax_imm(*value);
+                            self.emit(&[0x0f, setcc(op), 0xc0]);
+                            self.emit(b"\x48\x0f\xb6\xc0");
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                self.encode_expr(left)?;
+                self.emit(b"\x50");
+                self.encode_expr(right)?;
+                self.emit(b"\x5b");
+                match op.as_str() {
+                    "+" => self.emit(b"\x48\x01\xd8"),
+                    "-" => self.emit(b"\x48\x29\xc3\x48\x89\xd8"),
+                    "*" => self.emit(b"\x48\x0f\xaf\xc3"),
+                    "&" => self.emit(b"\x48\x21\xd8"),
+                    "|" => self.emit(b"\x48\x09\xd8"),
+                    "^" => self.emit(b"\x48\x31\xd8"),
+                    "<<" | ">>" => {
+                        self.emit(b"\x48\x89\xc1"); // mov rcx,rax (shift count)
+                        self.emit(b"\x48\x89\xd8"); // mov rax,rbx (value)
+                        self.emit(if op == "<<" { b"\x48\xd3\xe0" } else { b"\x48\xd3\xf8" });
+                    }
+                    "/" | "%" => {
+                        self.emit(b"\x48\x89\xc1");
+                        self.emit(b"\x48\x89\xd8");
+                        self.emit(b"\x48\x99");
+                        self.emit(b"\x48\xf7\xf9");
+                        if op == "%" { self.emit(b"\x48\x89\xd0"); }
+                    }
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                        self.emit(b"\x48\x39\xc3");
+                        self.emit(&[0x0f, setcc(op), 0xc0]);
+                        self.emit(b"\x48\x0f\xb6\xc0");
+                    }
+                    "&&" => self.emit(b"\x48\x21\xd8"),
+                    "||" => self.emit(b"\x48\x09\xd8"),
+                    _ => return err(format!("internal native backend error: unknown binary {op}")),
+                }
+            }
+            Expr::Call(name, args) => {
+                if args.len() > ARG_REGS.len() {
+                    return err("native bootstrap backend supports at most six integer arguments");
+                }
+                if args.len() == 1 {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x48\x89\xc7"); // mov rdi,rax
+                } else {
+                    for arg in args {
+                        self.encode_expr(arg)?;
+                        self.emit(b"\x50");
+                    }
+                    for reg in ARG_REGS[..args.len()].iter().rev() {
+                        self.emit(pop_reg(reg));
+                    }
+                }
+                self.emit(b"\xe8");
+                self.call_patches.push((self.buf.len(), name.clone()));
+                self.emit(b"\x00\x00\x00\x00");
+            }
+            Expr::If(cond, then_block, else_block) => {
+                let else_patch = self.encode_false_jump(cond)?;
+                self.encode_block(then_block)?;
+                self.emit(b"\xe9");
+                let end_patch = self.buf.len();
+                self.emit(b"\x00\x00\x00\x00");
+                let else_target = self.buf.len() as i32;
+                let rel_else = else_target - (else_patch as i32 + 4);
+                self.buf[else_patch..else_patch + 4].copy_from_slice(&i32bytes(rel_else));
+                self.encode_block(else_block)?;
+                let end_target = self.buf.len() as i32;
+                let rel_end = end_target - (end_patch as i32 + 4);
+                self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
+    if !module.functions.iter().any(|f| f.name == "main") {
+        return err("native executable requires a main function");
+    }
+
+    let mut bodies = Vec::new();
+    let mut patches = Vec::new();
+    for f in &module.functions {
+        let emitter = FunctionEmitter::new(f);
+        let (body, fn_patches) = emitter.compile()?;
+        patches.push((f.name.clone(), fn_patches));
+        bodies.push((f.name.clone(), body));
+    }
+
+    let entry_len = 15usize;
+    let mut offsets = HashMap::new();
+    let mut cursor = entry_len;
+    for (name, body) in &bodies {
+        offsets.insert(name.clone(), cursor);
+        cursor += body.len();
+    }
+
+    let mut image = Vec::new();
+    image.extend_from_slice(b"\xe8\x00\x00\x00\x00");
+    image.extend_from_slice(b"\x48\x89\xc7");
+    image.extend_from_slice(b"\xb8\x3c\x00\x00\x00");
+    image.extend_from_slice(b"\x0f\x05");
+    let entry_patch_pos = 1usize;
+
+    let mut starts = HashMap::new();
+    for (name, body) in &bodies {
+        starts.insert(name.clone(), image.len());
+        image.extend_from_slice(body);
+    }
+
+    fn patch_at(image: &mut [u8], pos: usize, target: usize) {
+        let rel = target as i32 - (pos as i32 + 4);
+        image[pos..pos + 4].copy_from_slice(&i32bytes(rel));
+    }
+
+    patch_at(&mut image, entry_patch_pos, offsets["main"]);
+    for (fn_name, fn_patches) in patches {
+        let base = starts[&fn_name];
+        for (patch_pos, target_name) in fn_patches {
+            patch_at(&mut image, base + patch_pos, offsets[&target_name]);
+        }
+    }
+
+    let elf_header_size = 64usize;
+    let phdr_size = 56usize;
+    let code_offset = elf_header_size + phdr_size;
+    let base_vaddr = 0x400000u64;
+    let total_size = (code_offset + image.len()) as u64;
+
+    let mut ident = b"\x7fELF".to_vec();
+    ident.extend([2, 1, 1, 0]);
+    ident.extend([0; 8]);
+
+    let mut ehdr = Vec::new();
+    ehdr.extend(ident);
+    ehdr.extend(2u16.to_le_bytes());
+    ehdr.extend(0x3eu16.to_le_bytes());
+    ehdr.extend(1u32.to_le_bytes());
+    ehdr.extend((base_vaddr + code_offset as u64).to_le_bytes());
+    ehdr.extend((elf_header_size as u64).to_le_bytes());
+    ehdr.extend(0u64.to_le_bytes());
+    ehdr.extend(0u32.to_le_bytes());
+    ehdr.extend((elf_header_size as u16).to_le_bytes());
+    ehdr.extend((phdr_size as u16).to_le_bytes());
+    ehdr.extend(1u16.to_le_bytes());
+    ehdr.extend(0u16.to_le_bytes());
+    ehdr.extend(0u16.to_le_bytes());
+    ehdr.extend(0u16.to_le_bytes());
+
+    let mut phdr = Vec::new();
+    phdr.extend(1u32.to_le_bytes());
+    phdr.extend(5u32.to_le_bytes());
+    phdr.extend(0u64.to_le_bytes());
+    phdr.extend(base_vaddr.to_le_bytes());
+    phdr.extend(base_vaddr.to_le_bytes());
+    phdr.extend(total_size.to_le_bytes());
+    phdr.extend(total_size.to_le_bytes());
+    phdr.extend(0x1000u64.to_le_bytes());
+
+    let mut out = ehdr;
+    out.extend(phdr);
+    out.extend(image);
+    Ok(out)
+}
+
+pub fn write_native_executable(module: &ModuleAst, output: &Path) -> Result<()> {
+    let bytes = compile_native_elf(module)?;
+    fs::write(output, bytes).map_err(|e| CompileError(format!("failed to write {}: {e}", output.display())))?;
+    let mut permissions = fs::metadata(output).map_err(|e| CompileError(e.to_string()))?.permissions();
+    permissions.set_mode(permissions.mode() | 0o111);
+    fs::set_permissions(output, permissions).map_err(|e| CompileError(e.to_string()))?;
+    Ok(())
+}

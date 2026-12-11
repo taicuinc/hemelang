@@ -1,0 +1,80 @@
+# Heme self-hosting plan
+
+The Rust implementation in `src/` is temporary bootstrap scaffolding. It is not the language, not a transpiler target, and not intended as the production compiler.
+
+A first compiler cannot be written in a language that does not yet have a running compiler. Every self-hosted language solves this with a bootstrap stage. The goal is to make that stage small, auditable, and disposable.
+
+## Bootstrap rules
+
+1. Heme is never lowered into Rust/C/Python/JavaScript source.
+2. The bootstrap compiler directly emits WASM bytecode and native machine code.
+3. Every bootstrap feature must move toward self-hosting; no convenience feature that makes the bootstrap harder to delete.
+4. The Rust implementation is deleted as a required dependency once the Heme compiler compiles itself reproducibly.
+
+## Stages
+
+### Stage 0 — current direct bootstrap
+
+Status: implemented.
+
+- Rust-hosted lexer/parser/type checker;
+- direct WASM emitter;
+- direct x86-64 ELF emitter;
+- direct native executables without libc;
+- SQLite content-addressed codebase prototype.
+
+### Stage 1 — self-hosting language subset
+
+Required next language features:
+
+- `u8`, `usize`, `i64` and exact-width integer operations;
+- arrays, slices, strings/byte strings, indexing, length;
+- heap/arena allocation and ownership intrinsics;
+- records and variants/pattern matching;
+- modules/imports;
+- file IO as a typed effect/capability;
+- enough string formatting/hashing for compiler data structures;
+- branching/jump-table-friendly control flow.
+
+### Stage 2 — compiler written in Heme
+
+Write these components in Heme itself:
+
+- lexer and lossless parser;
+- canonical AST and semantic hashing;
+- type/effect checker;
+- WASM emitter;
+- x86-64 emitter;
+- SQLite codebase reader/writer through a narrow runtime capability.
+
+The Rust bootstrap compiles this Heme compiler once into `heme-stage1`.
+
+### Stage 3 — reproduction gate
+
+Use `heme-stage1` to compile the same Heme compiler source into `heme-stage2`.
+
+Required acceptance checks:
+
+- `heme-stage1` and `heme-stage2` produce byte-identical output for the compiler input, or a documented canonicalization explains any difference;
+- both pass the compiler test suite;
+- both compile all language fixtures;
+- their emitted WASM/native artifacts match golden hashes;
+- no Rust compiler invocation is required after this point.
+
+### Stage 4 — delete the bootstrap
+
+- remove the Rust compiler implementation from the default build;
+- keep only a signed, auditable stage0 seed artifact for disaster recovery or new-platform bootstrapping;
+- future Heme compilers are compiled by the previous Heme compiler;
+- content-addressed codebase history records the compiler chain for trust and reproducibility.
+
+## Immediate engineering order
+
+1. arrays/slices/strings and memory model;
+2. records/variants and pattern matching;
+3. modules and content-addressed imports;
+4. file/console effects;
+5. Heme lexer in Heme;
+6. Heme parser/type checker in Heme;
+7. direct backend port to Heme;
+8. stage1/stage2 reproduction gate.

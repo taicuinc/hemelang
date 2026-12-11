@@ -1,0 +1,8 @@
+# Syntax reservation only: bootstrap parses effect annotations but does not yet implement handlers.
+fn pure_add(a: i32, b: i32) -> i32 {
+  a + b
+}
+
+fn main() -> i32 with io {
+  pure_add(40, 2)
+}

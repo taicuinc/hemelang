@@ -1,0 +1,141 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use heme::codebase;
+use heme::compiler::{self, compile_wasm, parse, typecheck};
+use heme::native::write_native_executable;
+
+fn usage() {
+    eprintln!("heme bootstrap compiler");
+    eprintln!("usage:");
+    eprintln!("  heme check <input.heme>");
+    eprintln!("  heme compile <input.heme> [-o output.wasm]");
+    eprintln!("  heme native <input.heme> [-o output]");
+    eprintln!("  heme ingest <input.heme> [--db .heme/codebase.db]");
+    eprintln!("  heme worktree create <name> [--parent main] [--db .heme/codebase.db]");
+    eprintln!("  heme worktree list [--db .heme/codebase.db]");
+    eprintln!("  heme merge <base> <ours> <theirs> -o <output> [--db .heme/codebase.db]");
+}
+
+fn read_input(path: &str) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))
+}
+
+fn parse_checked(path: &str) -> Result<compiler::ModuleAst, String> {
+    let source = read_input(path)?;
+    let module = parse(&source).map_err(|e| e.to_string())?;
+    typecheck(&module).map_err(|e| e.to_string())?;
+    Ok(module)
+}
+
+fn output_arg(args: &[String], default: PathBuf) -> PathBuf {
+    args.iter().position(|a| a == "-o")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or(default)
+}
+
+fn flag_value(args: &[String], flag: &str, default: &str) -> String {
+    args.iter().position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() < 2 {
+        usage();
+        return Err("missing command or input".into());
+    }
+    let command = args[0].as_str();
+    if command == "worktree" || command == "merge" {
+        return run_codebase_command(&args);
+    }
+    let input = args[1].as_str();
+    match command {
+        "check" => {
+            let module = parse_checked(input)?;
+            println!("ok: {} function(s)", module.functions.len());
+        }
+        "compile" => {
+            let module = parse_checked(input)?;
+            let wasm = compile_wasm(&module).map_err(|e| e.to_string())?;
+            let out = output_arg(&args, PathBuf::from(input).with_extension("wasm"));
+            fs::write(&out, &wasm).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            println!("wrote {} ({} bytes)", out.display(), wasm.len());
+        }
+        "native" => {
+            let module = parse_checked(input)?;
+            let out = output_arg(&args, PathBuf::from(input).with_extension(""));
+            write_native_executable(&module, &out).map_err(|e| e.to_string())?;
+            let size = fs::metadata(&out).map_err(|e| e.to_string())?.len();
+            println!("wrote {} ({size} bytes)", out.display());
+        }
+        "ingest" => {
+            let db = PathBuf::from(flag_value(&args, "--db", ".heme/codebase.db"));
+            let conn = codebase::connect(&db).map_err(|e| e.to_string())?;
+            let source = read_input(input)?;
+            let hashes = codebase::ingest_source(&conn, &PathBuf::from(input), &source).map_err(|e| e.to_string())?;
+            for hash in hashes { println!("{hash}"); }
+        }
+        _ => {
+            usage();
+            return Err(format!("unknown command {command:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn run_codebase_command(args: &[String]) -> Result<(), String> {
+    let db = PathBuf::from(flag_value(args, "--db", ".heme/codebase.db"));
+    let conn = codebase::connect(&db).map_err(|e| e.to_string())?;
+    match args[0].as_str() {
+        "worktree" => {
+            if args.len() < 2 { return Err("worktree requires create|list".into()); }
+            match args[1].as_str() {
+                "create" => {
+                    let name = args.get(2).ok_or("worktree create requires a name")?;
+                    let parent = args.iter().position(|a| a == "--parent").and_then(|i| args.get(i + 1)).map(String::as_str);
+                    codebase::create_worktree(&conn, name, parent).map_err(|e| e.to_string())?;
+                    println!("created zero-copy worktree {name}");
+                }
+                "list" => {
+                    for (name, parent, created) in codebase::list_worktrees(&conn).map_err(|e| e.to_string())? {
+                        println!("{name}\tparent={}\tcreated={created:.0}", parent.unwrap_or_else(|| "-".into()));
+                    }
+                }
+                other => return Err(format!("unknown worktree action {other:?}")),
+            }
+        }
+        "merge" => {
+            if args.len() < 4 { return Err("merge requires base ours theirs".into()); }
+            let base = read_input(&args[1])?;
+            let ours = read_input(&args[2])?;
+            let theirs = read_input(&args[3])?;
+            let (merged, conflicts) = codebase::merge_sources(&base, &ours, &theirs).map_err(|e| e.to_string())?;
+            codebase::record_merge(&conn, &base, &ours, &theirs, &merged, &conflicts).map_err(|e| e.to_string())?;
+            if !conflicts.is_empty() {
+                for conflict in conflicts { eprintln!("semantic conflict: {conflict}"); }
+                return Err("semantic merge failed".into());
+            }
+            let out = output_arg(args, PathBuf::from("merged.heme"));
+            fs::write(&out, merged).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            println!("wrote {}", out.display());
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("heme: error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}

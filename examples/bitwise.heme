@@ -1,0 +1,8 @@
+# Bitwise and shift operators lower directly to x86-64/WebAssembly instructions.
+fn mix(x: i32) -> i32 {
+  ((x & 7) ^ (x << 2)) | (x >> 1)
+}
+
+fn main() -> i32 {
+  mix(11)
+}

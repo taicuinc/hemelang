@@ -1,0 +1,68 @@
+# Heme
+
+Heme is a greenfield agent-native systems programming language inspired by [Blood](https://blood-lang.org/) and [Bend](https://bend-lang.org/).
+
+Heme is a **real compiled language**, not a wrapper, macro layer, DSL, or transpiler. The compiler has its own lexer, parser, type checker, intermediate representation decisions, direct WebAssembly bytecode emitter, and direct x86-64 machine-code/ELF emitter.
+
+The current compiler is a temporary Rust bootstrap. It exists only because a first compiler must execute before Heme can compile itself; it is not the language definition and does not translate Heme into Rust. The roadmap is explicit: replace the bootstrap with a self-hosted Heme compiler as soon as the core language can express it. See [SELF_HOSTING.md](SELF_HOSTING.md).
+
+## Current executable prototype
+
+Implemented in `src/`:
+
+- handwritten lexer/parser/type checker;
+- `i32`, `bool`, `unit`;
+- functions, recursion, mutable locals, assignment, `while`, `if/else`, arithmetic/comparison/logical/bitwise/shift operators;
+- direct WebAssembly binary emission;
+- direct static x86-64 Linux ELF machine-code emission without libc, assembler text, C, or another language intermediate;
+- SQLite content-addressed definition store;
+- zero-copy worktree metadata;
+- initial semantic definition-level three-way merge.
+
+Read [LANGUAGE_SPEC.md](LANGUAGE_SPEC.md) for the target design: effects, proofs, quantities, metaprogramming, semantic merging, zero-cost worktrees, WASM components, parallelism, and benchmark discipline. Read [BENCHMARKS.md](BENCHMARKS.md) for the current honest Rust comparison baseline.
+
+## Build and run
+
+```sh
+cd heme-lang
+cargo build
+
+# Type-check
+./target/debug/heme check examples/fib.heme
+
+# Compile directly to WebAssembly bytecode
+./target/debug/heme compile examples/fib.heme -o fib.wasm
+
+# Compile directly to a native static x86-64 Linux ELF executable
+./target/debug/heme native examples/fib.heme -o fib-native
+./fib-native
+echo $?
+# => 55
+
+# Run tests
+cargo test
+```
+
+The resulting native executable is not a Heme bytecode interpreter or wrapper binary. It contains x86-64 machine code emitted by the Heme compiler and exits through the Linux syscall interface directly.
+
+## Codebase database prototype
+
+```sh
+./target/debug/heme ingest examples/fib.heme --db .heme/codebase.db
+./target/debug/heme worktree create experiment --parent main --db .heme/codebase.db
+./target/debug/heme worktree list --db .heme/codebase.db
+```
+
+## Repository layout
+
+- `src/compiler.rs` — lexer, parser, type checker, canonical AST, direct WASM emitter
+- `src/native.rs` — direct x86-64 Linux ELF machine-code emitter
+- `src/codebase.rs` — SQLite content-addressed definitions, worktrees, semantic merge prototype
+- `src/main.rs` — command-line interface
+- `examples/` — Heme examples
+- `tests/` — Rust integration tests for WASM/native/codebase behavior
+- `LANGUAGE_SPEC.md` — target language specification
+
+## Honest status
+
+This is an early compiler seed, not the full language. The direct compilation pipeline is real and tested, but effects, proofs, dependent/refinement types, arrays, strings, metaprogramming, parallel runtime, GPU, full WASI, optimization, complete semantic merge, and self-hosting are still ahead.

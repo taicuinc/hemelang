@@ -1,0 +1,1036 @@
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub struct CompileError(pub String);
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+pub type Result<T> = std::result::Result<T, CompileError>;
+
+fn err<T>(message: impl Into<String>) -> Result<T> {
+    Err(CompileError(message.into()))
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: String,
+    pub value: String,
+    pub pos: usize,
+    pub end: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+const KEYWORDS: &[&str] = &[
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with",
+];
+const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>"];
+const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^";
+
+pub fn lex(source: &str) -> Result<Vec<Token>> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_whitespace() {
+            if bytes[i] == b'\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+        let start = i;
+        let start_line = line;
+        let start_col = col;
+        if c.is_ascii_alphabetic() || c == '_' {
+            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let value = source[start..i].to_string();
+            let kind = if KEYWORDS.contains(&value.as_str()) { value.clone() } else { "ident".to_string() };
+            tokens.push(Token { kind, value, pos: start, end: i, line: start_line, col: start_col });
+            continue;
+        }
+        if c.is_ascii_digit() {
+            while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
+                i += 1;
+                col += 1;
+            }
+            tokens.push(Token {
+                kind: "int".to_string(),
+                value: source[start..i].to_string(),
+                pos: start,
+                end: i,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+        if i + 2 <= bytes.len() {
+            let pair = &source[i..usize::min(i + 2, bytes.len())];
+            if TWO_CHAR.contains(&pair) {
+                i += 2;
+                col += 2;
+                tokens.push(Token { kind: pair.to_string(), value: pair.to_string(), pos: start, end: i, line: start_line, col: start_col });
+                continue;
+            }
+        }
+        if ONE_CHAR.contains(c) {
+            i += 1;
+            col += 1;
+            tokens.push(Token { kind: c.to_string(), value: c.to_string(), pos: start, end: i, line: start_line, col: start_col });
+            continue;
+        }
+        return err(format!("lex error at {start_line}:{start_col}: unexpected character {c:?}"));
+    }
+    tokens.push(Token { kind: "eof".to_string(), value: String::new(), pos: source.len(), end: source.len(), line, col });
+    Ok(tokens)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    I32,
+    Bool,
+    Unit,
+    Never,
+}
+
+impl Type {
+    fn parse(text: &str, line: usize, col: usize) -> Result<Type> {
+        match text {
+            "i32" => Ok(Type::I32),
+            "bool" => Ok(Type::Bool),
+            "unit" => Ok(Type::Unit),
+            _ => err(format!("parse error at {line}:{col}: unknown type {text:?} in bootstrap compiler")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Type::I32 => "i32",
+            Type::Bool => "bool",
+            Type::Unit => "unit",
+            Type::Never => "never",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub typ: Type,
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    IntLit(i32),
+    BoolLit(bool),
+    Var(String),
+    Unary(String, Box<Expr>),
+    Binary(String, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+    If(Box<Expr>, Block, Block),
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let { name: String, typ: Option<Type>, expr: Expr, mutable: bool },
+    Assign { name: String, expr: Expr },
+    Return(Expr),
+    ExprStmt(Expr),
+    FinalExpr(Expr),
+    While { cond: Expr, body: Block },
+}
+
+pub type Block = Vec<Stmt>;
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub effects: Vec<String>,
+    pub body: Block,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModuleAst {
+    pub functions: Vec<Function>,
+}
+
+pub struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    index: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(source: &'a str) -> Result<Self> {
+        Ok(Self { source, tokens: lex(source)?, index: 0 })
+    }
+
+    fn peek(&self, offset: usize) -> &Token {
+        &self.tokens[usize::min(self.index + offset, self.tokens.len() - 1)]
+    }
+
+    fn at(&self, kind: &str) -> bool {
+        self.peek(0).kind == kind
+    }
+
+    fn take(&mut self, kind: Option<&str>) -> Result<Token> {
+        let tok = self.peek(0).clone();
+        if let Some(kind) = kind {
+            if tok.kind != kind {
+                return err(format!("parse error at {}:{}: expected {kind:?}, got {:?}",
+                    tok.line, tok.col, tok.value));
+            }
+        }
+        self.index += 1;
+        Ok(tok)
+    }
+
+    fn accept(&mut self, kind: &str) -> bool {
+        if self.at(kind) {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn parse_module(&mut self) -> Result<ModuleAst> {
+        let mut functions = Vec::new();
+        while !self.at("eof") {
+            functions.push(self.parse_function()?);
+        }
+        Ok(ModuleAst { functions })
+    }
+
+    fn parse_function(&mut self) -> Result<Function> {
+        let start_tok = self.take(Some("fn"))?;
+        let name = self.take(Some("ident"))?.value;
+        self.take(Some("("))?;
+        let mut params = Vec::new();
+        if !self.at(")") {
+            loop {
+                let pname = self.take(Some("ident"))?.value;
+                self.take(Some(":"))?;
+                let ptype = self.parse_type()?;
+                params.push(Param { name: pname, typ: ptype });
+                if !self.accept(",") { break; }
+            }
+        }
+        self.take(Some(")"))?;
+        self.take(Some("->"))?;
+        let return_type = self.parse_type()?;
+        let mut effects = Vec::new();
+        if self.accept("with") {
+            loop {
+                effects.push(self.take(Some("ident"))?.value);
+                if !self.accept(",") { break; }
+            }
+        }
+        let body = self.parse_block()?;
+        let end = self.tokens[self.index - 1].end;
+        let _ = self.source;
+        Ok(Function { name, params, return_type, effects, body, start: start_tok.pos, end })
+    }
+
+    fn parse_type(&mut self) -> Result<Type> {
+        let tok = self.take(Some("ident"))?;
+        Type::parse(&tok.value, tok.line, tok.col)
+    }
+
+    fn parse_block(&mut self) -> Result<Block> {
+        self.take(Some("{"))?;
+        let mut statements = Vec::new();
+        while !self.at("}") {
+            if self.at("eof") {
+                return err("parse error: unterminated block");
+            }
+            statements.push(self.parse_statement()?);
+        }
+        self.take(Some("}"))?;
+        Ok(statements)
+    }
+
+    fn parse_statement(&mut self) -> Result<Stmt> {
+        if self.at("let") {
+            return self.parse_let();
+        }
+        if self.at("return") {
+            self.take(None)?;
+            let expr = self.parse_expr()?;
+            self.take(Some(";"))?;
+            return Ok(Stmt::Return(expr));
+        }
+        if self.at("while") {
+            self.take(None)?;
+            let cond = self.parse_expr()?;
+            let body = self.parse_block()?;
+            self.accept(";");
+            return Ok(Stmt::While { cond, body });
+        }
+        if self.at("ident") && self.peek(1).kind == "=" {
+            let name = self.take(Some("ident"))?.value;
+            self.take(Some("="))?;
+            let expr = self.parse_expr()?;
+            self.take(Some(";"))?;
+            return Ok(Stmt::Assign { name, expr });
+        }
+        let expr = self.parse_expr()?;
+        if self.accept(";") {
+            return Ok(Stmt::ExprStmt(expr));
+        }
+        if !self.at("}") {
+            let tok = self.peek(0);
+            return err(format!("parse error at {}:{}: expected ';' or end of block", tok.line, tok.col));
+        }
+        Ok(Stmt::FinalExpr(expr))
+    }
+
+    fn parse_let(&mut self) -> Result<Stmt> {
+        self.take(Some("let"))?;
+        let mutable = self.accept("mut");
+        let name = self.take(Some("ident"))?.value;
+        let typ = if self.accept(":") { Some(self.parse_type()?) } else { None };
+        self.take(Some("="))?;
+        let expr = self.parse_expr()?;
+        self.take(Some(";"))?;
+        Ok(Stmt::Let { name, typ, expr, mutable })
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr> { self.parse_or() }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_and()?;
+        while self.accept("||") {
+            expr = Expr::Binary("||".into(), Box::new(expr), Box::new(self.parse_and()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_bit_or()?;
+        while self.accept("&&") {
+            expr = Expr::Binary("&&".into(), Box::new(expr), Box::new(self.parse_bit_or()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_bit_xor()?;
+        while self.accept("|") {
+            expr = Expr::Binary("|".into(), Box::new(expr), Box::new(self.parse_bit_xor()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_bit_and()?;
+        while self.accept("^") {
+            expr = Expr::Binary("^".into(), Box::new(expr), Box::new(self.parse_bit_and()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_equality()?;
+        while self.accept("&") {
+            expr = Expr::Binary("&".into(), Box::new(expr), Box::new(self.parse_equality()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_equality(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_comparison()?;
+        while self.at("==") || self.at("!=") {
+            let op = self.take(None)?.kind;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_comparison()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_shift()?;
+        while self.at("<") || self.at("<=") || self.at(">") || self.at(">=") {
+            let op = self.take(None)?.kind;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_shift()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_additive()?;
+        while self.at("<<") || self.at(">>") {
+            let op = self.take(None)?.kind;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_additive()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_multiplicative()?;
+        while self.at("+") || self.at("-") {
+            let op = self.take(None)?.kind;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_multiplicative()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_unary()?;
+        while self.at("*") || self.at("/") || self.at("%") {
+            let op = self.take(None)?.kind;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_unary()?));
+        }
+        Ok(expr)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr> {
+        if self.at("-") || self.at("!") {
+            let op = self.take(None)?.kind;
+            return Ok(Expr::Unary(op, Box::new(self.parse_unary()?)));
+        }
+        self.parse_call()
+    }
+
+    fn parse_call(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_primary()?;
+        while self.at("(") {
+            let name = match expr {
+                Expr::Var(name) => name,
+                _ => return err("parse error: only direct function calls are supported in the bootstrap compiler"),
+            };
+            self.take(Some("("))?;
+            let mut args = Vec::new();
+            if !self.at(")") {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.accept(",") { break; }
+                }
+            }
+            self.take(Some(")"))?;
+            expr = Expr::Call(name, args);
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr> {
+        let tok = self.peek(0).clone();
+        if self.accept("int") {
+            let value = tok.value.parse::<i32>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i32 literal", tok.line, tok.col)))?;
+            return Ok(Expr::IntLit(value));
+        }
+        if self.accept("true") { return Ok(Expr::BoolLit(true)); }
+        if self.accept("false") { return Ok(Expr::BoolLit(false)); }
+        if self.accept("ident") { return Ok(Expr::Var(tok.value)); }
+        if self.accept("(") {
+            let expr = self.parse_expr()?;
+            self.take(Some(")"))?;
+            return Ok(expr);
+        }
+        if self.accept("if") {
+            let cond = self.parse_expr()?;
+            let then_block = self.parse_block()?;
+            self.take(Some("else"))?;
+            let else_block = self.parse_block()?;
+            return Ok(Expr::If(Box::new(cond), then_block, else_block));
+        }
+        err(format!("parse error at {}:{}: expected expression, got {:?}", tok.line, tok.col, tok.value))
+    }
+}
+
+pub fn parse(source: &str) -> Result<ModuleAst> {
+    Parser::new(source)?.parse_module()
+}
+
+#[derive(Clone)]
+pub struct Signature {
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
+pub struct TypeChecker<'a> {
+    module: &'a ModuleAst,
+    functions: HashMap<String, Signature>,
+}
+
+impl<'a> TypeChecker<'a> {
+    pub fn new(module: &'a ModuleAst) -> Result<Self> {
+        let mut functions = HashMap::new();
+        for f in &module.functions {
+            if functions.insert(f.name.clone(), Signature {
+                params: f.params.iter().map(|p| p.typ).collect(),
+                result: f.return_type,
+            }).is_some() {
+                return err("type error: duplicate function name");
+            }
+        }
+        Ok(Self { module, functions })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        for f in &self.module.functions {
+            self.check_function(f)?;
+        }
+        Ok(())
+    }
+
+    fn check_function(&self, f: &Function) -> Result<()> {
+        let mut env = vec![HashMap::new()];
+        for p in &f.params {
+            if env.last_mut().unwrap().insert(p.name.clone(), (p.typ, false)).is_some() {
+                return err(format!("type error in {}: duplicate parameter {}", f.name, p.name));
+            }
+        }
+        let body_type = self.check_block(&f.body, &mut env, f)?;
+        if body_type != Type::Never && body_type != f.return_type {
+            return err(format!(
+                "type error in {}: body returns {}, declared return type is {}",
+                f.name, body_type.as_str(), f.return_type.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, env: &[HashMap<String, (Type, bool)>], name: &str) -> Option<(Type, bool)> {
+        env.iter().rev().find_map(|scope| scope.get(name).copied())
+    }
+
+    fn check_block(&self, block: &Block, env: &mut Vec<HashMap<String, (Type, bool)>>, f: &Function) -> Result<Type> {
+        env.push(HashMap::new());
+        let mut result = Type::Unit;
+        for stmt in block {
+            match stmt {
+                Stmt::Let { name, typ, expr, mutable, .. } => {
+                    let expr_type = self.check_expr(expr, env, f)?;
+                    let resolved = typ.unwrap_or(expr_type);
+                    if resolved != expr_type {
+                        return err(format!("type error in {}: let {name} is {}, initializer is {}",
+                            f.name, resolved.as_str(), expr_type.as_str()));
+                    }
+                    if env.last().unwrap().contains_key(name) {
+                        return err(format!("type error in {}: duplicate local {name}", f.name));
+                    }
+                    env.last_mut().unwrap().insert(name.clone(), (resolved, *mutable));
+                    result = Type::Unit;
+                }
+                Stmt::Assign { name, expr } => {
+                    let Some((typ, mutable)) = self.lookup(env, name) else {
+                        return err(format!("type error in {}: unknown variable {name}", f.name));
+                    };
+                    if !mutable {
+                        return err(format!("type error in {}: cannot assign immutable variable {name}", f.name));
+                    }
+                    let expr_type = self.check_expr(expr, env, f)?;
+                    if expr_type != typ {
+                        return err(format!("type error in {}: assignment to {name} expects {}, got {}",
+                            f.name, typ.as_str(), expr_type.as_str()));
+                    }
+                    result = Type::Unit;
+                }
+                Stmt::Return(expr) => {
+                    let expr_type = self.check_expr(expr, env, f)?;
+                    if expr_type != f.return_type {
+                        return err(format!("type error in {}: return expects {}, got {}",
+                            f.name, f.return_type.as_str(), expr_type.as_str()));
+                    }
+                    result = Type::Never;
+                }
+                Stmt::ExprStmt(expr) => {
+                    self.check_expr(expr, env, f)?;
+                    result = Type::Unit;
+                }
+                Stmt::FinalExpr(expr) => {
+                    result = self.check_expr(expr, env, f)?;
+                }
+                Stmt::While { cond, body } => {
+                    let cond_type = self.check_expr(cond, env, f)?;
+                    if cond_type != Type::Bool {
+                        return err(format!("type error in {}: while condition must be bool, got {}", f.name, cond_type.as_str()));
+                    }
+                    self.check_block(body, env, f)?;
+                    result = Type::Unit;
+                }
+            }
+        }
+        env.pop();
+        Ok(result)
+    }
+
+    fn check_expr(&self, expr: &Expr, env: &mut Vec<HashMap<String, (Type, bool)>>, f: &Function) -> Result<Type> {
+        match expr {
+            Expr::IntLit(_) => Ok(Type::I32),
+            Expr::BoolLit(_) => Ok(Type::Bool),
+            Expr::Var(name) => {
+                if let Some((typ, _)) = self.lookup(env, name) {
+                    Ok(typ)
+                } else {
+                    err(format!("type error in {}: unknown variable {name}", f.name))
+                }
+            }
+            Expr::Unary(op, inner) => {
+                let inner_type = self.check_expr(inner, env, f)?;
+                match (op.as_str(), inner_type) {
+                    ("-", Type::I32) => Ok(Type::I32),
+                    ("!", Type::Bool) => Ok(Type::Bool),
+                    _ => err(format!("type error in {}: unary {op} cannot apply to {}", f.name, inner_type.as_str())),
+                }
+            }
+            Expr::Binary(op, left, right) => {
+                let lt = self.check_expr(left, env, f)?;
+                let rt = self.check_expr(right, env, f)?;
+                match op.as_str() {
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                        if lt == Type::I32 && rt == Type::I32 { Ok(Type::I32) } else {
+                            err(format!("type error in {}: arithmetic requires i32 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        }
+                    }
+                    "<" | "<=" | ">" | ">=" => {
+                        if lt == Type::I32 && rt == Type::I32 { Ok(Type::Bool) } else {
+                            err(format!("type error in {}: comparison requires i32 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        }
+                    }
+                    "==" | "!=" => {
+                        if lt == rt { Ok(Type::Bool) } else {
+                            err(format!("type error in {}: equality operands differ: {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        }
+                    }
+                    "&&" | "||" => {
+                        if lt == Type::Bool && rt == Type::Bool { Ok(Type::Bool) } else {
+                            err(format!("type error in {}: logical operators require bool operands", f.name))
+                        }
+                    }
+                    _ => err(format!("internal error: unknown operator {op}")),
+                }
+            }
+            Expr::Call(name, args) => {
+                let Some(sig) = self.functions.get(name) else {
+                    return err(format!("type error in {}: unknown function {name}", f.name));
+                };
+                if args.len() != sig.params.len() {
+                    return err(format!("type error in {}: {name} expects {} args, got {}", f.name, sig.params.len(), args.len()));
+                }
+                for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
+                    let actual = self.check_expr(arg, env, f)?;
+                    if actual != *expected {
+                        return err(format!("type error in {}: argument {} to {name} expects {}, got {}",
+                            f.name, index + 1, expected.as_str(), actual.as_str()));
+                    }
+                }
+                Ok(sig.result)
+            }
+            Expr::If(cond, then_block, else_block) => {
+                let cond_type = self.check_expr(cond, env, f)?;
+                if cond_type != Type::Bool {
+                    return err(format!("type error in {}: if condition must be bool, got {}", f.name, cond_type.as_str()));
+                }
+                let tt = self.check_block(then_block, env, f)?;
+                let et = self.check_block(else_block, env, f)?;
+                if tt == et { Ok(tt) }
+                else if tt == Type::Never { Ok(et) }
+                else if et == Type::Never { Ok(tt) }
+                else {
+                    err(format!("type error in {}: if branches return {} and {}", f.name, tt.as_str(), et.as_str()))
+                }
+            }
+        }
+    }
+}
+
+pub fn typecheck(module: &ModuleAst) -> Result<()> {
+    TypeChecker::new(module)?.check()
+}
+
+pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
+    module.functions.iter().map(|f| (
+        f.name.clone(),
+        Signature { params: f.params.iter().map(|p| p.typ).collect(), result: f.return_type },
+    )).collect()
+}
+
+pub fn uleb(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 { byte |= 0x80; }
+        out.push(byte);
+        if value == 0 { return out; }
+    }
+}
+
+pub fn sleb(mut value: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        let sign = byte & 0x40 != 0;
+        let done = (value == 0 && !sign) || (value == -1 && sign);
+        if !done { byte |= 0x80; }
+        out.push(byte);
+        if done { return out; }
+    }
+}
+
+fn vec_bytes(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = uleb(items.len() as u64);
+    for item in items { out.extend(item); }
+    out
+}
+
+fn name_bytes(value: &str) -> Vec<u8> {
+    let mut out = uleb(value.len() as u64);
+    out.extend(value.as_bytes());
+    out
+}
+
+fn section(id: u8, payload: Vec<u8>) -> Vec<u8> {
+    let mut out = vec![id];
+    out.extend(uleb(payload.len() as u64));
+    out.extend(payload);
+    out
+}
+
+struct WasmFunctionCompiler<'a> {
+    signatures: &'a HashMap<String, Signature>,
+    function_indices: &'a HashMap<String, usize>,
+    locals: Vec<Type>,
+    scopes: Vec<HashMap<String, (usize, Type, bool)>>,
+}
+
+impl<'a> WasmFunctionCompiler<'a> {
+    fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>) -> Self {
+        let locals = f.params.iter().map(|p| p.typ).collect::<Vec<_>>();
+        let mut root = HashMap::new();
+        for (index, p) in f.params.iter().enumerate() {
+            root.insert(p.name.clone(), (index, p.typ, false));
+        }
+        Self { signatures, function_indices, locals, scopes: vec![root] }
+    }
+
+    fn lookup(&self, name: &str) -> (usize, Type, bool) {
+        for scope in self.scopes.iter().rev() {
+            if let Some(value) = scope.get(name) { return *value; }
+        }
+        panic!("internal wasm backend error: unbound variable {name}")
+    }
+
+    fn infer_expr(&self, expr: &Expr) -> Type {
+        match expr {
+            Expr::IntLit(_) => Type::I32,
+            Expr::BoolLit(_) => Type::Bool,
+            Expr::Var(name) => self.lookup(name).1,
+            Expr::Unary(op, _) => if op == "!" { Type::Bool } else { Type::I32 },
+            Expr::Binary(op, _, _) => match op.as_str() {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
+                _ => Type::Bool,
+            },
+            Expr::Call(name, _) => self.signatures[name].result,
+            Expr::If(_, then_block, else_block) => {
+                let tt = self.infer_block(then_block);
+                let et = self.infer_block(else_block);
+                if tt == et { tt } else if tt == Type::Never { et } else { tt }
+            }
+        }
+    }
+
+    fn infer_block(&self, block: &Block) -> Type {
+        for stmt in block.iter().rev() {
+            return match stmt {
+                Stmt::FinalExpr(expr) => self.infer_expr(expr),
+                Stmt::Return(_) => Type::Never,
+                _ => Type::Unit,
+            };
+        }
+        Type::Unit
+    }
+
+    fn encode_expr(&mut self, expr: &Expr) -> Vec<u8> {
+        match expr {
+            Expr::IntLit(value) => {
+                let mut out = vec![0x41];
+                out.extend(sleb(*value as i64));
+                out
+            }
+            Expr::BoolLit(value) => {
+                let mut out = vec![0x41];
+                out.extend(sleb(if *value { 1 } else { 0 }));
+                out
+            }
+            Expr::Var(name) => {
+                let (index, _, _) = self.lookup(name);
+                let mut out = vec![0x20];
+                out.extend(uleb(index as u64));
+                out
+            }
+            Expr::Unary(op, inner) => {
+                let mut out = self.encode_expr(inner);
+                match op.as_str() {
+                    "!" => out.push(0x45),
+                    "-" => {
+                        let mut prefixed = vec![0x41, 0x00];
+                        prefixed.extend(out);
+                        prefixed.push(0x6b);
+                        return prefixed;
+                    }
+                    _ => panic!("unknown unary {op}"),
+                }
+                out
+            }
+            Expr::Binary(op, left, right) => {
+                if op == "&&" || op == "||" {
+                    let mut out = self.encode_expr(left);
+                    out.extend([0x04, 0x7f]);
+                    if op == "&&" {
+                        out.extend(self.encode_expr(right));
+                        out.extend([0x05, 0x41, 0x00, 0x0b]);
+                    } else {
+                        out.extend([0x41, 0x01, 0x05]);
+                        out.extend(self.encode_expr(right));
+                        out.push(0x0b);
+                    }
+                    return out;
+                }
+                let mut out = self.encode_expr(left);
+                out.extend(self.encode_expr(right));
+                let opcode = match op.as_str() {
+                    "+" => 0x6a, "-" => 0x6b, "*" => 0x6c, "/" => 0x6d, "%" => 0x6f,
+                    "&" => 0x71, "|" => 0x72, "^" => 0x73, "<<" => 0x74, ">>" => 0x75,
+                    "==" => 0x46, "!=" => 0x47, "<" => 0x48, "<=" => 0x4c,
+                    ">" => 0x4a, ">=" => 0x4e,
+                    _ => panic!("unknown binary {op}"),
+                };
+                out.push(opcode);
+                out
+            }
+            Expr::Call(name, args) => {
+                let mut out = Vec::new();
+                for arg in args { out.extend(self.encode_expr(arg)); }
+                out.push(0x10);
+                out.extend(uleb(self.function_indices[name] as u64));
+                out
+            }
+            Expr::If(cond, then_block, else_block) => {
+                let result_type = self.infer_expr(expr);
+                let mut out = self.encode_expr(cond);
+                out.push(0x04);
+                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { 0x7f });
+                out.extend(self.encode_block(then_block));
+                out.push(0x05);
+                out.extend(self.encode_block(else_block));
+                out.push(0x0b);
+                out
+            }
+        }
+    }
+
+    fn encode_block(&mut self, block: &Block) -> Vec<u8> {
+        self.scopes.push(HashMap::new());
+        let mut out = Vec::new();
+        for stmt in block { out.extend(self.encode_stmt(stmt)); }
+        self.scopes.pop();
+        out
+    }
+
+    fn encode_stmt(&mut self, stmt: &Stmt) -> Vec<u8> {
+        match stmt {
+            Stmt::Let { name, expr, mutable, .. } => {
+                let mut out = self.encode_expr(expr);
+                let typ = self.infer_expr(expr);
+                let index = self.locals.len();
+                self.locals.push(typ);
+                self.scopes.last_mut().unwrap().insert(name.clone(), (index, typ, *mutable));
+                out.push(0x21);
+                out.extend(uleb(index as u64));
+                out
+            }
+            Stmt::Assign { name, expr } => {
+                let (index, _, _) = self.lookup(name);
+                let mut out = self.encode_expr(expr);
+                out.push(0x21);
+                out.extend(uleb(index as u64));
+                out
+            }
+            Stmt::Return(expr) => {
+                let mut out = self.encode_expr(expr);
+                out.push(0x0f);
+                out
+            }
+            Stmt::ExprStmt(expr) => {
+                let mut out = self.encode_expr(expr);
+                if self.infer_expr(expr) != Type::Unit { out.push(0x1a); }
+                out
+            }
+            Stmt::FinalExpr(expr) => self.encode_expr(expr),
+            Stmt::While { cond, body } => {
+                let mut out = vec![0x02, 0x40, 0x03, 0x40];
+                out.extend(self.encode_expr(cond));
+                out.extend([0x45, 0x0d, 0x01]);
+                out.extend(self.encode_block(body));
+                out.extend([0x0c, 0x00, 0x0b, 0x0b]);
+                out
+            }
+        }
+    }
+
+    fn finish(mut self, f: &Function) -> Vec<u8> {
+        let mut body = self.encode_block(&f.body);
+        body.push(0x0b);
+        let extra = &self.locals[f.params.len()..];
+        let mut locals_payload = Vec::new();
+        if extra.is_empty() {
+            locals_payload.extend(uleb(0));
+        } else {
+            locals_payload.extend(uleb(1));
+            locals_payload.extend(uleb(extra.len() as u64));
+            locals_payload.push(0x7f);
+        }
+        let mut code = locals_payload;
+        code.extend(body);
+        let mut out = uleb(code.len() as u64);
+        out.extend(code);
+        out
+    }
+}
+
+pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
+    let function_indices: HashMap<String, usize> = module.functions.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
+    let sigs = signatures(module);
+    let mut type_entries: Vec<Vec<u8>> = Vec::new();
+    let mut type_indices = Vec::new();
+    let mut type_map: HashMap<(Vec<Type>, Type), usize> = HashMap::new();
+    for f in &module.functions {
+        let key = (f.params.iter().map(|p| p.typ).collect::<Vec<_>>(), f.return_type);
+        if !type_map.contains_key(&key) {
+            let index = type_entries.len();
+            type_map.insert(key.clone(), index);
+            let mut entry = vec![0x60];
+            entry.extend(uleb(key.0.len() as u64));
+            entry.extend(std::iter::repeat(0x7f).take(key.0.len()));
+            if key.1 == Type::Unit {
+                entry.extend(uleb(0));
+            } else {
+                entry.extend(uleb(1));
+                entry.push(0x7f);
+            }
+            type_entries.push(entry);
+        }
+        type_indices.push(type_map[&key]);
+    }
+
+    let types_section = section(1, vec_bytes(&type_entries));
+    let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
+    let exports = module.functions.iter().enumerate().map(|(index, f)| {
+        let mut out = name_bytes(&f.name);
+        out.push(0);
+        out.extend(uleb(index as u64));
+        out
+    }).collect::<Vec<_>>();
+    let export_section = section(7, vec_bytes(&exports));
+    let codes = module.functions.iter().map(|f| {
+        WasmFunctionCompiler::new(f, &sigs, &function_indices).finish(f)
+    }).collect::<Vec<_>>();
+    let code_section = section(10, vec_bytes(&codes));
+
+    let mut out = b"\x00asm\x01\x00\x00\x00".to_vec();
+    out.extend(types_section);
+    out.extend(function_section);
+    out.extend(export_section);
+    out.extend(code_section);
+    Ok(out)
+}
+
+pub fn compile_source_wasm(source: &str) -> Result<Vec<u8>> {
+    let module = parse(source)?;
+    typecheck(&module)?;
+    compile_wasm(&module)
+}
+
+fn json_quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn canonical_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::IntLit(v) => format!("[\"int\",{v}]"),
+        Expr::BoolLit(v) => format!("[\"bool\",{v}]"),
+        Expr::Var(n) => format!("[\"var\",{}]", json_quote(n)),
+        Expr::Unary(op, e) => format!("[\"unary\",{},{}]", json_quote(op), canonical_expr(e)),
+        Expr::Binary(op, l, r) => format!("[\"binary\",{},{},{}]", json_quote(op), canonical_expr(l), canonical_expr(r)),
+        Expr::Call(n, args) => format!("[\"call\",{},[{}]]", json_quote(n), args.iter().map(canonical_expr).collect::<Vec<_>>().join(",")),
+        Expr::If(c, t, e) => format!("[\"if\",{},{} ,{}]", canonical_expr(c), canonical_block(t), canonical_block(e)).replace(" ,", ","),
+    }
+}
+
+pub fn canonical_stmt(stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::Let { name, typ, expr, mutable, .. } => format!(
+            "[\"let\",{},{},{},{}]",
+            json_quote(name),
+            typ.map(|t| json_quote(t.as_str())).unwrap_or("null".into()),
+            mutable,
+            canonical_expr(expr)
+        ),
+        Stmt::Assign { name, expr } => format!("[\"assign\",{},{}]", json_quote(name), canonical_expr(expr)),
+        Stmt::Return(expr) => format!("[\"return\",{}]", canonical_expr(expr)),
+        Stmt::ExprStmt(expr) => format!("[\"expr\",{}]", canonical_expr(expr)),
+        Stmt::FinalExpr(expr) => format!("[\"final\",{}]", canonical_expr(expr)),
+        Stmt::While { cond, body } => format!("[\"while\",{},{}]", canonical_expr(cond), canonical_block(body)),
+    }
+}
+
+pub fn canonical_block(block: &Block) -> String {
+    format!("[{}]", block.iter().map(canonical_stmt).collect::<Vec<_>>().join(","))
+}
+
+pub fn canonical_function(f: &Function) -> String {
+    let params = f.params.iter().map(|p| format!("[{},{}]", json_quote(&p.name), json_quote(p.typ.as_str()))).collect::<Vec<_>>().join(",");
+    let effects = f.effects.iter().map(|e| json_quote(e)).collect::<Vec<_>>().join(",");
+    format!(
+        "{{\"name\":{},\"params\":[{}],\"return_type\":{},\"effects\":[{}],\"body\":{}}}",
+        json_quote(&f.name), params, json_quote(f.return_type.as_str()), effects, canonical_block(&f.body)
+    )
+}
+
+pub fn canonical_module(module: &ModuleAst) -> String {
+    format!("[{}]", module.functions.iter().map(canonical_function).collect::<Vec<_>>().join(","))
+}
