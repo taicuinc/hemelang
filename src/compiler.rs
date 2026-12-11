@@ -794,6 +794,22 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "substring" {
+                    if args.len() != 3 {
+                        return err(format!("type error in {}: substring expects string, start, and length arguments", f.name));
+                    }
+                    let string_type = self.check_expr(&args[0], env, f)?;
+                    if string_type != Type::Str {
+                        return err(format!("type error in {}: substring first argument must be str, got {}", f.name, string_type.as_str()));
+                    }
+                    for (index, arg) in args[1..].iter().enumerate() {
+                        let actual = self.check_expr(arg, env, f)?;
+                        if actual != Type::I32 {
+                            return err(format!("type error in {}: substring argument {} must be i32, got {}", f.name, index + 2, actual.as_str()));
+                        }
+                    }
+                    return Ok(Type::Str);
+                }
                 if name == "byte_string" {
                     if args.len() != 1 {
                         return err(format!("type error in {}: byte_string expects exactly one i32 byte argument", f.name));
@@ -1277,6 +1293,93 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_substring(&mut self, args: &[Expr]) -> Vec<u8> {
+        let src_temp = self.alloc_temp();
+        let start_temp = self.alloc_temp();
+        let len_temp = self.alloc_temp();
+        let out_temp = self.alloc_temp();
+        let index_temp = self.alloc_temp();
+
+        let mut out = self.encode_expr(&args[0]);
+        out.extend(Self::local_set(src_temp));
+        out.extend(self.encode_expr(&args[1]));
+        out.extend(Self::local_set(start_temp));
+        out.extend(self.encode_expr(&args[2]));
+        out.extend(Self::local_set(len_temp));
+
+        out.extend(Self::local_get(start_temp));
+        out.extend(Self::i32_const(0));
+        out.push(0x48); // i32.lt_s
+        out.extend(Self::local_get(len_temp));
+        out.extend(Self::i32_const(0));
+        out.push(0x48); // i32.lt_s
+        out.push(0x72); // i32.or
+        out.extend(Self::local_get(start_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_get(src_temp));
+        out.extend(Self::i32_load(0));
+        out.push(0x4a); // i32.gt_s
+        out.push(0x72); // i32.or
+        out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+
+        out.extend([0x23, 0x00]); // global.get heap pointer
+        out.extend([0x23, 0x00]);
+        out.extend(Self::local_get(len_temp));
+        out.extend(Self::i32_const(5)); // header + NUL
+        out.push(0x6a); // i32.add
+        out.push(0x6a); // i32.add
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        out.extend(Self::local_set(out_temp));
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(len_temp));
+        out.extend(Self::i32_store(0));
+
+        out.extend(Self::i32_const(0));
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x4e); // i32.ge_s
+        out.extend([0x0d, 0x01]); // br_if done
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_get(src_temp));
+        out.extend(Self::local_get(start_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_get(index_temp));
+        out.push(0x6a); // i32.add
+        out.push(0x2c); // i32.load8_u
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.extend(Self::local_get(index_temp));
+        out.extend(Self::i32_const(1));
+        out.push(0x6a); // i32.add
+        out.extend(Self::local_set(index_temp));
+        out.extend([0x0c, 0x00]); // br loop
+        out.extend([0x0b, 0x0b]); // end loop; end block
+
+        out.extend(Self::local_get(out_temp));
+        out.extend(Self::local_get(len_temp));
+        out.push(0x6a); // i32.add
+        out.extend(Self::i32_const(0));
+        out.push(0x3a); // i32.store8
+        out.extend(uleb(0));
+        out.extend(uleb(4));
+        out.extend(Self::local_get(out_temp));
+
+        self.release_temp(index_temp);
+        self.release_temp(out_temp);
+        self.release_temp(len_temp);
+        self.release_temp(start_temp);
+        self.release_temp(src_temp);
+        out
+    }
+
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
             if let Some(value) = scope.get(name) { return *value; }
@@ -1301,7 +1404,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
-            } else if name == "concat" || name == "byte_string" {
+            } else if name == "concat" || name == "byte_string" || name == "substring" {
                 Type::Str
             } else {
                 self.signatures[name].result
@@ -1452,6 +1555,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Call(name, args) => {
+                if name == "substring" {
+                    return self.encode_substring(args);
+                }
                 if name == "byte_string" {
                     return self.encode_byte_string(&args[0]);
                 }

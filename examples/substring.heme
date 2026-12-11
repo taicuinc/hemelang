@@ -1,0 +1,6 @@
+# substring(source, start, length) copies a bounds-checked string slice.
+fn main() -> i32 with console {
+  let word = substring("hello world", 6, 5);
+  print(concat(word, "\n"));
+  len(word)
+}

@@ -157,7 +157,7 @@ impl<'a> FunctionEmitter<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
-            } else if name == "concat" || name == "byte_string" {
+            } else if name == "concat" || name == "byte_string" || name == "substring" {
                 Type::Str
             } else {
                 self.signatures[name].result
@@ -498,6 +498,47 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xc8"); // mov rax,r9
     }
 
+    fn emit_substring(&mut self) {
+        self.emit(b"\x48\x85\xd2"); // test rdx,rdx (start)
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x85\xc0"); // test rax,rax (length)
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x49\x89\xd0"); // mov r8,rdx
+        self.emit(b"\x49\x01\xc0"); // add r8,rax (end)
+        self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (source length)
+        self.emit(b"\x49\x39\xc8"); // cmp r8,rcx
+        self.emit(b"\x76\x02"); // jbe +2
+        self.emit(b"\x0f\x0b"); // ud2
+
+        self.emit(b"\x41\x89\xc0"); // mov r8d,eax (substring length)
+        self.emit(b"\x83\xc0\x05"); // add eax,5 (header + NUL)
+        self.emit(b"\x4d\x89\xf9"); // mov r9,r15
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x45\x89\x01"); // mov [r9],r8d
+        self.emit(b"\x48\x8d\x74\x13\x04"); // lea rsi,[rbx+rdx+4]
+
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        let loop_start = self.buf.len();
+        self.emit(b"\x4d\x39\xc2"); // cmp r10,r8
+        self.emit(b"\x0f\x83");
+        let done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x46\x8a\x1c\x16"); // mov r11b,[rsi+r10]
+        self.emit(b"\x47\x88\x5c\x11\x04"); // mov [r9+r10+4],r11b
+        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+        self.emit(b"\xe9");
+        let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(back));
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
+
+        self.emit(b"\x4b\x8d\x44\x01\x04"); // lea rax,[r9+r8+4]
+        self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
+        self.emit(b"\x4c\x89\xc8"); // mov rax,r9
+    }
+
     fn emit_dynamic_array_alloc(&mut self) {
         self.emit(b"\x48\x85\xc9"); // test rcx,rcx
         self.emit(b"\x79\x02"); // jns +2
@@ -689,6 +730,17 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "substring" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x50"); // push source string
+                    self.encode_expr(&args[1])?;
+                    self.emit(b"\x50"); // push start
+                    self.encode_expr(&args[2])?;
+                    self.emit(b"\x5a"); // pop rdx (start)
+                    self.emit(b"\x5b"); // pop rbx (source); rax is length
+                    self.emit_substring();
+                    return Ok(());
+                }
                 if name == "byte_string" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x48\x89\xc2"); // mov rdx,rax (byte value)

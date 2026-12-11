@@ -288,6 +288,27 @@ fn main() -> i32 {
 }
 
 #[test]
+fn substring_copies_bounded_string_slices() {
+    let source = r#"
+fn main() -> i32 with console {
+  let s = substring("hello world", 6, 5);
+  print(concat(s, "\n"));
+  len(s) + s[0] + s[4]
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("substring-native");
+    write_native_executable(&module, &path).unwrap();
+    let output = run_executable_output(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(224));
+    assert_eq!(output.stdout, b"world\n");
+}
+
+#[test]
 fn byte_strings_enable_integer_formatting_in_heme() {
     let source = r#"
 fn int_to_string(n: i32) -> str {
