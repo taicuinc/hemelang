@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{collect_string_literals, Block, CompileError, Expr, Function, ModuleAst, Stmt};
+use crate::compiler::{collect_string_literals, signatures, Block, CompileError, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -52,8 +52,9 @@ fn setcc(op: &str) -> u8 {
 
 struct FunctionEmitter<'a> {
     f: &'a Function,
+    signatures: &'a HashMap<String, Signature>,
     buf: Vec<u8>,
-    scopes: Vec<HashMap<String, (usize, bool)>>,
+    scopes: Vec<HashMap<String, (usize, bool, Type)>>,
     next_slot: usize,
     call_patches: Vec<(usize, String)>,
     string_patches: Vec<(usize, String)>,
@@ -63,9 +64,10 @@ struct FunctionEmitter<'a> {
 }
 
 impl<'a> FunctionEmitter<'a> {
-    fn new(f: &'a Function) -> Self {
+    fn new(f: &'a Function, signatures: &'a HashMap<String, Signature>) -> Self {
         Self {
             f,
+            signatures,
             buf: Vec::new(),
             scopes: vec![HashMap::new()],
             next_slot: 0,
@@ -79,13 +81,13 @@ impl<'a> FunctionEmitter<'a> {
 
     fn emit(&mut self, data: &[u8]) { self.buf.extend_from_slice(data); }
 
-    fn allocate(&mut self, name: &str, mutable: bool) -> usize {
+    fn allocate(&mut self, name: &str, typ: Type, mutable: bool) -> usize {
         self.next_slot += 1;
-        self.scopes.last_mut().unwrap().insert(name.to_string(), (self.next_slot, mutable));
+        self.scopes.last_mut().unwrap().insert(name.to_string(), (self.next_slot, mutable, typ));
         self.next_slot
     }
 
-    fn lookup(&self, name: &str) -> Result<(usize, bool)> {
+    fn lookup(&self, name: &str) -> Result<(usize, bool, Type)> {
         for scope in self.scopes.iter().rev() {
             if let Some(value) = scope.get(name) { return Ok(*value); }
         }
@@ -125,6 +127,45 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(&i32bytes(-(slot as i32) * 8));
         }
         self.emit(b"\xc9\xc3");
+    }
+
+    fn infer_block_type(&self, block: &Block) -> Type {
+        for stmt in block.iter().rev() {
+            return match stmt {
+                Stmt::FinalExpr(expr) => self.infer_expr_type(expr),
+                Stmt::Return(_) | Stmt::Break | Stmt::Continue => Type::Never,
+                _ => Type::Unit,
+            };
+        }
+        Type::Unit
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> Type {
+        match expr {
+            Expr::IntLit(_) => Type::I32,
+            Expr::BoolLit(_) => Type::Bool,
+            Expr::StringLit(_) => Type::Str,
+            Expr::ArrayLit(items) => Type::I32Array(items.len()),
+            Expr::Index(_, _) => Type::I32,
+            Expr::Var(name) => self.lookup(name).map(|v| v.2).unwrap_or(Type::I32),
+            Expr::Unary(op, _) => if op == "!" { Type::Bool } else { Type::I32 },
+            Expr::Binary(op, _, _) => match op.as_str() {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
+                _ => Type::Bool,
+            },
+            Expr::Call(name, _) => if name == "len" {
+                Type::I32
+            } else if name == "array" {
+                Type::I32MutSlice
+            } else {
+                self.signatures[name].result
+            },
+            Expr::If(_, then_block, else_block) => {
+                let tt = self.infer_block_type(then_block);
+                let et = self.infer_block_type(else_block);
+                if tt == et { tt } else if tt == Type::Never { et } else { tt }
+            }
+        }
     }
 
     fn cmp_rax_zero(&mut self) { self.emit(b"\x48\x83\xf8\x00"); }
@@ -219,13 +260,13 @@ impl<'a> FunctionEmitter<'a> {
             return err("native bootstrap backend supports at most six integer arguments");
         }
         if self.f.params.first().is_some() {
-            let slot = self.allocate("$heme_saved_r12", false);
+            let slot = self.allocate("$heme_saved_r12", Type::I32, false);
             self.saved_r12_slot = Some(slot);
             self.emit(b"\x4c\x89\xa5"); // mov [rbp-disp32],r12
             self.emit(&i32bytes(-(slot as i32) * 8));
         }
         for (index, (param, reg)) in self.f.params.iter().zip(ARG_REGS.iter()).enumerate() {
-            let slot = self.allocate(&param.name, false);
+            let slot = self.allocate(&param.name, param.typ, false);
             if index == 0 {
                 self.emit(b"\x49\x89\xfc"); // mov r12,rdi
             } else {
@@ -253,12 +294,13 @@ impl<'a> FunctionEmitter<'a> {
     fn encode_stmt(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Let { name, expr, mutable, .. } => {
+                let typ = self.infer_expr_type(expr);
                 self.encode_expr(expr)?;
-                let slot = self.allocate(name, *mutable);
+                let slot = self.allocate(name, typ, *mutable);
                 self.store_slot(slot);
             }
             Stmt::Assign { name, expr } => {
-                let (slot, _) = self.lookup(name)?;
+                let (slot, _, _) = self.lookup(name)?;
                 self.encode_expr(expr)?;
                 self.store_slot(slot);
             }
@@ -322,18 +364,8 @@ impl<'a> FunctionEmitter<'a> {
 
     fn emit_print_console(&mut self) {
         self.emit(b"\x48\x89\xc6"); // mov rsi,rax
-        self.emit(b"\x31\xd2"); // xor edx,edx
-        let scan_start = self.buf.len();
-        self.emit(b"\x80\x3c\x16\x00"); // cmp byte [rsi+rdx],0
-        self.emit(b"\x74");
-        let done_patch = self.buf.len();
-        self.emit(b"\x00");
-        self.emit(b"\x48\xff\xc2"); // inc rdx
-        self.emit(b"\xeb");
-        let back = scan_start as i8 - (self.buf.len() as i8 + 1);
-        self.emit(&[back as u8]);
-        let done = self.buf.len() as i32;
-        self.buf[done_patch] = (done - (done_patch as i32 + 1)) as u8;
+        self.emit(b"\x8b\x10"); // mov edx,[rax] (string length)
+        self.emit(b"\x48\x83\xc6\x04"); // add rsi,4 (bytes after length header)
         self.emit(b"\x48\xc7\xc7\x01\x00\x00\x00"); // mov rdi,1
         self.emit(b"\x48\xc7\xc0\x01\x00\x00\x00"); // mov rax,1 (write)
         self.emit(b"\x0f\x05"); // syscall
@@ -370,6 +402,35 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    fn emit_dynamic_array_alloc(&mut self) {
+        self.emit(b"\x48\x85\xc9"); // test rcx,rcx
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x89\xc8"); // mov rax,rcx
+        self.emit(b"\x48\xc1\xe0\x02"); // shl rax,2
+        self.emit(b"\x48\x83\xc0\x04"); // add rax,4
+        self.emit(b"\x4d\x89\xf8"); // mov r8,r15
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x41\x89\x08"); // mov [r8],ecx
+        self.emit(b"\x4d\x8d\x48\x04"); // lea r9,[r8+4]
+        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+        let loop_start = self.buf.len();
+        self.emit(b"\x49\x39\xca"); // cmp r10,rcx
+        self.emit(b"\x0f\x83");
+        let done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x41\x89\x11"); // mov [r9],edx
+        self.emit(b"\x49\x83\xc1\x04"); // add r9,4
+        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+        self.emit(b"\xe9");
+        let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(back));
+        let done = self.buf.len() as i32;
+        let rel = done - (done_patch as i32 + 4);
+        self.buf[done_patch..done_patch + 4].copy_from_slice(&i32bytes(rel));
+        self.emit(b"\x4c\x89\xc0"); // mov rax,r8
+    }
+
     fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
             Expr::IntLit(value) => self.mov_rax_imm(*value),
@@ -396,20 +457,27 @@ impl<'a> FunctionEmitter<'a> {
                 self.emit(b"\x58"); // pop rax (base)
             }
             Expr::Index(array, index) => {
+                let target_is_string = self.infer_expr_type(array) == Type::Str;
                 self.encode_expr(array)?;
                 self.emit(b"\x50"); // push array
                 self.encode_expr(index)?;
                 self.emit(b"\x5b"); // pop rbx (array)
                 self.emit_array_bounds_check_rax();
-                self.emit(b"\x48\xc1\xe0\x02"); // shl rax,2
+                if !target_is_string {
+                    self.emit(b"\x48\xc1\xe0\x02"); // shl rax,2
+                }
                 self.emit(b"\x48\x01\xd8"); // add rax,rbx
-                self.emit(b"\x8b\x40\x04"); // mov eax,[rax+4]
+                if target_is_string {
+                    self.emit(b"\x0f\xb6\x40\x04"); // movzx eax,byte [rax+4]
+                } else {
+                    self.emit(b"\x8b\x40\x04"); // mov eax,[rax+4]
+                }
             }
             Expr::Var(name) => {
                 if self.is_cached_param(name) {
                     self.emit(b"\x4c\x89\xe0"); // mov rax,r12
                 } else {
-                    let (slot, _) = self.lookup(name)?;
+                    let (slot, _, _) = self.lookup(name)?;
                     self.load_slot(slot);
                 }
             }
@@ -511,6 +579,15 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "array" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x50"); // push length
+                    self.encode_expr(&args[1])?;
+                    self.emit(b"\x59"); // pop rcx (length)
+                    self.emit(b"\x48\x89\xc2"); // mov rdx,rax (initial element)
+                    self.emit_dynamic_array_alloc();
+                    return Ok(());
+                }
                 if name == "len" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x8b\x00"); // mov eax,[rax] (array length header)
@@ -567,10 +644,11 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
         return err("native executable requires a main function");
     }
 
+    let sigs = signatures(module);
     let mut bodies = Vec::new();
     let mut patches = Vec::new();
     for f in &module.functions {
-        let emitter = FunctionEmitter::new(f);
+        let emitter = FunctionEmitter::new(f, &sigs);
         let (body, fn_patches, string_patches) = emitter.compile()?;
         patches.push((f.name.clone(), fn_patches, string_patches));
         bodies.push((f.name.clone(), body));
@@ -619,7 +697,9 @@ pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
 
     let mut string_offsets = HashMap::new();
     for value in collect_string_literals(module) {
+        while image.len() % 4 != 0 { image.push(0); }
         string_offsets.insert(value.clone(), image.len());
+        image.extend((value.len() as u32).to_le_bytes());
         image.extend(value.as_bytes());
         image.push(0);
     }

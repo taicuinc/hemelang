@@ -206,6 +206,66 @@ fn main() -> i32 {
 }
 
 #[test]
+fn strings_have_length_and_byte_indexing() {
+    let source = r#"
+fn main() -> i32 {
+  let s = "abc";
+  len(s) + s[0] + s[1]
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("string-index-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(198));
+
+    let print_source = "fn main() -> i32 with console { print(\"a\\0b\"); 0 }\n";
+    let print_module = parse(print_source).unwrap();
+    typecheck(&print_module).unwrap();
+    let print_path = temp_path("print-nul-native");
+    write_native_executable(&print_module, &print_path).unwrap();
+    let output = run_executable_output(&print_path);
+    let _ = fs::remove_file(&print_path);
+    assert_eq!(output.stdout, b"a\0b");
+}
+
+#[test]
+fn allocated_slices_support_dynamic_lengths_and_mutation() {
+    let source = r#"
+fn sum(xs: [i32]) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < len(xs) {
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc
+}
+fn main() -> i32 {
+  let mut xs = array(4, 2);
+  xs[3] = 5;
+  sum(xs) + len(xs)
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("allocated-slices-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(15));
+
+    let negative = parse("fn main() -> i32 { let xs = array(0 - 1, 0); len(xs) }\n").unwrap();
+    typecheck(&negative).unwrap();
+}
+
+#[test]
 fn slices_accept_any_fixed_array_and_support_len_indexing() {
     let source = r#"
 fn sum(xs: [i32]) -> i32 {
@@ -234,7 +294,7 @@ fn main() -> i32 {
     assert_eq!(status.code(), Some(28));
 
     let mutate_slice = parse("fn bad(xs: [i32]) -> i32 { let mut ys = xs; ys[0] = 9; 0 }\nfn main() -> i32 { bad([1]) }\n").unwrap();
-    assert!(typecheck(&mutate_slice).unwrap_err().to_string().contains("fixed-size mutable i32 array"));
+    assert!(typecheck(&mutate_slice).unwrap_err().to_string().contains("mutable i32 memory"));
 }
 
 #[test]

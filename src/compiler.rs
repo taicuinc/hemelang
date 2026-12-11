@@ -160,6 +160,7 @@ pub enum Type {
     Str,
     I32Array(usize),
     I32Slice,
+    I32MutSlice,
     Unit,
     Never,
 }
@@ -179,6 +180,7 @@ impl Type {
         match self {
             Type::I32Array(len) => format!("[i32; {len}]"),
             Type::I32Slice => "[i32]".to_string(),
+            Type::I32MutSlice => "[mut i32]".to_string(),
             _ => self.as_str().to_string(),
         }
     }
@@ -190,6 +192,7 @@ impl Type {
             Type::Str => "str",
             Type::I32Array(_) => "[i32; N]",
             Type::I32Slice => "[i32]",
+            Type::I32MutSlice => "[mut i32]",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -327,12 +330,16 @@ impl<'a> Parser<'a> {
 
     fn parse_type(&mut self) -> Result<Type> {
         if self.accept("[") {
+            let mutable_slice = self.accept("mut");
             let tok = self.take(Some("ident"))?;
             if tok.value != "i32" {
                 return err(format!("parse error at {}:{}: bootstrap arrays currently support only i32", tok.line, tok.col));
             }
             if self.accept("]") {
-                return Ok(Type::I32Slice);
+                return Ok(if mutable_slice { Type::I32MutSlice } else { Type::I32Slice });
+            }
+            if mutable_slice {
+                return err(format!("parse error at {}:{}: use [mut i32] for allocated slices or [i32; N] for fixed arrays", tok.line, tok.col));
             }
             self.take(Some(";"))?;
             let len_tok = self.take(Some("int"))?;
@@ -594,7 +601,8 @@ pub struct Signature {
 }
 
 fn types_compatible(expected: Type, actual: Type) -> bool {
-    expected == actual || (expected == Type::I32Slice && matches!(actual, Type::I32Array(_)))
+    expected == actual
+        || (expected == Type::I32Slice && matches!(actual, Type::I32Array(_) | Type::I32MutSlice))
 }
 
 pub struct TypeChecker<'a> {
@@ -704,8 +712,8 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     let array_type = self.check_expr(array, env, f)?;
-                    if !matches!(array_type, Type::I32Array(_)) {
-                        return err(format!("type error in {}: index assignment target must be a fixed-size mutable i32 array, got {}", f.name, array_type.as_str()));
+                    if !matches!(array_type, Type::I32Array(_) | Type::I32MutSlice) {
+                        return err(format!("type error in {}: index assignment target must be mutable i32 memory, got {}", f.name, array_type.as_str()));
                     }
                     let index_type = self.check_expr(index, env, f)?;
                     if index_type != Type::I32 {
@@ -782,13 +790,25 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "array" {
+                    if args.len() != 2 {
+                        return err(format!("type error in {}: array expects length and initial element arguments", f.name));
+                    }
+                    for (index, arg) in args.iter().enumerate() {
+                        let actual = self.check_expr(arg, env, f)?;
+                        if actual != Type::I32 {
+                            return err(format!("type error in {}: array argument {} must be i32, got {}", f.name, index + 1, actual.as_str()));
+                        }
+                    }
+                    return Ok(Type::I32MutSlice);
+                }
                 if name == "len" {
                     if args.len() != 1 {
                         return err(format!("type error in {}: len expects exactly one array argument", f.name));
                     }
                     let array_type = self.check_expr(&args[0], env, f)?;
-                    if !matches!(array_type, Type::I32Array(_) | Type::I32Slice) {
-                        return err(format!("type error in {}: len expects an i32 array or slice, got {}", f.name, array_type.as_str()));
+                    if !matches!(array_type, Type::I32Array(_) | Type::I32Slice | Type::I32MutSlice | Type::Str) {
+                        return err(format!("type error in {}: len expects an i32 array, slice, or string, got {}", f.name, array_type.as_str()));
                     }
                     return Ok(Type::I32);
                 }
@@ -828,8 +848,8 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Index(array, index) => {
                 let array_type = self.check_expr(array, env, f)?;
-                if !matches!(array_type, Type::I32Array(_) | Type::I32Slice) {
-                    return err(format!("type error in {}: indexing requires an i32 array or slice, got {}", f.name, array_type.as_str()));
+                if !matches!(array_type, Type::I32Array(_) | Type::I32Slice | Type::I32MutSlice | Type::Str) {
+                    return err(format!("type error in {}: indexing requires an i32 array, slice, or string, got {}", f.name, array_type.as_str()));
                 }
                 let index_type = self.check_expr(index, env, f)?;
                 if index_type != Type::I32 {
@@ -1057,7 +1077,13 @@ impl<'a> WasmFunctionCompiler<'a> {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
                 _ => Type::Bool,
             },
-            Expr::Call(name, _) => if name == "len" { Type::I32 } else { self.signatures[name].result },
+            Expr::Call(name, _) => if name == "len" {
+                Type::I32
+            } else if name == "array" {
+                Type::I32MutSlice
+            } else {
+                self.signatures[name].result
+            },
             Expr::If(_, then_block, else_block) => {
                 let tt = self.infer_block(then_block);
                 let et = self.infer_block(else_block);
@@ -1117,6 +1143,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Index(array, index) => {
+                let target_type = self.infer_expr(array);
                 let ptr_temp = self.alloc_temp();
                 let index_temp = self.alloc_temp();
                 let mut out = self.encode_expr(array);
@@ -1126,10 +1153,18 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(self.array_bounds_check(ptr_temp, index_temp));
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::local_get(index_temp));
-                out.extend(Self::i32_const(4));
-                out.push(0x6c); // i32.mul
+                if target_type != Type::Str {
+                    out.extend(Self::i32_const(4));
+                    out.push(0x6c); // i32.mul
+                }
                 out.push(0x6a); // i32.add
-                out.extend(Self::i32_load(4));
+                if target_type == Type::Str {
+                    out.push(0x2c); // i32.load8_u
+                    out.extend(uleb(0));
+                    out.extend(uleb(4));
+                } else {
+                    out.extend(Self::i32_load(4));
+                }
                 self.release_temp(index_temp);
                 self.release_temp(ptr_temp);
                 out
@@ -1184,6 +1219,63 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Call(name, args) => {
+                if name == "array" {
+                    let len_temp = self.alloc_temp();
+                    let init_temp = self.alloc_temp();
+                    let ptr_temp = self.alloc_temp();
+                    let index_temp = self.alloc_temp();
+                    let mut out = self.encode_expr(&args[0]);
+                    out.extend(Self::local_set(len_temp));
+                    out.extend(self.encode_expr(&args[1]));
+                    out.extend(Self::local_set(init_temp));
+
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_const(0));
+                    out.push(0x48); // i32.lt_s
+                    out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+
+                    out.extend([0x23, 0x00]); // global.get heap pointer
+                    out.extend([0x23, 0x00]);
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_const(4));
+                    out.push(0x6c); // i32.mul
+                    out.extend(Self::i32_const(4));
+                    out.push(0x6a); // i32.add
+                    out.push(0x6a); // i32.add
+                    out.extend([0x24, 0x00]); // global.set heap pointer
+                    out.extend(Self::local_set(ptr_temp));
+
+                    out.extend(Self::local_get(ptr_temp));
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_store(0));
+                    out.extend(Self::i32_const(0));
+                    out.extend(Self::local_set(index_temp));
+
+                    out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+                    out.extend(Self::local_get(index_temp));
+                    out.extend(Self::local_get(len_temp));
+                    out.push(0x4e); // i32.ge_s
+                    out.extend([0x0d, 0x01]); // br_if block
+                    out.extend(Self::local_get(ptr_temp));
+                    out.extend(Self::local_get(index_temp));
+                    out.extend(Self::i32_const(4));
+                    out.push(0x6c); // i32.mul
+                    out.push(0x6a); // i32.add
+                    out.extend(Self::local_get(init_temp));
+                    out.extend(Self::i32_store(4));
+                    out.extend(Self::local_get(index_temp));
+                    out.extend(Self::i32_const(1));
+                    out.push(0x6a); // i32.add
+                    out.extend(Self::local_set(index_temp));
+                    out.extend([0x0c, 0x00, 0x0b, 0x0b]); // br loop; end loop; end block
+
+                    out.extend(Self::local_get(ptr_temp));
+                    self.release_temp(index_temp);
+                    self.release_temp(ptr_temp);
+                    self.release_temp(init_temp);
+                    self.release_temp(len_temp);
+                    return out;
+                }
                 if name == "len" {
                     let mut out = self.encode_expr(&args[0]);
                     out.extend(Self::i32_load(0));
@@ -1420,10 +1512,11 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     let mut string_data = Vec::new();
     let mut next_string_offset = 16u32;
     for value in strings {
+        next_string_offset = (next_string_offset + 3) & !3;
         string_offsets.insert(value.clone(), next_string_offset);
-        let len = value.len() as u32 + 1;
+        let len = value.len() as u32;
         string_data.push((next_string_offset, value.into_bytes()));
-        next_string_offset += len;
+        next_string_offset += 4 + len + 1;
     }
 
     let mut type_entries: Vec<Vec<u8>> = Vec::new();
@@ -1477,7 +1570,8 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
         out.push(0x41);
         out.extend(sleb(*offset as i64));
         out.push(0x0b);
-        let mut with_nul = bytes.clone();
+        let mut with_nul = (bytes.len() as u32).to_le_bytes().to_vec();
+        with_nul.extend(bytes);
         with_nul.push(0);
         out.extend(uleb(with_nul.len() as u64));
         out.extend(with_nul);

@@ -66,4 +66,4 @@ The resulting native executable is not a Heme bytecode interpreter or wrapper bi
 
 ## Honest status
 
-This is an early compiler seed, not the full language. The direct compilation pipeline is real and tested. Fixed-size mutable `i32` arrays, read-only `[i32]` slices, `len`, static strings, direct WASM memory, and direct native heap memory now work, but full effects, proofs, dependent/refinement types, mutable slices, dynamic strings, ownership/freeing, metaprogramming, parallel runtime, GPU, full WASI, optimization, complete semantic merge, and self-hosting are still ahead.
+This is an early compiler seed, not the full language. The direct compilation pipeline is real and tested. Fixed-size mutable `i32` arrays, allocated mutable `[mut i32]` slices via `array(len, initial)`, read-only `[i32]` slices, `len`, length-prefixed strings with byte indexing, direct WASM memory, and direct native heap memory now work. Full effects, proofs, dependent/refinement types, ownership/freeing, dynamic string construction, metaprogramming, parallel runtime, GPU, full WASI, optimization, complete semantic merge, and self-hosting are still ahead.
