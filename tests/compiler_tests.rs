@@ -827,7 +827,7 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     assert_eq!(status.code(), Some(0));
     let wasm = fs::read(&output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
-    assert_eq!(wasm.len(), 180);
+    assert_eq!(wasm.len(), 419);
 
     fs::write(&input, "fn main() -> i32 { let mut x = 40; x = x + 2; if x == 42 { x } else { 1 } }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
@@ -885,6 +885,11 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
 
     fs::write(&input, "fn token(kind: i32, start: i32, len: i32) -> { kind: i32, start: i32, len: i32, wide: i64, tag: str } { { len: len, wide: 30i64, kind: kind, tag: \"id\", start: start } }\nfn main() -> i32 { let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64 } = token(7, 20, 3); t.kind + i32(t.wide) + len(t.tag) + t.start + t.len }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }\nfn sum_tree(t: Tree) -> i32 { match t { Tree::Leaf(x) => { x } Tree::Node(n) => { sum_tree(n.left) + sum_tree(n.right) } } }\nfn main() -> i32 { sum_tree(Tree::Node({ right: Tree::Node({ right: Tree::Leaf(7), left: Tree::Leaf(3) }), left: Tree::Leaf(20) })) }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
