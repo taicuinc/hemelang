@@ -812,6 +812,28 @@ fn main() -> i32 with args {
     let _ = fs::remove_file(&dynamic_path);
 }
 
+
+#[test]
+fn self_hosted_wasm_backend_emits_valid_integer_main() {
+    let module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let stage = temp_path("heme-wasm-stage");
+    write_native_executable(&module, &stage).unwrap();
+
+    let input = temp_path("wasm-input.heme");
+    let output = temp_path("wasm-output.wasm");
+    fs::write(&input, "fn main() -> i32 { 42 }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let wasm = fs::read(&output).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    assert_eq!(wasm.len(), 37);
+
+    let _ = fs::remove_file(stage);
+    let _ = fs::remove_file(input);
+    let _ = fs::remove_file(output);
+}
+
 #[test]
 fn self_hosted_backend_compiles_integer_literal_programs() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();

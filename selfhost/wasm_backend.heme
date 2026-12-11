@@ -1,0 +1,176 @@
+import "parser";
+
+enum WasmResult {
+  WasmOk(str),
+  WasmError(str)
+}
+
+fn wbuf_new(cap: i32) -> { data: [mut i32], len: i32 } {
+  { data: array(cap, 0), len: 0 }
+}
+
+fn wbuf_push(buf: { data: [mut i32], len: i32 }, byte: i32) -> { data: [mut i32], len: i32 } {
+  if buf.len < len(buf.data) {
+    buf.data[buf.len] = byte & 255;
+    { data: buf.data, len: buf.len + 1 }
+  } else {
+    let mut grown = array(len(buf.data) * 2, 0);
+    let mut i = 0;
+    while i < buf.len {
+      grown[i] = buf.data[i];
+      i = i + 1;
+    }
+    grown[buf.len] = byte & 255;
+    { data: grown, len: buf.len + 1 }
+  }
+}
+
+fn wbuf_bytes(out: { data: [mut i32], len: i32 }, bytes: [i32], index: i32) -> { data: [mut i32], len: i32 } {
+  if index >= len(bytes) { out } else { wbuf_bytes(wbuf_push(out, bytes[index]), bytes, index + 1) }
+}
+
+fn push_uleb(buf: { data: [mut i32], len: i32 }, value: i32) -> { data: [mut i32], len: i32 } {
+  let byte = value & 127;
+  let rest = value >> 7;
+  if rest == 0 { wbuf_push(buf, byte) } else { push_uleb(wbuf_push(buf, byte | 128), rest) }
+}
+
+fn push_sleb32(buf: { data: [mut i32], len: i32 }, value: i32) -> { data: [mut i32], len: i32 } {
+  let byte = value & 127;
+  let rest = value >> 7;
+  if (rest == 0 && (byte & 64) == 0) || (rest == 0 - 1 && (byte & 64) != 0) {
+    wbuf_push(buf, byte)
+  } else {
+    push_sleb32(wbuf_push(buf, byte | 128), rest)
+  }
+}
+
+fn wbuf_finish(buf: { data: [mut i32], len: i32 }) -> str {
+  let mut exact = array(buf.len, 0);
+  let mut i = 0;
+  while i < buf.len {
+    exact[i] = buf.data[i];
+    i = i + 1;
+  }
+  bytepack(exact)
+}
+
+fn wasm_vec1(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  push_uleb(buf, 1)
+}
+
+fn wasm_section(id: i32, payload: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  let headed = push_uleb(wbuf_push(wbuf_new(64), id), payload.len);
+  let mut out = headed;
+  let mut i = 0;
+  while i < payload.len {
+    out = wbuf_push(out, payload.data[i]);
+    i = i + 1;
+  }
+  out
+}
+
+fn append_buf(buf: { data: [mut i32], len: i32 }, part: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  let mut out = buf;
+  let mut i = 0;
+  while i < part.len {
+    out = wbuf_push(out, part.data[i]);
+    i = i + 1;
+  }
+  out
+}
+
+fn wasm_name(text: str) -> { data: [mut i32], len: i32 } {
+  let mut out = push_uleb(wbuf_new(32), len(text));
+  let mut i = 0;
+  while i < len(text) {
+    out = wbuf_push(out, text[i]);
+    i = i + 1;
+  }
+  out
+}
+
+
+fn wasm_vec_of(entry: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  append_buf(push_uleb(wbuf_new(entry.len + 8), 1), entry)
+}
+
+fn wasm_type_i32_result() -> { data: [mut i32], len: i32 } {
+  let mut out = wbuf_push(wbuf_new(16), 96);
+  out = push_uleb(out, 0);
+  out = push_uleb(out, 1);
+  wbuf_push(out, 127)
+}
+
+fn wasm_main_body(value: i32) -> { data: [mut i32], len: i32 } {
+  let locals = push_uleb(wbuf_new(16), 0);
+  let mut body = push_sleb32(wbuf_push(locals, 65), value);
+  body = wbuf_push(body, 11);
+  let sized = push_uleb(wbuf_new(16), body.len);
+  append_buf(sized, body)
+}
+
+fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
+  match module {
+    ModuleNode::Module(m) => {
+      let mut result = WasmResult::WasmError("missing integer main");
+      let mut i = 0;
+      while i < len(m.functions) {
+        match m.functions[i] {
+          FunctionNode::Function(f) => {
+            if f.name == "main" && len(f.params) == 0 {
+              if len(f.body) == 1 {
+                match f.body[0] {
+                  StmtNode::SFinal(expr) => {
+                    match expr {
+                      ExprNode::EInt(value) => {
+                        let types = wasm_section(1, wasm_vec_of(wasm_type_i32_result()));
+                        let funcs = wasm_section(3, wasm_vec_of(push_uleb(wbuf_new(8), 0)));
+                        let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), 0));
+                        let exports = wasm_section(7, wasm_vec_of(export_entry));
+                        let code = wasm_section(10, wasm_vec_of(wasm_main_body(value)));
+                        let out0 = wbuf_bytes(wbuf_new(128), [0, 97, 115, 109, 1, 0, 0, 0], 0);
+                        let out1 = append_buf(out0, types);
+                        let out2 = append_buf(out1, funcs);
+                        let out3 = append_buf(out2, exports);
+                        let out4 = append_buf(out3, code);
+                        result = WasmResult::WasmOk(wbuf_finish(out4));
+                      }
+                      ExprNode::EI64(value) => { }
+                      ExprNode::EBool(value) => { }
+                      ExprNode::EString(value) => { }
+                      ExprNode::EVar(value) => { }
+                      ExprNode::EUnary(value) => { }
+                      ExprNode::EBinary(value) => { }
+                      ExprNode::ECall(value) => { }
+                      ExprNode::EIf(value) => { }
+                      ExprNode::EArray(value) => { }
+                      ExprNode::EIndex(value) => { }
+                      ExprNode::ETupleIndex(value) => { }
+                      ExprNode::ERecord(value) => { }
+                      ExprNode::EField(value) => { }
+                      ExprNode::EEnumConstruct(value) => { }
+                      ExprNode::EMatch(value) => { }
+                    }
+                  }
+                  StmtNode::SLet(x) => { }
+                  StmtNode::SExpr(x) => { }
+                  StmtNode::SAssign(x) => { }
+                  StmtNode::SIndexAssign(x) => { }
+                  StmtNode::SReturn(x) => { }
+                  StmtNode::SWhile(x) => { }
+                  StmtNode::SBreak => { }
+                  StmtNode::SContinue => { }
+                }
+              } else {
+              };
+            } else {
+            };
+          }
+        };
+        i = i + 1;
+      }
+      result
+    }
+  }
+}

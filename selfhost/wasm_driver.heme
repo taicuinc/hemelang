@@ -1,0 +1,33 @@
+import "typecheck";
+import "wasm_backend";
+
+fn compile_file(path: str) -> WasmResult with fs {
+  match load_module_path(path, 0, PathSet::PathEmpty) {
+    ModuleLoadResult::ModuleLoadError(message) => { WasmResult::WasmError(message) }
+    ModuleLoadResult::ModuleLoadOk(module) => {
+      match check_module(module) {
+        CheckResult::CheckError(message) => { WasmResult::WasmError(message) }
+        CheckResult::CheckOk => { compile_integer_main_wasm(module) }
+      }
+    }
+  }
+}
+
+fn main() -> i32 with args, fs, console {
+  if arg_count() < 3 {
+    print("usage: heme-wasm-stage1 <input.heme> <output.wasm>\n");
+    1
+  } else {
+    match compile_file(arg(1)) {
+      WasmResult::WasmError(message) => {
+        print(concat(concat("error: ", message), "\n"));
+        1
+      }
+      WasmResult::WasmOk(bytes) => {
+        write_file(arg(2), bytes);
+        print(concat(concat("wrote ", arg(2)), "\n"));
+        0
+      }
+    }
+  }
+}
