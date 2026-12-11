@@ -79,6 +79,24 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_backend_short_circuits_boolean_operators() {
+    let source = r#"
+fn main() -> i32 {
+  let a = false && (1 / 0 == 0);
+  let b = true || (1 / 0 == 0);
+  if b { 7 } else { 9 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("short-circuit-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = Command::new(&path).status().unwrap();
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(7));
+}
+
+#[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";
     let ours = "fn main() -> i32 { 1 }\n\nfn ours() -> i32 { 2 }\n";

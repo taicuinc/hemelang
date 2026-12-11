@@ -303,6 +303,31 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Binary(op, left, right) => {
+                if op == "&&" || op == "||" {
+                    self.encode_expr(left)?;
+                    self.cmp_rax_zero();
+                    self.emit(if op == "&&" { b"\x0f\x84" } else { b"\x0f\x85" });
+                    let shortcut_patch = self.buf.len();
+                    self.emit(b"\x00\x00\x00\x00");
+                    self.encode_expr(right)?;
+                    self.cmp_rax_zero();
+                    self.emit(b"\x0f\x95\xc0\x48\x0f\xb6\xc0"); // setne al; movzx rax,al
+                    self.emit(b"\xe9");
+                    let end_patch = self.buf.len();
+                    self.emit(b"\x00\x00\x00\x00");
+                    let shortcut_target = self.buf.len() as i32;
+                    let rel_shortcut = shortcut_target - (shortcut_patch as i32 + 4);
+                    self.buf[shortcut_patch..shortcut_patch + 4].copy_from_slice(&i32bytes(rel_shortcut));
+                    if op == "&&" {
+                        self.emit(b"\x48\x31\xc0"); // xor rax,rax
+                    } else {
+                        self.mov_rax_imm(1);
+                    }
+                    let end_target = self.buf.len() as i32;
+                    let rel_end = end_target - (end_patch as i32 + 4);
+                    self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+                    return Ok(());
+                }
                 if let Expr::IntLit(value) = right.as_ref() {
                     match op.as_str() {
                         "+" => {
