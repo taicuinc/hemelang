@@ -929,17 +929,27 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       match wasm_encode_expr(buf, x.target, env, next_slot, fns) {
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
         WasmEmit::WOk(target_done) => {
-          match wasm_encode_expr(target_done, x.index, env, next_slot, fns) {
+          let target_stored = wasm_local_set(target_done, wasm_scratch(env, 0));
+          match wasm_encode_expr(target_stored, x.index, env, next_slot, fns) {
             WasmEmit::WError(message) => { WasmEmit::WError(message) }
             WasmEmit::WOk(index_done) => {
+              let mut out = wasm_local_set(index_done, wasm_scratch(env, 1));
+              out = wasm_local_get(out, wasm_scratch(env, 1));
+              out = wasm_local_get(out, wasm_scratch(env, 0));
+              out = wasm_load_i32(out);
+              out = wbuf_bytes(out, [73, 69, 4, 64, 0, 11], 0);
+              out = wasm_local_get(out, wasm_scratch(env, 0));
+              out = wasm_local_get(out, wasm_scratch(env, 1));
               if stride == 0 {
-                let added = push_sleb32(wbuf_push(wbuf_push(index_done, 106), 65), 4);
-                WasmEmit::WOk(wasm_load_u8(wbuf_push(added, 106)))
+                out = push_sleb32(wbuf_push(wbuf_push(out, 106), 65), 4);
+                WasmEmit::WOk(wasm_load_u8(wbuf_push(out, 106)))
               } else {
-                let scaled = push_sleb32(wbuf_push(index_done, 65), stride);
-                let offset = push_sleb32(wbuf_push(wbuf_push(scaled, 108), 65), 4);
-                let width = if stride == 8 { 64 } else { 32 };
-                WasmEmit::WOk(wasm_load_scalar(wbuf_push(wbuf_push(offset, 106), 106), width))
+                out = push_sleb32(wbuf_push(out, 65), stride);
+                out = wbuf_push(out, 108);
+                out = push_sleb32(wbuf_push(out, 65), 4);
+                out = wbuf_push(out, 106);
+                out = wbuf_push(out, 106);
+                WasmEmit::WOk(wasm_load_scalar(out, if stride == 8 { 64 } else { 32 }))
               }
             }
           }
@@ -1007,7 +1017,11 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
                   WasmEmit::WError(message) => { wasm_stmt_error(message) }
                   WasmEmit::WOk(value_done) => {
                     let value_stored = wasm_local_set(value_done, wasm_scratch(env, 2));
-                    let mut out = wasm_local_get(value_stored, wasm_scratch(env, 0));
+                    let mut out = wasm_local_get(value_stored, wasm_scratch(env, 1));
+                    out = wasm_local_get(out, wasm_scratch(env, 0));
+                    out = wasm_load_i32(out);
+                    out = wbuf_bytes(out, [73, 69, 4, 64, 0, 11], 0);
+                    out = wasm_local_get(out, wasm_scratch(env, 0));
                     out = wasm_local_get(out, wasm_scratch(env, 1));
                     out = push_sleb32(wbuf_push(out, 65), stride);
                     out = wbuf_push(out, 108);
