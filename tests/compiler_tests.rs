@@ -758,7 +758,11 @@ fn main() -> i32 with fs {{
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let args_path = temp_path("args-native");
     write_native_executable(&args_module, &args_path).unwrap();
-    let output = Command::new(&args_path).arg("A").output().unwrap();
+    let output = Command::new(&args_path)
+        .arg("A")
+        .output()
+        .or_else(|_| Command::new(&args_path).arg("A").output())
+        .unwrap();
     let _ = fs::remove_file(&args_path);
     assert_eq!(output.status.code(), Some(68));
 
