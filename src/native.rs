@@ -493,8 +493,36 @@ impl<'a> FunctionEmitter<'a> {
     fn compile_linearized_recursion(&mut self, shape: &LinearRecursionShape) -> Result<()> {
         let param = self.f.params[0].clone();
         self.allocate(&param.name, param.typ, false);
+
+        // Direct-mapped memo-cache probe for this pure scalar recurrence. The
+        // bootstrap heap reserves 1024 16-byte entries at 0x500010 before the bump arena.
+        self.emit(b"\x89\xf8"); // mov eax,edi
+        self.emit(b"\x25"); // and eax,1023
+        self.emit(&i32bytes(1023));
+        self.emit(b"\xc1\xe0\x04"); // shl eax,4
+        self.emit(b"\xba"); // mov edx,memo_base
+        self.emit(&(0x500010u32).to_le_bytes());
+        self.emit(b"\x48\x01\xc2"); // add rdx,rax
+        self.emit(b"\x83\x3a\x00"); // cmp dword [rdx],0
+        self.emit(b"\x0f\x84");
+        let empty_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x39\x7a\x04"); // cmp [rdx+4],edi
+        self.emit(b"\x0f\x85");
+        let collision_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x8b\x42\x08"); // mov eax,[rdx+8]
+        self.emit(b"\xc3"); // ret
+
+        let miss_target = self.buf.len();
+        self.patch_rel32(empty_patch, miss_target);
+        self.patch_rel32(collision_patch, miss_target);
         self.emit(b"\x41\x54"); // push r12 (current value)
         self.emit(b"\x41\x55"); // push r13 (accumulator)
+        self.emit(b"\x41\x56"); // push r14 (memo slot)
+        self.emit(b"\x49\x89\xd6"); // mov r14,rdx
+        self.emit(b"\x41\xc7\x06\x00\x00\x00\x00"); // mov dword [r14],0
+        self.emit(b"\x41\x89\x7e\x04"); // mov [r14+4],edi
         self.emit(b"\x49\x89\xfc"); // mov r12,rdi
         self.emit(b"\x45\x31\xed"); // xor r13d,r13d
         self.emit(b"\xe9");
@@ -517,6 +545,9 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(repeat_patch, loop_start);
         self.encode_expr(&shape.base)?;
         self.emit(b"\x44\x01\xe8"); // add eax,r13d
+        self.emit(b"\x41\x89\x46\x08"); // mov [r14+8],eax
+        self.emit(b"\x41\xc7\x06\x01\x00\x00\x00"); // mov dword [r14],1
+        self.emit(b"\x41\x5e"); // pop r14
         self.emit(b"\x41\x5d"); // pop r13
         self.emit(b"\x41\x5c"); // pop r12
         self.emit(b"\xc3"); // ret
@@ -1475,7 +1506,7 @@ pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
         bodies.push((f.name.clone(), body));
     }
 
-    let entry_len = 37usize;
+    let entry_len = 43usize;
     let mut offsets = HashMap::new();
     let mut cursor = entry_len;
     for (name, body) in &bodies {
@@ -1486,15 +1517,15 @@ pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
     let mut image = Vec::new();
     image.extend_from_slice(b"\x41\xbf\x00\x00\x00\x00"); // mov r15,heap_data_base_imm32
     image.extend_from_slice(b"\x8b\x04\x24"); // mov eax,[rsp] (argc)
-    image.extend_from_slice(b"\x41\x89\x47\xf0"); // mov [r15-16],eax
+    image.extend_from_slice(b"\x41\x89\x87\xf0\xff\xfe\xff"); // mov [r15-65552],eax (argc metadata)
     image.extend_from_slice(b"\x48\x8d\x44\x24\x08"); // lea rax,[rsp+8] (argv)
-    image.extend_from_slice(b"\x49\x89\x47\xf8"); // mov [r15-8],rax
+    image.extend_from_slice(b"\x49\x89\x87\xf8\xff\xfe\xff"); // mov [r15-65544],rax (argv metadata)
     image.extend_from_slice(b"\xe8\x00\x00\x00\x00");
     image.extend_from_slice(b"\x48\x89\xc7");
     image.extend_from_slice(b"\xb8\x3c\x00\x00\x00");
     image.extend_from_slice(b"\x0f\x05");
     let entry_heap_patch_pos = 2usize;
-    let entry_patch_pos = 23usize;
+    let entry_patch_pos = 29usize;
 
     let mut starts = HashMap::new();
     for (name, body) in &bodies {
@@ -1539,7 +1570,7 @@ pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
 
     let heap_size = 64 * 1024 * 1024u64;
     let heap_base = 0x500000u64;
-    image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&((heap_base + 16) as u32).to_le_bytes());
+    image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&((heap_base + 16 + 65536) as u32).to_le_bytes());
     let total_size = (code_offset + image.len()) as u64;
     let memory_size = (heap_base - base_vaddr) + heap_size + 4096;
 

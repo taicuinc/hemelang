@@ -473,7 +473,7 @@ Implemented now:
 - wrapping fixed-width `i32` arithmetic in the native backend, `i64` literals/arithmetic/comparisons, explicit `i32`/`i64` conversions, and heterogeneous nested tuples plus order-normalized structural records plus recursive nominal enums stored directly in memory, with exhaustive compile-time `match` checking;
 - relative file imports loaded once with circular-import rejection;
 - tests proving both WASM validation and native execution;
-- native frameless emission for simple functions, linear-tail-recursion reassociation for qualifying pure integer recurrences, memoized partial evaluation of pure scalar literal calls, and unreachable-function removal;
+- native frameless emission for simple functions, linear-tail-recursion reassociation and direct-mapped runtime memoization for qualifying pure integer recurrences, memoized partial evaluation of pure scalar literal calls, and unreachable-function removal;
 - a first Heme-written backend/driver that compiles scalar expressions, locals, loops, direct calls, and recursive functions directly into executable static ELF files end to end.
 
 Not implemented yet:

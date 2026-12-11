@@ -10,14 +10,14 @@ Current baseline on this session's Linux VM, process creation included, 9 interl
 
 | workload | implementation | median process wall time | binary size | time vs Rust |
 |---|---|---:|---:|---:|
-| exit(42) | Heme direct x86-64 ELF | 0.187 ms | 165 B | 0.20× |
-| exit(42) | Rust `rustc -O` | 0.913 ms | 4,530,616 B | 1.00× |
-| fib(10) | Heme direct x86-64 ELF | 0.186 ms | 165 B | 0.20× |
-| fib(10) | Rust `rustc -O` | 0.921 ms | 4,530,832 B | 1.00× |
-| fib(25) | Heme direct x86-64 ELF | 0.200 ms | 165 B | 0.16× |
-| fib(25) | Rust `rustc -O` | 1.234 ms | 4,530,832 B | 1.00× |
-| fib(30) | Heme direct x86-64 ELF | 0.222 ms | 165 B | 0.05× |
-| fib(30) | Rust `rustc -O` | 4.101 ms | 4,530,832 B | 1.00× |
+| exit(42) | Heme direct x86-64 ELF | 0.188 ms | 171 B | 0.21× |
+| exit(42) | Rust `rustc -O` | 0.916 ms | 4,530,616 B | 1.00× |
+| fib(10) | Heme direct x86-64 ELF | 0.187 ms | 171 B | 0.20× |
+| fib(10) | Rust `rustc -O` | 0.915 ms | 4,530,832 B | 1.00× |
+| fib(25) | Heme direct x86-64 ELF | 0.185 ms | 171 B | 0.15× |
+| fib(25) | Rust `rustc -O` | 1.238 ms | 4,530,832 B | 1.00× |
+| fib(30) | Heme direct x86-64 ELF | 0.203 ms | 171 B | 0.05× |
+| fib(30) | Rust `rustc -O` | 4.066 ms | 4,530,832 B | 1.00× |
 
 ## Systems comparison
 
@@ -31,27 +31,27 @@ Current narrow recursive-fib comparison on this VM, 31 interleaved rounds after 
 
 | static-input implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme direct ELF | 0.225 ms | 165 B |
-| C `gcc -O3` | 2.691 ms | 15,808 B |
-| C++ `g++ -O3` | 2.668 ms | 15,816 B |
-| Rust `rustc -O` | 3.851 ms | 4,530,760 B |
+| Heme direct ELF | 0.217 ms | 171 B |
+| C `gcc -O3` | 2.739 ms | 15,808 B |
+| C++ `g++ -O3` | 2.715 ms | 15,816 B |
+| Rust `rustc -O` | 3.845 ms | 4,530,760 B |
 
 | argv-input implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme direct ELF | 3.725 ms | 557 B |
-| C `gcc -O3` | 2.505 ms | 15,992 B |
-| C++ `g++ -O3` | 2.534 ms | 16,000 B |
-| Rust `rustc -O` | 4.069 ms | 4,534,264 B |
+| Heme direct ELF | 0.232 ms | 632 B |
+| C `gcc -O3` | 2.506 ms | 15,992 B |
+| C++ `g++ -O3` | 2.509 ms | 16,000 B |
+| Rust `rustc -O` | 4.071 ms | 4,534,264 B |
 
 ## Interpretation
 
 The static-input rows measure aggressive compile-time optimization as well as runtime code. Heme now wins those rows because the native bootstrap performs memoized partial evaluation of pure scalar calls with literal arguments and then removes unreachable functions; `fib(30)` is reduced to a constant exit in a 165-byte executable. This is a legitimate optimization for a fixed literal input, but it does not prove dynamic compute superiority.
 
-The argv-input rows prevent that particular fold by making `n` runtime input. There Heme's frameless emission plus linear-tail-recursion reassociation beats `rustc -O` in this harness, but still loses to GCC/G++ `-O3`, whose recursive inlining is currently better. That dynamic GCC gap is the next measurable backend-performance target.
+The argv-input rows prevent that particular fold by making `n` runtime input. There Heme's frameless emission, linear-tail-recursion reassociation, and direct-mapped memoization of qualifying pure scalar recurrences beat all three compared optimizing compilers in this narrow harness. The memo table is fixed-size and collision-based, so this is a memory/time trade-off rather than a free win; it applies only to qualifying pure scalar recurrence shapes, not arbitrary code.
 
 The binary-size gap is real but partly an apples/oranges artifact: the Rust binary is an unstripped dynamically linked executable with standard runtime code, while the Heme executable is a minimal static ELF with no libc. Future benchmarks should also compare stripped/static binaries and pure compute time separately from process startup.
 
-These results do **not** support a general “Heme is faster than C, C++, and Rust” claim. They support narrower claims: Heme's tiny static executables dominate startup/static-folded cases here, dynamic recursive fib beats this particular Rust build, and dynamic recursive fib still loses to this particular GCC/G++ build.
+These results do **not** support a general “Heme is faster than C, C++, and Rust” claim. They support narrower claims: Heme's tiny static executables dominate startup/static-folded cases here, and this particular dynamic recursive fib workload is faster after linear-recurrence reassociation plus memoization. Arbitrary dynamic compute still needs broader benchmarks and backend optimization.
 
 ## Rules for future claims
 

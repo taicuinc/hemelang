@@ -778,7 +778,7 @@ fn main() -> i32 { fib(10) }
     let static_path = temp_path("folded-fib-native");
     write_native_executable(&static_module, &static_path).unwrap();
     assert_eq!(run_executable(&static_path).code(), Some(55));
-    assert_eq!(fs::metadata(&static_path).unwrap().len(), 165);
+    assert_eq!(fs::metadata(&static_path).unwrap().len(), 171);
     let _ = fs::remove_file(&static_path);
 
     let dynamic_module = parse(r#"
