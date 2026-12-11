@@ -1,10 +1,22 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::compiler::{compile_source_wasm, parse, typecheck};
 use heme::native::write_native_executable;
+
+fn run_executable(path: &PathBuf) -> ExitStatus {
+    for attempt in 0..50 {
+        match Command::new(path).status() {
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    unreachable!()
+}
 
 fn temp_path(name: &str) -> PathBuf {
     let nonce = std::time::SystemTime::now()
@@ -24,6 +36,7 @@ fn main() -> i32 { fib(10) }
 "#;
     let wasm = compile_source_wasm(source).unwrap();
     assert_eq!(&wasm[..8], b"\0asm\x01\0\0\0");
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
     assert!(wasm.len() < 200);
 }
 
@@ -39,7 +52,7 @@ fn main() -> i32 { fib(10) }
     typecheck(&module).unwrap();
     let path = temp_path("fib-native");
     write_native_executable(&module, &path).unwrap();
-    let status = Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(55));
 }
@@ -73,7 +86,7 @@ fn main() -> i32 {
     typecheck(&module).unwrap();
     let path = temp_path("bits-native");
     write_native_executable(&module, &path).unwrap();
-    let status = Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(15));
 }
@@ -91,9 +104,38 @@ fn main() -> i32 {
     typecheck(&module).unwrap();
     let path = temp_path("short-circuit-native");
     write_native_executable(&module, &path).unwrap();
-    let status = Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(7));
+}
+
+#[test]
+fn native_backend_executes_break_and_continue() {
+    let source = r#"
+fn main() -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 10 {
+    i = i + 1;
+    if i == 3 { continue; } else { 0 };
+    if i == 8 { break; } else { 0 };
+    acc = acc + i;
+  }
+  acc
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("loop-control-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(25));
+
+    let invalid = parse("fn main() -> i32 { break; }\n").unwrap();
+    assert!(typecheck(&invalid).unwrap_err().to_string().contains("outside a loop"));
 }
 
 #[test]

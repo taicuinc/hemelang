@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.11.3"
+
+[dev-dependencies]
+wasmparser = "0.264.0"

@@ -106,6 +106,7 @@ fn called_functions(f: &Function) -> HashSet<String> {
                 walk_expr(cond, names);
                 walk_block(body, names);
             }
+            Stmt::Break | Stmt::Continue => {}
         }
     }
     fn walk_block(block: &[Stmt], names: &mut HashSet<String>) {
@@ -196,6 +197,8 @@ fn pretty_stmt(stmt: &Stmt) -> String {
         Stmt::ExprStmt(expr) => format!("{};", pretty_expr(expr)),
         Stmt::FinalExpr(expr) => pretty_expr(expr),
         Stmt::While { cond, body } => format!("while {} {{ {} }}", pretty_expr(cond), pretty_block(body)),
+        Stmt::Break => "break;".into(),
+        Stmt::Continue => "continue;".into(),
     }
 }
 

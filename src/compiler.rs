@@ -29,7 +29,7 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with",
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue",
 ];
 const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>"];
 const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^";
@@ -162,6 +162,8 @@ pub enum Stmt {
     ExprStmt(Expr),
     FinalExpr(Expr),
     While { cond: Expr, body: Block },
+    Break,
+    Continue,
 }
 
 pub type Block = Vec<Stmt>;
@@ -294,6 +296,16 @@ impl<'a> Parser<'a> {
             let body = self.parse_block()?;
             self.accept(";");
             return Ok(Stmt::While { cond, body });
+        }
+        if self.at("break") {
+            self.take(None)?;
+            self.take(Some(";"))?;
+            return Ok(Stmt::Break);
+        }
+        if self.at("continue") {
+            self.take(None)?;
+            self.take(Some(";"))?;
+            return Ok(Stmt::Continue);
         }
         if self.at("ident") && self.peek(1).kind == "=" {
             let name = self.take(Some("ident"))?.value;
@@ -579,6 +591,9 @@ impl<'a> TypeChecker<'a> {
                     self.check_block(body, env, f)?;
                     result = Type::Unit;
                 }
+                Stmt::Break | Stmt::Continue => {
+                    result = Type::Never;
+                }
             }
         }
         env.pop();
@@ -675,7 +690,47 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
+fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: &str) -> Result<()> {
+    fn exprs(expr: &Expr, loop_depth: usize, function_name: &str) -> Result<()> {
+        if let Expr::If(_, then_block, else_block) = expr {
+            validate_loop_control_block(then_block, loop_depth, function_name)?;
+            validate_loop_control_block(else_block, loop_depth, function_name)?;
+        }
+        match expr {
+            Expr::Unary(_, inner) => exprs(inner, loop_depth, function_name),
+            Expr::Binary(_, left, right) => {
+                exprs(left, loop_depth, function_name)?;
+                exprs(right, loop_depth, function_name)
+            }
+            Expr::Call(_, args) => {
+                for arg in args { exprs(arg, loop_depth, function_name)?; }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    for stmt in block {
+        match stmt {
+            Stmt::Break | Stmt::Continue if loop_depth == 0 => {
+                return err(format!("type error in {function_name}: break/continue outside a loop"));
+            }
+            Stmt::While { cond, body } => {
+                exprs(cond, loop_depth, function_name)?;
+                validate_loop_control_block(body, loop_depth + 1, function_name)?;
+            }
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, loop_depth, function_name)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn typecheck(module: &ModuleAst) -> Result<()> {
+    for f in &module.functions {
+        validate_loop_control_block(&f.body, 0, &f.name)?;
+    }
     TypeChecker::new(module)?.check()
 }
 
@@ -734,6 +789,8 @@ struct WasmFunctionCompiler<'a> {
     function_indices: &'a HashMap<String, usize>,
     locals: Vec<Type>,
     scopes: Vec<HashMap<String, (usize, Type, bool)>>,
+    structured_depth: usize,
+    loop_bases: Vec<usize>,
 }
 
 impl<'a> WasmFunctionCompiler<'a> {
@@ -743,7 +800,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         for (index, p) in f.params.iter().enumerate() {
             root.insert(p.name.clone(), (index, p.typ, false));
         }
-        Self { signatures, function_indices, locals, scopes: vec![root] }
+        Self { signatures, function_indices, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new() }
     }
 
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
@@ -776,7 +833,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         for stmt in block.iter().rev() {
             return match stmt {
                 Stmt::FinalExpr(expr) => self.infer_expr(expr),
-                Stmt::Return(_) => Type::Never,
+                Stmt::Return(_) | Stmt::Break | Stmt::Continue => Type::Never,
                 _ => Type::Unit,
             };
         }
@@ -819,12 +876,15 @@ impl<'a> WasmFunctionCompiler<'a> {
                 if op == "&&" || op == "||" {
                     let mut out = self.encode_expr(left);
                     out.extend([0x04, 0x7f]);
+                    self.structured_depth += 1;
                     if op == "&&" {
                         out.extend(self.encode_expr(right));
+                        self.structured_depth -= 1;
                         out.extend([0x05, 0x41, 0x00, 0x0b]);
                     } else {
                         out.extend([0x41, 0x01, 0x05]);
                         out.extend(self.encode_expr(right));
+                        self.structured_depth -= 1;
                         out.push(0x0b);
                     }
                     return out;
@@ -853,9 +913,11 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let mut out = self.encode_expr(cond);
                 out.push(0x04);
                 out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { 0x7f });
+                self.structured_depth += 1;
                 out.extend(self.encode_block(then_block));
                 out.push(0x05);
                 out.extend(self.encode_block(else_block));
+                self.structured_depth -= 1;
                 out.push(0x0b);
                 out
             }
@@ -904,8 +966,23 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let mut out = vec![0x02, 0x40, 0x03, 0x40];
                 out.extend(self.encode_expr(cond));
                 out.extend([0x45, 0x0d, 0x01]);
+                let base = self.structured_depth + 2;
+                self.structured_depth += 2;
+                self.loop_bases.push(base);
                 out.extend(self.encode_block(body));
+                self.loop_bases.pop();
+                self.structured_depth -= 2;
                 out.extend([0x0c, 0x00, 0x0b, 0x0b]);
+                out
+            }
+            Stmt::Break | Stmt::Continue => {
+                let Some(base) = self.loop_bases.last() else {
+                    panic!("internal wasm backend error: break/continue outside loop");
+                };
+                let continue_label = self.structured_depth - base;
+                let label = if matches!(stmt, Stmt::Continue) { continue_label } else { continue_label + 1 };
+                let mut out = vec![0x0c];
+                out.extend(uleb(label as u64));
                 out
             }
         }
@@ -1027,6 +1104,8 @@ pub fn canonical_stmt(stmt: &Stmt) -> String {
         Stmt::ExprStmt(expr) => format!("[\"expr\",{}]", canonical_expr(expr)),
         Stmt::FinalExpr(expr) => format!("[\"final\",{}]", canonical_expr(expr)),
         Stmt::While { cond, body } => format!("[\"while\",{},{}]", canonical_expr(cond), canonical_block(body)),
+        Stmt::Break => "[\"break\"]".into(),
+        Stmt::Continue => "[\"continue\"]".into(),
     }
 }
 

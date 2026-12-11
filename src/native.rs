@@ -58,6 +58,7 @@ struct FunctionEmitter<'a> {
     call_patches: Vec<(usize, String)>,
     frame_patch_pos: usize,
     saved_r12_slot: Option<usize>,
+    loop_contexts: Vec<(usize, Vec<usize>)>,
 }
 
 impl<'a> FunctionEmitter<'a> {
@@ -70,6 +71,7 @@ impl<'a> FunctionEmitter<'a> {
             call_patches: Vec::new(),
             frame_patch_pos: 0,
             saved_r12_slot: None,
+            loop_contexts: Vec::new(),
         }
     }
 
@@ -267,6 +269,7 @@ impl<'a> FunctionEmitter<'a> {
             Stmt::While { cond, body } => {
                 let loop_start = self.buf.len();
                 let exit_patch = self.encode_false_jump(cond)?;
+                self.loop_contexts.push((loop_start, Vec::new()));
                 self.encode_block(body)?;
                 self.emit(b"\xe9");
                 let back = loop_start as i32 - (self.buf.len() as i32 + 4);
@@ -274,6 +277,29 @@ impl<'a> FunctionEmitter<'a> {
                 let exit_target = self.buf.len() as i32;
                 let rel = exit_target - (exit_patch as i32 + 4);
                 self.buf[exit_patch..exit_patch + 4].copy_from_slice(&i32bytes(rel));
+                let (_, break_patches) = self.loop_contexts.pop().unwrap();
+                for patch in break_patches {
+                    let rel = exit_target - (patch as i32 + 4);
+                    self.buf[patch..patch + 4].copy_from_slice(&i32bytes(rel));
+                }
+            }
+            Stmt::Break => {
+                if self.loop_contexts.is_empty() {
+                    return err("internal native backend error: break outside loop");
+                }
+                self.emit(b"\xe9");
+                let patch = self.buf.len();
+                self.emit(b"\x00\x00\x00\x00");
+                self.loop_contexts.last_mut().unwrap().1.push(patch);
+            }
+            Stmt::Continue => {
+                let Some((loop_start, _)) = self.loop_contexts.last() else {
+                    return err("internal native backend error: continue outside loop");
+                };
+                let loop_start = *loop_start;
+                self.emit(b"\xe9");
+                let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+                self.emit(&i32bytes(back));
             }
         }
         Ok(())
