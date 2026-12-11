@@ -1255,6 +1255,26 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       if x.op == "==" && wasm_type_width(wasm_expr_type_node(x.left, env, fns)) == 0 {
         wasm_encode_string_eq(buf, x.left, x.right, env, next_slot, fns)
       } else {
+      if x.op == "&&" || x.op == "||" {
+        match wasm_encode_expr(buf, x.left, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(left_done) => {
+            let opened = wbuf_push(wbuf_push(left_done, 4), 127);
+            if x.op == "&&" {
+              match wasm_encode_expr(opened, x.right, env, next_slot, fns) {
+                WasmEmit::WError(message) => { WasmEmit::WError(message) }
+                WasmEmit::WOk(right_done) => { WasmEmit::WOk(wbuf_bytes(right_done, [5, 65, 0, 11], 0)) }
+              }
+            } else {
+              let else_started = wbuf_bytes(opened, [65, 1, 5], 0);
+              match wasm_encode_expr(else_started, x.right, env, next_slot, fns) {
+                WasmEmit::WError(message) => { WasmEmit::WError(message) }
+                WasmEmit::WOk(right_done) => { WasmEmit::WOk(wbuf_push(right_done, 11)) }
+              }
+            }
+          }
+        }
+      } else {
       let opcode = wasm_adjust_opcode(x.op, wasm_binary_opcode(x.op), wasm_expr_width(x.left, env, fns));
       if opcode < 0 {
         wasm_error("wasm backend does not support this binary operator")
@@ -1268,6 +1288,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
             }
           }
         }
+      }
       }
       }
     }
