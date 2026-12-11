@@ -474,7 +474,7 @@ Implemented now:
 - relative file imports loaded once with circular-import rejection;
 - tests proving both WASM validation and native execution;
 - native frameless emission for simple functions, linear-tail-recursion reassociation and direct-mapped runtime memoization for qualifying pure integer recurrences, memoized partial evaluation of pure scalar literal calls, and unreachable-function removal;
-- a first Heme-written backend/driver that compiles scalar expressions, strings, arrays, records, locals, loops, direct calls, and recursive functions directly into executable static ELF files end to end.
+- a first Heme-written backend/driver that compiles scalar expressions, strings, arrays, tuples, records, recursive enums/matching, locals, loops, direct calls, and recursive functions directly into executable static ELF files end to end.
 
 Not implemented yet:
 

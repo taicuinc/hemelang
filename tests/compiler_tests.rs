@@ -842,12 +842,20 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
         ("fn main() -> i32 { let xs = [4, 5, 6]; xs[0] + xs[1] + xs[2] }\n", 15),
         ("fn main() -> i32 { let mut xs = array(3, 7); xs[1] = 9; xs[0] + xs[1] + xs[2] }\n", 23),
         ("fn main() -> i32 { let r = { a: 4, b: 6 }; r.a + r.b }\n", 10),
+        ("fn main() -> i32 { let p = tuple(4, \"hi\"); p.0 + len(p.1) }\n", 6),
+        ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::Some(41); match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 0 } } }\n", 42),
+        ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::None; match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 7 } } }\n", 7),
     ] {
         fs::write(&input, source).unwrap();
         let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
         assert_eq!(status.code(), Some(0));
         assert_eq!(run_executable(&output).code(), Some(expected));
     }
+
+    fs::write(&input, fs::read_to_string("examples/variants.heme").unwrap()).unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(run_executable(&output).code(), Some(30));
 
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
