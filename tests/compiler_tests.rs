@@ -825,7 +825,7 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(status.code(), Some(0));
     let emitted = run_executable(&output);
     assert_eq!(emitted.code(), Some(42));
-    assert_eq!(fs::metadata(&output).unwrap().len(), 150);
+    assert_eq!(fs::metadata(&output).unwrap().len(), 156);
 
     for (source, expected) in [
         ("fn main() -> i32 { 40 + 2 }\n", 42),
@@ -833,6 +833,15 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
         ("fn add3(a: i32, b: i32, c: i32) -> i32 { a + b + c }\nfn main() -> i32 { add3(10, 20, 12) }\n", 42),
         ("fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { fib(10) }\n", 55),
         ("fn sum_to(n: i32) -> i32 { let mut i = 0; let mut out = 0; while i < n { out = out + i; i = i + 1; } out }\nfn main() -> i32 { sum_to(10) + 3 }\n", 48),
+        ("fn main() -> i32 with console { let s = \"abc\"; print(s); s[1] }\n", 98),
+        ("fn main() -> i32 with console { let s = concat(\"ab\", \"c\"); print(s); s[1] }\n", 98),
+        ("fn main() -> i32 with console { let s = substring(\"abcdef\", 2, 3); print(s); s[0] }\n", 99),
+        ("fn main() -> i32 with console { let s = byte_string(65); print(s); s[0] }\n", 65),
+        ("fn main() -> i32 { if concat(\"a\", \"b\") == \"ab\" { 7 } else { 1 } }\n", 7),
+        ("fn main() -> i32 { if \"left\" != \"right\" { 8 } else { 1 } }\n", 8),
+        ("fn main() -> i32 { let xs = [4, 5, 6]; xs[0] + xs[1] + xs[2] }\n", 15),
+        ("fn main() -> i32 { let mut xs = array(3, 7); xs[1] = 9; xs[0] + xs[1] + xs[2] }\n", 23),
+        ("fn main() -> i32 { let r = { a: 4, b: 6 }; r.a + r.b }\n", 10),
     ] {
         fs::write(&input, source).unwrap();
         let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
