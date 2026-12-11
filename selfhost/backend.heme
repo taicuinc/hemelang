@@ -1030,6 +1030,13 @@ fn hash_text(h: i32, text: str) -> i32 {
   out
 }
 
+fn registered_variant_tag(fns: BackendEnv, enum_name: str, variant: str) -> i32 {
+  match backend_env_lookup(fns, concat(concat(enum_name, "::"), variant)) {
+    SlotResult::SlotMissing => { 0 }
+    SlotResult::SlotFound(tag) => { tag }
+  }
+}
+
 fn enum_tag(enum_name: str, variant: str) -> i32 {
   hash_text(hash_text(5381, enum_name) * 33 + 255, variant)
 }
@@ -1076,7 +1083,7 @@ fn emit_match_arms(input: { buf: { data: [mut i32], len: i32 }, arms: [mut Match
   } else {
     match input.arms[input.index] {
       MatchArmNode::Arm(arm) => {
-        let tag = enum_tag(arm.enum_name, arm.variant);
+        let tag = registered_variant_tag(input.fns, arm.enum_name, arm.variant);
         let compared = emit_cmp_enum_tag(input.buf, input.scrut_slot, tag);
         let jump_added = emit2(compared, 15, 133);
         let miss_patch = buf_len(jump_added);
@@ -1464,7 +1471,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
     ExprNode::EEnumConstruct(x) => {
       let allocated = emit_alloc_bytes(buf, 16);
       let tag_done = emit2(allocated, 199, 0);
-      let tagged = push_le32(tag_done, enum_tag(x.enum_name, x.variant));
+      let tagged = push_le32(tag_done, registered_variant_tag(fns, x.enum_name, x.variant));
       let kept = emit3(tagged, 73, 137, 197);
       if x.has_payload {
         let saved = emit2(kept, 65, 85);
@@ -1834,11 +1841,8 @@ fn register_module_enums(enums: [mut EnumNode], enum_index: i32, env: BackendEnv
         while i < len(e.variants) {
           match e.variants[i] {
             EnumVariantNode::EnumVariant(v) => {
-              if v.has_payload {
-                let key = concat(concat(e.name, "::"), v.name);
-                out = BackendEnv::BCons({ name: key, slot: 0, aux: type_code(v.payload), typ: v.payload, parent: out });
-              } else {
-              };
+              let key = concat(concat(e.name, "::"), v.name);
+              out = BackendEnv::BCons({ name: key, slot: i + 1, aux: type_code(v.payload), typ: v.payload, parent: out });
             }
           };
           i = i + 1;
