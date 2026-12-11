@@ -143,20 +143,23 @@ impl<'a> FunctionEmitter<'a> {
     fn infer_expr_type(&self, expr: &Expr) -> Type {
         match expr {
             Expr::IntLit(_) => Type::I32,
+            Expr::I64Lit(_) => Type::I64,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::Str,
             Expr::ArrayLit(items) => Type::I32Array(items.len()),
             Expr::Index(_, _) => Type::I32,
             Expr::Var(name) => self.lookup(name).map(|v| v.2).unwrap_or(Type::I32),
-            Expr::Unary(op, _) => if op == "!" { Type::Bool } else { Type::I32 },
-            Expr::Binary(op, _, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
+            Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr_type(inner) },
+            Expr::Binary(op, left, _) => match op.as_str() {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr_type(left),
                 _ => Type::Bool,
             },
-            Expr::Call(name, _) => if name == "len" {
+            Expr::Call(name, _) => if name == "len" || name == "i32" {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
+            } else if name == "i64" {
+                Type::I64
             } else if name == "concat" || name == "byte_string" || name == "substring" {
                 Type::Str
             } else {
@@ -174,37 +177,40 @@ impl<'a> FunctionEmitter<'a> {
 
     fn cmp_rax_imm(&mut self, value: i32) {
         if (-128..=127).contains(&value) {
-            self.emit(b"\x48\x83\xf8");
+            self.emit(b"\x83\xf8"); // cmp eax,imm8
             self.emit(&[value as u8]);
         } else {
-            self.emit(b"\x48\x3d");
+            self.emit(b"\x3d"); // cmp eax,imm32
             self.emit(&i32bytes(value));
         }
     }
 
     fn add_rax_imm(&mut self, value: i32) {
         if (-128..=127).contains(&value) {
-            self.emit(b"\x48\x83\xc0");
+            self.emit(b"\x83\xc0"); // add eax,imm8
             self.emit(&[value as u8]);
         } else {
-            self.emit(b"\x48\x05");
+            self.emit(b"\x05"); // add eax,imm32
             self.emit(&i32bytes(value));
         }
+        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
     }
 
     fn sub_rax_imm(&mut self, value: i32) {
         if (-128..=127).contains(&value) {
-            self.emit(b"\x48\x83\xe8");
+            self.emit(b"\x83\xe8"); // sub eax,imm8
             self.emit(&[value as u8]);
         } else {
-            self.emit(b"\x48\x2d");
+            self.emit(b"\x2d"); // sub eax,imm32
             self.emit(&i32bytes(value));
         }
+        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
     }
 
     fn imul_rax_imm(&mut self, value: i32) {
-        self.emit(b"\x48\x69\xc0");
+        self.emit(b"\x69\xc0"); // imul eax,eax,imm32
         self.emit(&i32bytes(value));
+        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
     }
 
     fn inverse_jcc(op: &str) -> Result<u8> {
@@ -571,6 +577,10 @@ impl<'a> FunctionEmitter<'a> {
     fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
             Expr::IntLit(value) => self.mov_rax_imm(*value),
+            Expr::I64Lit(value) => {
+                self.emit(b"\x48\xb8"); // mov rax,imm64
+                self.emit(&value.to_le_bytes());
+            }
             Expr::BoolLit(value) => self.mov_rax_imm(if *value { 1 } else { 0 }),
             Expr::StringLit(value) => {
                 self.emit(b"\xb8"); // mov eax,imm32 (zero-extended string address)
@@ -607,7 +617,7 @@ impl<'a> FunctionEmitter<'a> {
                 if target_is_string {
                     self.emit(b"\x0f\xb6\x40\x04"); // movzx eax,byte [rax+4]
                 } else {
-                    self.emit(b"\x8b\x40\x04"); // mov eax,[rax+4]
+                    self.emit(b"\x48\x63\x40\x04"); // movsxd rax,dword [rax+4]
                 }
             }
             Expr::Var(name) => {
@@ -621,7 +631,14 @@ impl<'a> FunctionEmitter<'a> {
             Expr::Unary(op, inner) => {
                 self.encode_expr(inner)?;
                 match op.as_str() {
-                    "-" => self.emit(b"\x48\xf7\xd8"),
+                    "-" => {
+                        if self.infer_expr_type(inner) == Type::I64 {
+                            self.emit(b"\x48\xf7\xd8"); // neg rax
+                        } else {
+                            self.emit(b"\xf7\xd8"); // neg eax
+                            self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
+                        }
+                    }
                     "!" => {
                         self.cmp_rax_zero();
                         self.emit(b"\x0f\x94\xc0\x48\x0f\xb6\xc0");
@@ -696,31 +713,68 @@ impl<'a> FunctionEmitter<'a> {
                         _ => {}
                     }
                 }
+                let operand_type = self.infer_expr_type(left);
+                let wide = operand_type == Type::I64;
                 self.encode_expr(left)?;
                 self.emit(b"\x50");
                 self.encode_expr(right)?;
                 self.emit(b"\x5b");
                 match op.as_str() {
-                    "+" => self.emit(b"\x48\x01\xd8"),
-                    "-" => self.emit(b"\x48\x29\xc3\x48\x89\xd8"),
-                    "*" => self.emit(b"\x48\x0f\xaf\xc3"),
-                    "&" => self.emit(b"\x48\x21\xd8"),
-                    "|" => self.emit(b"\x48\x09\xd8"),
-                    "^" => self.emit(b"\x48\x31\xd8"),
+                    "+" => {
+                        self.emit(if wide { b"\x48\x01\xd8" } else { b"\x01\xd8" }); // add rax/eax,rbx/ebx
+                        if !wide { self.emit(b"\x48\x63\xc0"); }
+                    }
+                    "-" => {
+                        if wide {
+                            self.emit(b"\x48\x29\xc3\x48\x89\xd8"); // sub rbx,rax; mov rax,rbx
+                        } else {
+                            self.emit(b"\x29\xc3\x89\xd8\x48\x63\xc0"); // sub ebx,eax; mov eax,ebx; movsxd rax,eax
+                        }
+                    }
+                    "*" => {
+                        self.emit(if wide { b"\x48\x0f\xaf\xc3" } else { b"\x0f\xaf\xc3" }); // imul rax/eax,rbx/ebx
+                        if !wide { self.emit(b"\x48\x63\xc0"); }
+                    }
+                    "&" => {
+                        self.emit(if wide { b"\x48\x21\xd8" } else { b"\x21\xd8" });
+                        if !wide { self.emit(b"\x48\x63\xc0"); }
+                    }
+                    "|" => {
+                        self.emit(if wide { b"\x48\x09\xd8" } else { b"\x09\xd8" });
+                        if !wide { self.emit(b"\x48\x63\xc0"); }
+                    }
+                    "^" => {
+                        self.emit(if wide { b"\x48\x31\xd8" } else { b"\x31\xd8" });
+                        if !wide { self.emit(b"\x48\x63\xc0"); }
+                    }
                     "<<" | ">>" => {
                         self.emit(b"\x48\x89\xc1"); // mov rcx,rax (shift count)
-                        self.emit(b"\x48\x89\xd8"); // mov rax,rbx (value)
-                        self.emit(if op == "<<" { b"\x48\xd3\xe0" } else { b"\x48\xd3\xf8" });
+                        if wide {
+                            self.emit(b"\x48\x89\xd8"); // mov rax,rbx (value)
+                            self.emit(if op == "<<" { b"\x48\xd3\xe0" } else { b"\x48\xd3\xf8" });
+                        } else {
+                            self.emit(b"\x89\xd8"); // mov eax,ebx
+                            self.emit(if op == "<<" { b"\xd3\xe0" } else { b"\xd3\xf8" });
+                            self.emit(b"\x48\x63\xc0");
+                        }
                     }
                     "/" | "%" => {
-                        self.emit(b"\x48\x89\xc1");
-                        self.emit(b"\x48\x89\xd8");
-                        self.emit(b"\x48\x99");
-                        self.emit(b"\x48\xf7\xf9");
-                        if op == "%" { self.emit(b"\x48\x89\xd0"); }
+                        self.emit(b"\x48\x89\xc1"); // mov rcx,rax (divisor)
+                        if wide {
+                            self.emit(b"\x48\x89\xd8"); // mov rax,rbx
+                            self.emit(b"\x48\x99"); // cqo
+                            self.emit(b"\x48\xf7\xf9"); // idiv rcx
+                            if op == "%" { self.emit(b"\x48\x89\xd0"); }
+                        } else {
+                            self.emit(b"\x89\xd8"); // mov eax,ebx
+                            self.emit(b"\x99"); // cdq
+                            self.emit(b"\xf7\xf9"); // idiv ecx
+                            if op == "%" { self.emit(b"\x89\xd0"); } // mov eax,edx
+                            self.emit(b"\x48\x63\xc0");
+                        }
                     }
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                        self.emit(b"\x48\x39\xc3");
+                        self.emit(if wide { b"\x48\x39\xc3" } else { b"\x39\xc3" }); // cmp rbx/ebx,rax/eax
                         self.emit(&[0x0f, setcc(op), 0xc0]);
                         self.emit(b"\x48\x0f\xb6\xc0");
                     }
@@ -730,6 +784,11 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "i64" || name == "i32" {
+                    self.encode_expr(&args[0])?;
+                    self.emit(b"\x48\x63\xc0"); // movsxd rax,eax: sign-extend the low 32 bits
+                    return Ok(());
+                }
                 if name == "substring" {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x50"); // push source string

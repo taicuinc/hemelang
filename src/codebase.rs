@@ -175,6 +175,7 @@ fn function_map(module: &ModuleAst) -> HashMap<String, Function> {
 fn pretty_expr(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(v) => v.to_string(),
+        Expr::I64Lit(v) => format!("{v}i64"),
         Expr::BoolLit(v) => v.to_string(),
         Expr::StringLit(v) => format!("{v:?}"),
         Expr::Var(name) => name.clone(),

@@ -1,0 +1,11 @@
+# Exact-width signed integer arithmetic in the bootstrap core.
+fn big(n: i64) -> i64 {
+  n * 3i64 + 7i64
+}
+
+fn main() -> i32 {
+  let wide: i64 = big(20i64);
+  let wrapped = 2147483647 + 1;
+  let negative = if wrapped < 0 { 1 } else { 0 };
+  i32(wide - 7i64) + negative - 1
+}

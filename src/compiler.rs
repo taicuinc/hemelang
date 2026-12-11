@@ -124,9 +124,19 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                 i += 1;
                 col += 1;
             }
+            let digits_end = i;
+            let mut kind = "int";
+            if source[i..].starts_with("i64") {
+                let after = i + 3;
+                if after == bytes.len() || !(bytes[after] as char).is_ascii_alphanumeric() && bytes[after] != b'_' {
+                    i = after;
+                    col += 3;
+                    kind = "int64";
+                }
+            }
             tokens.push(Token {
-                kind: "int".to_string(),
-                value: source[start..i].to_string(),
+                kind: kind.to_string(),
+                value: source[start..digits_end].to_string(),
                 pos: start,
                 end: i,
                 line: start_line,
@@ -158,6 +168,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     I32,
+    I64,
     Bool,
     Str,
     I32Array(usize),
@@ -171,6 +182,7 @@ impl Type {
     fn parse(text: &str, line: usize, col: usize) -> Result<Type> {
         match text {
             "i32" => Ok(Type::I32),
+            "i64" => Ok(Type::I64),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "unit" => Ok(Type::Unit),
@@ -190,6 +202,7 @@ impl Type {
     pub fn as_str(self) -> &'static str {
         match self {
             Type::I32 => "i32",
+            Type::I64 => "i64",
             Type::Bool => "bool",
             Type::Str => "str",
             Type::I32Array(_) => "[i32; N]",
@@ -210,6 +223,7 @@ pub struct Param {
 #[derive(Clone, Debug)]
 pub enum Expr {
     IntLit(i32),
+    I64Lit(i64),
     BoolLit(bool),
     StringLit(String),
     Var(String),
@@ -567,6 +581,10 @@ impl<'a> Parser<'a> {
             let value = tok.value.parse::<i32>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i32 literal", tok.line, tok.col)))?;
             return Ok(Expr::IntLit(value));
         }
+        if self.accept("int64") {
+            let value = tok.value.parse::<i64>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i64 literal", tok.line, tok.col)))?;
+            return Ok(Expr::I64Lit(value));
+        }
         if self.accept("string") { return Ok(Expr::StringLit(tok.value)); }
         if self.accept("[") {
             let mut items = Vec::new();
@@ -792,6 +810,7 @@ impl<'a> TypeChecker<'a> {
     fn check_expr(&self, expr: &Expr, env: &mut Vec<HashMap<String, (Type, bool)>>, f: &Function) -> Result<Type> {
         match expr {
             Expr::IntLit(_) => Ok(Type::I32),
+            Expr::I64Lit(_) => Ok(Type::I64),
             Expr::BoolLit(_) => Ok(Type::Bool),
             Expr::StringLit(_) => Ok(Type::Str),
             Expr::Var(name) => {
@@ -805,6 +824,7 @@ impl<'a> TypeChecker<'a> {
                 let inner_type = self.check_expr(inner, env, f)?;
                 match (op.as_str(), inner_type) {
                     ("-", Type::I32) => Ok(Type::I32),
+                    ("-", Type::I64) => Ok(Type::I64),
                     ("!", Type::Bool) => Ok(Type::Bool),
                     _ => err(format!("type error in {}: unary {op} cannot apply to {}", f.name, inner_type.as_str())),
                 }
@@ -814,19 +834,19 @@ impl<'a> TypeChecker<'a> {
                 let rt = self.check_expr(right, env, f)?;
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
-                        if lt == Type::I32 && rt == Type::I32 { Ok(Type::I32) } else {
-                            err(format!("type error in {}: arithmetic requires i32 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        if lt == rt && matches!(lt, Type::I32 | Type::I64) { Ok(lt) } else {
+                            err(format!("type error in {}: arithmetic requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
                     }
                     "<" | "<=" | ">" | ">=" => {
-                        if lt == Type::I32 && rt == Type::I32 { Ok(Type::Bool) } else {
-                            err(format!("type error in {}: comparison requires i32 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        if lt == rt && matches!(lt, Type::I32 | Type::I64) { Ok(Type::Bool) } else {
+                            err(format!("type error in {}: comparison requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
                     }
                     "==" | "!=" => {
                         if lt != rt {
                             err(format!("type error in {}: equality operands differ: {} and {}", f.name, lt.as_str(), rt.as_str()))
-                        } else if matches!(lt, Type::I32 | Type::Bool | Type::Str) {
+                        } else if matches!(lt, Type::I32 | Type::I64 | Type::Bool | Type::Str) {
                             Ok(Type::Bool)
                         } else {
                             err(format!("type error in {}: equality is not implemented for {}", f.name, lt.as_str()))
@@ -841,6 +861,17 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
+                if name == "i64" || name == "i32" {
+                    if args.len() != 1 {
+                        return err(format!("type error in {}: {name} expects exactly one integer argument", f.name));
+                    }
+                    let actual = self.check_expr(&args[0], env, f)?;
+                    let expected = if name == "i64" { Type::I32 } else { Type::I64 };
+                    if actual != expected {
+                        return err(format!("type error in {}: {name} conversion expects {}, got {}", f.name, expected.as_str(), actual.as_str()));
+                    }
+                    return Ok(if name == "i64" { Type::I64 } else { Type::I32 });
+                }
                 if name == "substring" {
                     if args.len() != 3 {
                         return err(format!("type error in {}: substring expects string, start, and length arguments", f.name));
@@ -1437,20 +1468,23 @@ impl<'a> WasmFunctionCompiler<'a> {
     fn infer_expr(&self, expr: &Expr) -> Type {
         match expr {
             Expr::IntLit(_) => Type::I32,
+            Expr::I64Lit(_) => Type::I64,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::Str,
             Expr::Var(name) => self.lookup(name).1,
-            Expr::Unary(op, _) => if op == "!" { Type::Bool } else { Type::I32 },
+            Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr(inner) },
             Expr::ArrayLit(items) => Type::I32Array(items.len()),
             Expr::Index(_, _) => Type::I32,
-            Expr::Binary(op, _, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => Type::I32,
+            Expr::Binary(op, left, _) => match op.as_str() {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr(left),
                 _ => Type::Bool,
             },
-            Expr::Call(name, _) => if name == "len" {
+            Expr::Call(name, _) => if name == "len" || name == "i32" {
                 Type::I32
             } else if name == "array" {
                 Type::I32MutSlice
+            } else if name == "i64" {
+                Type::I64
             } else if name == "concat" || name == "byte_string" || name == "substring" {
                 Type::Str
             } else {
@@ -1480,6 +1514,11 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::IntLit(value) => {
                 let mut out = vec![0x41];
                 out.extend(sleb(*value as i64));
+                out
+            }
+            Expr::I64Lit(value) => {
+                let mut out = vec![0x42];
+                out.extend(sleb(*value));
                 out
             }
             Expr::BoolLit(value) => {
@@ -1552,9 +1591,10 @@ impl<'a> WasmFunctionCompiler<'a> {
                 match op.as_str() {
                     "!" => out.push(0x45),
                     "-" => {
-                        let mut prefixed = vec![0x41, 0x00];
+                        let typ = self.infer_expr(inner);
+                        let mut prefixed = if typ == Type::I64 { vec![0x42, 0x00] } else { vec![0x41, 0x00] };
                         prefixed.extend(out);
-                        prefixed.push(0x6b);
+                        prefixed.push(wasm_numeric_opcode("-", typ));
                         return prefixed;
                     }
                     _ => panic!("unknown unary {op}"),
@@ -1591,17 +1631,15 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 let mut out = self.encode_expr(left);
                 out.extend(self.encode_expr(right));
-                let opcode = match op.as_str() {
-                    "+" => 0x6a, "-" => 0x6b, "*" => 0x6c, "/" => 0x6d, "%" => 0x6f,
-                    "&" => 0x71, "|" => 0x72, "^" => 0x73, "<<" => 0x74, ">>" => 0x75,
-                    "==" => 0x46, "!=" => 0x47, "<" => 0x48, "<=" => 0x4c,
-                    ">" => 0x4a, ">=" => 0x4e,
-                    _ => panic!("unknown binary {op}"),
-                };
-                out.push(opcode);
+                out.push(wasm_numeric_opcode(op, self.infer_expr(left)));
                 out
             }
             Expr::Call(name, args) => {
+                if name == "i64" || name == "i32" {
+                    let mut out = self.encode_expr(&args[0]);
+                    out.push(if name == "i64" { 0xac } else { 0xa7 }); // extend_i32_s / wrap_i64
+                    return out;
+                }
                 if name == "substring" {
                     return self.encode_substring(args);
                 }
@@ -1683,7 +1721,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let result_type = self.infer_expr(expr);
                 let mut out = self.encode_expr(cond);
                 out.push(0x04);
-                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { 0x7f });
+                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { wasm_valtype(result_type) });
                 self.structured_depth += 1;
                 out.extend(self.encode_block(then_block));
                 out.push(0x05);
@@ -1786,13 +1824,22 @@ impl<'a> WasmFunctionCompiler<'a> {
         let mut body = self.encode_block(&f.body);
         body.push(0x0b);
         let extra = &self.locals[f.params.len()..];
+        let mut groups: Vec<(usize, u8)> = Vec::new();
+        for typ in extra {
+            let valtype = wasm_valtype(*typ);
+            if let Some((count, last)) = groups.last_mut() {
+                if *last == valtype {
+                    *count += 1;
+                    continue;
+                }
+            }
+            groups.push((1, valtype));
+        }
         let mut locals_payload = Vec::new();
-        if extra.is_empty() {
-            locals_payload.extend(uleb(0));
-        } else {
-            locals_payload.extend(uleb(1));
-            locals_payload.extend(uleb(extra.len() as u64));
-            locals_payload.push(0x7f);
+        locals_payload.extend(uleb(groups.len() as u64));
+        for (count, valtype) in groups {
+            locals_payload.extend(uleb(count as u64));
+            locals_payload.push(valtype);
         }
         let mut code = locals_payload;
         code.extend(body);
@@ -1874,15 +1921,45 @@ pub fn module_uses_print(module: &ModuleAst) -> bool {
     module.functions.iter().any(|f| block(&f.body))
 }
 
+fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
+    let i64 = typ == Type::I64;
+    match op {
+        "+" => if i64 { 0x7c } else { 0x6a },
+        "-" => if i64 { 0x7d } else { 0x6b },
+        "*" => if i64 { 0x7e } else { 0x6c },
+        "/" => if i64 { 0x7f } else { 0x6d },
+        "%" => if i64 { 0x81 } else { 0x6f },
+        "&" => if i64 { 0x83 } else { 0x71 },
+        "|" => if i64 { 0x84 } else { 0x72 },
+        "^" => if i64 { 0x85 } else { 0x73 },
+        "<<" => if i64 { 0x86 } else { 0x74 },
+        ">>" => if i64 { 0x87 } else { 0x75 },
+        "==" => if i64 { 0x51 } else { 0x46 },
+        "!=" => if i64 { 0x52 } else { 0x47 },
+        "<" => if i64 { 0x53 } else { 0x48 },
+        "<=" => if i64 { 0x57 } else { 0x4c },
+        ">" => if i64 { 0x55 } else { 0x4a },
+        ">=" => if i64 { 0x59 } else { 0x4e },
+        _ => panic!("unknown numeric operator {op}"),
+    }
+}
+
+fn wasm_valtype(typ: Type) -> u8 {
+    match typ {
+        Type::I64 => 0x7e,
+        _ => 0x7f,
+    }
+}
+
 fn wasm_type_entry(params: &[Type], result: Type) -> Vec<u8> {
     let mut entry = vec![0x60];
     entry.extend(uleb(params.len() as u64));
-    entry.extend(std::iter::repeat(0x7f).take(params.len()));
+    for param in params { entry.push(wasm_valtype(*param)); }
     if result == Type::Unit {
         entry.extend(uleb(0));
     } else {
         entry.extend(uleb(1));
-        entry.push(0x7f);
+        entry.push(wasm_valtype(result));
     }
     entry
 }
@@ -2011,6 +2088,7 @@ fn json_quote(value: &str) -> String {
 pub fn canonical_expr(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(v) => format!("[\"int\",{v}]"),
+        Expr::I64Lit(v) => format!("[\"int64\",{v}]"),
         Expr::BoolLit(v) => format!("[\"bool\",{v}]"),
         Expr::StringLit(v) => format!("[\"string\",{}]", json_quote(v)),
         Expr::Var(n) => format!("[\"var\",{}]", json_quote(n)),

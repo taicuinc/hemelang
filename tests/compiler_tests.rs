@@ -324,6 +324,49 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_i32_arithmetic_wraps_and_array_loads_sign_extend() {
+    let source = r#"
+fn main() -> i32 {
+  let wrapped = 2147483647 + 1;
+  let xs = [0 - 1];
+  (if wrapped < 0 { 1 } else { 0 }) + (if xs[0] < 0 { 6 } else { 0 })
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&compile_source_wasm(source).unwrap()).unwrap();
+    let path = temp_path("i32-wrap-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(7));
+}
+
+#[test]
+fn i64_values_compile_to_native_and_valid_wasm() {
+    let source = r#"
+fn big(n: i64) -> i64 {
+  n * 3i64 + 7i64
+}
+
+fn main() -> i32 {
+  let x: i64 = big(20i64);
+  let truncated = i32(4294967301i64);
+  if x > 60i64 { i32(x - 7i64) - truncated + 5 } else { 1 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let path = temp_path("i64-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(60));
+}
+
+#[test]
 fn substring_copies_bounded_string_slices() {
     let source = r#"
 fn main() -> i32 with console {
