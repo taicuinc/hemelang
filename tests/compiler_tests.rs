@@ -768,6 +768,46 @@ fn main() -> i32 with fs {{
 }
 
 
+
+#[test]
+fn constant_folding_preserves_dynamic_recursion_and_trees_shakes_static_calls() {
+    let static_module = parse("fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn main() -> i32 { fib(10) }
+").unwrap();
+    typecheck(&static_module).unwrap();
+    let static_path = temp_path("folded-fib-native");
+    write_native_executable(&static_module, &static_path).unwrap();
+    assert_eq!(run_executable(&static_path).code(), Some(55));
+    assert_eq!(fs::metadata(&static_path).unwrap().len(), 165);
+    let _ = fs::remove_file(&static_path);
+
+    let dynamic_module = parse(r#"
+fn fib(n: i32) -> i32 {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { fib(parse_i32(arg(1))) }
+}
+"#).unwrap();
+    typecheck(&dynamic_module).unwrap();
+    let dynamic_path = temp_path("dynamic-fib-native");
+    write_native_executable(&dynamic_module, &dynamic_path).unwrap();
+    for (input, expected) in [("0", 0), ("1", 1), ("10", 55)] {
+        let output = Command::new(&dynamic_path).arg(input).output().unwrap();
+        assert_eq!(output.status.code(), Some(expected));
+    }
+    let _ = fs::remove_file(&dynamic_path);
+}
+
 #[test]
 fn self_hosted_backend_compiles_integer_literal_programs() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();

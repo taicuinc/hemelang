@@ -1453,6 +1453,329 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ConstValue {
+    I32(i32),
+    I64(i64),
+    Bool(bool),
+    Unit,
+}
+
+struct ConstEvaluator {
+    functions: HashMap<String, Function>,
+    memo: HashMap<(String, Vec<ConstValue>), ConstValue>,
+    active: HashSet<(String, Vec<ConstValue>)>,
+    fuel: usize,
+}
+
+impl ConstEvaluator {
+    fn new(module: &ModuleAst) -> Self {
+        Self {
+            functions: module.functions.iter().map(|f| (f.name.clone(), f.clone())).collect(),
+            memo: HashMap::new(),
+            active: HashSet::new(),
+            fuel: 1_000_000,
+        }
+    }
+
+    fn burn(&mut self) -> std::result::Result<(), ()> {
+        if self.fuel == 0 { return Err(()); }
+        self.fuel -= 1;
+        Ok(())
+    }
+
+    fn eval_block(&mut self, block: &Block, env: &mut HashMap<String, ConstValue>) -> std::result::Result<ConstValue, ()> {
+        let mut result = ConstValue::Unit;
+        for stmt in block {
+            match stmt {
+                Stmt::Let { name, expr, .. } => {
+                    let value = self.eval_expr(expr, env)?;
+                    env.insert(name.clone(), value);
+                    result = ConstValue::Unit;
+                }
+                Stmt::ExprStmt(expr) => {
+                    self.eval_expr(expr, env)?;
+                    result = ConstValue::Unit;
+                }
+                Stmt::FinalExpr(expr) => result = self.eval_expr(expr, env)?,
+                Stmt::Return(expr) => return self.eval_expr(expr, env),
+                _ => return Err(()),
+            }
+        }
+        Ok(result)
+    }
+
+    fn eval_expr(&mut self, expr: &Expr, env: &mut HashMap<String, ConstValue>) -> std::result::Result<ConstValue, ()> {
+        self.burn()?;
+        match expr {
+            Expr::IntLit(value) => Ok(ConstValue::I32(*value)),
+            Expr::I64Lit(value) => Ok(ConstValue::I64(*value)),
+            Expr::BoolLit(value) => Ok(ConstValue::Bool(*value)),
+            Expr::Var(name) => env.get(name).cloned().ok_or(()),
+            Expr::Unary(op, inner) => {
+                let value = self.eval_expr(inner, env)?;
+                match (op.as_str(), value) {
+                    ("-", ConstValue::I32(x)) => Ok(ConstValue::I32(x.wrapping_neg())),
+                    ("-", ConstValue::I64(x)) => Ok(ConstValue::I64(x.wrapping_neg())),
+                    ("!", ConstValue::Bool(x)) => Ok(ConstValue::Bool(!x)),
+                    _ => Err(()),
+                }
+            }
+            Expr::Binary(op, left, right) => {
+                if op == "&&" {
+                    let left = self.eval_expr(left, env)?;
+                    if left != ConstValue::Bool(true) { return Ok(ConstValue::Bool(false)); }
+                    return self.eval_expr(right, env);
+                }
+                if op == "||" {
+                    let left = self.eval_expr(left, env)?;
+                    if left == ConstValue::Bool(true) { return Ok(ConstValue::Bool(true)); }
+                    return self.eval_expr(right, env);
+                }
+                let a = self.eval_expr(left, env)?;
+                let b = self.eval_expr(right, env)?;
+                match (a, b) {
+                    (ConstValue::I32(x), ConstValue::I32(y)) => match op.as_str() {
+                        "+" => Ok(ConstValue::I32(x.wrapping_add(y))),
+                        "-" => Ok(ConstValue::I32(x.wrapping_sub(y))),
+                        "*" => Ok(ConstValue::I32(x.wrapping_mul(y))),
+                        "/" if y != 0 => Ok(ConstValue::I32(x.wrapping_div(y))),
+                        "%" if y != 0 => Ok(ConstValue::I32(x.wrapping_rem(y))),
+                        "&" => Ok(ConstValue::I32(x & y)),
+                        "|" => Ok(ConstValue::I32(x | y)),
+                        "^" => Ok(ConstValue::I32(x ^ y)),
+                        "<<" => Ok(ConstValue::I32(x.wrapping_shl((y as u32) & 31))),
+                        ">>" => Ok(ConstValue::I32(x.wrapping_shr((y as u32) & 31))),
+                        "==" => Ok(ConstValue::Bool(x == y)),
+                        "!=" => Ok(ConstValue::Bool(x != y)),
+                        "<" => Ok(ConstValue::Bool(x < y)),
+                        "<=" => Ok(ConstValue::Bool(x <= y)),
+                        ">" => Ok(ConstValue::Bool(x > y)),
+                        ">=" => Ok(ConstValue::Bool(x >= y)),
+                        _ => Err(()),
+                    },
+                    (ConstValue::I64(x), ConstValue::I64(y)) => match op.as_str() {
+                        "+" => Ok(ConstValue::I64(x.wrapping_add(y))),
+                        "-" => Ok(ConstValue::I64(x.wrapping_sub(y))),
+                        "*" => Ok(ConstValue::I64(x.wrapping_mul(y))),
+                        "/" if y != 0 => Ok(ConstValue::I64(x.wrapping_div(y))),
+                        "%" if y != 0 => Ok(ConstValue::I64(x.wrapping_rem(y))),
+                        "&" => Ok(ConstValue::I64(x & y)),
+                        "|" => Ok(ConstValue::I64(x | y)),
+                        "^" => Ok(ConstValue::I64(x ^ y)),
+                        "<<" => Ok(ConstValue::I64(x.wrapping_shl((y as u32) & 63))),
+                        ">>" => Ok(ConstValue::I64(x.wrapping_shr((y as u32) & 63))),
+                        "==" => Ok(ConstValue::Bool(x == y)),
+                        "!=" => Ok(ConstValue::Bool(x != y)),
+                        "<" => Ok(ConstValue::Bool(x < y)),
+                        "<=" => Ok(ConstValue::Bool(x <= y)),
+                        ">" => Ok(ConstValue::Bool(x > y)),
+                        ">=" => Ok(ConstValue::Bool(x >= y)),
+                        _ => Err(()),
+                    },
+                    (ConstValue::Bool(x), ConstValue::Bool(y)) => match op.as_str() {
+                        "==" => Ok(ConstValue::Bool(x == y)),
+                        "!=" => Ok(ConstValue::Bool(x != y)),
+                        _ => Err(()),
+                    },
+                    _ => Err(()),
+                }
+            }
+            Expr::If(cond, then_block, else_block) => {
+                match self.eval_expr(cond, env)? {
+                    ConstValue::Bool(true) => self.eval_block(then_block, env),
+                    ConstValue::Bool(false) => self.eval_block(else_block, env),
+                    _ => Err(()),
+                }
+            }
+            Expr::Call(name, args) => {
+                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                    return Err(());
+                }
+                let mut values = Vec::new();
+                for arg in args { values.push(self.eval_expr(arg, env)?); }
+                self.eval_function(name, values)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn eval_function(&mut self, name: &str, args: Vec<ConstValue>) -> std::result::Result<ConstValue, ()> {
+        let key = (name.to_string(), args.clone());
+        if let Some(value) = self.memo.get(&key) { return Ok(value.clone()); }
+        if !self.active.insert(key.clone()) { return Err(()); }
+        let function = self.functions.get(name).cloned().ok_or(())?;
+        if !function.effects.is_empty() || function.params.len() != args.len() {
+            self.active.remove(&key);
+            return Err(());
+        }
+        let mut env = HashMap::new();
+        for (param, value) in function.params.iter().zip(args.iter()) {
+            let scalar = matches!(param.typ, Type::I32 | Type::I64 | Type::Bool);
+            if !scalar { self.active.remove(&key); return Err(()); }
+            env.insert(param.name.clone(), value.clone());
+        }
+        let result = self.eval_block(&function.body, &mut env);
+        self.active.remove(&key);
+        if let Ok(value) = &result {
+            self.memo.insert(key, value.clone());
+        }
+        result
+    }
+}
+
+fn const_to_expr(value: &ConstValue) -> Option<Expr> {
+    match value {
+        ConstValue::I32(x) => Some(Expr::IntLit(*x)),
+        ConstValue::I64(x) => Some(Expr::I64Lit(*x)),
+        ConstValue::Bool(x) => Some(Expr::BoolLit(*x)),
+        ConstValue::Unit => None,
+    }
+}
+
+fn literal_const(expr: &Expr) -> Option<ConstValue> {
+    match expr {
+        Expr::IntLit(x) => Some(ConstValue::I32(*x)),
+        Expr::I64Lit(x) => Some(ConstValue::I64(*x)),
+        Expr::BoolLit(x) => Some(ConstValue::Bool(*x)),
+        _ => None,
+    }
+}
+
+fn fold_constant_expr(expr: &mut Expr, evaluator: &mut ConstEvaluator) {
+    match expr {
+        Expr::Unary(_, inner) => fold_constant_expr(inner, evaluator),
+        Expr::Binary(_, left, right) => {
+            fold_constant_expr(left, evaluator);
+            fold_constant_expr(right, evaluator);
+        }
+        Expr::Call(_, args) => {
+            for arg in args { fold_constant_expr(arg, evaluator); }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            fold_constant_expr(cond, evaluator);
+            fold_constant_block(then_block, evaluator);
+            fold_constant_block(else_block, evaluator);
+        }
+        Expr::ArrayLit(items) => for item in items { fold_constant_expr(item, evaluator); },
+        Expr::Index(target, index) => {
+            fold_constant_expr(target, evaluator);
+            fold_constant_expr(index, evaluator);
+        }
+        Expr::TupleIndex(target, _) | Expr::Field(target, _) => fold_constant_expr(target, evaluator),
+        Expr::RecordLit(fields) => for (_, value) in fields { fold_constant_expr(value, evaluator); },
+        Expr::EnumConstruct { payload, .. } => if let Some(value) = payload { fold_constant_expr(value, evaluator); },
+        Expr::Match(scrutinee, arms) => {
+            fold_constant_expr(scrutinee, evaluator);
+            for arm in arms { fold_constant_block(&mut arm.body, evaluator); }
+        }
+        _ => {}
+    }
+    let Expr::Call(name, args) = expr else { return; };
+    if args.iter().all(|arg| literal_const(arg).is_some()) {
+        let values = args.iter().filter_map(literal_const).collect::<Vec<_>>();
+        if let Ok(value) = evaluator.eval_function(name, values) {
+            if let Some(folded) = const_to_expr(&value) {
+                *expr = folded;
+            }
+        }
+    }
+}
+
+fn fold_constant_block(block: &mut Block, evaluator: &mut ConstEvaluator) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => fold_constant_expr(expr, evaluator),
+            Stmt::IndexAssign { array, index, expr } => {
+                fold_constant_expr(array, evaluator);
+                fold_constant_expr(index, evaluator);
+                fold_constant_expr(expr, evaluator);
+            }
+            Stmt::While { cond, body } => {
+                fold_constant_expr(cond, evaluator);
+                fold_constant_block(body, evaluator);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_calls(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Unary(_, inner) => collect_expr_calls(inner, out),
+        Expr::Binary(_, left, right) => {
+            collect_expr_calls(left, out);
+            collect_expr_calls(right, out);
+        }
+        Expr::Call(name, args) => {
+            out.push(name.clone());
+            for arg in args { collect_expr_calls(arg, out); }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            collect_expr_calls(cond, out);
+            collect_block_calls(then_block, out);
+            collect_block_calls(else_block, out);
+        }
+        Expr::ArrayLit(items) => for item in items { collect_expr_calls(item, out); },
+        Expr::Index(target, index) => {
+            collect_expr_calls(target, out);
+            collect_expr_calls(index, out);
+        }
+        Expr::TupleIndex(target, _) | Expr::Field(target, _) => collect_expr_calls(target, out),
+        Expr::RecordLit(fields) => for (_, value) in fields { collect_expr_calls(value, out); },
+        Expr::EnumConstruct { payload, .. } => if let Some(value) = payload { collect_expr_calls(value, out); },
+        Expr::Match(scrutinee, arms) => {
+            collect_expr_calls(scrutinee, out);
+            for arm in arms { collect_block_calls(&arm.body, out); }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_calls(block: &Block, out: &mut Vec<String>) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => collect_expr_calls(expr, out),
+            Stmt::IndexAssign { array, index, expr } => {
+                collect_expr_calls(array, out);
+                collect_expr_calls(index, out);
+                collect_expr_calls(expr, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_calls(cond, out);
+                collect_block_calls(body, out);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+pub fn remove_unreachable_functions(module: &ModuleAst) -> ModuleAst {
+    let functions: HashMap<String, &Function> = module.functions.iter().map(|f| (f.name.clone(), f)).collect();
+    let mut reachable = HashSet::new();
+    let mut stack = vec!["main".to_string()];
+    while let Some(name) = stack.pop() {
+        if !reachable.insert(name.clone()) { continue; }
+        if let Some(function) = functions.get(&name) {
+            let mut calls = Vec::new();
+            collect_block_calls(&function.body, &mut calls);
+            stack.extend(calls);
+        }
+    }
+    let mut optimized = module.clone();
+    optimized.functions.retain(|f| reachable.contains(&f.name));
+    optimized
+}
+
+pub fn fold_constant_calls(module: &ModuleAst) -> ModuleAst {
+    let mut optimized = module.clone();
+    let mut evaluator = ConstEvaluator::new(module);
+    for function in &mut optimized.functions {
+        fold_constant_block(&mut function.body, &mut evaluator);
+    }
+    optimized
+}
+
 pub fn enum_map(module: &ModuleAst) -> HashMap<String, EnumDecl> {
     module.enums.iter().map(|declaration| (declaration.name.clone(), declaration.clone())).collect()
 }

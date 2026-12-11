@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{array_element_type, collect_string_literals, enum_map, record_layout, signatures, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{array_element_type, collect_string_literals, enum_map, fold_constant_calls, remove_unreachable_functions, record_layout, signatures, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -61,8 +61,116 @@ struct FunctionEmitter<'a> {
     string_patches: Vec<(usize, String)>,
     frame_patch_pos: usize,
     saved_r12_slot: Option<usize>,
+    frameless: bool,
     loop_contexts: Vec<(usize, Vec<usize>)>,
     temp_counter: usize,
+}
+
+#[derive(Clone)]
+struct LinearRecursionShape {
+    cond: Expr,
+    base: Expr,
+    first_step: Expr,
+    second_step: Expr,
+}
+
+fn expr_contains_call(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Unary(_, inner) => expr_contains_call(inner, name),
+        Expr::Binary(_, left, right) => expr_contains_call(left, name) || expr_contains_call(right, name),
+        Expr::Call(call_name, args) => call_name == name || args.iter().any(|arg| expr_contains_call(arg, name)),
+        Expr::If(cond, then_block, else_block) => expr_contains_call(cond, name) || block_contains_call(then_block, name) || block_contains_call(else_block, name),
+        Expr::ArrayLit(items) => items.iter().any(|item| expr_contains_call(item, name)),
+        Expr::Index(target, index) => expr_contains_call(target, name) || expr_contains_call(index, name),
+        Expr::TupleIndex(target, _) => expr_contains_call(target, name),
+        Expr::RecordLit(fields) => fields.iter().any(|(_, value)| expr_contains_call(value, name)),
+        Expr::Field(target, _) => expr_contains_call(target, name),
+        Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_contains_call(value, name)).unwrap_or(false),
+        Expr::Match(scrutinee, arms) => expr_contains_call(scrutinee, name) || arms.iter().any(|arm| block_contains_call(&arm.body, name)),
+        _ => false,
+    }
+}
+
+fn block_contains_call(block: &Block, name: &str) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => expr_contains_call(expr, name),
+        Stmt::IndexAssign { array, index, expr } => expr_contains_call(array, name) || expr_contains_call(index, name) || expr_contains_call(expr, name),
+        Stmt::While { cond, body } => expr_contains_call(cond, name) || block_contains_call(body, name),
+        Stmt::Break | Stmt::Continue => false,
+    })
+}
+
+fn single_final_expr(block: &Block) -> Option<&Expr> {
+    if block.len() == 1 {
+        if let Stmt::FinalExpr(expr) = &block[0] { return Some(expr); }
+    }
+    None
+}
+
+fn self_call_step<'x>(expr: &'x Expr, name: &str) -> Option<&'x Expr> {
+    if let Expr::Call(call_name, args) = expr {
+        if call_name == name && args.len() == 1 { return Some(&args[0]); }
+    }
+    None
+}
+
+fn linear_recursion_shape(f: &Function) -> Option<LinearRecursionShape> {
+    if f.params.len() != 1 || f.return_type != Type::I32 || !f.effects.is_empty() { return None; }
+    let body_expr = single_final_expr(&f.body)?;
+    let Expr::If(cond, then_block, else_block) = body_expr else { return None; };
+    let base = single_final_expr(then_block)?;
+    let else_expr = single_final_expr(else_block)?;
+    let Expr::Binary(op, left, right) = else_expr else { return None; };
+    if op != "+" { return None; }
+    let first_step = self_call_step(left, &f.name)?;
+    let second_step = self_call_step(right, &f.name)?;
+    if expr_contains_call(cond, &f.name)
+        || expr_contains_call(base, &f.name)
+        || expr_contains_call(first_step, &f.name)
+        || expr_contains_call(second_step, &f.name)
+    {
+        return None;
+    }
+    if !expr_is_frameless(cond) || !expr_is_frameless(base) || !expr_is_frameless(first_step) || !expr_is_frameless(second_step) {
+        return None;
+    }
+    Some(LinearRecursionShape {
+        cond: cond.as_ref().clone(),
+        base: base.clone(),
+        first_step: first_step.clone(),
+        second_step: second_step.clone(),
+    })
+}
+
+fn expr_is_frameless(expr: &Expr) -> bool {
+    match expr {
+        Expr::Unary(_, inner) => expr_is_frameless(inner),
+        Expr::Binary(_, left, right) => expr_is_frameless(left) && expr_is_frameless(right),
+        Expr::Call(_, args) => args.iter().all(expr_is_frameless),
+        Expr::If(cond, then_block, else_block) => expr_is_frameless(cond) && block_is_frameless(then_block) && block_is_frameless(else_block),
+        Expr::ArrayLit(items) => items.iter().all(expr_is_frameless),
+        Expr::Index(target, index) => expr_is_frameless(target) && expr_is_frameless(index),
+        Expr::TupleIndex(target, _) => expr_is_frameless(target),
+        Expr::RecordLit(fields) => fields.iter().all(|(_, value)| expr_is_frameless(value)),
+        Expr::Field(target, _) => expr_is_frameless(target),
+        Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_is_frameless(value)).unwrap_or(true),
+        Expr::Match(_, _) => false,
+        _ => true,
+    }
+}
+
+fn block_is_frameless(block: &Block) -> bool {
+    block.iter().all(|stmt| match stmt {
+        Stmt::Let { .. } => false,
+        Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => expr_is_frameless(expr),
+        Stmt::IndexAssign { array, index, expr } => expr_is_frameless(array) && expr_is_frameless(index) && expr_is_frameless(expr),
+        Stmt::While { cond, body } => expr_is_frameless(cond) && block_is_frameless(body),
+        Stmt::Break | Stmt::Continue => true,
+    })
+}
+
+fn function_can_be_frameless(f: &Function) -> bool {
+    f.params.len() <= 1 && block_is_frameless(&f.body)
 }
 
 impl<'a> FunctionEmitter<'a> {
@@ -78,6 +186,7 @@ impl<'a> FunctionEmitter<'a> {
             string_patches: Vec::new(),
             frame_patch_pos: 0,
             saved_r12_slot: None,
+            frameless: function_can_be_frameless(f),
             loop_contexts: Vec::new(),
             temp_counter: 0,
         }
@@ -137,6 +246,13 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_epilogue(&mut self) {
+        if self.frameless {
+            if self.f.params.first().is_some() {
+                self.emit(b"\x41\x5c"); // pop r12
+            }
+            self.emit(b"\xc3"); // ret
+            return;
+        }
         if let Some(slot) = self.saved_r12_slot {
             self.emit(b"\x4c\x8b\xa5"); // mov r12,[rbp-disp32]
             self.emit(&i32bytes(-(slot as i32) * 8));
@@ -240,7 +356,6 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(b"\x05"); // add eax,imm32
             self.emit(&i32bytes(value));
         }
-        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
     }
 
     fn sub_rax_imm(&mut self, value: i32) {
@@ -251,13 +366,21 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(b"\x2d"); // sub eax,imm32
             self.emit(&i32bytes(value));
         }
-        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
+    }
+
+    fn lea_rax_r12_imm(&mut self, value: i32) {
+        if (-128..=127).contains(&value) {
+            self.emit(b"\x49\x8d\x44\x24"); // lea rax,[r12+disp8]
+            self.emit(&[value as u8]);
+        } else {
+            self.emit(b"\x49\x8d\x84\x24"); // lea rax,[r12+disp32]
+            self.emit(&i32bytes(value));
+        }
     }
 
     fn imul_rax_imm(&mut self, value: i32) {
         self.emit(b"\x69\xc0"); // imul eax,eax,imm32
         self.emit(&i32bytes(value));
-        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
     }
 
     fn inverse_jcc(op: &str) -> Result<u8> {
@@ -273,6 +396,18 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn encode_compare_operands(&mut self, left: &Expr, right: &Expr) -> Result<()> {
+        if let (Expr::Var(name), Expr::IntLit(value)) = (left, right) {
+            if self.is_cached_param(name) {
+                if (-128..=127).contains(value) {
+                    self.emit(b"\x41\x83\xfc"); // cmp r12d,imm8
+                    self.emit(&[*value as u8]);
+                } else {
+                    self.emit(b"\x41\x81\xfc"); // cmp r12d,imm32
+                    self.emit(&i32bytes(*value));
+                }
+                return Ok(());
+            }
+        }
         if let Expr::IntLit(value) = right {
             self.encode_expr(left)?;
             self.cmp_rax_imm(*value);
@@ -308,16 +443,27 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn compile(mut self) -> Result<(Vec<u8>, Vec<(usize, String)>, Vec<(usize, String)>)> {
-        self.emit(b"\x55");
-        self.emit(b"\x48\x89\xe5");
-        self.emit(b"\x48\x81\xec");
-        self.frame_patch_pos = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
+        if let Some(shape) = linear_recursion_shape(self.f) {
+            self.compile_linearized_recursion(&shape)?;
+            return Ok((self.buf, self.call_patches, self.string_patches));
+        }
+        if self.frameless {
+            if self.f.params.first().is_some() {
+                self.emit(b"\x41\x54"); // push r12
+                self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+            }
+        } else {
+            self.emit(b"\x55");
+            self.emit(b"\x48\x89\xe5");
+            self.emit(b"\x48\x81\xec");
+            self.frame_patch_pos = self.buf.len();
+            self.emit(b"\x00\x00\x00\x00");
+        }
 
         if self.f.params.len() > ARG_REGS.len() {
             return err("native bootstrap backend supports at most six integer arguments");
         }
-        if self.f.params.first().is_some() {
+        if !self.frameless && self.f.params.first().is_some() {
             let slot = self.allocate("$heme_saved_r12", Type::I32, false);
             self.saved_r12_slot = Some(slot);
             self.emit(b"\x4c\x89\xa5"); // mov [rbp-disp32],r12
@@ -326,7 +472,9 @@ impl<'a> FunctionEmitter<'a> {
         for (index, (param, reg)) in self.f.params.iter().zip(ARG_REGS.iter()).enumerate() {
             let slot = self.allocate(&param.name, param.typ.clone(), false);
             if index == 0 {
-                self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+                if !self.frameless {
+                    self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+                }
             } else {
                 self.emit(mov_rax_from(reg));
                 self.store_slot(slot);
@@ -335,9 +483,44 @@ impl<'a> FunctionEmitter<'a> {
 
         self.encode_block(&self.f.body)?;
         self.emit_epilogue();
-        let frame_size = ((self.next_slot * 8 + 15) / 16) * 16;
-        self.buf[self.frame_patch_pos..self.frame_patch_pos + 4].copy_from_slice(&i32bytes(frame_size as i32));
+        if !self.frameless {
+            let frame_size = ((self.next_slot * 8 + 15) / 16) * 16;
+            self.buf[self.frame_patch_pos..self.frame_patch_pos + 4].copy_from_slice(&i32bytes(frame_size as i32));
+        }
         Ok((self.buf, self.call_patches, self.string_patches))
+    }
+
+    fn compile_linearized_recursion(&mut self, shape: &LinearRecursionShape) -> Result<()> {
+        let param = self.f.params[0].clone();
+        self.allocate(&param.name, param.typ, false);
+        self.emit(b"\x41\x54"); // push r12 (current value)
+        self.emit(b"\x41\x55"); // push r13 (accumulator)
+        self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+        self.emit(b"\x45\x31\xed"); // xor r13d,r13d
+        self.emit(b"\xe9");
+        let initial_test_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let loop_start = self.buf.len();
+        self.encode_expr(&shape.first_step)?;
+        self.emit(b"\x48\x89\xc7"); // mov rdi,rax
+        self.emit(b"\xe8");
+        self.call_patches.push((self.buf.len(), self.f.name.clone()));
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x41\x01\xc5"); // add r13d,eax
+        self.encode_expr(&shape.second_step)?;
+        self.emit(b"\x49\x89\xc4"); // mov r12,rax
+
+        let test_target = self.buf.len();
+        self.patch_rel32(initial_test_patch, test_target);
+        let repeat_patch = self.encode_false_jump(&shape.cond)?;
+        self.patch_rel32(repeat_patch, loop_start);
+        self.encode_expr(&shape.base)?;
+        self.emit(b"\x44\x01\xe8"); // add eax,r13d
+        self.emit(b"\x41\x5d"); // pop r13
+        self.emit(b"\x41\x5c"); // pop r12
+        self.emit(b"\xc3"); // ret
+        Ok(())
     }
 
     fn encode_block(&mut self, block: &Block) -> Result<()> {
@@ -918,7 +1101,6 @@ impl<'a> FunctionEmitter<'a> {
                             self.emit(b"\x48\xf7\xd8"); // neg rax
                         } else {
                             self.emit(b"\xf7\xd8"); // neg eax
-                            self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
                         }
                     }
                     "!" => {
@@ -969,6 +1151,13 @@ impl<'a> FunctionEmitter<'a> {
                     return Ok(());
                 }
                 if let Expr::IntLit(value) = right.as_ref() {
+                    if let Expr::Var(name) = left.as_ref() {
+                        if self.is_cached_param(name) && matches!(op.as_str(), "+" | "-") {
+                            let displacement = if op == "+" { *value } else { value.wrapping_neg() };
+                            self.lea_rax_r12_imm(displacement);
+                            return Ok(());
+                        }
+                    }
                     match op.as_str() {
                         "+" => {
                             self.encode_expr(left)?;
@@ -1004,7 +1193,6 @@ impl<'a> FunctionEmitter<'a> {
                 match op.as_str() {
                     "+" => {
                         self.emit(if wide { b"\x48\x01\xd8" } else { b"\x01\xd8" }); // add rax/eax,rbx/ebx
-                        if !wide { self.emit(b"\x48\x63\xc0"); }
                     }
                     "-" => {
                         if wide {
@@ -1015,19 +1203,15 @@ impl<'a> FunctionEmitter<'a> {
                     }
                     "*" => {
                         self.emit(if wide { b"\x48\x0f\xaf\xc3" } else { b"\x0f\xaf\xc3" }); // imul rax/eax,rbx/ebx
-                        if !wide { self.emit(b"\x48\x63\xc0"); }
                     }
                     "&" => {
                         self.emit(if wide { b"\x48\x21\xd8" } else { b"\x21\xd8" });
-                        if !wide { self.emit(b"\x48\x63\xc0"); }
                     }
                     "|" => {
                         self.emit(if wide { b"\x48\x09\xd8" } else { b"\x09\xd8" });
-                        if !wide { self.emit(b"\x48\x63\xc0"); }
                     }
                     "^" => {
                         self.emit(if wide { b"\x48\x31\xd8" } else { b"\x31\xd8" });
-                        if !wide { self.emit(b"\x48\x63\xc0"); }
                     }
                     "<<" | ">>" => {
                         self.emit(b"\x48\x89\xc1"); // mov rcx,rax (shift count)
@@ -1037,7 +1221,6 @@ impl<'a> FunctionEmitter<'a> {
                         } else {
                             self.emit(b"\x89\xd8"); // mov eax,ebx
                             self.emit(if op == "<<" { b"\xd3\xe0" } else { b"\xd3\xf8" });
-                            self.emit(b"\x48\x63\xc0");
                         }
                     }
                     "/" | "%" => {
@@ -1052,7 +1235,6 @@ impl<'a> FunctionEmitter<'a> {
                             self.emit(b"\x99"); // cdq
                             self.emit(b"\xf7\xf9"); // idiv ecx
                             if op == "%" { self.emit(b"\x89\xd0"); } // mov eax,edx
-                            self.emit(b"\x48\x63\xc0");
                         }
                     }
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => {
@@ -1275,7 +1457,9 @@ impl<'a> FunctionEmitter<'a> {
     }
 }
 
-pub fn compile_native_elf(module: &ModuleAst) -> Result<Vec<u8>> {
+pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
+    let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
+    let module = &folded_module;
     if !module.functions.iter().any(|f| f.name == "main") {
         return err("native executable requires a main function");
     }
