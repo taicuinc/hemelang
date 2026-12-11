@@ -612,6 +612,73 @@ fn wasm_encode_array_items(buf: { data: [mut i32], len: i32 }, items: [mut ExprN
   }
 }
 
+fn wasm_encode_string_eq(buf: { data: [mut i32], len: i32 }, left: ExprNode, right: ExprNode, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
+  let left_slot = wasm_scratch(env, 0);
+  let right_slot = wasm_scratch(env, 1);
+  let left_len = wasm_scratch(env, 2);
+  let right_len = wasm_scratch(env, 3);
+  let result_slot = wasm_scratch(env, 4);
+  let index_slot = wasm_scratch(env, 5);
+  match wasm_encode_expr(buf, left, env, next_slot, fns) {
+    WasmEmit::WError(message) => { WasmEmit::WError(message) }
+    WasmEmit::WOk(left_done) => {
+      let left_stored = wasm_local_set(left_done, left_slot);
+      match wasm_encode_expr(left_stored, right, env, next_slot, fns) {
+        WasmEmit::WError(message) => { WasmEmit::WError(message) }
+        WasmEmit::WOk(right_done) => {
+          let mut out = wasm_local_set(right_done, right_slot);
+          out = wasm_local_get(out, left_slot);
+          out = wasm_load_i32(out);
+          out = wasm_local_set(out, left_len);
+          out = wasm_local_get(out, right_slot);
+          out = wasm_load_i32(out);
+          out = wasm_local_set(out, right_len);
+          out = push_sleb32(wbuf_push(out, 65), 1);
+          out = wasm_local_set(out, result_slot);
+          out = push_sleb32(wbuf_push(out, 65), 0);
+          out = wasm_local_set(out, index_slot);
+          out = wasm_local_get(out, left_len);
+          out = wasm_local_get(out, right_len);
+          out = wbuf_bytes(out, [71, 4, 64], 0);
+          out = push_sleb32(wbuf_push(out, 65), 0);
+          out = wasm_local_set(out, result_slot);
+          out = wbuf_push(out, 5);
+          out = wbuf_bytes(out, [2, 64, 3, 64], 0);
+          out = wasm_local_get(out, index_slot);
+          out = wasm_local_get(out, left_len);
+          out = wbuf_push(out, 72);
+          out = wasm_local_get(out, result_slot);
+          out = push_sleb32(wbuf_push(out, 65), 1);
+          out = wbuf_bytes(out, [70, 113], 0);
+          out = wbuf_bytes(out, [69, 13, 1], 0);
+          out = wasm_local_get(out, left_slot);
+          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = wbuf_push(out, 106);
+          out = wasm_local_get(out, index_slot);
+          out = wbuf_push(out, 106);
+          out = wasm_load_u8(out);
+          out = wasm_local_get(out, right_slot);
+          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = wbuf_push(out, 106);
+          out = wasm_local_get(out, index_slot);
+          out = wbuf_push(out, 106);
+          out = wasm_load_u8(out);
+          out = wbuf_bytes(out, [70, 4, 64, 5], 0);
+          out = push_sleb32(wbuf_push(out, 65), 0);
+          out = wasm_local_set(out, result_slot);
+          out = wbuf_push(out, 11);
+          out = wasm_local_get(out, index_slot);
+          out = push_sleb32(wbuf_push(out, 65), 1);
+          out = wbuf_push(out, 106);
+          out = wasm_local_set(out, index_slot);
+          out = wbuf_bytes(out, [12, 0, 11, 11, 11], 0);
+          WasmEmit::WOk(wasm_local_get(out, result_slot))
+        }
+      }
+    }
+  }
+}
+
 fn wasm_encode_array_alloc(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
   let count_slot = wasm_scratch(env, 0);
   let initial_slot = wasm_scratch(env, 1);
@@ -831,6 +898,9 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::EBinary(x) => {
+      if x.op == "==" && wasm_type_width(wasm_expr_type_node(x.left, env, fns)) == 0 {
+        wasm_encode_string_eq(buf, x.left, x.right, env, next_slot, fns)
+      } else {
       let opcode = wasm_adjust_opcode(x.op, wasm_binary_opcode(x.op), wasm_expr_width(x.left, env, fns));
       if opcode < 0 {
         wasm_error("wasm backend does not support this binary operator")
@@ -844,6 +914,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
             }
           }
         }
+      }
       }
     }
     ExprNode::ECall(x) => {
