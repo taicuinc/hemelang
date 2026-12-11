@@ -839,6 +839,11 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     assert_eq!(status.code(), Some(0));
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
 
+    fs::write(&input, "fn fib(n: i64) -> i64 { if n < 2i64 { n } else { fib(n - 1i64) + fib(n - 2i64) } }\nfn main() -> i64 { let mut x = fib(10i64); x = x + 1i64; x }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
     let _ = fs::remove_file(stage);
     let _ = fs::remove_file(input);
     let _ = fs::remove_file(output);
