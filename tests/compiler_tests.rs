@@ -825,7 +825,7 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(status.code(), Some(0));
     let emitted = run_executable(&output);
     assert_eq!(emitted.code(), Some(42));
-    assert_eq!(fs::metadata(&output).unwrap().len(), 156);
+    assert_eq!(fs::metadata(&output).unwrap().len(), 179);
 
     for (source, expected) in [
         ("fn main() -> i32 { 40 + 2 }\n", 42),
@@ -845,6 +845,8 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
         ("fn main() -> i32 { let p = tuple(4, \"hi\"); p.0 + len(p.1) }\n", 6),
         ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::Some(41); match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 0 } } }\n", 42),
         ("enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::None; match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 7 } } }\n", 7),
+        ("fn side() -> i32 { 1 / 0 }\nfn main() -> i32 { if false && side() == 0 { 1 } else { if true || side() == 0 { 9 } else { 2 } } }\n", 9),
+        ("fn main() -> i32 with fs { write_file(\"/tmp/heme-stage1-bytes\", bytepack([65, 66, 67])); 0 }\n", 0),
     ] {
         fs::write(&input, source).unwrap();
         let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
@@ -852,10 +854,19 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
         assert_eq!(run_executable(&output).code(), Some(expected));
     }
 
+    fs::write("/tmp/heme-stage1-input", "abcdef\n").unwrap();
+    fs::write(&input, "fn main() -> i32 with args, fs { if arg_count() < 2 { 1 } else { let text = read_file(arg(1)); write_file(\"/tmp/heme-stage1-copy\", text); len(text) } }\n").unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let primitive_output = Command::new(&output).arg("/tmp/heme-stage1-input").output().unwrap();
+    assert_eq!(primitive_output.status.code(), Some(7));
+    assert_eq!(fs::read("/tmp/heme-stage1-copy").unwrap(), b"abcdef\n");
+
     fs::write(&input, fs::read_to_string("examples/variants.heme").unwrap()).unwrap();
     let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
     assert_eq!(run_executable(&output).code(), Some(30));
+    assert_eq!(fs::read("/tmp/heme-stage1-bytes").unwrap(), b"ABC");
 
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
