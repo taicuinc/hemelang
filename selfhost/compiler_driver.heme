@@ -13,6 +13,18 @@ fn compile_source(source: str) -> BackendResult {
   }
 }
 
+fn compile_file(path: str) -> BackendResult with fs {
+  match load_module_path(path, 0, PathSet::PathEmpty) {
+    ModuleLoadResult::ModuleLoadError(message) => { BackendResult::BackendError(message) }
+    ModuleLoadResult::ModuleLoadOk(module) => {
+      match check_module(module) {
+        CheckResult::CheckError(message) => { BackendResult::BackendError(message) }
+        CheckResult::CheckOk => { compile_integer_main(module) }
+      }
+    }
+  }
+}
+
 fn main() -> i32 with args, fs, console {
   if arg_count() < 3 {
     print("usage: heme-stage1 INPUT.heme OUTPUT\n");
@@ -20,7 +32,7 @@ fn main() -> i32 with args, fs, console {
   } else {
     let input = arg(1);
     let output = arg(2);
-    match compile_source(read_file(input)) {
+    match compile_file(input) {
       BackendResult::BackendError(message) => {
         print(concat("error: ", concat(message, "\n")));
         1

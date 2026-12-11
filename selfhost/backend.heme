@@ -466,7 +466,7 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv) -> i32 {
     ExprNode::EIndex(x) => { 0 }
     ExprNode::ETupleIndex(x) => { 0 }
     ExprNode::ERecord(xs) => { 3 }
-    ExprNode::EField(x) => { 0 }
+    ExprNode::EField(x) => { 2 }
     ExprNode::EEnumConstruct(x) => { 4 }
     ExprNode::EMatch(x) => { 0 }
   }
@@ -684,6 +684,21 @@ fn patch_match_ends(buf: { data: [mut i32], len: i32 }, patches: [mut i32], inde
   }
 }
 
+fn match_is_unit(arms: [mut MatchArmNode]) -> bool {
+  if len(arms) == 0 {
+    true
+  } else {
+    match arms[0] {
+      MatchArmNode::Arm(arm) => {
+        match block_as_final_expr(arm.body) {
+          FinalExprResult::NoFinalExpr => { true }
+          FinalExprResult::FinalExpr(x) => { false }
+        }
+      }
+    }
+  }
+}
+
 fn emit_match_arms(input: { buf: { data: [mut i32], len: i32 }, arms: [mut MatchArmNode], index: i32, scrut_slot: i32, env: BackendEnv, next_slot: i32, fns: BackendEnv, patches: [mut i32] }) -> MatchEmitResult {
   if input.index >= len(input.arms) {
     MatchEmitResult::MatchEmitOk({ buf: emit2(input.buf, 15, 11), end_patches: input.patches })
@@ -710,18 +725,14 @@ fn emit_match_arms(input: { buf: { data: [mut i32], len: i32 }, arms: [mut Match
         match emit_stmt_list(prepared, arm.body, 0, arm_env, arm_next, input.fns) {
           StmtEmitResult::StmtEmitError(message) => { MatchEmitResult::MatchEmitError(message) }
           StmtEmitResult::StmtEmitOk(done) => {
-            if done.has_final {
-              let jump_out = buf_push(done.buf, 233);
-              let end_patch = buf_len(jump_out);
-              let end_space = push_le32(jump_out, 0);
-              let mut mutable_patches = input.patches;
-              mutable_patches[input.index] = end_patch;
-              let next_target = buf_len(end_space);
-              let patched_miss = buf_patch32(end_space, miss_patch, next_target - (miss_patch + 4));
-              emit_match_arms({ buf: patched_miss, arms: input.arms, index: input.index + 1, scrut_slot: input.scrut_slot, env: input.env, next_slot: done.next_slot, fns: input.fns, patches: input.patches })
-            } else {
-              MatchEmitResult::MatchEmitError("backend match arm body has no final value")
-            }
+            let jump_out = buf_push(done.buf, 233);
+            let end_patch = buf_len(jump_out);
+            let end_space = push_le32(jump_out, 0);
+            let mut mutable_patches = input.patches;
+            mutable_patches[input.index] = end_patch;
+            let next_target = buf_len(end_space);
+            let patched_miss = buf_patch32(end_space, miss_patch, next_target - (miss_patch + 4));
+            emit_match_arms({ buf: patched_miss, arms: input.arms, index: input.index + 1, scrut_slot: input.scrut_slot, env: input.env, next_slot: done.next_slot, fns: input.fns, patches: input.patches })
           }
         }
       }
@@ -752,7 +763,7 @@ fn emit_bytepack_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32
 fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv, next_slot: i32, fns: BackendEnv) -> EmitResult {
   match expr {
     ExprNode::EInt(x) => { EmitResult::EmitOk(emit_mov_i32(buf, x)) }
-    ExprNode::EI64(x) => { unsupported_expr() }
+    ExprNode::EI64(x) => { EmitResult::EmitOk(emit_mov_i32(buf, i32(x))) }
     ExprNode::EBool(x) => {
       if x {
         EmitResult::EmitOk(emit_mov_i32(buf, 1))
@@ -891,6 +902,10 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
         }
       } else {
       };
+      if (x.name == "i32" || x.name == "i64") && len(x.args) == 1 {
+        return emit_expr(buf, x.args[0], env, next_slot, fns);
+      } else {
+      };
       if x.name == "tuple" && len(x.args) <= 6 {
         let sized = push_le32(buf_push(buf, 191), len(x.args));
         let initial = emit2(sized, 49, 246);
@@ -956,27 +971,28 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
           match emit_stmt_list(false_space, x.then_body, 0, env, next_slot, fns) {
             StmtEmitResult::StmtEmitError(message) => { EmitResult::EmitError(message) }
             StmtEmitResult::StmtEmitOk(then_done) => {
-              if then_done.has_final {
-                let jump_added = buf_push(then_done.buf, 233);
-                let end_patch = buf_len(jump_added);
-                let end_space = push_le32(jump_added, 0);
-                let false_target = buf_len(end_space);
-                let false_relative = false_target - (false_patch + 4);
-                let patched_false = buf_patch32(end_space, false_patch, false_relative);
-                match emit_stmt_list(patched_false, x.else_body, 0, env, next_slot, fns) {
-                  StmtEmitResult::StmtEmitError(message) => { EmitResult::EmitError(message) }
-                  StmtEmitResult::StmtEmitOk(else_done) => {
-                    if else_done.has_final {
-                      let end_target = buf_len(else_done.buf);
-                      let end_relative = end_target - (end_patch + 4);
-                      EmitResult::EmitOk(buf_patch32(else_done.buf, end_patch, end_relative))
+              let jump_added = buf_push(then_done.buf, 233);
+              let end_patch = buf_len(jump_added);
+              let end_space = push_le32(jump_added, 0);
+              let false_target = buf_len(end_space);
+              let patched_false = buf_patch32(end_space, false_patch, false_target - (false_patch + 4));
+              match emit_stmt_list(patched_false, x.else_body, 0, env, next_slot, fns) {
+                StmtEmitResult::StmtEmitError(message) => { EmitResult::EmitError(message) }
+                StmtEmitResult::StmtEmitOk(else_done) => {
+                  if then_done.has_final == else_done.has_final {
+                    let end_target = buf_len(else_done.buf);
+                    let patched_end = buf_patch32(else_done.buf, end_patch, end_target - (end_patch + 4));
+                    if then_done.has_final {
+                      EmitResult::EmitOk(patched_end)
                     } else {
-                      emit_error("backend if else branch has no final value")
+                      EmitResult::EmitOk(emit_mov_i32(patched_end, 0))
                     }
+                  } else {
+                    let end_target = buf_len(else_done.buf);
+                    let patched_end = buf_patch32(else_done.buf, end_patch, end_target - (end_patch + 4));
+                    EmitResult::EmitOk(emit_mov_i32(patched_end, 0))
                   }
                 }
-              } else {
-                emit_error("backend if then branch has no final value")
               }
             }
           }
@@ -1006,22 +1022,18 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
           }
         }
       } else {
-        if expr_type_code(x.target, env) == 2 {
-          match emit_expr(buf, x.target, env, next_slot, fns) {
-            EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
-            EmitResult::EmitOk(target_done) => {
-              let pushed = buf_push(target_done, 80);
-              match emit_expr(pushed, x.index, env, next_slot, fns) {
-                EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
-                EmitResult::EmitOk(index_done) => {
-                  let popped = buf_push(index_done, 89);
-                  EmitResult::EmitOk(buf_push(emit4(popped, 72, 139, 68, 193), 4))
-                }
+        match emit_expr(buf, x.target, env, next_slot, fns) {
+          EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
+          EmitResult::EmitOk(target_done) => {
+            let pushed = buf_push(target_done, 80);
+            match emit_expr(pushed, x.index, env, next_slot, fns) {
+              EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
+              EmitResult::EmitOk(index_done) => {
+                let popped = buf_push(index_done, 89);
+                EmitResult::EmitOk(buf_push(emit4(popped, 72, 139, 68, 193), 4))
               }
             }
           }
-        } else {
-          unsupported_expr()
         }
       }
     }
@@ -1082,7 +1094,12 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
             MatchEmitResult::MatchEmitError(message) => { EmitResult::EmitError(message) }
             MatchEmitResult::MatchEmitOk(done_match) => {
               let target = buf_len(done_match.buf);
-              EmitResult::EmitOk(patch_match_ends(done_match.buf, done_match.end_patches, 0, len(x.arms), target))
+              let patched = patch_match_ends(done_match.buf, done_match.end_patches, 0, len(x.arms), target);
+              if match_is_unit(x.arms) {
+                EmitResult::EmitOk(emit_mov_i32(patched, 0))
+              } else {
+                EmitResult::EmitOk(patched)
+              }
             }
           }
         }
@@ -1158,6 +1175,20 @@ fn emit_store_slot(buf: { data: [mut i32], len: i32 }, slot: i32) -> { data: [mu
   push_le32(out, 0 - slot * 8)
 }
 
+fn patch_control_markers(buf: { data: [mut i32], len: i32 }, pos: i32, end: i32, magic: i32, target: i32) -> { data: [mut i32], len: i32 } {
+  if pos + 5 > end {
+    buf
+  } else {
+    if buf.data[pos] == 233 && buf.data[pos + 1] == (magic & 255) && buf.data[pos + 2] == ((magic >> 8) & 255) && buf.data[pos + 3] == ((magic >> 16) & 255) && buf.data[pos + 4] == ((magic >> 24) & 255) {
+      let patch_pos = pos + 1;
+      let patched = buf_patch32(buf, patch_pos, target - (patch_pos + 4));
+      patch_control_markers(patched, pos + 5, end, magic, target)
+    } else {
+      patch_control_markers(buf, pos + 1, end, magic, target)
+    }
+  }
+}
+
 fn emit_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: BackendEnv, next_slot: i32, fns: BackendEnv) -> StmtEmitResult {
   match stmt {
     StmtNode::SLet(x) => {
@@ -1218,7 +1249,7 @@ fn emit_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: BackendEnv
     StmtNode::SReturn(x) => {
       match emit_expr(buf, x, env, next_slot, fns) {
         EmitResult::EmitError(message) => { stmt_emit_error(message) }
-        EmitResult::EmitOk(done) => { stmt_emit_ok(done, env, next_slot, true) }
+        EmitResult::EmitOk(done) => { stmt_emit_ok(emit2(done, 201, 195), env, next_slot, true) }
       }
     }
     StmtNode::SWhile(x) => {
@@ -1232,19 +1263,22 @@ fn emit_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: BackendEnv
           match emit_stmt_list(end_space, x.body, 0, env, next_slot, fns) {
             StmtEmitResult::StmtEmitError(message) => { stmt_emit_error(message) }
             StmtEmitResult::StmtEmitOk(done) => {
-              let with_jump = buf_push(done.buf, 233);
+              let body_end = buf_len(done.buf);
+              let continue_patched = patch_control_markers(done.buf, loop_start, body_end, -1091581234, loop_start);
+              let with_jump = buf_push(continue_patched, 233);
               let back = loop_start - (buf_len(with_jump) + 4);
               let backed = push_le32(with_jump, back);
               let end_target = buf_len(backed);
+              let break_patched = patch_control_markers(backed, loop_start, end_target, -559038737, end_target);
               let end_relative = end_target - (end_patch + 4);
-              stmt_emit_ok(buf_patch32(backed, end_patch, end_relative), env, done.next_slot, false)
+              stmt_emit_ok(buf_patch32(break_patched, end_patch, end_relative), env, done.next_slot, false)
             }
           }
         }
       }
     }
-    StmtNode::SBreak => { stmt_emit_error("backend does not support break yet") }
-    StmtNode::SContinue => { stmt_emit_error("backend does not support continue yet") }
+    StmtNode::SBreak => { stmt_emit_ok(push_le32(buf_push(buf, 233), -559038737), env, next_slot, false) }
+    StmtNode::SContinue => { stmt_emit_ok(push_le32(buf_push(buf, 233), -1091581234), env, next_slot, false) }
   }
 }
 
@@ -1369,6 +1403,38 @@ fn emit_param_moves(buf: { data: [mut i32], len: i32 }, count: i32) -> { data: [
   out
 }
 
+fn emit_jump_table_entries(buf: { data: [mut i32], len: i32 }, functions: [mut FunctionNode], index: i32) -> { data: [mut i32], len: i32 } {
+  if index >= len(functions) {
+    buf
+  } else {
+    match functions[index] {
+      FunctionNode::Function(f) => {
+        if f.name == "main" {
+          emit_jump_table_entries(buf, functions, index + 1)
+        } else {
+          emit_jump_table_entries(push_le32(buf_push(buf, 233), 0), functions, index + 1)
+        }
+      }
+    }
+  }
+}
+
+fn register_module_functions(functions: [mut FunctionNode], index: i32, table_start: i32, table_index: i32, env: BackendEnv) -> BackendEnv {
+  if index >= len(functions) {
+    env
+  } else {
+    match functions[index] {
+      FunctionNode::Function(f) => {
+        if f.name == "main" {
+          register_module_functions(functions, index + 1, table_start, table_index, env)
+        } else {
+          register_module_functions(functions, index + 1, table_start, table_index + 1, function_env_push(env, f.name, table_start + table_index * 5, len(f.params)))
+        }
+      }
+    }
+  }
+}
+
 fn emit_function(buf: { data: [mut i32], len: i32 }, node: FunctionNode, fns: BackendEnv) -> FunctionEmitResult {
   match node {
     FunctionNode::Function(f) => {
@@ -1376,15 +1442,21 @@ fn emit_function(buf: { data: [mut i32], len: i32 }, node: FunctionNode, fns: Ba
         function_emit_error("backend supports at most six function arguments")
       } else {
         let start = buf_len(buf);
-        let with_self = function_env_push(fns, f.name, start, len(f.params));
         let frame_pos = buf_len(buf) + 7;
         let framed = emit_param_moves(emit_prologue(buf), len(f.params));
-        match emit_stmt_list(framed, f.body, 0, params_env(f.params), len(f.params) + 1, with_self) {
+        match emit_stmt_list(framed, f.body, 0, params_env(f.params), len(f.params) + 1, fns) {
           StmtEmitResult::StmtEmitError(message) => { function_emit_error(message) }
           StmtEmitResult::StmtEmitOk(done) => {
             if done.has_final {
               let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
-              function_emit_ok(emit2(buf_patch32(done.buf, frame_pos, frame_size), 201, 195), with_self)
+              let body_done = emit2(buf_patch32(done.buf, frame_pos, frame_size), 201, 195);
+              match function_env_lookup(fns, f.name) {
+                FunctionSlotResult::FunctionSlotMissing => { function_emit_error("backend missing jump-table entry") }
+                FunctionSlotResult::FunctionSlotFound(target) => {
+                  let patch_pos = target.position + 1;
+                  function_emit_ok(buf_patch32(body_done, patch_pos, start - (patch_pos + 4)), fns)
+                }
+              }
             } else {
               function_emit_error("backend function body has no final value")
             }
@@ -1419,7 +1491,11 @@ fn emit_module_functions(buf: { data: [mut i32], len: i32 }, functions: [mut Fun
 fn compile_integer_main(module: ModuleNode) -> BackendResult {
   match module {
     ModuleNode::Module(m) => {
-      match emit_module_functions(emit_elf_header(), m.functions, 0, BackendEnv::BEmpty) {
+      let header = emit_elf_header();
+      let table_start = buf_len(header);
+      let tabled = emit_jump_table_entries(header, m.functions, 0);
+      let registered = register_module_functions(m.functions, 0, table_start, 0, BackendEnv::BEmpty);
+      match emit_module_functions(tabled, m.functions, 0, registered) {
         FunctionEmitResult::FunctionEmitError(message) => { BackendResult::BackendError(message) }
         FunctionEmitResult::FunctionEmitOk(compiled) => {
           let mut i = 0;
