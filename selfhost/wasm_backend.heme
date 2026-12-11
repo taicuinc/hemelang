@@ -195,7 +195,7 @@ fn wasm_type_width(typ: TypeNode) -> i32 {
     TypeNode::TI64 => { 64 }
     TypeNode::TI32 => { 32 }
     TypeNode::TBool => { 32 }
-    TypeNode::TUnit => { 32 }
+    TypeNode::TUnit => { 0 }
     TypeNode::TNever => { 32 }
     TypeNode::TStr => { 0 }
     TypeNode::TArray(x) => { 0 }
@@ -224,7 +224,13 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     ExprNode::EBinary(x) => {
       if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" { 32 } else { wasm_expr_width(x.left, env, fns) }
     }
-    ExprNode::ECall(x) => { wasm_type_width(wasm_env_type(fns, x.name)) }
+    ExprNode::ECall(x) => {
+      if x.name == "print" { 0 } else {
+        if x.name == "i32" { 32 } else {
+          if x.name == "i64" { 64 } else { wasm_type_width(wasm_env_type(fns, x.name)) }
+        }
+      }
+    }
     ExprNode::EIf(x) => { 0 }
     ExprNode::EArray(x) => { 0 }
     ExprNode::EIndex(x) => { 0 }
@@ -298,6 +304,131 @@ fn append_wasm_part(buf: { data: [mut i32], len: i32 }, part: { data: [mut i32],
   append_buf(buf, part)
 }
 
+fn wasm_string_key(value: str) -> str {
+  concat("$str:", value)
+}
+
+fn wasm_scan_expr_strings(expr: ExprNode, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  match expr {
+    ExprNode::EInt(value) => { { env: env, next_addr: next_addr } }
+    ExprNode::EI64(value) => { { env: env, next_addr: next_addr } }
+    ExprNode::EBool(value) => { { env: env, next_addr: next_addr } }
+    ExprNode::EString(value) => {
+      let key = wasm_string_key(value);
+      if wasm_env_slot(env, key) >= 0 {
+        { env: env, next_addr: next_addr }
+      } else {
+        { env: wasm_env_push(env, key, next_addr, TypeNode::TStr), next_addr: next_addr + len(value) + 5 }
+      }
+    }
+    ExprNode::EVar(name) => { { env: env, next_addr: next_addr } }
+    ExprNode::EUnary(x) => { wasm_scan_expr_strings(x.expr, env, next_addr) }
+    ExprNode::EBinary(x) => {
+      let left = wasm_scan_expr_strings(x.left, env, next_addr);
+      wasm_scan_expr_strings(x.right, left.env, left.next_addr)
+    }
+    ExprNode::ECall(x) => { wasm_scan_expr_list_strings(x.args, 0, env, next_addr) }
+    ExprNode::EIf(x) => {
+      let cond = wasm_scan_expr_strings(x.cond, env, next_addr);
+      let then_part = wasm_scan_stmt_list_strings(x.then_body, 0, cond.env, cond.next_addr);
+      wasm_scan_stmt_list_strings(x.else_body, 0, then_part.env, then_part.next_addr)
+    }
+    ExprNode::EArray(items) => { wasm_scan_expr_list_strings(items, 0, env, next_addr) }
+    ExprNode::EIndex(x) => {
+      let target = wasm_scan_expr_strings(x.target, env, next_addr);
+      wasm_scan_expr_strings(x.index, target.env, target.next_addr)
+    }
+    ExprNode::ETupleIndex(x) => { wasm_scan_expr_strings(x.target, env, next_addr) }
+    ExprNode::ERecord(fields) => { wasm_scan_record_strings(fields, 0, env, next_addr) }
+    ExprNode::EField(x) => { wasm_scan_expr_strings(x.target, env, next_addr) }
+    ExprNode::EEnumConstruct(x) => {
+      if x.has_payload { wasm_scan_expr_strings(x.payload, env, next_addr) } else { { env: env, next_addr: next_addr } }
+    }
+    ExprNode::EMatch(x) => {
+      let scrut = wasm_scan_expr_strings(x.scrutinee, env, next_addr);
+      wasm_scan_match_strings(x.arms, 0, scrut.env, scrut.next_addr)
+    }
+  }
+}
+
+fn wasm_scan_expr_list_strings(items: [mut ExprNode], index: i32, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  if index >= len(items) {
+    { env: env, next_addr: next_addr }
+  } else {
+    let part = wasm_scan_expr_strings(items[index], env, next_addr);
+    wasm_scan_expr_list_strings(items, index + 1, part.env, part.next_addr)
+  }
+}
+
+fn wasm_scan_record_strings(fields: [mut RecordFieldNode], index: i32, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  if index >= len(fields) {
+    { env: env, next_addr: next_addr }
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => {
+        let part = wasm_scan_expr_strings(f.value, env, next_addr);
+        wasm_scan_record_strings(fields, index + 1, part.env, part.next_addr)
+      }
+    }
+  }
+}
+
+fn wasm_scan_match_strings(arms: [mut MatchArmNode], index: i32, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  if index >= len(arms) {
+    { env: env, next_addr: next_addr }
+  } else {
+    match arms[index] {
+      MatchArmNode::Arm(a) => {
+        let part = wasm_scan_stmt_list_strings(a.body, 0, env, next_addr);
+        wasm_scan_match_strings(arms, index + 1, part.env, part.next_addr)
+      }
+    }
+  }
+}
+
+fn wasm_scan_stmt_strings(stmt: StmtNode, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  match stmt {
+    StmtNode::SLet(x) => { wasm_scan_expr_strings(x.value, env, next_addr) }
+    StmtNode::SExpr(x) => { wasm_scan_expr_strings(x, env, next_addr) }
+    StmtNode::SFinal(x) => { wasm_scan_expr_strings(x, env, next_addr) }
+    StmtNode::SAssign(x) => { wasm_scan_expr_strings(x.value, env, next_addr) }
+    StmtNode::SIndexAssign(x) => {
+      let target = wasm_scan_expr_strings(x.target, env, next_addr);
+      let index_part = wasm_scan_expr_strings(x.index, target.env, target.next_addr);
+      wasm_scan_expr_strings(x.value, index_part.env, index_part.next_addr)
+    }
+    StmtNode::SReturn(x) => { wasm_scan_expr_strings(x, env, next_addr) }
+    StmtNode::SWhile(x) => {
+      let cond = wasm_scan_expr_strings(x.cond, env, next_addr);
+      wasm_scan_stmt_list_strings(x.body, 0, cond.env, cond.next_addr)
+    }
+    StmtNode::SBreak => { { env: env, next_addr: next_addr } }
+    StmtNode::SContinue => { { env: env, next_addr: next_addr } }
+  }
+}
+
+fn wasm_scan_stmt_list_strings(body: [mut StmtNode], index: i32, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  if index >= len(body) {
+    { env: env, next_addr: next_addr }
+  } else {
+    let part = wasm_scan_stmt_strings(body[index], env, next_addr);
+    wasm_scan_stmt_list_strings(body, index + 1, part.env, part.next_addr)
+  }
+}
+
+fn wasm_scan_function_strings(functions: [mut FunctionNode], index: i32, env: WasmEnv, next_addr: i32) -> { env: WasmEnv, next_addr: i32 } {
+  if index >= len(functions) {
+    { env: env, next_addr: next_addr }
+  } else {
+    match functions[index] {
+      FunctionNode::Function(f) => {
+        let part = wasm_scan_stmt_list_strings(f.body, 0, env, next_addr);
+        wasm_scan_function_strings(functions, index + 1, part.env, part.next_addr)
+      }
+    }
+  }
+}
+
 fn wasm_stmt_result_width(stmt: StmtNode, env: WasmEnv, fns: WasmEnv) -> i32 {
   match stmt {
     StmtNode::SLet(x) => { 0 }
@@ -338,7 +469,10 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
     ExprNode::EBool(value) => {
       if value { WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), 1)) } else { WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), 0)) }
     }
-    ExprNode::EString(value) => { wasm_error("wasm backend does not support strings yet") }
+    ExprNode::EString(value) => {
+      let addr = wasm_env_slot(fns, wasm_string_key(value));
+      if addr < 0 { wasm_error("wasm backend missing string data") } else { WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), addr)) }
+    }
     ExprNode::EVar(name) => {
       let slot = wasm_env_slot(env, name);
       if slot < 0 { wasm_error("wasm backend unknown variable") } else { WasmEmit::WOk(wasm_local_get(buf, slot)) }
@@ -379,6 +513,12 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::ECall(x) => {
+      if x.name == "print" && len(x.args) == 1 {
+        match wasm_encode_expr(buf, x.args[0], env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(done) => { WasmEmit::WOk(push_uleb(wbuf_push(done, 16), 0)) }
+        }
+      } else {
       if (x.name == "i32" || x.name == "i64") && len(x.args) == 1 {
         match wasm_encode_expr(buf, x.args[0], env, next_slot, fns) {
           WasmEmit::WError(message) => { WasmEmit::WError(message) }
@@ -401,6 +541,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
             WasmEmit::WOk(args_done) => { WasmEmit::WOk(push_uleb(wbuf_push(args_done, 16), index)) }
           }
         }
+      }
       }
     }
     ExprNode::EIf(x) => {
@@ -445,7 +586,9 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
     StmtNode::SExpr(x) => {
       match wasm_encode_expr(buf, x, env, next_slot, fns) {
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
-        WasmEmit::WOk(done) => { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
+        WasmEmit::WOk(done) => {
+          if wasm_expr_width(x, env, fns) == 0 { wasm_stmt_ok(done, env, next_slot, false) } else { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
+        }
       }
     }
     StmtNode::SFinal(x) => {
@@ -555,6 +698,64 @@ fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_typ
   }
 }
 
+fn wasm_type_entry_print() -> { data: [mut i32], len: i32 } {
+  wbuf_bytes(wbuf_new(8), [96, 1, 127, 0], 0)
+}
+
+fn wasm_import_print() -> { data: [mut i32], len: i32 } {
+  let mut out = append_buf(wbuf_new(16), wasm_name("env"));
+  out = append_buf(out, wasm_name("print"));
+  out = wbuf_push(out, 0);
+  push_uleb(out, 0)
+}
+
+fn wasm_push_i32_le(buf: { data: [mut i32], len: i32 }, value: i32) -> { data: [mut i32], len: i32 } {
+  let mut out = wbuf_push(buf, value & 255);
+  out = wbuf_push(out, (value >> 8) & 255);
+  out = wbuf_push(out, (value >> 16) & 255);
+  wbuf_push(out, (value >> 24) & 255)
+}
+
+fn wasm_append_string_bytes(buf: { data: [mut i32], len: i32 }, value: str, index: i32) -> { data: [mut i32], len: i32 } {
+  if index >= len(value) {
+    wbuf_push(buf, 0)
+  } else {
+    wasm_append_string_bytes(wbuf_push(buf, value[index]), value, index + 1)
+  }
+}
+
+fn wasm_string_data_entry(addr: i32, value: str) -> { data: [mut i32], len: i32 } {
+  let mut out = wbuf_push(wbuf_new(len(value) + 16), 0);
+  out = push_sleb32(wbuf_push(out, 65), addr);
+  out = wbuf_push(out, 11);
+  out = push_uleb(out, len(value) + 5);
+  out = wasm_push_i32_le(out, len(value));
+  wasm_append_string_bytes(out, value, 0)
+}
+
+fn wasm_count_string_entries(env: WasmEnv) -> i32 {
+  match env {
+    WasmEnv::WEmpty => { 0 }
+    WasmEnv::WCons(x) => {
+      if len(x.name) >= 5 && substring(x.name, 0, 5) == "$str:" { 1 + wasm_count_string_entries(x.parent) } else { wasm_count_string_entries(x.parent) }
+    }
+  }
+}
+
+fn wasm_append_string_data(buf: { data: [mut i32], len: i32 }, env: WasmEnv) -> { data: [mut i32], len: i32 } {
+  match env {
+    WasmEnv::WEmpty => { buf }
+    WasmEnv::WCons(x) => {
+      let rest = wasm_append_string_data(buf, x.parent);
+      if len(x.name) >= 5 && substring(x.name, 0, 5) == "$str:" {
+        append_buf(rest, wasm_string_data_entry(x.slot, substring(x.name, 5, len(x.name) - 5)))
+      } else {
+        rest
+      }
+    }
+  }
+}
+
 fn wasm_type_entry(params: [mut ParamNode], return_type: TypeNode) -> { data: [mut i32], len: i32 } {
   let param_count = len(params);
   let mut out = wbuf_push(wbuf_new(16), 96);
@@ -577,7 +778,7 @@ fn wasm_function_env(functions: [mut FunctionNode], index: i32, env: WasmEnv) ->
     env
   } else {
     match functions[index] {
-      FunctionNode::Function(f) => { wasm_function_env(functions, index + 1, wasm_env_push(env, f.name, index, f.return_type)) }
+      FunctionNode::Function(f) => { wasm_function_env(functions, index + 1, wasm_env_push(env, f.name, index + 1, f.return_type)) }
     }
   }
 }
@@ -589,8 +790,10 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
       if function_count == 0 {
         WasmResult::WasmError("missing integer main")
       } else {
-        let fns = wasm_function_env(m.functions, 0, WasmEnv::WEmpty);
-        let mut types_payload = push_uleb(wbuf_new(64), function_count);
+        let base_fns = wasm_function_env(m.functions, 0, WasmEnv::WEmpty);
+        let scanned = wasm_scan_function_strings(m.functions, 0, base_fns, 16);
+        let fns = scanned.env;
+        let mut types_payload = append_buf(push_uleb(wbuf_new(64), function_count + 1), wasm_type_entry_print());
         let mut funcs_payload = push_uleb(wbuf_new(64), function_count);
         let mut codes_payload = push_uleb(wbuf_new(256), function_count);
         let mut main_index = 0 - 1;
@@ -603,7 +806,7 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
               if f.name == "main" { main_index = i; } else {
               };
               types_payload = append_buf(types_payload, wasm_type_entry(f.params, f.return_type));
-              funcs_payload = push_uleb(funcs_payload, i);
+              funcs_payload = push_uleb(funcs_payload, i + 1);
               if !failed {
                 match wasm_encode_function_body(f, fns) {
                   WasmEmit::WError(message) => {
@@ -627,16 +830,26 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
             WasmResult::WasmError("missing main function")
           } else {
             let types = wasm_section(1, types_payload);
+            let imports = wasm_section(2, wasm_vec_of(wasm_import_print()));
             let funcs = wasm_section(3, funcs_payload);
-            let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index));
-            let exports = wasm_section(7, wasm_vec_of(export_entry));
+            let memory = wasm_section(5, wasm_vec_of(wbuf_bytes(wbuf_new(4), [0, 1], 0)));
+            let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index + 1));
+            let memory_export = append_buf(wasm_name("memory"), wbuf_bytes(wbuf_new(4), [2, 0], 0));
+            let exports_payload = append_buf(push_uleb(wbuf_new(32), 2), export_entry);
+            let exports = wasm_section(7, append_buf(exports_payload, memory_export));
             let code = wasm_section(10, codes_payload);
+            let string_count = wasm_count_string_entries(fns);
+            let data_payload = wasm_append_string_data(push_uleb(wbuf_new(64), string_count), fns);
+            let data = wasm_section(11, data_payload);
             let out0 = wbuf_bytes(wbuf_new(128), [0, 97, 115, 109, 1, 0, 0, 0], 0);
             let out1 = append_buf(out0, types);
-            let out2 = append_buf(out1, funcs);
-            let out3 = append_buf(out2, exports);
-            let out4 = append_buf(out3, code);
-            WasmResult::WasmOk(wbuf_finish(out4))
+            let out2 = append_buf(out1, imports);
+            let out3 = append_buf(out2, funcs);
+            let out4 = append_buf(out3, memory);
+            let out5 = append_buf(out4, exports);
+            let out6 = append_buf(out5, code);
+            let out7 = append_buf(out6, data);
+            WasmResult::WasmOk(wbuf_finish(out7))
           }
         }
       }
