@@ -57,7 +57,7 @@ This is a backend before/after measurement, not a comparison against Rust/C/C++.
 
 ## WASM constant folding
 
-The Heme-written WASM backend constant-folds pure literal `i32` arithmetic, bitwise, shift, and comparison expressions during code emission. Division and remainder folding preserve runtime trap semantics by refusing to fold zero divisors and the signed-overflow edge case. Example: `(2 + 3) * 4 + (20 / 5) - (7 % 3)` is emitted as the single constant `23`. This is a local scalar optimization only; it is not interprocedural partial evaluation.
+The Heme-written WASM backend constant-folds nested pure literal `i32` arithmetic, unary operators, bitwise, shift, comparison, and constant boolean expressions during code emission. Division and remainder folding preserve runtime trap semantics by refusing to fold zero divisors and the signed-overflow edge case. Example: `(2 + 3) * 4 + (20 / 5) - (7 % 3)` is emitted as the single constant `23`. This is a local scalar optimization only; it is not interprocedural partial evaluation.
 
 ## Lexer memory footprint
 

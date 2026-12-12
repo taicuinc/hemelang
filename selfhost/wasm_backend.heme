@@ -1700,15 +1700,30 @@ fn wasm_encode_args(buf: [mut i32], args: [mut ExprNode], index: i32, env: WasmE
   }
 }
 
-fn wasm_i32_literal(expr: ExprNode) -> { present: bool, value: i32 } {
+fn wasm_const_i32(expr: ExprNode) -> { present: bool, value: i32 } {
   match expr {
     ExprNode::EInt(value) => { { present: true, value: value } }
     ExprNode::EI64(value) => { { present: false, value: 0 } }
-    ExprNode::EBool(value) => { { present: false, value: 0 } }
+    ExprNode::EBool(value) => { { present: true, value: if value { 1 } else { 0 } } }
     ExprNode::EString(value) => { { present: false, value: 0 } }
     ExprNode::EVar(name) => { { present: false, value: 0 } }
-    ExprNode::EUnary(x) => { { present: false, value: 0 } }
-    ExprNode::EBinary(x) => { { present: false, value: 0 } }
+    ExprNode::EUnary(x) => {
+      let inner = wasm_const_i32(x.expr);
+      if inner.present && x.op == "-" {
+        { present: true, value: 0 - inner.value }
+      } else {
+        if inner.present && x.op == "!" {
+          { present: true, value: if inner.value == 0 { 1 } else { 0 } }
+        } else {
+          { present: false, value: 0 }
+        }
+      }
+    }
+    ExprNode::EBinary(x) => {
+      let left = wasm_const_i32(x.left);
+      let right = wasm_const_i32(x.right);
+      if left.present && right.present { wasm_fold_i32_binary(x.op, left.value, right.value) } else { { present: false, value: 0 } }
+    }
     ExprNode::ECall(x) => { { present: false, value: 0 } }
     ExprNode::EIf(x) => { { present: false, value: 0 } }
     ExprNode::EArray(items) => { { present: false, value: 0 } }
@@ -1738,7 +1753,10 @@ fn wasm_fold_i32_binary(op: str, left: i32, right: i32) -> { present: bool, valu
   if op == "<=" { { present: true, value: if left <= right { 1 } else { 0 } } } else {
   if op == ">" { { present: true, value: if left > right { 1 } else { 0 } } } else {
   if op == ">=" { { present: true, value: if left >= right { 1 } else { 0 } } } else {
+  if op == "&&" { { present: true, value: if left != 0 && right != 0 { 1 } else { 0 } } } else {
+  if op == "||" { { present: true, value: if left != 0 || right != 0 { 1 } else { 0 } } } else {
     { present: false, value: 0 }
+  }}
   }}}}}}}}}}}}}}}}
 }
 
@@ -1813,8 +1831,8 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
       if opcode < 0 {
         wasm_error("wasm backend does not support this binary operator")
       } else {
-        let left_literal = wasm_i32_literal(x.left);
-        let right_literal = wasm_i32_literal(x.right);
+        let left_literal = wasm_const_i32(x.left);
+        let right_literal = wasm_const_i32(x.right);
         let folded = wasm_fold_i32_binary(x.op, left_literal.value, right_literal.value);
         if wasm_expr_width(x.left, env, fns) == 32 && left_literal.present && right_literal.present && folded.present {
           WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), folded.value))
