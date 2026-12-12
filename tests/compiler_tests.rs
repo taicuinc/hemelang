@@ -854,6 +854,16 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     assert_eq!(status.code(), Some(0));
     wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
 
+    fs::write(&input, "fn main() -> i32 { let x = 1; let a = if x < 2 { 10 } else { 0 }; a }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
+    fs::write(&input, "enum Option { Some(i32), None }\nfn main() -> i32 { let x = match Option::Some(4) { Option::Some(v) => { v } Option::None => { 0 } }; x }\n").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&output).unwrap()).unwrap();
+
     fs::write(&input, "fn main() -> i32 { len(concat(\"he\", \"llo\")) + substring(\"hello\", 1, 3)[0] }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));

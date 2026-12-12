@@ -342,7 +342,7 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
       }
       }
     }
-    ExprNode::EIf(x) => { TypeNode::TUnit }
+    ExprNode::EIf(x) => { wasm_if_result_type(x.then_body, x.else_body, env, fns) }
     ExprNode::EArray(items) => {
       if len(items) == 0 { TypeNode::TArray({ elem: TypeNode::TI32, len: 0 }) } else { TypeNode::TArray({ elem: wasm_expr_type_node(items[0], env, fns), len: len(items) }) }
     }
@@ -351,7 +351,7 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
     ExprNode::ERecord(x) => { TypeNode::TRecord(wasm_record_literal_type_fields(x, env, fns)) }
     ExprNode::EField(x) => { wasm_record_field_type(x.target, x.name, env, fns) }
     ExprNode::EEnumConstruct(x) => { TypeNode::TEnum(x.enum_name) }
-    ExprNode::EMatch(x) => { TypeNode::TUnit }
+    ExprNode::EMatch(x) => { wasm_match_result_type(x.arms, 0, env, fns) }
   }
 }
 
@@ -888,6 +888,46 @@ fn wasm_body_result_width(body: [mut StmtNode], index: i32, env: WasmEnv, fns: W
     0
   } else {
     if index + 1 == len(body) { wasm_stmt_result_width(body[index], env, fns) } else { wasm_body_result_width(body, index + 1, env, fns) }
+  }
+}
+
+fn wasm_stmt_result_type(stmt: StmtNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  match stmt {
+    StmtNode::SLet(x) => { TypeNode::TUnit }
+    StmtNode::SExpr(x) => { TypeNode::TUnit }
+    StmtNode::SFinal(x) => { wasm_expr_type_node(x, env, fns) }
+    StmtNode::SAssign(x) => { TypeNode::TUnit }
+    StmtNode::SIndexAssign(x) => { TypeNode::TUnit }
+    StmtNode::SReturn(x) => { TypeNode::TUnit }
+    StmtNode::SWhile(x) => { TypeNode::TUnit }
+    StmtNode::SBreak => { TypeNode::TUnit }
+    StmtNode::SContinue => { TypeNode::TUnit }
+  }
+}
+
+fn wasm_body_result_type(body: [mut StmtNode], index: i32, env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  if index >= len(body) {
+    TypeNode::TUnit
+  } else {
+    if index + 1 == len(body) { wasm_stmt_result_type(body[index], env, fns) } else { wasm_body_result_type(body, index + 1, env, fns) }
+  }
+}
+
+fn wasm_if_result_type(then_body: [mut StmtNode], else_body: [mut StmtNode], env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  let then_type = wasm_body_result_type(then_body, 0, env, fns);
+  if wasm_type_width(then_type) == 0 { wasm_body_result_type(else_body, 0, env, fns) } else { then_type }
+}
+
+fn wasm_match_result_type(arms: [mut MatchArmNode], index: i32, env: WasmEnv, fns: WasmEnv) -> TypeNode {
+  if index >= len(arms) {
+    TypeNode::TUnit
+  } else {
+    match arms[index] {
+      MatchArmNode::Arm(a) => {
+        let arm_type = wasm_body_result_type(a.body, 0, env, fns);
+        if wasm_type_width(arm_type) == 0 { wasm_match_result_type(arms, index + 1, env, fns) } else { arm_type }
+      }
+    }
   }
 }
 
@@ -1783,17 +1823,27 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
     }
     ExprNode::EUnary(x) => {
       if x.op == "-" {
+        let constant = wasm_const_i32(expr);
+        if constant.present {
+          WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), constant.value))
+        } else {
         let width = wasm_expr_width(x.expr, env, fns);
         let zeroed = if width == 64 { push_sleb64(wbuf_push(buf, 66), 0i64) } else { push_sleb32(wbuf_push(buf, 65), 0) };
         match wasm_encode_expr(zeroed, x.expr, env, next_slot, fns) {
           WasmEmit::WError(message) => { WasmEmit::WError(message) }
           WasmEmit::WOk(done) => { WasmEmit::WOk(wbuf_push(done, if width == 64 { 125 } else { 107 })) }
         }
+        }
       } else {
         if x.op == "!" {
+          let constant = wasm_const_i32(expr);
+          if constant.present {
+            WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), constant.value))
+          } else {
           match wasm_encode_expr(buf, x.expr, env, next_slot, fns) {
             WasmEmit::WError(message) => { WasmEmit::WError(message) }
             WasmEmit::WOk(done) => { WasmEmit::WOk(wbuf_push(done, 69)) }
+          }
           }
         } else {
           wasm_error("wasm backend does not support this unary operator")
@@ -1808,6 +1858,12 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
         }
       } else {
       if x.op == "&&" || x.op == "||" {
+        let left_literal = wasm_const_i32(x.left);
+        let right_literal = wasm_const_i32(x.right);
+        let folded = wasm_fold_i32_binary(x.op, left_literal.value, right_literal.value);
+        if left_literal.present && right_literal.present && folded.present {
+          WasmEmit::WOk(push_sleb32(wbuf_push(buf, 65), folded.value))
+        } else {
         match wasm_encode_expr(buf, x.left, env, next_slot, fns) {
           WasmEmit::WError(message) => { WasmEmit::WError(message) }
           WasmEmit::WOk(left_done) => {
@@ -1825,6 +1881,7 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
               }
             }
           }
+        }
         }
       } else {
       let opcode = wasm_adjust_opcode(x.op, wasm_binary_opcode(x.op), wasm_expr_width(x.left, env, fns));
