@@ -6,7 +6,7 @@ enum WasmResult {
 }
 
 fn wbuf_new(cap: i32) -> [mut i32] {
-  array(cap + 1, 0)
+  array(cap / 4 + 2, 0)
 }
 
 fn wbuf_len(buf: [mut i32]) -> i32 {
@@ -14,24 +14,34 @@ fn wbuf_len(buf: [mut i32]) -> i32 {
 }
 
 fn wbuf_get(buf: [mut i32], index: i32) -> i32 {
-  buf[index + 1]
+  let slot = 1 + index / 4;
+  let shift = (index % 4) * 8;
+  (buf[slot] >> shift) & 255
+}
+
+fn wbuf_store_byte(buf: [mut i32], index: i32, byte: i32) -> i32 {
+  let mut storage = buf;
+  let slot = 1 + index / 4;
+  let shift = (index % 4) * 8;
+  storage[slot] = storage[slot] | ((byte & 255) << shift);
+  0
 }
 
 fn wbuf_push(buf: [mut i32], byte: i32) -> [mut i32] {
   let mut storage = buf;
   let used = storage[0];
-  if used + 1 < len(storage) {
-    storage[used + 1] = byte & 255;
+  if used < (len(storage) - 1) * 4 {
+    wbuf_store_byte(storage, used, byte);
     storage[0] = used + 1;
     storage
   } else {
-    let mut grown = array((len(storage) - 1) * 2 + 1, 0);
-    let mut i = 1;
-    while i <= used {
+    let mut grown = array(len(storage) * 2, 0);
+    let mut i = 0;
+    while i < len(storage) {
       grown[i] = storage[i];
       i = i + 1;
     }
-    grown[used + 1] = byte & 255;
+    wbuf_store_byte(grown, used, byte);
     grown[0] = used + 1;
     grown
   }
