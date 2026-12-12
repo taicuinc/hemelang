@@ -235,6 +235,84 @@ fn two_operator_kind(text: str) -> TokenKind {
   }}}}}}}}}}}
 }
 
+fn keyword_matches(src: str, start: i32, end: i32, text: str) -> bool {
+  if end - start != len(text) {
+    false
+  } else {
+    let mut i = 0;
+    let mut same = true;
+    while i < len(text) {
+      if src[start + i] != text[i] { same = false; } else {};
+      i = i + 1;
+    }
+    same
+  }
+}
+
+fn keyword_text_at(src: str, start: i32, end: i32) -> str {
+  if keyword_matches(src, start, end, "fn") { "fn" } else {
+  if keyword_matches(src, start, end, "let") { "let" } else {
+  if keyword_matches(src, start, end, "mut") { "mut" } else {
+  if keyword_matches(src, start, end, "return") { "return" } else {
+  if keyword_matches(src, start, end, "if") { "if" } else {
+  if keyword_matches(src, start, end, "else") { "else" } else {
+  if keyword_matches(src, start, end, "while") { "while" } else {
+  if keyword_matches(src, start, end, "true") { "true" } else {
+  if keyword_matches(src, start, end, "false") { "false" } else {
+  if keyword_matches(src, start, end, "with") { "with" } else {
+  if keyword_matches(src, start, end, "break") { "break" } else {
+  if keyword_matches(src, start, end, "continue") { "continue" } else {
+  if keyword_matches(src, start, end, "import") { "import" } else {
+  if keyword_matches(src, start, end, "tuple") { "tuple" } else {
+  if keyword_matches(src, start, end, "enum") { "enum" } else {
+  if keyword_matches(src, start, end, "match") { "match" } else {
+    ""
+  }}}}}}}}}}}}}}}}
+}
+
+fn one_operator_text(c: i32) -> str {
+  if c == 40 { "(" } else {
+  if c == 41 { ")" } else {
+  if c == 123 { "{" } else {
+  if c == 125 { "}" } else {
+  if c == 91 { "[" } else {
+  if c == 93 { "]" } else {
+  if c == 44 { "," } else {
+  if c == 58 { ":" } else {
+  if c == 59 { ";" } else {
+  if c == 43 { "+" } else {
+  if c == 45 { "-" } else {
+  if c == 42 { "*" } else {
+  if c == 47 { "/" } else {
+  if c == 37 { "%" } else {
+  if c == 60 { "<" } else {
+  if c == 62 { ">" } else {
+  if c == 61 { "=" } else {
+  if c == 33 { "!" } else {
+  if c == 38 { "&" } else {
+  if c == 124 { "|" } else {
+  if c == 94 { "^" } else {
+  if c == 46 { "." } else {
+    ""
+  }}}}}}}}}}}}}}}}}}}}}}
+}
+
+fn two_operator_text(c: i32, next: i32) -> str {
+  if c == 61 && next == 61 { "==" } else {
+  if c == 33 && next == 61 { "!=" } else {
+  if c == 60 && next == 61 { "<=" } else {
+  if c == 62 && next == 61 { ">=" } else {
+  if c == 38 && next == 38 { "&&" } else {
+  if c == 124 && next == 124 { "||" } else {
+  if c == 45 && next == 62 { "->" } else {
+  if c == 60 && next == 60 { "<<" } else {
+  if c == 62 && next == 62 { ">>" } else {
+  if c == 58 && next == 58 { "::" } else {
+  if c == 61 && next == 62 { "=>" } else {
+    ""
+  }}}}}}}}}}}
+}
+
 fn is_two_operator(text: str) -> bool {
   text == "==" || text == "!=" || text == "<=" || text == ">=" || text == "&&" || text == "||" || text == "->" || text == "<<" || text == ">>" || text == "::" || text == "=>"
 }
@@ -298,8 +376,12 @@ fn lex_source(src: str) -> LexResult {
       while i < len(src) && is_alnum(src[i]) {
         i = i + 1;
       }
-      let text = substring(src, start, i - start);
-      backing = token_buffer_push(backing, count, token(keyword_kind(text), start, i, text));
+      let key = keyword_text_at(src, start, i);
+      if len(key) == 0 {
+        backing = token_buffer_push(backing, count, token(TokenKind::Ident, start, i, substring(src, start, i - start)));
+      } else {
+        backing = token_buffer_push(backing, count, token(keyword_kind(key), start, i, key));
+      };
       count = count + 1;
     } else {
     if is_digit(c) {
@@ -354,11 +436,16 @@ fn lex_source(src: str) -> LexResult {
     if is_one_operator(c) {
       let start = i;
       let mut size = 1;
-      if i + 1 < len(src) && is_two_operator(substring(src, i, 2)) {
-        size = 2;
+      let mut text = one_operator_text(c);
+      if i + 1 < len(src) {
+        let pair = two_operator_text(c, src[i + 1]);
+        if len(pair) == 2 {
+          size = 2;
+          text = pair;
+        } else {
+        };
       } else {
       };
-      let text = substring(src, start, size);
       let kind = if size == 2 { two_operator_kind(text) } else { one_operator_kind(text) };
       backing = token_buffer_push(backing, count, token(kind, start, start + size, text));
       count = count + 1;

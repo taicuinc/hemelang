@@ -1391,6 +1391,9 @@ fn wasm_encode_string_eq(buf: [mut i32], left: ExprNode, right: ExprNode, parent
           out = wasm_local_get(out, result_slot);
           out = push_sleb32(wbuf_push(out, 65), 1);
           out = wbuf_bytes(out, [70, 113], 0);
+          out = wasm_local_get(out, left_slot);
+          out = wasm_local_get(out, right_slot);
+          out = wbuf_bytes(out, [71, 113], 0);
           out = wbuf_bytes(out, [69, 13, 1], 0);
           out = wasm_local_get(out, left_slot);
           out = push_sleb32(wbuf_push(out, 65), 4);

@@ -59,6 +59,10 @@ This is a backend before/after measurement, not a comparison against Rust/C/C++.
 
 The Heme-written WASM backend constant-folds pure literal `i32` arithmetic, bitwise, shift, and comparison expressions during code emission. Division and remainder folding preserve runtime trap semantics by refusing to fold zero divisors and the signed-overflow edge case. Example: `(2 + 3) * 4 + (20 / 5) - (7 % 3)` is emitted as the single constant `23`. This is a local scalar optimization only; it is not interprocedural partial evaluation.
 
+## Lexer memory footprint
+
+Lexing `selfhost/wasm_backend.heme` in the self-hosted WASM lexer uses about 1.14 MB of bump-allocated heap after canonical keyword/operator token text, versus about 1.34 MB with per-token dynamically copied text. This is a narrow frontend memory measurement, not a runtime performance claim.
+
 ## Interpretation
 
 The static-input rows measure aggressive compile-time optimization as well as runtime code. Heme now wins those rows because the native bootstrap performs memoized partial evaluation of pure scalar calls with literal arguments and then removes unreachable functions; `fib(30)` is reduced to a constant exit in a 165-byte executable. This is a legitimate optimization for a fixed literal input, but it does not prove dynamic compute superiority.
