@@ -61,7 +61,7 @@ The Heme-written WASM backend constant-folds nested pure literal `i32` arithmeti
 
 ## Lexer memory footprint
 
-Lexing `selfhost/wasm_backend.heme` in the self-hosted WASM lexer uses about 1.14 MB of bump-allocated heap after canonical keyword/operator token text, versus about 1.34 MB with per-token dynamically copied text. This is a narrow frontend memory measurement, not a runtime performance claim.
+Lexing `selfhost/wasm_backend.heme` in the self-hosted WASM lexer uses about 1.07 MB of bump-allocated heap after canonical keyword/operator token text, versus about 1.34 MB before fixed-token canonicalization and identifier interning with per-token dynamically copied text. This is a narrow frontend memory measurement, not a runtime performance claim.
 
 ## Interpretation
 

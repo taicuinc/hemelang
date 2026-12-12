@@ -235,6 +235,30 @@ fn two_operator_kind(text: str) -> TokenKind {
   }}}}}}}}}}}
 }
 
+fn range_matches_string(src: str, start: i32, end: i32, text: str) -> bool {
+  if end - start != len(text) {
+    false
+  } else {
+    let mut i = 0;
+    let mut same = true;
+    while i < len(text) {
+      if src[start + i] != text[i] { same = false; } else {};
+      i = i + 1;
+    }
+    same
+  }
+}
+
+fn range_bucket(src: str, start: i32, end: i32) -> i32 {
+  let mut i = start;
+  let mut hash = 0;
+  while i < end {
+    hash = (hash * 31 + src[i]) & 1023;
+    i = i + 1;
+  }
+  hash
+}
+
 fn keyword_matches(src: str, start: i32, end: i32, text: str) -> bool {
   if end - start != len(text) {
     false
@@ -359,6 +383,7 @@ fn decode_escaped_text(src: str, start: i32, end: i32) -> str {
 
 fn lex_source(src: str) -> LexResult {
   let mut backing = array(len(src) / 4 + 16, token(TokenKind::Eof, 0, 0, ""));
+  let mut interned = array(1024, "");
   let mut count = 0;
   let mut i = 0;
   while i < len(src) {
@@ -378,7 +403,15 @@ fn lex_source(src: str) -> LexResult {
       }
       let key = keyword_text_at(src, start, i);
       if len(key) == 0 {
-        backing = token_buffer_push(backing, count, token(TokenKind::Ident, start, i, substring(src, start, i - start)));
+        let bucket = range_bucket(src, start, i);
+        let existing = interned[bucket];
+        if len(existing) != 0 && range_matches_string(src, start, i, existing) {
+          backing = token_buffer_push(backing, count, token(TokenKind::Ident, start, i, existing));
+        } else {
+          let text = substring(src, start, i - start);
+          interned[bucket] = text;
+          backing = token_buffer_push(backing, count, token(TokenKind::Ident, start, i, text));
+        };
       } else {
         backing = token_buffer_push(backing, count, token(keyword_kind(key), start, i, key));
       };
