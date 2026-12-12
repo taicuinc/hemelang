@@ -254,7 +254,7 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     }
     ExprNode::EIf(x) => { wasm_if_result_width(x.then_body, x.else_body, env, fns) }
     ExprNode::EArray(x) => { 32 }
-    ExprNode::EIndex(x) => { 32 }
+    ExprNode::EIndex(x) => { wasm_type_width(wasm_type_elem(wasm_expr_type_node(x.target, env, fns))) }
     ExprNode::ETupleIndex(x) => { wasm_type_width(wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index)) }
     ExprNode::ERecord(x) => { 32 }
     ExprNode::EField(x) => { wasm_type_width(wasm_record_field_type(x.target, x.name, env, fns)) }
@@ -280,6 +280,20 @@ fn wasm_type_elem(typ: TypeNode) -> TypeNode {
   }
 }
 
+fn wasm_record_literal_type_fields(fields: [mut RecordFieldNode], env: WasmEnv, fns: WasmEnv) -> [mut TypeFieldNode] {
+  let mut out = empty_type_fields();
+  let mut i = 0;
+  while i < len(fields) {
+    match fields[i] {
+      RecordFieldNode::RecordField(f) => {
+        out = push_type_field(out, TypeFieldNode::TypeField({ name: f.name, typ: wasm_expr_type_node(f.value, env, fns) }));
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
 fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
   match expr {
     ExprNode::EInt(value) => { TypeNode::TI32 }
@@ -295,7 +309,7 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
       if x.name == "concat" || x.name == "substring" { TypeNode::TStr } else {
         if x.name == "read_file" || x.name == "arg" || x.name == "bytepack" || x.name == "byte_string" { TypeNode::TStr } else {
             if x.name == "arg_count" { TypeNode::TI32 } else {
-            if x.name == "array" { TypeNode::TMutSlice({ elem: TypeNode::TI32 }) } else {
+            if x.name == "array" { TypeNode::TMutSlice({ elem: wasm_expr_type_node(x.args[1], env, fns) }) } else {
           if x.name == "len" { TypeNode::TI32 } else {
           if x.name == "i32" { TypeNode::TI32 } else {
             if x.name == "i64" { TypeNode::TI64 } else { wasm_env_type(fns, x.name) }
@@ -312,7 +326,7 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
     }
     ExprNode::EIndex(x) => { wasm_type_elem(wasm_expr_type_node(x.target, env, fns)) }
     ExprNode::ETupleIndex(x) => { wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index) }
-    ExprNode::ERecord(x) => { TypeNode::TUnit }
+    ExprNode::ERecord(x) => { TypeNode::TRecord(wasm_record_literal_type_fields(x, env, fns)) }
     ExprNode::EField(x) => { wasm_record_field_type(x.target, x.name, env, fns) }
     ExprNode::EEnumConstruct(x) => { TypeNode::TEnum(x.enum_name) }
     ExprNode::EMatch(x) => { TypeNode::TUnit }
@@ -1043,8 +1057,8 @@ fn wasm_encode_array_items(buf: { data: [mut i32], len: i32 }, items: [mut ExprN
     match wasm_encode_expr(buf, items[index], env, next_slot, fns) {
       WasmEmit::WError(message) => { WasmEmit::WError(message) }
       WasmEmit::WOk(item_done) => {
-        let temp = wasm_scratch(env, 6);
         let width = if stride == 8 { 64 } else { 32 };
+        let temp = if width == 64 { wasm_scratch(env, 8) } else { wasm_scratch(env, 6) };
         let mut out = wasm_local_set(item_done, temp);
         out = wasm_local_get(out, result_slot);
         out = push_sleb32(wbuf_push(out, 65), 4 + index * stride);
@@ -1217,7 +1231,7 @@ fn wasm_encode_byte_string(buf: { data: [mut i32], len: i32 }, args: [mut ExprNo
 fn wasm_encode_array_alloc(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], parent_env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
   let env = wasm_composite_child_env(parent_env);
   let count_slot = wasm_scratch(env, 0);
-  let initial_slot = wasm_scratch(env, 1);
+  let initial_slot = if wasm_expr_width(args[1], parent_env, fns) == 64 { wasm_scratch(env, 8) } else { wasm_scratch(env, 1) };
   let size_slot = wasm_scratch(env, 2);
   let result_slot = wasm_scratch(env, 3);
   let index_slot = wasm_scratch(env, 4);
@@ -1229,8 +1243,9 @@ fn wasm_encode_array_alloc(buf: { data: [mut i32], len: i32 }, args: [mut ExprNo
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
         WasmEmit::WOk(initial_done) => {
           let mut out = wasm_local_set(initial_done, initial_slot);
+          let stride = if wasm_expr_width(args[1], env, fns) == 64 { 8 } else { 4 };
           out = wasm_local_get(out, count_slot);
-          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = push_sleb32(wbuf_push(out, 65), stride);
           out = wbuf_push(out, 108);
           out = push_sleb32(wbuf_push(out, 65), 4);
           out = wbuf_push(out, 106);
@@ -1254,7 +1269,7 @@ fn wasm_encode_array_alloc(buf: { data: [mut i32], len: i32 }, args: [mut ExprNo
           out = wbuf_push(out, 108);
           out = wbuf_push(out, 106);
           out = wasm_local_get(out, initial_slot);
-          out = wasm_store_i32(out);
+          out = wasm_store_scalar(out, if stride == 8 { 64 } else { 32 });
           out = wasm_local_get(out, index_slot);
           out = push_sleb32(wbuf_push(out, 65), 1);
           out = wbuf_push(out, 106);
@@ -1804,7 +1819,8 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
                 match wasm_encode_expr(index_stored, x.value, env, next_slot, fns) {
                   WasmEmit::WError(message) => { wasm_stmt_error(message) }
                   WasmEmit::WOk(value_done) => {
-                    let value_stored = wasm_local_set(value_done, wasm_scratch(env, 2));
+                    let value_slot = if stride == 8 { wasm_scratch(env, 10) } else { wasm_scratch(env, 2) };
+                    let value_stored = wasm_local_set(value_done, value_slot);
                     let mut out = wasm_local_get(value_stored, wasm_scratch(env, 1));
                     out = wasm_local_get(out, wasm_scratch(env, 0));
                     out = wasm_load_i32(out);
@@ -1816,7 +1832,7 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
                     out = push_sleb32(wbuf_push(out, 65), 4);
                     out = wbuf_push(out, 106);
                     out = wbuf_push(out, 106);
-                    out = wasm_local_get(out, wasm_scratch(env, 2));
+                    out = wasm_local_get(out, value_slot);
                     out = wasm_store_scalar(out, if stride == 8 { 64 } else { 32 });
                     wasm_stmt_ok(out, env, next_slot, false)
                   }
