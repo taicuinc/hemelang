@@ -474,6 +474,16 @@ fn wasm_string_key(value: str) -> str {
   concat("$str:", value)
 }
 
+fn wasm_count_enum_variants(enums: [mut EnumNode], index: i32) -> i32 {
+  if index >= len(enums) {
+    0
+  } else {
+    match enums[index] {
+      EnumNode::EnumDef(e) => { len(e.variants) + wasm_count_enum_variants(enums, index + 1) }
+    }
+  }
+}
+
 fn wasm_register_variants(variants: [mut EnumVariantNode], index: i32, enum_name: str, env: WasmEnv) -> WasmEnv {
   if index >= len(variants) {
     env
@@ -1735,10 +1745,19 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
             }
           }
         } else {
-          let mut out = wasm_alloc_const_bytes(buf, child_env, 16, result_slot);
+          let cache_addr = 16 + tag * 4;
+          let mut out = wasm_load_i32(push_sleb32(wbuf_push(buf, 65), cache_addr));
+          out = wasm_local_set(out, result_slot);
+          out = wasm_local_get(out, result_slot);
+          out = wbuf_bytes(out, [69, 4, 64], 0);
+          out = wasm_alloc_const_bytes(out, child_env, 16, result_slot);
           out = wasm_local_set(out, result_slot);
           out = wasm_local_get(out, result_slot);
           out = wasm_store_i32(push_sleb32(wbuf_push(out, 65), tag));
+          out = push_sleb32(wbuf_push(out, 65), cache_addr);
+          out = wasm_local_get(out, result_slot);
+          out = wasm_store_i32(out);
+          out = wbuf_push(out, 11);
           WasmEmit::WOk(wasm_local_get(out, result_slot))
         }
       }
@@ -2163,7 +2182,7 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
         WasmResult::WasmError("missing integer main")
       } else {
         let base_fns = wasm_register_enums(m.enums, 0, wasm_function_env(m.functions, 0, WasmEnv::WEmpty));
-        let scanned = wasm_scan_function_strings(m.functions, 0, base_fns, 16);
+        let scanned = wasm_scan_function_strings(m.functions, 0, base_fns, 16 + (wasm_count_enum_variants(m.enums, 0) + 1) * 4);
         let fns = scanned.env;
         let mut types_payload = append_buf(push_uleb(wbuf_new(64), function_count + 5), wasm_type_entry_print());
         types_payload = append_buf(types_payload, wasm_type_entry_unary_i32());
