@@ -263,6 +263,23 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
   }
 }
 
+fn wasm_type_elem(typ: TypeNode) -> TypeNode {
+  match typ {
+    TypeNode::TI64 => { TypeNode::TUnit }
+    TypeNode::TI32 => { TypeNode::TUnit }
+    TypeNode::TBool => { TypeNode::TUnit }
+    TypeNode::TUnit => { TypeNode::TUnit }
+    TypeNode::TNever => { TypeNode::TUnit }
+    TypeNode::TStr => { TypeNode::TI32 }
+    TypeNode::TArray(x) => { x.elem }
+    TypeNode::TSlice(x) => { x.elem }
+    TypeNode::TMutSlice(x) => { x.elem }
+    TypeNode::TTuple(x) => { TypeNode::TUnit }
+    TypeNode::TRecord(x) => { TypeNode::TUnit }
+    TypeNode::TEnum(x) => { TypeNode::TUnit }
+  }
+}
+
 fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
   match expr {
     ExprNode::EInt(value) => { TypeNode::TI32 }
@@ -293,10 +310,10 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
     ExprNode::EArray(items) => {
       if len(items) == 0 { TypeNode::TArray({ elem: TypeNode::TI32, len: 0 }) } else { TypeNode::TArray({ elem: wasm_expr_type_node(items[0], env, fns), len: len(items) }) }
     }
-    ExprNode::EIndex(x) => { TypeNode::TI32 }
+    ExprNode::EIndex(x) => { wasm_type_elem(wasm_expr_type_node(x.target, env, fns)) }
     ExprNode::ETupleIndex(x) => { wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index) }
     ExprNode::ERecord(x) => { TypeNode::TUnit }
-    ExprNode::EField(x) => { TypeNode::TUnit }
+    ExprNode::EField(x) => { wasm_record_field_type(x.target, x.name, env, fns) }
     ExprNode::EEnumConstruct(x) => { TypeNode::TEnum(x.enum_name) }
     ExprNode::EMatch(x) => { TypeNode::TUnit }
   }
@@ -1425,8 +1442,11 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::EBinary(x) => {
-      if x.op == "==" && wasm_type_is_string(wasm_expr_type_node(x.left, env, fns)) {
-        wasm_encode_string_eq(buf, x.left, x.right, env, next_slot, fns)
+      if (x.op == "==" || x.op == "!=") && wasm_type_is_string(wasm_expr_type_node(x.left, env, fns)) {
+        match wasm_encode_string_eq(buf, x.left, x.right, env, next_slot, fns) {
+          WasmEmit::WError(message) => { WasmEmit::WError(message) }
+          WasmEmit::WOk(done) => { WasmEmit::WOk(if x.op == "!=" { wbuf_push(done, 69) } else { done }) }
+        }
       } else {
       if x.op == "&&" || x.op == "||" {
         match wasm_encode_expr(buf, x.left, env, next_slot, fns) {
@@ -2155,7 +2175,7 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
             let types = wasm_section(1, types_payload);
             let imports = wasm_section(2, wasm_host_imports());
             let funcs = wasm_section(3, funcs_payload);
-            let memory = wasm_section(5, wasm_vec_of(wbuf_bytes(wbuf_new(4), [0, 32], 0)));
+            let memory = wasm_section(5, wasm_vec_of(push_uleb(wbuf_push(wbuf_new(4), 0), 1024)));
             let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index + 5));
             let memory_export = append_buf(wasm_name("memory"), wbuf_bytes(wbuf_new(4), [2, 0], 0));
             let exports_payload = append_buf(push_uleb(wbuf_new(32), 2), export_entry);
