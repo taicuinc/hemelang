@@ -1,0 +1,5 @@
+# Runtime-sized i64 arrays initialize every element with the full element stride.
+fn main() -> i32 {
+  let xs = array(2, 3i64);
+  i32(xs[0] + xs[1])
+}

@@ -1524,7 +1524,7 @@ fn wasm_encode_array_alloc(buf: { data: [mut i32], len: i32 }, args: [mut ExprNo
           out = push_sleb32(wbuf_push(out, 65), 4);
           out = wbuf_push(out, 106);
           out = wasm_local_get(out, index_slot);
-          out = push_sleb32(wbuf_push(out, 65), 4);
+          out = push_sleb32(wbuf_push(out, 65), stride);
           out = wbuf_push(out, 108);
           out = wbuf_push(out, 106);
           out = wasm_local_get(out, initial_slot);
