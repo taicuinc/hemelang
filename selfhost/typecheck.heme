@@ -1307,11 +1307,36 @@ fn module_cache_push(cache: ModuleCache, path: str, module: ModuleNode) -> Modul
   ModuleCache::CacheCons({ parent: cache, path: path, module: module })
 }
 
+fn functions_contain(functions: [FunctionNode], name: str) -> bool {
+  let mut found = false;
+  let mut i = 0;
+  while i < len(functions) {
+    if function_name(functions[i]) == name { found = true; } else {
+    };
+    i = i + 1;
+  }
+  found
+}
+
+fn enums_contain(enums: [EnumNode], name: str) -> bool {
+  let mut found = false;
+  let mut i = 0;
+  while i < len(enums) {
+    if enum_name(enums[i]) == name { found = true; } else {
+    };
+    i = i + 1;
+  }
+  found
+}
+
 fn append_functions(left: [mut FunctionNode], right: [FunctionNode]) -> [mut FunctionNode] {
   let mut out = left;
   let mut i = 0;
   while i < len(right) {
-    out = push_function(out, right[i]);
+    if functions_contain(out, function_name(right[i])) {
+    } else {
+      out = push_function(out, right[i]);
+    };
     i = i + 1;
   }
   out
@@ -1321,7 +1346,10 @@ fn append_enums(left: [mut EnumNode], right: [EnumNode]) -> [mut EnumNode] {
   let mut out = left;
   let mut i = 0;
   while i < len(right) {
-    out = push_enum(out, right[i]);
+    if enums_contain(out, enum_name(right[i])) {
+    } else {
+      out = push_enum(out, right[i]);
+    };
     i = i + 1;
   }
   out
