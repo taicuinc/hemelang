@@ -1329,6 +1329,6 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
 fn parse_module_source(source: str) -> ModuleResult {
   match lex_source(source) {
     LexResult::Error(message) => { ModuleResult::Error(message) }
-    LexResult::Tokens(tokens) => { parse_module_tokens(tokens) }
+    LexResult::Tokens(tokens) => { parse_module_tokens(tokens.data) }
   }
 }

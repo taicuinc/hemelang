@@ -6,9 +6,9 @@ fn token_text(value: Token) -> str {
   }
 }
 
-fn join_token_text(tokens: [Token], index: i32, out: str) -> str {
-  if index < len(tokens) {
-    join_token_text(tokens, index + 1, concat(out, token_text(tokens[index])))
+fn join_token_text(tokens: [Token], index: i32, count: i32, out: str) -> str {
+  if index < count {
+    join_token_text(tokens, index + 1, count, concat(out, token_text(tokens[index])))
   } else {
     out
   }
@@ -18,7 +18,7 @@ fn main() -> i32 with fs {
   match lex_source(read_file("examples/fib.heme")) {
     LexResult::Tokens(tokens) => {
       let expected = "fnfib(n:i32)->i32{ifn<2{n}else{fib(n-1)+fib(n-2)}}fnmain()->i32{fib(10)}";
-      if join_token_text(tokens, 0, "") == expected { len(tokens) } else { 0 - len(join_token_text(tokens, 0, "")) }
+      if join_token_text(tokens.data, 0, tokens.len, "") == expected { tokens.len } else { 0 - len(join_token_text(tokens.data, 0, tokens.len, "")) }
     }
     LexResult::Error(message) => { 0 - len(message) }
   }

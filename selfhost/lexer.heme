@@ -120,7 +120,7 @@ enum Token {
 }
 
 enum LexResult {
-  Tokens([mut Token]),
+  Tokens({ data: [mut Token], len: i32 }),
   Error(str)
 }
 
@@ -138,34 +138,21 @@ fn push_token(xs: [mut Token], value: Token) -> [mut Token] {
   out
 }
 
-fn buffer_new() -> { data: [mut Token], len: i32 } {
-  { data: array(16, token(TokenKind::Eof, 0, 0, "")), len: 0 }
-}
-
-fn buffer_push(buf: { data: [mut Token], len: i32 }, value: Token) -> { data: [mut Token], len: i32 } {
-  if buf.len < len(buf.data) {
-    buf.data[buf.len] = value;
-    { data: buf.data, len: buf.len + 1 }
+fn token_buffer_push(backing: [mut Token], count: i32, value: Token) -> [mut Token] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
   } else {
-    let mut grown = array(len(buf.data) * 2, value);
+    let mut grown = array(len(storage) * 2, token(TokenKind::Eof, 0, 0, ""));
     let mut i = 0;
-    while i < buf.len {
-      grown[i] = buf.data[i];
+    while i < len(storage) {
+      grown[i] = storage[i];
       i = i + 1;
     }
-    grown[buf.len] = value;
-    { data: grown, len: buf.len + 1 }
+    grown[count] = value;
+    grown
   }
-}
-
-fn buffer_finish(buf: { data: [mut Token], len: i32 }) -> [mut Token] {
-  let mut out = array(buf.len, token(TokenKind::Eof, 0, 0, ""));
-  let mut i = 0;
-  while i < buf.len {
-    out[i] = buf.data[i];
-    i = i + 1;
-  }
-  out
 }
 
 fn is_alpha(c: i32) -> bool {
@@ -293,7 +280,8 @@ fn decode_escaped_text(src: str, start: i32, end: i32) -> str {
 }
 
 fn lex_source(src: str) -> LexResult {
-  let mut tokens = buffer_new();
+  let mut backing = array(len(src) / 4 + 16, token(TokenKind::Eof, 0, 0, ""));
+  let mut count = 0;
   let mut i = 0;
   while i < len(src) {
     let c = src[i];
@@ -311,7 +299,8 @@ fn lex_source(src: str) -> LexResult {
         i = i + 1;
       }
       let text = substring(src, start, i - start);
-      tokens = buffer_push(tokens, token(keyword_kind(text), start, i, text));
+      backing = token_buffer_push(backing, count, token(keyword_kind(text), start, i, text));
+      count = count + 1;
     } else {
     if is_digit(c) {
       let start = i;
@@ -327,7 +316,8 @@ fn lex_source(src: str) -> LexResult {
         }
       } else {
       };
-      tokens = buffer_push(tokens, token(kind, start, i, substring(src, start, i - start)));
+      backing = token_buffer_push(backing, count, token(kind, start, i, substring(src, start, i - start)));
+      count = count + 1;
     } else {
     if c == 34 {
       let start = i;
@@ -358,7 +348,8 @@ fn lex_source(src: str) -> LexResult {
       };
       let text = decode_escaped_text(src, content_start, i);
       i = i + 1;
-      tokens = buffer_push(tokens, token(TokenKind::String, start, i, text));
+      backing = token_buffer_push(backing, count, token(TokenKind::String, start, i, text));
+      count = count + 1;
     } else {
     if is_one_operator(c) {
       let start = i;
@@ -369,12 +360,13 @@ fn lex_source(src: str) -> LexResult {
       };
       let text = substring(src, start, size);
       let kind = if size == 2 { two_operator_kind(text) } else { one_operator_kind(text) };
-      tokens = buffer_push(tokens, token(kind, start, start + size, text));
+      backing = token_buffer_push(backing, count, token(kind, start, start + size, text));
+      count = count + 1;
       i = i + size;
     } else {
       return LexResult::Error("unexpected character");
     }}}}}}
   }
-  tokens = buffer_push(tokens, token(TokenKind::Eof, len(src), len(src), ""));
-  LexResult::Tokens(buffer_finish(tokens))
+  backing = token_buffer_push(backing, count, token(TokenKind::Eof, len(src), len(src), ""));
+  LexResult::Tokens({ data: backing, len: count + 1 })
 }
