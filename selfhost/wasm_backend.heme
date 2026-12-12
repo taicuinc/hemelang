@@ -400,10 +400,27 @@ fn wasm_alloc_bytes(buf: { data: [mut i32], len: i32 }, env: WasmEnv, size_slot:
   out = wasm_load_i32(out);
   out = wasm_local_set(out, result_slot);
   out = wbuf_push(wbuf_push(out, 65), 0);
-  out = wbuf_push(wbuf_push(out, 65), 0);
   out = wasm_load_i32(out);
   out = wasm_local_get(out, size_slot);
   out = wbuf_push(out, 106);
+  out = wasm_local_set(out, size_slot);
+  out = wasm_local_get(out, size_slot);
+  out = wbuf_bytes(out, [63, 0], 0);
+  out = push_sleb32(wbuf_push(out, 65), 16);
+  out = wbuf_push(out, 116);
+  out = wbuf_bytes(out, [75, 4, 64], 0);
+  out = wasm_local_get(out, size_slot);
+  out = wbuf_bytes(out, [63, 0], 0);
+  out = push_sleb32(wbuf_push(out, 65), 16);
+  out = wbuf_push(out, 116);
+  out = wbuf_push(out, 107);
+  out = push_sleb32(wbuf_push(out, 65), 65535);
+  out = wbuf_push(out, 106);
+  out = push_sleb32(wbuf_push(out, 65), 16);
+  out = wbuf_push(out, 118);
+  out = wbuf_bytes(out, [64, 0, 26, 11], 0);
+  out = wbuf_push(wbuf_push(out, 65), 0);
+  out = wasm_local_get(out, size_slot);
   out = wasm_store_i32(out);
   wasm_local_get(out, result_slot)
 }
@@ -2191,7 +2208,7 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
             let types = wasm_section(1, types_payload);
             let imports = wasm_section(2, wasm_host_imports());
             let funcs = wasm_section(3, funcs_payload);
-            let memory = wasm_section(5, wasm_vec_of(push_uleb(wbuf_push(wbuf_new(4), 0), 1024)));
+            let memory = wasm_section(5, wasm_vec_of(push_uleb(wbuf_push(wbuf_new(4), 0), (scanned.next_addr + 65535) / 65536)));
             let export_entry = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index + 5));
             let memory_export = append_buf(wasm_name("memory"), wbuf_bytes(wbuf_new(4), [2, 0], 0));
             let exports_payload = append_buf(push_uleb(wbuf_new(32), 2), export_entry);
