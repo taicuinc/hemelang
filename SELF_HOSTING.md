@@ -54,7 +54,6 @@ Still to write in Heme:
 - lossless trivia/comment preservation and exact source spans in the AST;
 - canonical AST and semantic hashing;
 - duplicate-definition validation, complete type-validation edge cases, and richer diagnostics in the self-hosted checker;
-- WASM emitter;
 - precise control-flow metadata, and typed backend IR;
 - SQLite codebase reader/writer through a narrow runtime capability.
 
@@ -87,12 +86,12 @@ Required acceptance checks:
 4. ~~file/console effects~~;
 5. ~~Heme lexer in Heme~~;
 6. ~~Heme parser/type checker in Heme~~ (first versions work; hardening continues);
-7. direct backend port to Heme (started: integer-literal ELF emission works end to end; general codegen remains);
-8. stage1/stage2 reproduction gate.
+7. direct backend port to Heme (native and WASM backends work for the implemented compiler subset; hardening/optimization continues);
+8. stage1/stage2 reproduction gate (native fixed point and WASM fixed point reached; regression automation still needs a portable wasmtime host harness).
 
 
 The Heme-written WASM backend currently covers scalar `i32`/`i64`/`bool` expressions plus static/runtime strings, `concat`, `substring`, deep string equality, indexing/mutation, runtime `array` allocation, bounds-checked indexing/mutation, `len`, `print`, `read_file`/`write_file`, `arg`/`arg_count` host capabilities, heterogeneous tuples and records, recursive enums and pattern matching, locals including branch-local declarations, mutation, `if`, `while`, `break`/`continue`, direct calls, and recursion. Generated scalar, composite-data, recursive-enum, and control-flow modules validate and execute correctly.
 
 Current WASM self-hosting milestone: `selfhost/lexer_test.heme`, `selfhost/typecheck_test.heme`, and the complete `selfhost/compiler_driver.heme` now compile through the Heme-written backend into validating WASM modules. The compiler driver module is about 235 KB and exports executable `main` plus linear memory. Structured `if`/`match` expressions are lowered to a uniform value representation internally, with dummy values discarded for unit contexts; this is a correctness-first backend lowering and later optimization passes should remove unnecessary dummy traffic.
 
-Runtime validation now passes major self-hosting smoke tests under a wasmtime host harness: the lexer module returns the expected token count for `examples/fib.heme`; the typechecker module reports `OK` for every checked-in example plus `selfhost/lexer.heme`, `selfhost/parser.heme`, `selfhost/typecheck.heme`, `selfhost/backend.heme`, and `selfhost/compiler_driver.heme`; the WASM compiler driver compiles `fn main() -> i32 { 42 }` into a native ELF that exits `42`; and the complete Heme-written WASM compiler driver itself runs as WASM and compiles that program into a validating WASM module that returns `42`. The generated compiler modules use a large linear memory because allocation is still leak-only and parser/typechecker construction is copy-heavy. Active work is replacing heuristic type recovery with explicit typed IR, reducing memory use and recursion depth, and proving larger WASM-to-WASM compilation fixed points.
+Runtime validation now passes major self-hosting smoke tests under a wasmtime host harness: the lexer module returns the expected token count for `examples/fib.heme`; the typechecker module reports `OK` for every checked-in example plus `selfhost/lexer.heme`, `selfhost/parser.heme`, `selfhost/typecheck.heme`, `selfhost/backend.heme`, and `selfhost/compiler_driver.heme`; the WASM compiler driver compiles `fn main() -> i32 { 42 }` into a native ELF that exits `42`; and the complete Heme-written WASM compiler driver itself runs as WASM and compiles that program into a validating WASM module that returns `42`. Most importantly, the WASM compiler fixed point is reached: a WASM-compiled `selfhost/wasm_driver.heme` recompiles the same source into a byte-identical 255,449-byte WASM module, and the resulting generation repeats that hash when compiling the compiler again. The generated compiler modules use a large linear memory because allocation is still leak-only and parser/typechecker construction is copy-heavy. Active work is replacing heuristic type recovery with explicit typed IR, reducing memory use and recursion depth, and automating the fixed-point proof in portable regression tests.
