@@ -1004,6 +1004,67 @@ fn wasm_string_less(a: str, b: str) -> bool {
   if decided { answer } else { len(a) < len(b) }
 }
 
+fn wasm_record_literal_size(fields: [mut RecordFieldNode], index: i32, total: i32, env: WasmEnv, fns: WasmEnv) -> i32 {
+  if index >= len(fields) {
+    total
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => { wasm_record_literal_size(fields, index + 1, total + wasm_record_width_bytes(wasm_expr_width(f.value, env, fns)), env, fns) }
+    }
+  }
+}
+
+fn wasm_record_literal_offset(fields: [mut RecordFieldNode], target: str, index: i32, total: i32, env: WasmEnv, fns: WasmEnv) -> i32 {
+  if index >= len(fields) {
+    total
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => {
+        if wasm_string_less(f.name, target) { wasm_record_literal_offset(fields, target, index + 1, total + wasm_record_width_bytes(wasm_expr_width(f.value, env, fns)), env, fns) } else { wasm_record_literal_offset(fields, target, index + 1, total, env, fns) }
+      }
+    }
+  }
+}
+
+fn wasm_record_type_size(fields: [mut TypeFieldNode], index: i32, total: i32) -> i32 {
+  if index >= len(fields) {
+    total
+  } else {
+    match fields[index] {
+      TypeFieldNode::TypeField(f) => { wasm_record_type_size(fields, index + 1, total + wasm_record_width_bytes(wasm_type_width(f.typ))) }
+    }
+  }
+}
+
+fn wasm_record_type_offset(fields: [mut TypeFieldNode], target: str, index: i32, total: i32) -> i32 {
+  if index >= len(fields) {
+    total
+  } else {
+    match fields[index] {
+      TypeFieldNode::TypeField(f) => {
+        if wasm_string_less(f.name, target) { wasm_record_type_offset(fields, target, index + 1, total + wasm_record_width_bytes(wasm_type_width(f.typ))) } else { wasm_record_type_offset(fields, target, index + 1, total) }
+      }
+    }
+  }
+}
+
+fn wasm_type_record_offset_node(typ: TypeNode, target: str) -> i32 {
+  match typ {
+    TypeNode::TI64 => { 4 }
+    TypeNode::TI32 => { 4 }
+    TypeNode::TBool => { 4 }
+    TypeNode::TUnit => { 4 }
+    TypeNode::TNever => { 4 }
+    TypeNode::TStr => { 4 }
+    TypeNode::TArray(x) => { 4 }
+    TypeNode::TSlice(x) => { 4 }
+    TypeNode::TMutSlice(x) => { 4 }
+    TypeNode::TTuple(x) => { 4 }
+    TypeNode::TRecord(fields) => { wasm_record_type_offset(fields, target, 0, 4) }
+    TypeNode::TEnum(x) => { 4 }
+  }
+}
+
 fn wasm_record_literal_rank(fields: [mut RecordFieldNode], name: str, index: i32, count: i32) -> i32 {
   if index >= len(fields) {
     count
@@ -1154,14 +1215,14 @@ fn wasm_encode_record_items(buf: { data: [mut i32], len: i32 }, fields: [mut Rec
         match wasm_encode_expr(buf, f.value, env, next_slot, fns) {
           WasmEmit::WError(message) => { WasmEmit::WError(message) }
           WasmEmit::WOk(item_done) => {
-            let temp = wasm_scratch(env, 8);
-            let prepared = if wasm_expr_width(f.value, env, fns) == 64 { item_done } else { wbuf_push(item_done, 172) };
-            let mut out = wasm_local_set(prepared, temp);
+            let width = wasm_record_storage_width(wasm_expr_width(f.value, env, fns));
+            let temp = if width == 64 { wasm_scratch(env, 8) } else { wasm_scratch(env, 6) };
+            let mut out = wasm_local_set(item_done, temp);
             out = wasm_local_get(out, result_slot);
-            out = push_sleb32(wbuf_push(out, 65), 4 + wasm_record_literal_rank(fields, f.name, 0, 0) * 8);
+            out = push_sleb32(wbuf_push(out, 65), wasm_record_literal_offset(fields, f.name, 0, 4, env, fns));
             out = wbuf_push(out, 106);
             out = wasm_local_get(out, temp);
-            out = wasm_store_composite_value(out, 64);
+            out = wasm_store_scalar(out, width);
             wasm_encode_record_items(out, fields, index + 1, env, next_slot, fns)
           }
         }
@@ -1181,6 +1242,22 @@ fn wasm_match_result_width(arms: [mut MatchArmNode], env: WasmEnv, fns: WasmEnv)
     }
     }
   }
+}
+
+fn wasm_width_bytes(width: i32) -> i32 {
+  if width == 64 { 8 } else { if width == 0 { 0 } else { 4 } }
+}
+
+fn wasm_record_storage_width(width: i32) -> i32 {
+  if width == 64 { 64 } else { 32 }
+}
+
+fn wasm_record_width_bytes(width: i32) -> i32 {
+  if width == 64 { 8 } else { 4 }
+}
+
+fn wasm_enum_payload_offset(width: i32) -> i32 {
+  if width == 64 { 8 } else { 4 }
 }
 
 fn wasm_encode_match_arms(buf: { data: [mut i32], len: i32 }, arms: [mut MatchArmNode], index: i32, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {
@@ -1205,9 +1282,9 @@ fn wasm_encode_match_arms(buf: { data: [mut i32], len: i32 }, arms: [mut MatchAr
           let arm_env = if a.has_binding {
             let payload_slot = if payload_width == 64 { wasm_scratch(env, 10) } else { wasm_scratch(env, 11) };
             out = wasm_local_get(out, scrutinee_slot);
-            out = push_sleb32(wbuf_push(out, 65), 8);
+            out = push_sleb32(wbuf_push(out, 65), wasm_enum_payload_offset(payload_width));
             out = wbuf_push(out, 106);
-            out = wasm_load_composite_value(out, payload_width);
+            out = wasm_load_scalar(out, payload_width);
             out = wasm_local_set(out, payload_slot);
             wasm_env_push(env, a.binding, payload_slot, payload_type)
           } else {
@@ -1851,7 +1928,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
     ExprNode::ERecord(x) => {
       let child_env = wasm_composite_child_env(env);
       let result_slot = wasm_scratch(child_env, 7);
-      let out = wasm_alloc_const_bytes(buf, child_env, len(x) * 8 + 4, result_slot);
+      let out = wasm_alloc_const_bytes(buf, child_env, wasm_record_literal_size(x, 0, 4, child_env, fns), result_slot);
       let out2 = wasm_local_set(out, result_slot);
       let out3 = wasm_local_get(out2, result_slot);
       let out4 = wasm_store_i32(push_sleb32(wbuf_push(out3, 65), len(x)));
@@ -1866,9 +1943,9 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
           WasmEmit::WError(message) => { WasmEmit::WError(message) }
           WasmEmit::WOk(target_done) => {
             let field_type = wasm_record_field_type(x.target, x.name, env, fns);
-            let mut out = push_sleb32(wbuf_push(target_done, 65), 4 + index * 8);
+            let mut out = push_sleb32(wbuf_push(target_done, 65), wasm_type_record_offset_node(wasm_expr_type_node(x.target, env, fns), x.name));
             out = wbuf_push(out, 106);
-            WasmEmit::WOk(wasm_load_composite_value(out, wasm_type_width(field_type)))
+            WasmEmit::WOk(wasm_load_scalar(out, wasm_record_storage_width(wasm_type_width(field_type))))
           }
         }
       }
@@ -1884,18 +1961,19 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
           match wasm_encode_expr(buf, x.payload, child_env, next_slot, fns) {
             WasmEmit::WError(message) => { WasmEmit::WError(message) }
             WasmEmit::WOk(payload_done) => {
-              let payload_slot = wasm_scratch(child_env, 8);
-              let prepared = if wasm_expr_width(x.payload, env, fns) == 64 { payload_done } else { wbuf_push(payload_done, 172) };
-              let mut out = wasm_local_set(prepared, payload_slot);
-              out = wasm_alloc_const_bytes(out, child_env, 16, result_slot);
+              let payload_width = wasm_expr_width(x.payload, env, fns);
+              let payload_slot = if payload_width == 64 { wasm_scratch(child_env, 8) } else { wasm_scratch(child_env, 6) };
+              let payload_offset = wasm_enum_payload_offset(payload_width);
+              let mut out = wasm_local_set(payload_done, payload_slot);
+              out = wasm_alloc_const_bytes(out, child_env, payload_offset + wasm_width_bytes(payload_width), result_slot);
               out = wasm_local_set(out, result_slot);
               out = wasm_local_get(out, result_slot);
               out = wasm_store_i32(push_sleb32(wbuf_push(out, 65), tag));
               out = wasm_local_get(out, result_slot);
-              out = push_sleb32(wbuf_push(out, 65), 8);
+              out = push_sleb32(wbuf_push(out, 65), payload_offset);
               out = wbuf_push(out, 106);
               out = wasm_local_get(out, payload_slot);
-              out = wasm_store_composite_value(out, 64);
+              out = wasm_store_scalar(out, payload_width);
               WasmEmit::WOk(wasm_local_get(out, result_slot))
             }
           }
@@ -1905,7 +1983,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
           out = wasm_local_set(out, result_slot);
           out = wasm_local_get(out, result_slot);
           out = wbuf_bytes(out, [69, 4, 64], 0);
-          out = wasm_alloc_const_bytes(out, child_env, 16, result_slot);
+          out = wasm_alloc_const_bytes(out, child_env, 4, result_slot);
           out = wasm_local_set(out, result_slot);
           out = wasm_local_get(out, result_slot);
           out = wasm_store_i32(push_sleb32(wbuf_push(out, 65), tag));
@@ -1958,7 +2036,7 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
         WasmEmit::WOk(done) => {
           let local_type = if x.has_type { x.typ } else { wasm_expr_type_node(x.value, env, fns) };
-          let store_width = wasm_expr_width(x.value, env, fns);
+          let store_width = wasm_type_width(local_type);
           let prepared = if store_width == 64 { done } else { wbuf_push(done, 172) };
           wasm_stmt_ok(wasm_local_set(prepared, next_slot), wasm_env_push(env, x.name, next_slot, local_type), next_slot + 1, false)
         }
