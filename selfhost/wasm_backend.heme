@@ -491,8 +491,71 @@ fn wasm_type_is_i32(typ: TypeNode) -> bool {
   }
 }
 
+fn wasm_expr_calls_function(expr: ExprNode, name: str) -> bool {
+  match expr {
+    ExprNode::EInt(x) => { false }
+    ExprNode::EI64(x) => { false }
+    ExprNode::EBool(x) => { false }
+    ExprNode::EString(x) => { false }
+    ExprNode::EVar(x) => { false }
+    ExprNode::EUnary(x) => { wasm_expr_calls_function(x.expr, name) }
+    ExprNode::EBinary(x) => { wasm_expr_calls_function(x.left, name) || wasm_expr_calls_function(x.right, name) }
+    ExprNode::ECall(x) => { x.name == name || wasm_exprs_call_function(x.args, 0, name) }
+    ExprNode::EIf(x) => { wasm_expr_calls_function(x.cond, name) || wasm_stmts_call_function(x.then_body, 0, name) || wasm_stmts_call_function(x.else_body, 0, name) }
+    ExprNode::EArray(items) => { wasm_exprs_call_function(items, 0, name) }
+    ExprNode::EIndex(x) => { wasm_expr_calls_function(x.target, name) || wasm_expr_calls_function(x.index, name) }
+    ExprNode::ETupleIndex(x) => { wasm_expr_calls_function(x.target, name) }
+    ExprNode::ERecord(fields) => { wasm_record_exprs_call_function(fields, 0, name) }
+    ExprNode::EField(x) => { wasm_expr_calls_function(x.target, name) }
+    ExprNode::EEnumConstruct(x) => { if x.has_payload { wasm_expr_calls_function(x.payload, name) } else { false } }
+    ExprNode::EMatch(x) => { wasm_expr_calls_function(x.scrutinee, name) || wasm_arms_call_function(x.arms, 0, name) }
+  }
+}
+
+fn wasm_exprs_call_function(items: [mut ExprNode], index: i32, name: str) -> bool {
+  if index >= len(items) { false } else { wasm_expr_calls_function(items[index], name) || wasm_exprs_call_function(items, index + 1, name) }
+}
+
+fn wasm_record_exprs_call_function(fields: [mut RecordFieldNode], index: i32, name: str) -> bool {
+  if index >= len(fields) {
+    false
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => { wasm_expr_calls_function(f.value, name) || wasm_record_exprs_call_function(fields, index + 1, name) }
+    }
+  }
+}
+
+fn wasm_arms_call_function(arms: [mut MatchArmNode], index: i32, name: str) -> bool {
+  if index >= len(arms) {
+    false
+  } else {
+    match arms[index] {
+      MatchArmNode::Arm(a) => { wasm_stmts_call_function(a.body, 0, name) || wasm_arms_call_function(arms, index + 1, name) }
+    }
+  }
+}
+
+fn wasm_stmt_calls_function(stmt: StmtNode, name: str) -> bool {
+  match stmt {
+    StmtNode::SLet(x) => { wasm_expr_calls_function(x.value, name) }
+    StmtNode::SExpr(x) => { wasm_expr_calls_function(x, name) }
+    StmtNode::SFinal(x) => { wasm_expr_calls_function(x, name) }
+    StmtNode::SAssign(x) => { wasm_expr_calls_function(x.value, name) }
+    StmtNode::SIndexAssign(x) => { wasm_expr_calls_function(x.target, name) || wasm_expr_calls_function(x.index, name) || wasm_expr_calls_function(x.value, name) }
+    StmtNode::SReturn(x) => { wasm_expr_calls_function(x, name) }
+    StmtNode::SWhile(x) => { wasm_expr_calls_function(x.cond, name) || wasm_stmts_call_function(x.body, 0, name) }
+    StmtNode::SBreak => { false }
+    StmtNode::SContinue => { false }
+  }
+}
+
+fn wasm_stmts_call_function(body: [mut StmtNode], index: i32, name: str) -> bool {
+  if index >= len(body) { false } else { wasm_stmt_calls_function(body[index], name) || wasm_stmts_call_function(body, index + 1, name) }
+}
+
 fn wasm_memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }) -> bool {
-  if len(f.params) == 1 && len(f.effects) == 0 && wasm_type_is_i32(f.return_type) {
+  if len(f.params) == 1 && len(f.effects) == 0 && wasm_stmts_call_function(f.body, 0, f.name) && wasm_type_is_i32(f.return_type) {
     match f.params[0] {
       ParamNode::Param(p) => { wasm_type_is_i32(p.typ) }
     }
