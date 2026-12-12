@@ -207,6 +207,23 @@ fn wasm_type_width(typ: TypeNode) -> i32 {
   }
 }
 
+fn wasm_type_is_string(typ: TypeNode) -> bool {
+  match typ {
+    TypeNode::TStr => { true }
+    TypeNode::TI64 => { false }
+    TypeNode::TI32 => { false }
+    TypeNode::TBool => { false }
+    TypeNode::TUnit => { false }
+    TypeNode::TNever => { false }
+    TypeNode::TArray(x) => { false }
+    TypeNode::TSlice(x) => { false }
+    TypeNode::TMutSlice(x) => { false }
+    TypeNode::TTuple(x) => { false }
+    TypeNode::TRecord(x) => { false }
+    TypeNode::TEnum(x) => { false }
+  }
+}
+
 fn wasm_valtype(typ: TypeNode) -> i32 {
   if wasm_type_width(typ) == 64 { 126 } else { 127 }
 }
@@ -1408,7 +1425,7 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       }
     }
     ExprNode::EBinary(x) => {
-      if x.op == "==" && wasm_type_width(wasm_expr_type_node(x.left, env, fns)) == 0 {
+      if x.op == "==" && wasm_type_is_string(wasm_expr_type_node(x.left, env, fns)) {
         wasm_encode_string_eq(buf, x.left, x.right, env, next_slot, fns)
       } else {
       if x.op == "&&" || x.op == "||" {
