@@ -265,6 +265,33 @@ fn escaped_byte(c: i32) -> i32 {
   }}}}
 }
 
+fn escaped_text_len(src: str, start: i32, end: i32) -> i32 {
+  let mut i = start;
+  let mut n = 0;
+  while i < end {
+    if src[i] == 92 { i = i + 2; } else { i = i + 1; };
+    n = n + 1;
+  }
+  n
+}
+
+fn decode_escaped_text(src: str, start: i32, end: i32) -> str {
+  let mut bytes = array(escaped_text_len(src, start, end), 0);
+  let mut i = start;
+  let mut out = 0;
+  while i < end {
+    if src[i] == 92 {
+      bytes[out] = escaped_byte(src[i + 1]);
+      i = i + 2;
+    } else {
+      bytes[out] = src[i];
+      i = i + 1;
+    };
+    out = out + 1;
+  }
+  bytepack(bytes)
+}
+
 fn lex_source(src: str) -> LexResult {
   let mut tokens = buffer_new();
   let mut i = 0;
@@ -305,13 +332,12 @@ fn lex_source(src: str) -> LexResult {
     if c == 34 {
       let start = i;
       i = i + 1;
-      let mut text = "";
+      let content_start = i;
       let mut closed = false;
       while i < len(src) && !closed {
         let ch = src[i];
         if ch == 34 {
           closed = true;
-          i = i + 1;
         } else {
         if ch == 10 {
           return LexResult::Error("newline in string literal");
@@ -321,10 +347,8 @@ fn lex_source(src: str) -> LexResult {
             return LexResult::Error("unterminated string escape");
           } else {
           };
-          text = concat(text, byte_string(escaped_byte(src[i + 1])));
           i = i + 2;
         } else {
-          text = concat(text, byte_string(ch));
           i = i + 1;
         }}};
       }
@@ -332,6 +356,8 @@ fn lex_source(src: str) -> LexResult {
         return LexResult::Error("unterminated string literal");
       } else {
       };
+      let text = decode_escaped_text(src, content_start, i);
+      i = i + 1;
       tokens = buffer_push(tokens, token(TokenKind::String, start, i, text));
     } else {
     if is_one_operator(c) {
