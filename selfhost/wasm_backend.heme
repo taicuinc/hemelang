@@ -227,7 +227,7 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     ExprNode::ECall(x) => {
       if x.name == "print" { 0 } else {
         if x.name == "tuple" { 32 } else {
-        if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "read_file" || x.name == "arg" || x.name == "arg_count" || x.name == "bytepack" || x.name == "byte_string" { 32 } else {
+        if x.name == "array" || x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "read_file" || x.name == "arg" || x.name == "arg_count" || x.name == "bytepack" || x.name == "byte_string" { 32 } else {
         if x.name == "i32" { 32 } else {
           if x.name == "i64" { 64 } else { wasm_type_width(wasm_env_type(fns, x.name)) }
         }
@@ -969,7 +969,7 @@ fn wasm_encode_match_arms(buf: { data: [mut i32], len: i32 }, arms: [mut MatchAr
           out = wasm_load_i32(out);
           out = push_sleb32(wbuf_push(out, 65), tag);
           out = wbuf_push(out, 70);
-          out = wbuf_push(wbuf_push(out, 4), if wasm_unit_context(env) { 64 } else { if wasm_match_result_width(arms, env, fns) == 64 { 126 } else { 127 } });
+          out = wbuf_push(wbuf_push(out, 4), if wasm_match_result_width(arms, env, fns) == 64 { 126 } else { 127 });
           let payload_type = wasm_env_type(fns, key);
           let payload_width = wasm_type_width(payload_type);
           let arm_env = if a.has_binding {
@@ -986,7 +986,8 @@ fn wasm_encode_match_arms(buf: { data: [mut i32], len: i32 }, arms: [mut MatchAr
           match wasm_encode_stmt_list(out, a.body, 0, arm_env, next_slot, fns) {
             WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
             WasmStmtEmit::WSOk(body_done) => {
-              let else_started = wbuf_push(body_done.buf, 5);
+              let body_finished = if wasm_body_leaves_value(a.body, 0) { body_done.buf } else { push_sleb32(wbuf_push(body_done.buf, 65), 0) };
+              let else_started = wbuf_push(body_finished, 5);
               match wasm_encode_match_arms(else_started, arms, index + 1, env, next_slot, fns) {
                 WasmEmit::WError(message) => { WasmEmit::WError(message) }
                 WasmEmit::WOk(rest_done) => { WasmEmit::WOk(wbuf_push(rest_done, 11)) }
@@ -1539,18 +1540,18 @@ fn wasm_encode_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: Was
       match wasm_encode_expr(buf, x.cond, wasm_clear_unit(env), next_slot, fns) {
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
         WasmEmit::WOk(cond_done) => {
-          let if_done = wbuf_push(wbuf_push(cond_done, 4), if wasm_unit_context(env) || wasm_if_result_width(x.then_body, x.else_body, env, fns) == 0 { 64 } else { if wasm_if_result_width(x.then_body, x.else_body, env, fns) == 64 { 126 } else { 127 } });
+          let if_done = wbuf_push(wbuf_push(cond_done, 4), if wasm_if_result_width(x.then_body, x.else_body, env, fns) == 64 { 126 } else { 127 });
           match wasm_encode_stmt_list(if_done, x.then_body, 0, wasm_loop_env(env), next_slot, fns) {
             WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
             WasmStmtEmit::WSOk(then_done) => {
               let empty_if = wasm_unit_context(env) || wasm_if_result_width(x.then_body, x.else_body, env, fns) == 0;
-              let then_finished = if !empty_if && !wasm_body_leaves_value(x.then_body, 0) { wbuf_push(then_done.buf, 0) } else { then_done.buf };
+              let then_finished = if wasm_body_leaves_value(x.then_body, 0) { then_done.buf } else { push_sleb32(wbuf_push(then_done.buf, 65), 0) };
               let else_started = wbuf_push(then_finished, 5);
               match wasm_encode_stmt_list(else_started, x.else_body, 0, wasm_loop_env(env), next_slot, fns) {
                 WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
                 WasmStmtEmit::WSOk(else_done) => {
                   let empty_else = empty_if;
-                  let else_finished = if !empty_else && !wasm_body_leaves_value(x.else_body, 0) { wbuf_push(else_done.buf, 0) } else { else_done.buf };
+                  let else_finished = if wasm_body_leaves_value(x.else_body, 0) { else_done.buf } else { push_sleb32(wbuf_push(else_done.buf, 65), 0) };
                   WasmEmit::WOk(wbuf_push(else_finished, 11))
                 }
               }
@@ -1721,24 +1722,18 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
       }
     }
     StmtNode::SExpr(x) => {
-      let stmt_env = if wasm_unit_statement_expr(x) { wasm_env_push(env, "$unit", 1, TypeNode::TUnit) } else { env };
-      match wasm_encode_expr(buf, x, stmt_env, next_slot, fns) {
+      match wasm_encode_expr(buf, x, env, next_slot, fns) {
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
         WasmEmit::WOk(done) => {
-          if wasm_expr_width(x, env, fns) == 0 || wasm_unit_statement_expr(x) { wasm_stmt_ok(done, env, next_slot, false) } else { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
+          if wasm_expr_width(x, env, fns) == 0 && !wasm_unit_statement_expr(x) { wasm_stmt_ok(done, env, next_slot, false) } else { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
         }
       }
     }
     StmtNode::SFinal(x) => {
-      let structural_unit = wasm_unit_context(env) && wasm_unit_statement_expr(x);
       let width = wasm_expr_width(x, env, fns);
-      let final_env = if wasm_unit_context(env) && !wasm_unit_statement_expr(x) { wasm_clear_unit(env) } else { env };
-      match wasm_encode_expr(buf, x, final_env, next_slot, fns) {
+      match wasm_encode_expr(buf, x, env, next_slot, fns) {
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
-        WasmEmit::WOk(done) => {
-          let dropped = if wasm_unit_context(env) && !wasm_unit_statement_expr(x) && width != 0 { wbuf_push(done, 26) } else { done };
-          wasm_stmt_ok(dropped, env, next_slot, width != 0 && !wasm_unit_context(env))
-        }
+        WasmEmit::WOk(done) => { wasm_stmt_ok(done, env, next_slot, width != 0 || wasm_unit_statement_expr(x)) }
       }
     }
     StmtNode::SAssign(x) => {
@@ -1963,7 +1958,7 @@ fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_typ
         let sized = push_uleb(wbuf_new(16), content.len);
         WasmEmit::WOk(append_buf(sized, content))
       } else {
-        wasm_error("wasm function body has no final value")
+        wasm_error(concat("wasm function body has no final value: ", f.name))
       }
     }
   }
