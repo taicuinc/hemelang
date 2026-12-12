@@ -484,26 +484,26 @@ fn wasm_count_enum_variants(enums: [mut EnumNode], index: i32) -> i32 {
   }
 }
 
-fn wasm_register_variants(variants: [mut EnumVariantNode], index: i32, enum_name: str, env: WasmEnv) -> WasmEnv {
+fn wasm_register_variants(variants: [mut EnumVariantNode], index: i32, enum_name: str, tag_start: i32, env: WasmEnv) -> WasmEnv {
   if index >= len(variants) {
     env
   } else {
     match variants[index] {
       EnumVariantNode::EnumVariant(v) => {
         let key = concat(concat(enum_name, "::"), v.name);
-        wasm_register_variants(variants, index + 1, enum_name, wasm_env_push(env, key, index + 1, v.payload))
+        wasm_register_variants(variants, index + 1, enum_name, tag_start, wasm_env_push(env, key, tag_start + index + 1, v.payload))
       }
     }
   }
 }
 
-fn wasm_register_enums(enums: [mut EnumNode], index: i32, env: WasmEnv) -> WasmEnv {
+fn wasm_register_enums(enums: [mut EnumNode], index: i32, tag_start: i32, env: WasmEnv) -> WasmEnv {
   if index >= len(enums) {
     env
   } else {
     match enums[index] {
       EnumNode::EnumDef(e) => {
-        wasm_register_enums(enums, index + 1, wasm_register_variants(e.variants, 0, e.name, env))
+        wasm_register_enums(enums, index + 1, tag_start + len(e.variants), wasm_register_variants(e.variants, 0, e.name, tag_start, env))
       }
     }
   }
@@ -2181,7 +2181,7 @@ fn compile_integer_main_wasm(module: ModuleNode) -> WasmResult {
       if function_count == 0 {
         WasmResult::WasmError("missing integer main")
       } else {
-        let base_fns = wasm_register_enums(m.enums, 0, wasm_function_env(m.functions, 0, WasmEnv::WEmpty));
+        let base_fns = wasm_register_enums(m.enums, 0, 0, wasm_function_env(m.functions, 0, WasmEnv::WEmpty));
         let scanned = wasm_scan_function_strings(m.functions, 0, base_fns, 16 + (wasm_count_enum_variants(m.enums, 0) + 1) * 4);
         let fns = scanned.env;
         let mut types_payload = append_buf(push_uleb(wbuf_new(64), function_count + 5), wasm_type_entry_print());
