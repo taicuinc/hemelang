@@ -197,10 +197,10 @@ fn wasm_type_width(typ: TypeNode) -> i32 {
     TypeNode::TBool => { 32 }
     TypeNode::TUnit => { 0 }
     TypeNode::TNever => { 32 }
-    TypeNode::TStr => { 0 }
-    TypeNode::TArray(x) => { 0 }
-    TypeNode::TSlice(x) => { 0 }
-    TypeNode::TMutSlice(x) => { 0 }
+    TypeNode::TStr => { 32 }
+    TypeNode::TArray(x) => { 32 }
+    TypeNode::TSlice(x) => { 32 }
+    TypeNode::TMutSlice(x) => { 32 }
     TypeNode::TTuple(x) => { 32 }
     TypeNode::TRecord(x) => { 32 }
     TypeNode::TEnum(x) => { 32 }
@@ -216,7 +216,7 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     ExprNode::EInt(value) => { 32 }
     ExprNode::EI64(value) => { 64 }
     ExprNode::EBool(value) => { 32 }
-    ExprNode::EString(value) => { 0 }
+    ExprNode::EString(value) => { 32 }
     ExprNode::EVar(name) => { wasm_type_width(wasm_env_type(env, name)) }
     ExprNode::EUnary(x) => {
       if x.op == "!" { 32 } else { wasm_expr_width(x.expr, env, fns) }
@@ -233,13 +233,13 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
         }
       }
     }
-    ExprNode::EIf(x) => { 0 }
+    ExprNode::EIf(x) => { wasm_if_result_width(x.then_body, x.else_body, env, fns) }
     ExprNode::EArray(x) => { 32 }
     ExprNode::EIndex(x) => { 32 }
     ExprNode::ETupleIndex(x) => { wasm_type_width(wasm_tuple_type_at(wasm_expr_type_node(x.target, env, fns), x.index)) }
     ExprNode::ERecord(x) => { 32 }
     ExprNode::EField(x) => { wasm_type_width(wasm_record_field_type(x.target, x.name, env, fns)) }
-    ExprNode::EEnumConstruct(x) => { 0 }
+    ExprNode::EEnumConstruct(x) => { 32 }
     ExprNode::EMatch(x) => { wasm_match_result_width(x.arms, env, fns) }
   }
 }
@@ -1723,7 +1723,7 @@ fn wasm_encode_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: Was
       match wasm_encode_expr(buf, x, stmt_env, next_slot, fns) {
         WasmEmit::WError(message) => { wasm_stmt_error(message) }
         WasmEmit::WOk(done) => {
-          if wasm_expr_width(x, env, fns) == 0 { wasm_stmt_ok(done, env, next_slot, false) } else { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
+          if wasm_expr_width(x, env, fns) == 0 || wasm_unit_statement_expr(x) { wasm_stmt_ok(done, env, next_slot, false) } else { wasm_stmt_ok(wbuf_push(done, 26), env, next_slot, false) }
         }
       }
     }
