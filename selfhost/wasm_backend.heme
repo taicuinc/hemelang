@@ -1940,6 +1940,16 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
       }
     }
     ExprNode::EIf(x) => {
+      let constant_cond = wasm_const_i32(x.cond);
+      if constant_cond.present {
+        let selected = if constant_cond.value == 0 { x.else_body } else { x.then_body };
+        match wasm_encode_stmt_list(buf, selected, 0, wasm_loop_env(env), next_slot, fns) {
+          WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
+          WasmStmtEmit::WSOk(done) => {
+            if wasm_body_leaves_value(selected, 0) { WasmEmit::WOk(done.buf) } else { WasmEmit::WOk(push_sleb32(wbuf_push(done.buf, 65), 0)) }
+          }
+        }
+      } else {
       match wasm_encode_expr(buf, x.cond, wasm_clear_unit(env), next_slot, fns) {
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
         WasmEmit::WOk(cond_done) => {
@@ -1961,6 +1971,7 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
             }
           }
         }
+      }
       }
     }
     ExprNode::EArray(x) => {
