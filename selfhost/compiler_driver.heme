@@ -14,12 +14,12 @@ fn compile_source(source: str) -> BackendResult {
 }
 
 fn compile_file(path: str) -> BackendResult with fs {
-  match load_module_path(path, 0, PathSet::PathEmpty) {
+  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
     ModuleLoadResult::ModuleLoadError(message) => { BackendResult::BackendError(message) }
-    ModuleLoadResult::ModuleLoadOk(module) => {
-      match check_module(module) {
+    ModuleLoadResult::ModuleLoadOk(loaded) => {
+      match check_module(loaded.module) {
         CheckResult::CheckError(message) => { BackendResult::BackendError(message) }
-        CheckResult::CheckOk => { compile_integer_main(module) }
+        CheckResult::CheckOk => { compile_integer_main(loaded.module) }
       }
     }
   }

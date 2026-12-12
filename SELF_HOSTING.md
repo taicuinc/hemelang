@@ -33,7 +33,7 @@ Implemented enough for the first compiler components:
 - homogeneous arrays, slices, strings/byte strings, indexing, length, concatenation, equality, and substring extraction;
 - heap allocation through a deliberately simple bump arena (ownership/freeing intrinsics are still missing);
 - structural tuples/records, recursive nominal enums, and exhaustive pattern matching;
-- relative modules/imports;
+- relative modules/imports with self-hosted import-cycle detection and shared-module caching;
 - file and console IO as typed primitive capabilities;
 - integer formatting written in Heme itself;
 - direct branching and recursion suitable for compiler control flow.

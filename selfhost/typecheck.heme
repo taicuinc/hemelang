@@ -1279,9 +1279,32 @@ fn pathset_push(paths: PathSet, path: str) -> PathSet {
   PathSet::PathCons({ parent: paths, path: path })
 }
 
+enum ModuleCache {
+  CacheEmpty,
+  CacheCons({ path: str, module: ModuleNode, parent: ModuleCache })
+}
+
+enum ModuleCacheLookup {
+  ModuleCacheFound(ModuleNode),
+  ModuleCacheMissing
+}
+
 enum ModuleLoadResult {
-  ModuleLoadOk(ModuleNode),
+  ModuleLoadOk({ module: ModuleNode, cache: ModuleCache }),
   ModuleLoadError(str)
+}
+
+fn module_cache_lookup(cache: ModuleCache, path: str) -> ModuleCacheLookup {
+  match cache {
+    ModuleCache::CacheEmpty => { ModuleCacheLookup::ModuleCacheMissing }
+    ModuleCache::CacheCons(x) => {
+      if x.path == path { ModuleCacheLookup::ModuleCacheFound(x.module) } else { module_cache_lookup(x.parent, path) }
+    }
+  }
+}
+
+fn module_cache_push(cache: ModuleCache, path: str, module: ModuleNode) -> ModuleCache {
+  ModuleCache::CacheCons({ parent: cache, path: path, module: module })
 }
 
 fn append_functions(left: [mut FunctionNode], right: [FunctionNode]) -> [mut FunctionNode] {
@@ -1327,7 +1350,7 @@ fn resolve_import_path(current_path: str, import_path: str) -> str {
   concat(path_dir(current_path), file)
 }
 
-fn load_module_path(path: str, depth: i32, visiting: PathSet) -> ModuleLoadResult with fs {
+fn load_module_path(path: str, depth: i32, visiting: PathSet, cache: ModuleCache) -> ModuleLoadResult with fs {
   if pathset_contains(visiting, path) {
     return ModuleLoadResult::ModuleLoadError("circular import");
   } else {
@@ -1336,32 +1359,40 @@ fn load_module_path(path: str, depth: i32, visiting: PathSet) -> ModuleLoadResul
     return ModuleLoadResult::ModuleLoadError("import depth limit reached");
   } else {
   };
-  match parse_module_source(read_file(path)) {
-    ModuleResult::Error(message) => { ModuleLoadResult::ModuleLoadError(message) }
-    ModuleResult::ModuleOk(parsed) => {
-      let mut functions = module_functions(parsed.value);
-      let mut enums = module_enums(parsed.value);
-      let imports = module_imports(parsed.value);
-      let mut i = 0;
-      while i < len(imports) {
-        match load_module_path(resolve_import_path(path, imports[i]), depth + 1, pathset_push(visiting, path)) {
-          ModuleLoadResult::ModuleLoadError(message) => { return ModuleLoadResult::ModuleLoadError(message); }
-          ModuleLoadResult::ModuleLoadOk(imported) => {
-            functions = append_functions(functions, module_functions(imported));
-            enums = append_enums(enums, module_enums(imported));
+  match module_cache_lookup(cache, path) {
+    ModuleCacheLookup::ModuleCacheFound(module) => { ModuleLoadResult::ModuleLoadOk({ cache: cache, module: module }) }
+    ModuleCacheLookup::ModuleCacheMissing => {
+      match parse_module_source(read_file(path)) {
+        ModuleResult::Error(message) => { ModuleLoadResult::ModuleLoadError(message) }
+        ModuleResult::ModuleOk(parsed) => {
+          let mut functions = module_functions(parsed.value);
+          let mut enums = module_enums(parsed.value);
+          let imports = module_imports(parsed.value);
+          let mut cache_now = cache;
+          let mut i = 0;
+          while i < len(imports) {
+            match load_module_path(resolve_import_path(path, imports[i]), depth + 1, pathset_push(visiting, path), cache_now) {
+              ModuleLoadResult::ModuleLoadError(message) => { return ModuleLoadResult::ModuleLoadError(message); }
+              ModuleLoadResult::ModuleLoadOk(loaded) => {
+                functions = append_functions(functions, module_functions(loaded.module));
+                enums = append_enums(enums, module_enums(loaded.module));
+                cache_now = loaded.cache;
+              }
+            };
+            i = i + 1;
           }
-        };
-        i = i + 1;
+          let module = ModuleNode::Module({ enums: enums, functions: functions, imports: imports });
+          ModuleLoadResult::ModuleLoadOk({ cache: module_cache_push(cache_now, path, module), module: module })
+        }
       }
-      ModuleLoadResult::ModuleLoadOk(ModuleNode::Module({ enums: enums, functions: functions, imports: imports }))
     }
   }
 }
 
 fn check_file_module(path: str) -> CheckResult with fs {
-  match load_module_path(path, 0, PathSet::PathEmpty) {
+  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
     ModuleLoadResult::ModuleLoadError(message) => { CheckResult::CheckError(message) }
-    ModuleLoadResult::ModuleLoadOk(module) => { check_module(module) }
+    ModuleLoadResult::ModuleLoadOk(loaded) => { check_module(loaded.module) }
   }
 }
 
