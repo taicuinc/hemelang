@@ -918,13 +918,21 @@ fn wasm_if_result_type(then_body: [mut StmtNode], else_body: [mut StmtNode], env
   if wasm_type_width(then_type) == 0 { wasm_body_result_type(else_body, 0, env, fns) } else { then_type }
 }
 
+fn wasm_match_arm_type_env(env: WasmEnv, fns: WasmEnv, enum_name: str, variant: str, binding: str, has_binding: bool) -> WasmEnv {
+  if has_binding {
+    wasm_env_push(env, binding, 0 - 1, wasm_env_type(fns, concat(concat(enum_name, "::"), variant)))
+  } else {
+    env
+  }
+}
+
 fn wasm_match_result_type(arms: [mut MatchArmNode], index: i32, env: WasmEnv, fns: WasmEnv) -> TypeNode {
   if index >= len(arms) {
     TypeNode::TUnit
   } else {
     match arms[index] {
       MatchArmNode::Arm(a) => {
-        let arm_type = wasm_body_result_type(a.body, 0, env, fns);
+        let arm_type = wasm_body_result_type(a.body, 0, wasm_match_arm_type_env(env, fns, a.enum_name, a.variant, a.binding, a.has_binding), fns);
         if wasm_type_width(arm_type) == 0 { wasm_match_result_type(arms, index + 1, env, fns) } else { arm_type }
       }
     }
@@ -1299,7 +1307,7 @@ fn wasm_match_result_width(arms: [mut MatchArmNode], env: WasmEnv, fns: WasmEnv)
   } else {
     match arms[0] {
       MatchArmNode::Arm(a) => {
-      let width = wasm_body_result_width(a.body, 0, env, fns);
+      let width = wasm_body_result_width(a.body, 0, wasm_match_arm_type_env(env, fns, a.enum_name, a.variant, a.binding, a.has_binding), fns);
       if width == 0 { 32 } else { width }
     }
     }
