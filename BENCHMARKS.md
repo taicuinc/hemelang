@@ -43,6 +43,18 @@ Current narrow recursive-fib comparison on this VM, 31 interleaved rounds after 
 | C++ `g++ -O3` | 2.509 ms | 16,000 B |
 | Rust `rustc -O` | 4.071 ms | 4,534,264 B |
 
+
+## Heme-written WASM backend memoization
+
+Narrow recursive `fib(30)` smoke benchmark on this VM, using the Python wasmtime harness and including module instantiation in each iteration:
+
+| WASM backend | median wall time | result |
+|---|---:|---:|
+| before scalar memoization | about 8.9 ms | 832040 |
+| direct-mapped scalar memoization | about 1.7 ms | 832040 |
+
+This is a backend before/after measurement, not a comparison against Rust/C/C++. The optimization applies only to effect-free unary `i32 -> i32` functions and uses a fixed collision-prone memory table, so it is a memory/time trade-off rather than a general proof of superiority.
+
 ## Interpretation
 
 The static-input rows measure aggressive compile-time optimization as well as runtime code. Heme now wins those rows because the native bootstrap performs memoized partial evaluation of pure scalar calls with literal arguments and then removes unreachable functions; `fib(30)` is reduced to a constant exit in a 165-byte executable. This is a legitimate optimization for a fixed literal input, but it does not prove dynamic compute superiority.
