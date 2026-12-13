@@ -1997,3 +1997,31 @@ fn main() -> i32 {
         assert_eq!(llvm_status.code(), Some(42));
     }
 }
+
+#[test]
+fn native_borrows_preserve_frames_and_do_not_memoize_borrowed_arrays() {
+    let source = r#"
+fn read_with_local_index(xs: &[i32; 2]) -> i32 {
+    let r = &xs[if true { let idx = 1; idx } else { 0 }];
+    r
+}
+fn rec_read(xs: &[i32; 2]) -> i32 {
+    if xs[0] < 100 { xs[0] } else { rec_read(xs) + rec_read(xs) }
+}
+fn main() -> i32 {
+    let mut xs = [10, 12];
+    let first = rec_read(&xs);
+    xs[0] = 20;
+    let second = rec_read(&xs);
+    let third = read_with_local_index(&xs);
+    first + second + third
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_path = temp_path("borrows-native-frame-memo");
+    write_native_executable(&module, &native_path).unwrap();
+    let status = run_executable(&native_path);
+    let _ = fs::remove_file(&native_path);
+    assert_eq!(status.code(), Some(42));
+}
