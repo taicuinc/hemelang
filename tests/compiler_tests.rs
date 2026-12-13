@@ -709,7 +709,64 @@ fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_poi
         let _ = fs::remove_file(&bin);
     }
 
-    for path in [stage1, native_driver, stage2, ir1, ir2] {
+    // User functions whose names match runtime helpers must not collide with runtime symbols.
+    let collide_src = temp_path("selfhost-llvm-collide.heme");
+    let collide_ir = temp_path("selfhost-llvm-collide.ll");
+    fs::write(
+        &collide_src,
+        "fn user_main() -> i32 { 10 }\nfn start() -> i32 { 20 }\nfn rt_abort() -> i32 { 3 }\nfn rt_strlen() -> i32 { 4 }\nfn main() -> i32 { user_main() + start() + rt_abort() + rt_strlen() }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_executable_with_args(&stage1, &[collide_src.as_os_str(), collide_ir.as_os_str()]).code(),
+        Some(0)
+    );
+    let collide_text = fs::read_to_string(&collide_ir).unwrap();
+    for expected_fn in [
+        "define internal i32 @heme_fn_user_main()",
+        "define internal i32 @heme_fn_start()",
+        "define internal i32 @heme_fn_rt_abort()",
+        "define internal i32 @heme_fn_rt_strlen()",
+        "define internal i32 @heme_user_main()",
+        "define void @heme_start(",
+    ] {
+        assert!(
+            collide_text.contains(expected_fn),
+            "expected `{expected_fn}` in emitted IR"
+        );
+    }
+
+    // Non-empty module without main must fail rather than emit IR without _start.
+    let no_main_src = temp_path("selfhost-llvm-no-main.heme");
+    let no_main_ir = temp_path("selfhost-llvm-no-main.ll");
+    fs::write(&no_main_src, "fn helper() -> i32 { 1 }\n").unwrap();
+    assert_ne!(
+        run_executable_with_args(&stage1, &[no_main_src.as_os_str(), no_main_ir.as_os_str()]).code(),
+        Some(0)
+    );
+
+    // Non-i32/non-unit main must fail rather than emit a mismatched call from @heme_start.
+    let str_main_src = temp_path("selfhost-llvm-str-main.heme");
+    let str_main_ir = temp_path("selfhost-llvm-str-main.ll");
+    fs::write(&str_main_src, "fn main() -> str { \"hi\" }\n").unwrap();
+    assert_ne!(
+        run_executable_with_args(&stage1, &[str_main_src.as_os_str(), str_main_ir.as_os_str()]).code(),
+        Some(0)
+    );
+
+    for path in [
+        stage1,
+        native_driver,
+        stage2,
+        ir1,
+        ir2,
+        collide_src,
+        collide_ir,
+        no_main_src,
+        no_main_ir,
+        str_main_src,
+        str_main_ir,
+    ] {
         let _ = fs::remove_file(path);
     }
 }

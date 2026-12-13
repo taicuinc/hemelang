@@ -2664,18 +2664,37 @@ fn llvm_runtime_prelude(in_buf: { chunks: [mut str], meta: [mut i32] }) -> { chu
 fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
   match module {
     ModuleNode::Module(m) => {
-      if len(m.functions) == 0 {
+      let mut has_main = false;
+      let mut main_ret = -1;
+      let mut mi = 0;
+      while mi < len(m.functions) {
+        match m.functions[mi] {
+          FunctionNode::Function(mf) => {
+            if mf.name == "main" {
+              has_main = true;
+              main_ret = llvm_type_code(mf.return_type);
+            } else {
+            };
+          }
+        };
+        mi = mi + 1;
+      }
+      if !has_main {
         LlvmResult::LlvmError("missing main function")
       } else {
-        let fns = llvm_scan_enums(m.enums, 0, llvm_scan_fns(m.functions, 0, LlvmFns::FEmpty));
-        let mut buf = sb_new(4096);
-        buf = sb_push(buf, "target triple = \"x86_64-pc-linux-gnu\"\n\n");
-        buf = llvm_runtime_prelude(buf);
-        let compiled = llvm_compile_functions(buf, m.functions, 0, fns);
-        if compiled.failed {
-          LlvmResult::LlvmError(compiled.err)
+        if main_ret != 0 && main_ret != 1 {
+          LlvmResult::LlvmError("llvm backend requires main to return i32 or unit")
         } else {
-          LlvmResult::LlvmOk(sb_finish(compiled.buf))
+          let fns = llvm_scan_enums(m.enums, 0, llvm_scan_fns(m.functions, 0, LlvmFns::FEmpty));
+          let mut buf = sb_new(4096);
+          buf = sb_push(buf, "target triple = \"x86_64-pc-linux-gnu\"\n\n");
+          buf = llvm_runtime_prelude(buf);
+          let compiled = llvm_compile_functions(buf, m.functions, 0, fns);
+          if compiled.failed {
+            LlvmResult::LlvmError(compiled.err)
+          } else {
+            LlvmResult::LlvmOk(sb_finish(compiled.buf))
+          }
         }
       }
     }
