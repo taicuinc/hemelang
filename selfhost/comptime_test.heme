@@ -1,0 +1,330 @@
+import "pipeline";
+import "canonical";
+
+fn str_contains(haystack: str, needle: str) -> bool {
+  let hlen = len(haystack);
+  let nlen = len(needle);
+  if nlen == 0 { return true; } else { };
+  if nlen > hlen { return false; } else { };
+  let mut i = 0;
+  while i + nlen <= hlen {
+    if substring(haystack, i, nlen) == needle {
+      return true;
+    } else { };
+    i = i + 1;
+  }
+  false
+}
+
+fn expect_ok_canonical_eq(path_a: str, src_a: str, path_b: str, src_b: str) -> i32 with console {
+  match compile_frontend_source_with_path(path_a, src_a) {
+    FrontendResult::FrontendError(msg) => {
+      print(concat("FAIL expected ok for ", concat(path_a, concat(": ", msg))));
+      1
+    }
+    FrontendResult::FrontendOk(mod_a) => {
+      match compile_frontend_source_with_path(path_b, src_b) {
+        FrontendResult::FrontendError(msg) => {
+          print(concat("FAIL expected ok for ", concat(path_b, concat(": ", msg))));
+          1
+        }
+        FrontendResult::FrontendOk(mod_b) => {
+          let ha = semantic_hash_module(mod_a);
+          let hb = semantic_hash_module(mod_b);
+          if ha != hb {
+            print(concat("FAIL canonical hash mismatch for ", path_a));
+            print(concat("  got:  ", canonical_module(mod_a)));
+            print(concat("  want: ", canonical_module(mod_b)));
+            1
+          } else {
+            0
+          }
+        }
+      }
+    }
+  }
+}
+
+fn expect_err_contains(path: str, src: str, fuel: i32, want_loc: str, want_msg: str) -> i32 with console {
+  match compile_frontend_source_with_fuel(path, src, fuel) {
+    FrontendResult::FrontendOk(m) => {
+      print(concat("FAIL expected error for ", path));
+      1
+    }
+    FrontendResult::FrontendError(msg) => {
+      if !str_contains(msg, want_loc) || !str_contains(msg, want_msg) {
+        print(concat("FAIL unexpected error for ", path));
+        print(concat("  got: ", msg));
+        print(concat("  want loc: ", want_loc));
+        print(concat("  want msg: ", want_msg));
+        1
+      } else {
+        0
+      }
+    }
+  }
+}
+
+fn test_scalar_and_const_canonical_parity() -> i32 with console {
+  let mut errors = 0;
+
+  # Basic module-level const + comptime lowering == literal canonical hash
+  let src_const = "const BASE: i32 = 20;\nconst ANSWER: i32 = BASE + 22;\nfn main() -> i32 { ANSWER }\n";
+  let src_ct = "fn main() -> i32 { comptime { let mut s = 0; let mut i = 1; while i <= 6 { s = s + i; i = i + 1; } s * 2 } }\n";
+  let src_lit = "fn main() -> i32 { 42 }\n";
+  errors = errors + expect_ok_canonical_eq("const_basic.heme", src_const, "lit_42.heme", src_lit);
+  errors = errors + expect_ok_canonical_eq("comptime_loop.heme", src_ct, "lit_42.heme", src_lit);
+
+  # Out-of-order const dependency resolution + const using comptime block
+  let src_ooo = "const TOTAL: i32 = DOUBLE + 2;\nconst DOUBLE: i32 = comptime { SEED * 2 };\nconst SEED = 20;\nfn main() -> i32 { TOTAL }\n";
+  errors = errors + expect_ok_canonical_eq("const_ooo.heme", src_ooo, "lit_42.heme", src_lit);
+
+  # Pure helper function + recursion called from comptime
+  let src_rec = "fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nconst F10: i32 = comptime { fib(10) };\nfn main() -> i32 { F10 }\n";
+  let src_rec_ref = "fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { 55 }\n";
+  errors = errors + expect_ok_canonical_eq("comptime_fib.heme", src_rec, "comptime_fib_ref.heme", src_rec_ref);
+
+  # Local variable shadows module-level const
+  let src_shadow = "const X: i32 = 99;\nfn main() -> i32 { let X = 7; X }\n";
+  let src_shadow_ref = "fn main() -> i32 { let X = 7; X }\n";
+  errors = errors + expect_ok_canonical_eq("const_shadow.heme", src_shadow, "const_shadow_ref.heme", src_shadow_ref);
+
+  errors
+}
+
+fn test_wrapping_i32_and_i64_parity() -> i32 with console {
+  let mut errors = 0;
+
+  # i32 wrapping: MAX + 1 == MIN, MIN - 1 == MAX, MIN / -1 == MIN, MIN % -1 == 0
+  let src_i32 = concat(
+    "const MAX32: i32 = 2147483647;\n",
+    concat(
+      "const MIN32: i32 = comptime { MAX32 + 1 };\n",
+      concat(
+        "const OK: bool = comptime {\n",
+        concat(
+          "  let wrap_back = MIN32 - 1;\n",
+          concat(
+            "  let div_min = MIN32 / (0 - 1);\n",
+            concat(
+              "  let mod_min = MIN32 % (0 - 1);\n",
+              "  wrap_back == MAX32 && div_min == MIN32 && mod_min == 0\n"
+            )
+          )
+        )
+      )
+    )
+  );
+  let src_i32_full = concat(src_i32, "};\nfn main() -> i32 { if OK { 1 } else { 0 } }\n");
+  let src_true = "fn main() -> i32 { if true { 1 } else { 0 } }\n";
+  errors = errors + expect_ok_canonical_eq("wrap_i32.heme", src_i32_full, "wrap_i32_ref.heme", src_true);
+
+  # i64 wrapping: MAX64 + 1 == MIN64, MIN64 / -1 == MIN64, MIN64 % -1 == 0, i32/i64 casts
+  let src_i64 = concat(
+    "const MAX64: i64 = 9223372036854775807i64;\n",
+    concat(
+      "const MIN64: i64 = comptime { MAX64 + 1i64 };\n",
+      concat(
+        "const OK64: bool = comptime {\n",
+        concat(
+          "  let wrap_back = MIN64 - 1i64;\n",
+          concat(
+            "  let div_min = MIN64 / (0i64 - 1i64);\n",
+            concat(
+              "  let mod_min = MIN64 % (0i64 - 1i64);\n",
+              "  wrap_back == MAX64 && div_min == MIN64 && mod_min == 0i64 && i32(i64(42)) == 42\n"
+            )
+          )
+        )
+      )
+    )
+  );
+  let src_i64_full = concat(src_i64, "};\nfn main() -> i32 { if OK64 { 1 } else { 0 } }\n");
+  errors = errors + expect_ok_canonical_eq("wrap_i64.heme", src_i64_full, "wrap_i64_ref.heme", src_true);
+
+  errors
+}
+
+fn test_strings_and_composites() -> i32 with console {
+  let mut errors = 0;
+
+  # String builtins in comptime + const
+  let src_str = "const GREET: str = comptime { concat(\"he\", concat(substring(\"xxme!!\", 2, 2), byte_string(33))) };\nfn main() -> i32 { len(GREET) }\n";
+  let src_str_ref = "fn main() -> i32 { len(\"heme!\") }\n";
+  errors = errors + expect_ok_canonical_eq("ct_str.heme", src_str, "ct_str_ref.heme", src_str_ref);
+
+  # Array construction + mutation inside comptime lowered to EArray literal
+  let src_arr = "const TABLE: [i32; 4] = comptime { let mut a = array(4, 0); let mut i = 0; while i < 4 { a[i] = i * i; i = i + 1; } a };\nfn main() -> i32 { TABLE[3] }\n";
+  let src_arr_ref = "fn main() -> i32 { [0, 1, 4, 9][3] }\n";
+  errors = errors + expect_ok_canonical_eq("ct_arr.heme", src_arr, "ct_arr_ref.heme", src_arr_ref);
+
+  # Record + Tuple + Enum (unit & payload) + match inside comptime
+  let src_comp = concat(
+    "enum Val { Empty, Num(i32) }\n",
+    concat(
+      "const PAIR: (i32, str) = comptime { tuple(10 + 5, \"ok\") };\n",
+      concat(
+        "const CFG: { count: i32, tag: str } = comptime { { count: PAIR.0, tag: PAIR.1 } };\n",
+        concat(
+          "const BOXED: Val = comptime { Val::Num(CFG.count + len(CFG.tag)) };\n",
+          "fn main() -> i32 { comptime { match BOXED { Val::Empty => { 0 } Val::Num(n) => { n } } } }\n"
+        )
+      )
+    )
+  );
+  let src_comp_ref = "enum Val { Empty, Num(i32) }\nfn main() -> i32 { 17 }\n";
+  errors = errors + expect_ok_canonical_eq("ct_comp.heme", src_comp, "ct_comp_ref.heme", src_comp_ref);
+
+  # Determinism: compiling twice produces identical canonical hash
+  match compile_frontend_source_with_path("det.heme", src_comp) {
+    FrontendResult::FrontendError(msg) => { print(msg); errors = errors + 1; }
+    FrontendResult::FrontendOk(m1) => {
+      match compile_frontend_source_with_path("det.heme", src_comp) {
+        FrontendResult::FrontendError(msg) => { print(msg); errors = errors + 1; }
+        FrontendResult::FrontendOk(m2) => {
+          if semantic_hash_module(m1) != semantic_hash_module(m2) {
+            print("FAIL comptime evaluation is not deterministic");
+            errors = errors + 1;
+          } else { };
+        }
+      }
+    }
+  };
+
+  errors
+}
+
+fn test_origin_table_records_comptime() -> i32 with console {
+  let src = "const C: i32 = 10 + 5;\nfn main() -> i32 { comptime { C + 2 } }\n";
+  match compile_frontend_source_with_path("orig.heme", src) {
+    FrontendResult::FrontendError(msg) => {
+      print(concat("FAIL origin test: ", msg));
+      1
+    }
+    FrontendResult::FrontendOk(m) => {
+      let origins = module_origins(m);
+      match origins {
+        OriginTable::Origins(ot) => {
+          if len(ot.entries) < 2 {
+            print("FAIL expected at least 2 OriginComptime entries in OriginTable");
+            1
+          } else {
+            let chain = format_expansion_chain(origins, 0);
+            if !str_contains(chain, "in comptime expansion of const C at orig.heme:1:1") {
+              print(concat("FAIL unexpected origin chain: ", chain));
+              1
+            } else {
+              0
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn test_negative_diagnostics() -> i32 with console {
+  let mut errors = 0;
+
+  # 1. Fuel exhaustion on infinite loop
+  errors = errors + expect_err_contains(
+    "fuel.heme",
+    "fn main() -> i32 {\n  comptime { while true { } 0 }\n}\n",
+    100,
+    "fuel.heme:2:",
+    "exceeded fuel limit"
+  );
+
+  # 2. Call depth exhaustion on infinite recursion
+  errors = errors + expect_err_contains(
+    "depth.heme",
+    "fn spin(n: i32) -> i32 { spin(n + 1) }\nfn main() -> i32 {\n  comptime { spin(0) }\n}\n",
+    10000,
+    "depth.heme:",
+    "comptime call depth limit exceeded"
+  );
+
+  # 3. Effectful builtin rejected
+  errors = errors + expect_err_contains(
+    "eff_builtin.heme",
+    "fn main() -> i32 {\n  comptime { print(\"nope\"); 0 }\n}\n",
+    1000,
+    "eff_builtin.heme:2:",
+    "effectful builtin print"
+  );
+
+  # 4. Effectful user function rejected
+  errors = errors + expect_err_contains(
+    "eff_fn.heme",
+    "fn noisy() -> i32 with console { print(\"hi\"); 1 }\nfn main() -> i32 {\n  comptime { noisy() }\n}\n",
+    1000,
+    "eff_fn.heme:3:",
+    "cannot call effectful function noisy"
+  );
+
+  # 5. Runtime variable referenced in comptime rejected
+  errors = errors + expect_err_contains(
+    "rt_var.heme",
+    "fn f(x: i32) -> i32 {\n  comptime { x + 1 }\n}\nfn main() -> i32 { f(1) }\n",
+    1000,
+    "rt_var.heme:2:",
+    "undefined identifier in comptime: x"
+  );
+
+  # 6. Circular const dependency rejected
+  errors = errors + expect_err_contains(
+    "cycle.heme",
+    "const A: i32 = B + 1;\nconst B: i32 = A + 1;\nfn main() -> i32 { A }\n",
+    1000,
+    "cycle.heme:",
+    "circular const dependency"
+  );
+
+  # 7. Duplicate const rejected
+  errors = errors + expect_err_contains(
+    "dup.heme",
+    "const A: i32 = 1;\nconst A: i32 = 2;\nfn main() -> i32 { A }\n",
+    1000,
+    "dup.heme:2:1",
+    "duplicate const declaration A"
+  );
+
+  # 8. Const type mismatch rejected
+  errors = errors + expect_err_contains(
+    "bad_type.heme",
+    "const FLAG: bool = 42;\nfn main() -> i32 { 0 }\n",
+    1000,
+    "bad_type.heme:1:1",
+    "const FLAG initializer type mismatch"
+  );
+
+  # 9. Division by zero in comptime rejected
+  errors = errors + expect_err_contains(
+    "div0.heme",
+    "fn main() -> i32 {\n  comptime { 10 / 0 }\n}\n",
+    1000,
+    "div0.heme:2:",
+    "comptime division by zero"
+  );
+
+  # 10. Out-of-bounds array index in comptime rejected
+  errors = errors + expect_err_contains(
+    "oob.heme",
+    "fn main() -> i32 {\n  comptime { [1, 2, 3][5] }\n}\n",
+    1000,
+    "oob.heme:2:",
+    "out of bounds"
+  );
+
+  errors
+}
+
+fn main() -> i32 with console {
+  let mut errors = 0;
+  errors = errors + test_scalar_and_const_canonical_parity();
+  errors = errors + test_wrapping_i32_and_i64_parity();
+  errors = errors + test_strings_and_composites();
+  errors = errors + test_origin_table_records_comptime();
+  errors = errors + test_negative_diagnostics();
+  errors
+}

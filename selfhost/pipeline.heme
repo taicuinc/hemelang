@@ -1,4 +1,4 @@
-import "typecheck";
+import "comptime";
 
 enum FrontendResult {
   FrontendOk(ModuleNode),
@@ -86,6 +86,9 @@ fn stamp_expr_origin(expr: ExprNode, origin_id: i32) -> ExprNode {
     ExprNode::EMatch(x) => {
       ExprNode::EMatch({ arms: stamp_arms_origin(x.arms, origin_id), scrutinee: stamp_expr_origin(x.scrutinee, origin_id), span: span_with_origin(x.span, origin_id) })
     }
+    ExprNode::EComptime(x) => {
+      ExprNode::EComptime({ body: stamp_stmts_origin(x.body, origin_id), span: span_with_origin(x.span, origin_id) })
+    }
   }
 }
 
@@ -160,6 +163,7 @@ fn stamp_module_functions_origin(module: ModuleNode, origin_id: i32) -> ModuleNo
         i = i + 1;
       }
       ModuleNode::Module({
+        consts: m.consts,
         enums: m.enums,
         functions: out,
         imports: m.imports,
@@ -170,10 +174,17 @@ fn stamp_module_functions_origin(module: ModuleNode, origin_id: i32) -> ModuleNo
   }
 }
 
-# Phase 0 identity hook for Phase 3 macro expansion (selfhost/expand.heme).
-# Preserves AST source spans and the module OriginTable.
+# Phase 1 expansion pass: evaluates pure, fuel-bounded `const` and `comptime { ... }`,
+# lowering them to concrete AST nodes while preserving source spans and OriginTable.
+fn expand_module_with_fuel(module: ModuleNode, fuel: i32) -> FrontendResult {
+  match eval_comptime_module_with_fuel(module, fuel) {
+    ComptimeModuleResult::ComptimeErr(message) => { FrontendResult::FrontendError(message) }
+    ComptimeModuleResult::ComptimeOk(expanded) => { FrontendResult::FrontendOk(expanded) }
+  }
+}
+
 fn expand_module(module: ModuleNode) -> FrontendResult {
-  FrontendResult::FrontendOk(module)
+  expand_module_with_fuel(module, ct_default_fuel())
 }
 
 # Phase 0 identity hook for Phase 2 template specialization (selfhost/specialize.heme).
@@ -182,8 +193,8 @@ fn specialize_module(module: ModuleNode) -> FrontendResult {
   FrontendResult::FrontendOk(module)
 }
 
-fn run_frontend_passes(module: ModuleNode) -> FrontendResult {
-  match expand_module(module) {
+fn run_frontend_passes_with_fuel(module: ModuleNode, fuel: i32) -> FrontendResult {
+  match expand_module_with_fuel(module, fuel) {
     FrontendResult::FrontendError(message) => { FrontendResult::FrontendError(message) }
     FrontendResult::FrontendOk(expanded) => {
       match check_module(expanded) {
@@ -194,11 +205,19 @@ fn run_frontend_passes(module: ModuleNode) -> FrontendResult {
   }
 }
 
-fn compile_frontend_source_with_path(path: str, source: str) -> FrontendResult {
+fn run_frontend_passes(module: ModuleNode) -> FrontendResult {
+  run_frontend_passes_with_fuel(module, ct_default_fuel())
+}
+
+fn compile_frontend_source_with_fuel(path: str, source: str, fuel: i32) -> FrontendResult {
   match parse_module_source_with_path(path, source) {
     ModuleResult::Error(message) => { FrontendResult::FrontendError(message) }
-    ModuleResult::ModuleOk(parsed) => { run_frontend_passes(parsed.value) }
+    ModuleResult::ModuleOk(parsed) => { run_frontend_passes_with_fuel(parsed.value, fuel) }
   }
+}
+
+fn compile_frontend_source_with_path(path: str, source: str) -> FrontendResult {
+  compile_frontend_source_with_fuel(path, source, ct_default_fuel())
 }
 
 fn compile_frontend_source(source: str) -> FrontendResult {
