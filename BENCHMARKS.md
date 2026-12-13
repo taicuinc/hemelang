@@ -65,17 +65,31 @@ Lexing `selfhost/wasm_backend.heme` in the self-hosted WASM lexer uses about 1.0
 
 ## LLVM backend scalar baseline
 
-The bootstrap compiler now has a real LLVM IR backend for scalar integer/boolean functions, direct calls, `if`, locals, mutation, and `while` control flow. It emits textual LLVM IR and uses `clang -O3` only as the machine-code linker/assembler for that backend. On this VM, one narrow static recursive `fib(30)` process benchmark produced:
+The bootstrap compiler now has a real LLVM IR backend for scalar integer/boolean functions, length-prefixed strings, direct calls, `if`, locals, mutation, `while` control flow, console output, and process arguments. It emits textual LLVM IR plus a small LLVM-IR runtime and uses `clang -O3` only as the machine-code linker/assembler for that backend. On this VM, narrow recursive `fib(30)` process benchmarks produced:
 
 | implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme direct x86-64 ELF | 0.227 ms | 171 B |
-| Heme LLVM IR + clang -O3 | 3.566 ms | 15,904 B |
-| C clang -O3 | 3.731 ms | 15,936 B |
-| C gcc -O3 | 2.687 ms | 15,800 B |
-| Rust rustc -O | 3.887 ms | 4,530,712 B |
+static input:
 
-This shows the LLVM backend reaches roughly Clang/Rust scalar-code speed in this exact workload, while the direct backend still wins because of its narrow memoized recurrence optimization. It is not a general performance proof and the LLVM backend is still scalar-only.
+| implementation | median process wall time | binary size |
+|---|---:|---:|
+| Heme direct x86-64 ELF | 0.201 ms | 171 B |
+| Heme LLVM IR + clang -O3 | 3.532 ms | 15,952 B |
+| C gcc -O3 | 2.645 ms | 15,808 B |
+| C++ g++ -O3 | 2.638 ms | 15,816 B |
+| Rust rustc -O | 3.863 ms | 4,530,760 B |
+
+argv input:
+
+| implementation | median process wall time | binary size |
+|---|---:|---:|
+| Heme direct x86-64 ELF | 0.223 ms | 632 B |
+| Heme LLVM IR + clang -O3 | 3.742 ms | 16,176 B |
+| C gcc -O3 | 2.506 ms | 15,992 B |
+| C++ g++ -O3 | 2.490 ms | 16,000 B |
+| Rust rustc -O | 4.027 ms | 4,534,264 B |
+
+This shows the LLVM backend reaches broadly Clang/Rust scalar-code speed in this exact workload: it beats the Rust baseline but remains slower than GCC/G++. The direct backend still wins because of its narrow memoized recurrence optimization. It is not a general performance proof; the LLVM backend still lacks composite data beyond strings.
 
 ## Interpretation
 

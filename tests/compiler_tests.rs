@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
-use heme::llvm::compile_llvm_ir;
+use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::compiler::{compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
 use heme::native::write_native_executable;
 
@@ -52,6 +52,39 @@ fn main() -> i32 { fib(10) }
     assert!(ir.contains("icmp slt i32"));
     assert!(ir.contains("call i32 @heme_fib"));
     assert!(ir.contains("define i32 @main"));
+}
+
+
+#[test]
+fn llvm_backend_executes_args_strings_and_console_output() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn main() -> i32 with console, args {
+  print(concat("ok\n", ""));
+  if arg_count() < 2 { 1 } else { len(arg(1)) + arg(1)[0] - 48 }
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-args-strings");
+    write_llvm_executable(&module, &path).unwrap();
+    let mut attempt = 0;
+    let output = loop {
+        match Command::new(&path).arg("5").output() {
+            Ok(output) => break output,
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 50 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("failed to run LLVM executable: {error}"),
+        }
+    };
+    assert_eq!(output.status.code(), Some(6));
+    assert_eq!(output.stdout, b"ok
+");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
 }
 
 #[test]

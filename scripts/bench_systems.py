@@ -87,11 +87,13 @@ fn fib(n: i32) -> i32 {{
 """)
             outputs = {
                 "Heme direct ELF": tmp / f"fib-heme-{mode}",
+                "Heme LLVM clang -O3": tmp / f"fib-heme-llvm-{mode}",
                 "C gcc -O3": tmp / f"fib-c-{mode}",
                 "C++ g++ -O3": tmp / f"fib-cpp-{mode}",
                 "Rust rustc -O": tmp / f"fib-rust-{mode}",
             }
             subprocess.run([str(HEME), "native", str(heme_src), "-o", str(outputs["Heme direct ELF"])], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([str(HEME), "llvm", str(heme_src), "-o", str(outputs["Heme LLVM clang -O3"])], check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["gcc", "-O3", str(c_src), "-o", str(outputs["C gcc -O3"])], check=True)
             subprocess.run(["g++", "-O3", str(cpp_src), "-o", str(outputs["C++ g++ -O3"])], check=True)
             subprocess.run(["rustc", "-O", str(rust_src), "-o", str(outputs["Rust rustc -O"])], check=True)

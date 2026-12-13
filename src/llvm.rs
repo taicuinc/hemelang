@@ -16,6 +16,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
         Type::I32 => Ok("i32"),
         Type::I64 => Ok("i64"),
         Type::Bool => Ok("i1"),
+        Type::Str => Ok("i8*"),
         Type::Unit => Ok("void"),
         other => err(format!(
             "llvm backend does not yet support {} values",
@@ -28,6 +29,7 @@ fn zero_value(typ: &Type) -> Result<&'static str> {
     match typ {
         Type::I32 | Type::I64 => Ok("0"),
         Type::Bool => Ok("false"),
+        Type::Str => Ok("null"),
         other => err(format!(
             "llvm backend cannot zero-initialize {}",
             other.as_str()
@@ -51,9 +53,15 @@ struct Binding {
     typ: Type,
 }
 
+struct StringGlobals {
+    literals: HashMap<String, (String, usize)>,
+    definitions: String,
+}
+
 struct FunctionCompiler<'m> {
     _module: &'m ModuleAst,
     signatures: HashMap<String, (Vec<Type>, Type)>,
+    strings: &'m StringGlobals,
     allocas: String,
     body: String,
     scopes: Vec<HashMap<String, Binding>>,
@@ -64,7 +72,7 @@ struct FunctionCompiler<'m> {
 }
 
 impl<'m> FunctionCompiler<'m> {
-    fn new(module: &'m ModuleAst) -> Self {
+    fn new(module: &'m ModuleAst, strings: &'m StringGlobals) -> Self {
         let signatures = module
             .functions
             .iter()
@@ -85,6 +93,7 @@ impl<'m> FunctionCompiler<'m> {
         Self {
             _module: module,
             signatures,
+            strings,
             allocas: String::new(),
             body: String::new(),
             scopes: vec![HashMap::new()],
@@ -183,7 +192,7 @@ impl<'m> FunctionCompiler<'m> {
             Expr::IntLit(_) => Ok(Type::I32),
             Expr::I64Lit(_) => Ok(Type::I64),
             Expr::BoolLit(_) => Ok(Type::Bool),
-            Expr::StringLit(_) => err("llvm backend does not yet support strings"),
+            Expr::StringLit(_) => Ok(Type::Str),
             Expr::Var(name) => Ok(self.lookup(name)?.typ),
             Expr::Unary(op, inner) => {
                 if op == "!" {
@@ -206,6 +215,12 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "i64" {
                     return Ok(Type::I64);
                 }
+                if name == "len" || name == "arg_count" {
+                    return Ok(Type::I32);
+                }
+                if name == "arg" || name == "concat" || name == "substring" {
+                    return Ok(Type::Str);
+                }
                 let Some((params, result)) = self.signatures.get(name) else {
                     return err(format!(
                         "llvm backend does not yet support builtin or unknown call {name}"
@@ -224,8 +239,14 @@ impl<'m> FunctionCompiler<'m> {
                     self.infer_block(else_block)
                 }
             }
+            Expr::Index(target, _) => {
+                if self.infer_expr(target)? == Type::Str {
+                    Ok(Type::I32)
+                } else {
+                    err("llvm backend indexing currently supports only strings")
+                }
+            }
             Expr::ArrayLit(_)
-            | Expr::Index(_, _)
             | Expr::TupleIndex(_, _)
             | Expr::RecordLit(_)
             | Expr::Field(_, _)
@@ -316,7 +337,16 @@ impl<'m> FunctionCompiler<'m> {
                 if *value { "true" } else { "false" }.to_string(),
                 Type::Bool,
             )),
-            Expr::StringLit(_) => err("llvm backend does not yet support strings"),
+            Expr::StringLit(value) => {
+                let Some((global, size)) = self.strings.literals.get(value).cloned() else {
+                    return err("llvm backend missing interned string literal");
+                };
+                let temp = self.fresh_temp();
+                self.emit(format!(
+                    "{temp} = getelementptr [{size} x i8], [{size} x i8]* @{global}, i64 0, i64 0"
+                ));
+                Ok((temp, Type::Str))
+            }
             Expr::Var(name) => {
                 let binding = self.lookup(name)?;
                 let temp = self.fresh_temp();
@@ -349,6 +379,22 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 let lhs = self.compile_expr(left)?;
                 let rhs = self.compile_expr(right)?;
+                if lhs.1 == Type::Str {
+                    if op != "==" && op != "!=" {
+                        return err("llvm backend strings only support equality comparisons");
+                    }
+                    let temp = self.fresh_temp();
+                    self.emit(format!(
+                        "{temp} = call i1 @heme_rt_streq(i8* {}, i8* {})",
+                        lhs.0, rhs.0
+                    ));
+                    if op == "!=" {
+                        let inverted = self.fresh_temp();
+                        self.emit(format!("{inverted} = xor i1 {temp}, true"));
+                        return Ok((inverted, Type::Bool));
+                    }
+                    return Ok((temp, Type::Bool));
+                }
                 let rhs = self.compile_conversion(rhs, &lhs.1)?;
                 let temp = self.fresh_temp();
                 match op.as_str() {
@@ -405,6 +451,87 @@ impl<'m> FunctionCompiler<'m> {
                         &if name == "i32" { Type::I32 } else { Type::I64 },
                     );
                 }
+                match name.as_str() {
+                    "len" => {
+                        if args.len() != 1 {
+                            return err("len expects one argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        if value.1 != Type::Str {
+                            return err("llvm backend len currently supports only strings");
+                        }
+                        let ptr = self.fresh_temp();
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{ptr} = bitcast i8* {} to i32*", value.0));
+                        self.emit(format!("{temp} = load i32, i32* {ptr}"));
+                        return Ok((temp, Type::I32));
+                    }
+                    "arg_count" => {
+                        if !args.is_empty() {
+                            return err("arg_count expects no arguments");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i32 @heme_rt_arg_count()"));
+                        return Ok((temp, Type::I32));
+                    }
+                    "arg" => {
+                        if args.len() != 1 {
+                            return err("arg expects one argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        let value = self.compile_conversion(value, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i8* @heme_rt_arg(i32 {})", value.0));
+                        return Ok((temp, Type::Str));
+                    }
+                    "print" => {
+                        if args.len() != 1 {
+                            return err("print expects one argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        if value.1 != Type::Str {
+                            return err("print expects a string");
+                        }
+                        self.emit(format!("call void @heme_rt_print(i8* {})", value.0));
+                        return Ok(("void".to_string(), Type::Unit));
+                    }
+                    "concat" => {
+                        if args.len() != 2 {
+                            return err("concat expects two arguments");
+                        }
+                        let left = self.compile_expr(&args[0])?;
+                        let right = self.compile_expr(&args[1])?;
+                        if left.1 != Type::Str || right.1 != Type::Str {
+                            return err("concat expects strings");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_concat(i8* {}, i8* {})",
+                            left.0, right.0
+                        ));
+                        return Ok((temp, Type::Str));
+                    }
+                    "substring" => {
+                        if args.len() != 3 {
+                            return err("substring expects three arguments");
+                        }
+                        let text = self.compile_expr(&args[0])?;
+                        let start = self.compile_expr(&args[1])?;
+                        let start = self.compile_conversion(start, &Type::I32)?;
+                        let len = self.compile_expr(&args[2])?;
+                        let len = self.compile_conversion(len, &Type::I32)?;
+                        if text.1 != Type::Str {
+                            return err("substring expects a string");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_substring(i8* {}, i32 {}, i32 {})",
+                            text.0, start.0, len.0
+                        ));
+                        return Ok((temp, Type::Str));
+                    }
+                    _ => {}
+                }
                 let Some((params, result)) = self.signatures.get(name).cloned() else {
                     return err(format!(
                         "llvm backend does not yet support builtin or unknown call {name}"
@@ -421,7 +548,7 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 let llvm_result = llvm_type(&result)?;
                 let symbol = if name == "main" {
-                    "main".to_string()
+                    "heme_user_main".to_string()
                 } else {
                     format!("heme_{name}")
                 };
@@ -440,8 +567,50 @@ impl<'m> FunctionCompiler<'m> {
             Expr::If(cond, then_block, else_block) => {
                 self.compile_if_expr(cond, then_block, else_block)
             }
+            Expr::Index(target, index) => {
+                let target_value = self.compile_expr(target)?;
+                if target_value.1 != Type::Str {
+                    return err("llvm backend indexing currently supports only strings");
+                }
+                let index_value = self.compile_expr(index)?;
+                let index_value = self.compile_conversion(index_value, &Type::I32)?;
+                let lenptr = self.fresh_temp();
+                let len = self.fresh_temp();
+                let nonnegative = self.fresh_temp();
+                let inrange = self.fresh_temp();
+                let validindex = self.fresh_temp();
+                let valid_label = self.fresh_label("index.valid");
+                let invalid_label = self.fresh_label("index.invalid");
+                self.emit(format!("{lenptr} = bitcast i8* {} to i32*", target_value.0));
+                self.emit(format!("{len} = load i32, i32* {lenptr}"));
+                self.emit(format!("{nonnegative} = icmp sge i32 {}, 0", index_value.0));
+                self.emit(format!("{inrange} = icmp slt i32 {}, {len}", index_value.0));
+                self.emit(format!("{validindex} = and i1 {nonnegative}, {inrange}"));
+                self.emit(format!(
+                    "br i1 {validindex}, label %{valid_label}, label %{invalid_label}"
+                ));
+                self.terminated = true;
+                self.emit_label(&invalid_label);
+                self.emit("call void @abort()");
+                self.emit("unreachable");
+                self.terminated = true;
+                self.emit_label(&valid_label);
+                let wide = self.fresh_temp();
+                let offset = self.fresh_temp();
+                let ptr = self.fresh_temp();
+                let byte = self.fresh_temp();
+                let temp = self.fresh_temp();
+                self.emit(format!("{wide} = sext i32 {} to i64", index_value.0));
+                self.emit(format!("{offset} = add i64 {wide}, 4"));
+                self.emit(format!(
+                    "{ptr} = getelementptr i8, i8* {}, i64 {offset}",
+                    target_value.0
+                ));
+                self.emit(format!("{byte} = load i8, i8* {ptr}"));
+                self.emit(format!("{temp} = zext i8 {byte} to i32"));
+                Ok((temp, Type::I32))
+            }
             Expr::ArrayLit(_)
-            | Expr::Index(_, _)
             | Expr::TupleIndex(_, _)
             | Expr::RecordLit(_)
             | Expr::Field(_, _)
@@ -617,8 +786,8 @@ impl<'m> FunctionCompiler<'m> {
     }
 }
 
-fn compile_function(module: &ModuleAst, function: &Function) -> Result<String> {
-    let mut compiler = FunctionCompiler::new(module);
+fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlobals) -> Result<String> {
+    let mut compiler = FunctionCompiler::new(module, strings);
     let mut params = Vec::new();
     for param in &function.params {
         let llvm = llvm_type(&param.typ)?;
@@ -654,15 +823,11 @@ fn compile_function(module: &ModuleAst, function: &Function) -> Result<String> {
     }
     let result_type = llvm_type(&function.return_type)?;
     let symbol = if function.name == "main" {
-        "main".to_string()
+        "heme_user_main".to_string()
     } else {
         format!("heme_{}", function.name)
     };
-    let linkage = if function.name == "main" {
-        ""
-    } else {
-        "internal "
-    };
+    let linkage = "internal ";
     let mut text = format!(
         "define {linkage}{result_type} @{symbol}({}) {{\n",
         params.join(", ")
@@ -674,14 +839,272 @@ fn compile_function(module: &ModuleAst, function: &Function) -> Result<String> {
     Ok(text)
 }
 
+
+fn collect_expr_strings(expr: &Expr, literals: &mut Vec<String>) {
+    match expr {
+        Expr::StringLit(value) => {
+            if !literals.iter().any(|existing| existing == value) {
+                literals.push(value.clone());
+            }
+        }
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+            collect_expr_strings(inner, literals);
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            collect_expr_strings(left, literals);
+            collect_expr_strings(right, literals);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                collect_expr_strings(arg, literals);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            collect_expr_strings(cond, literals);
+            collect_block_strings(then_block, literals);
+            collect_block_strings(else_block, literals);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                collect_expr_strings(value, literals);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                collect_expr_strings(payload, literals);
+            }
+        }
+        Expr::Match(target, arms) => {
+            collect_expr_strings(target, literals);
+            for arm in arms {
+                collect_block_strings(&arm.body, literals);
+            }
+        }
+    }
+}
+
+fn collect_block_strings(block: &Block, literals: &mut Vec<String>) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Return(expr)
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr) => collect_expr_strings(expr, literals),
+            Stmt::While { cond, body } => {
+                collect_expr_strings(cond, literals);
+                collect_block_strings(body, literals);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                collect_expr_strings(array, literals);
+                collect_expr_strings(index, literals);
+                collect_expr_strings(expr, literals);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn llvm_bytes_literal(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("\\{byte:02X}")).collect()
+}
+
+fn collect_string_globals(module: &ModuleAst) -> StringGlobals {
+    let mut ordered = Vec::new();
+    for function in &module.functions {
+        collect_block_strings(&function.body, &mut ordered);
+    }
+    let mut literals = HashMap::new();
+    let mut definitions = String::new();
+    for (index, value) in ordered.iter().enumerate() {
+        let name = format!(".str{index}");
+        let content = value.as_bytes();
+        let mut bytes = (content.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(content);
+        bytes.push(0);
+        definitions.push_str(&format!(
+            "@{name} = private constant [{} x i8] c\"{}\"\n",
+            bytes.len(),
+            llvm_bytes_literal(&bytes)
+        ));
+        literals.insert(value.clone(), (name, bytes.len()));
+    }
+    if !definitions.is_empty() {
+        definitions.push('\n');
+    }
+    StringGlobals { literals, definitions }
+}
+
+const MAIN_WRAPPER_IR: &str = r#"
+define i32 @main(i32 %argc, i8** %argv) {
+entry:
+  store i32 %argc, i32* @heme_argc
+  store i8** %argv, i8*** @heme_argv
+  %result = call i32 @heme_user_main()
+  ret i32 %result
+}
+"#;
+
+const LLVM_RUNTIME_IR: &str = r#"
+@heme_argc = internal global i32 0
+@heme_argv = internal global i8** null
+
+declare noalias i8* @malloc(i64)
+declare i64 @strlen(i8*)
+declare i32 @memcmp(i8*, i8*, i64)
+declare i64 @write(i32, i8*, i64)
+declare void @abort()
+declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)
+
+define internal i8* @heme_rt_alloc_string(i32 %len) {
+entry:
+  %wide = zext i32 %len to i64
+  %size = add i64 %wide, 5
+  %raw = call noalias i8* @malloc(i64 %size)
+  %lenptr = bitcast i8* %raw to i32*
+  store i32 %len, i32* %lenptr
+  ret i8* %raw
+}
+
+define internal i32 @heme_rt_arg_count() {
+entry:
+  %count = load i32, i32* @heme_argc
+  ret i32 %count
+}
+
+define internal i8* @heme_rt_arg(i32 %index) {
+entry:
+  %argc = load i32, i32* @heme_argc
+  %nonnegative = icmp sge i32 %index, 0
+  %inrange = icmp slt i32 %index, %argc
+  %validindex = and i1 %nonnegative, %inrange
+  br i1 %validindex, label %valid, label %invalid
+
+valid:
+  %argv = load i8**, i8*** @heme_argv
+  %index64 = sext i32 %index to i64
+  %slot = getelementptr i8*, i8** %argv, i64 %index64
+  %cstr = load i8*, i8** %slot
+  %len64 = call i64 @strlen(i8* %cstr)
+  %len32 = trunc i64 %len64 to i32
+  %out = call i8* @heme_rt_alloc_string(i32 %len32)
+  %dst = getelementptr i8, i8* %out, i64 4
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %cstr, i64 %len64, i1 false)
+  %nul = getelementptr i8, i8* %dst, i64 %len64
+  store i8 0, i8* %nul
+  ret i8* %out
+
+invalid:
+  %empty = call i8* @heme_rt_alloc_string(i32 0)
+  ret i8* %empty
+}
+
+define internal void @heme_rt_print(i8* %text) {
+entry:
+  %lenptr = bitcast i8* %text to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %data = getelementptr i8, i8* %text, i64 4
+  %written = call i64 @write(i32 1, i8* %data, i64 %len64)
+  ret void
+}
+
+define internal i8* @heme_rt_concat(i8* %left, i8* %right) {
+entry:
+  %leftlenptr = bitcast i8* %left to i32*
+  %leftlen = load i32, i32* %leftlenptr
+  %rightlenptr = bitcast i8* %right to i32*
+  %rightlen = load i32, i32* %rightlenptr
+  %totallen = add i32 %leftlen, %rightlen
+  %out = call i8* @heme_rt_alloc_string(i32 %totallen)
+  %dst = getelementptr i8, i8* %out, i64 4
+  %leftdata = getelementptr i8, i8* %left, i64 4
+  %leftwide = zext i32 %leftlen to i64
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %leftdata, i64 %leftwide, i1 false)
+  %rightdst = getelementptr i8, i8* %dst, i64 %leftwide
+  %rightdata = getelementptr i8, i8* %right, i64 4
+  %rightwide = zext i32 %rightlen to i64
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %rightdst, i8* %rightdata, i64 %rightwide, i1 false)
+  %totalwide = zext i32 %totallen to i64
+  %nul = getelementptr i8, i8* %dst, i64 %totalwide
+  store i8 0, i8* %nul
+  ret i8* %out
+}
+
+define internal i8* @heme_rt_substring(i8* %text, i32 %start, i32 %len) {
+entry:
+  %lenptr = bitcast i8* %text to i32*
+  %textlen = load i32, i32* %lenptr
+  %startnegative = icmp slt i32 %start, 0
+  %lennegative = icmp slt i32 %len, 0
+  %end = add i32 %start, %len
+  %toolong = icmp sgt i32 %end, %textlen
+  %badstart = or i1 %startnegative, %lennegative
+  %invalid = or i1 %badstart, %toolong
+  br i1 %invalid, label %invalidblock, label %valid
+
+valid:
+  %out = call i8* @heme_rt_alloc_string(i32 %len)
+  %dst = getelementptr i8, i8* %out, i64 4
+  %startwide = sext i32 %start to i64
+  %sourcebase = getelementptr i8, i8* %text, i64 4
+  %source = getelementptr i8, i8* %sourcebase, i64 %startwide
+  %lenwide = zext i32 %len to i64
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %source, i64 %lenwide, i1 false)
+  %nul = getelementptr i8, i8* %dst, i64 %lenwide
+  store i8 0, i8* %nul
+  ret i8* %out
+
+invalidblock:
+  call void @abort()
+  unreachable
+}
+
+define internal i1 @heme_rt_streq(i8* %left, i8* %right) {
+entry:
+  %leftlenptr = bitcast i8* %left to i32*
+  %leftlen = load i32, i32* %leftlenptr
+  %rightlenptr = bitcast i8* %right to i32*
+  %rightlen = load i32, i32* %rightlenptr
+  %samlen = icmp eq i32 %leftlen, %rightlen
+  br i1 %samlen, label %compare, label %different
+
+compare:
+  %leftdata = getelementptr i8, i8* %left, i64 4
+  %rightdata = getelementptr i8, i8* %right, i64 4
+  %lenwide = zext i32 %leftlen to i64
+  %cmp = call i32 @memcmp(i8* %leftdata, i8* %rightdata, i64 %lenwide)
+  %samecontent = icmp eq i32 %cmp, 0
+  br label %merge
+
+different:
+  br label %merge
+
+merge:
+  %same = phi i1 [ %samecontent, %compare ], [ false, %different ]
+  ret i1 %same
+}
+"#;
+
 pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
     if !module.enums.is_empty() {
         return err("llvm backend does not yet support enums");
     }
-    let mut out = String::from("target triple = \"x86_64-pc-linux-gnu\"\n\n");
-    for function in &module.functions {
-        out.push_str(&compile_function(module, function)?);
+    let Some(main_function) = module.functions.iter().find(|function| function.name == "main") else {
+        return err("llvm backend requires a main function");
+    };
+    if main_function.return_type != Type::I32 {
+        return err("llvm backend currently requires main to return i32");
     }
+    let strings = collect_string_globals(module);
+    let mut out = String::from("target triple = \"x86_64-pc-linux-gnu\"\n\n");
+    out.push_str(&strings.definitions);
+    for function in &module.functions {
+        out.push_str(&compile_function(module, function, &strings)?);
+    }
+    out.push_str(LLVM_RUNTIME_IR);
+    out.push_str(MAIN_WRAPPER_IR);
     Ok(out)
 }
 
