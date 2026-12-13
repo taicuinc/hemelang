@@ -1,0 +1,3 @@
+fn tri(n: i64) -> i64 { if n == 0i64 { 0i64 } else { n + tri(n - 1i64) } }
+
+fn main() -> i64 { tri(20i64) }

@@ -1,0 +1,15 @@
+# i64 arithmetic, comparisons and i32/i64 conversions.
+fn widen(x: i32) -> i64 { i64(x) }
+
+fn mix(a: i64, b: i64) -> i64 { (a * b + (a << 3i64)) ^ (b >> 1i64) }
+
+fn main() -> i32 {
+  let big: i64 = 4294967296i64 + 5i64;
+  let mut acc = 0;
+  if i32(big) == 5 { acc = acc + 1; } else { };
+  if widen(0 - 3) == 0i64 - 3i64 { acc = acc + 2; } else { };
+  if big / 2i64 == 2147483650i64 && big % 7i64 == 4i64 { acc = acc + 4; } else { };
+  if mix(9i64, 0i64 - 4i64) < 0i64 { acc = acc + 8; } else { };
+  if -big != big && big >= big && 0i64 - 1i64 <= 0i64 { acc = acc + 16; } else { };
+  acc + i32(mix(3i64, 5i64) % 100i64)
+}

@@ -1,0 +1,24 @@
+# if expressions whose branches diverge and value-typed loop bodies.
+fn pick(n: i32) -> i32 {
+  let x = if n > 0 { n * 2 } else { return 0 - n; };
+  let y = x + 1;
+  y
+}
+
+fn main() -> i32 {
+  let mut n = 0;
+  while n < 3 {
+    n = n + 1;
+    n
+  }
+  pick(n) + pick(0 - 4) + loops_back()
+}
+
+fn loops_back() -> i32 {
+  let mut k = 0;
+  while k < 100 {
+    k = k + 1;
+    if k == 9 { return k; } else { continue; };
+  }
+  0
+}

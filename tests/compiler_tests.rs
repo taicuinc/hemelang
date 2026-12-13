@@ -2446,6 +2446,169 @@ fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
     let _ = fs::remove_file(&wasm_output);
 }
 
+#[derive(Debug, PartialEq)]
+enum WasmRun {
+    Value(i64),
+    Trap,
+}
+
+fn run_wasm_main(wasm: &[u8]) -> WasmRun {
+    use wasmi::{Engine, Linker, Module, Store, Val};
+    let engine = Engine::default();
+    let module = Module::new(&engine, wasm).unwrap();
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::<()>::new(&engine);
+    linker.func_wrap("env", "print", |_: i32| {}).unwrap();
+    linker.func_wrap("env", "read_file", |_: i32| -> i32 { 0 }).unwrap();
+    linker.func_wrap("env", "write_file", |_: i32, _: i32| {}).unwrap();
+    linker.func_wrap("env", "arg_count", || -> i32 { 0 }).unwrap();
+    linker.func_wrap("env", "arg", |_: i32| -> i32 { 0 }).unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let main = instance.get_func(&store, "main").unwrap();
+    let result_ty = main.ty(&store).results()[0];
+    let mut results = [Val::default(result_ty)];
+    match main.call(&mut store, &[], &mut results) {
+        Ok(()) => match results[0] {
+            Val::I32(v) => WasmRun::Value(v as i64),
+            Val::I64(v) => WasmRun::Value(v),
+            ref other => panic!("unexpected main result {other:?}"),
+        },
+        Err(_) => WasmRun::Trap,
+    }
+}
+
+fn run_with_args(path: &PathBuf, input: &PathBuf, output: &PathBuf) -> ExitStatus {
+    for attempt in 0..50 {
+        match Command::new(path).arg(input).arg(output).status() {
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    unreachable!()
+}
+
+fn wasm_import_count(wasm: &[u8]) -> u32 {
+    let mut count = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::ImportSection(reader) = payload.unwrap() {
+            count += reader.count();
+        }
+    }
+    count
+}
+
+#[test]
+fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let old_stage = temp_path("tir-wasm-old-stage");
+    write_native_executable(&load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(), &old_stage).unwrap();
+
+    let mut programs: Vec<PathBuf> = ["fib", "loop-control", "iterative", "integers", "bitwise", "imports"]
+        .iter()
+        .map(|name| PathBuf::from(format!("examples/{name}.heme")))
+        .collect();
+    let mut fixtures: Vec<PathBuf> = fs::read_dir("selfhost/testdata/tir-wasm")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "heme"))
+        .collect();
+    fixtures.sort();
+    assert!(fixtures.len() >= 7);
+    programs.extend(fixtures);
+
+    let tir_out = temp_path("tir-wasm-new.wasm");
+    let old_out = temp_path("tir-wasm-old.wasm");
+    let native = temp_path("tir-wasm-native");
+    let mut traps = 0;
+    let mut old_rejected = Vec::new();
+    for program in &programs {
+        let name = program.display();
+        let output = Command::new(&tir_stage).arg(program).arg(&tir_out).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{name}: TIR-WASM invalid: {e}"));
+        assert_eq!(wasm_import_count(&tir), 0, "{name}");
+
+        let module = load_module(program).unwrap();
+        let bootstrap = compile_wasm(&module).unwrap();
+        wasmparser::Validator::new().validate_all(&bootstrap).unwrap_or_else(|e| panic!("{name}: bootstrap WASM invalid: {e}"));
+        let expected = run_wasm_main(&bootstrap);
+        assert_eq!(run_wasm_main(&tir), expected, "{name}: TIR-WASM vs bootstrap WASM");
+
+        let output = Command::new(&old_stage).arg(program).arg(&old_out).output().unwrap();
+        if output.status.code() == Some(0) {
+            let old = fs::read(&old_out).unwrap();
+            wasmparser::Validator::new().validate_all(&old).unwrap();
+            assert_eq!(run_wasm_main(&old), expected, "{name}: self-hosted WASM vs bootstrap WASM");
+        } else {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("no final value"), "{name}");
+            old_rejected.push(program.file_name().unwrap().to_string_lossy().into_owned());
+        }
+
+        println!("{name}: {expected:?}");
+        write_native_executable(&module, &native).unwrap();
+        let status = run_executable(&native);
+        match expected {
+            WasmRun::Value(v) => assert_eq!(status.code(), Some((v & 255) as i32), "{name}: native"),
+            WasmRun::Trap => {
+                traps += 1;
+                assert_eq!(status.code(), None, "{name}: native");
+            }
+        }
+    }
+    assert_eq!(traps, 1);
+    assert_eq!(old_rejected, ["unit-fn.heme"]);
+
+    let input = temp_path("tir-wasm-input.heme");
+    // A unit-typed `let` (the bootstrap WASM backend emits an invalid module for it).
+    fs::write(&input, "fn touch(x: i32) -> unit { let y = x; }\nfn main() -> i32 { let u = touch(3); 42 }\n").unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(run_wasm_main(&tir), WasmRun::Value(42));
+    write_native_executable(&load_module(&input).unwrap(), &native).unwrap();
+    assert_eq!(run_executable(&native).code(), Some(42));
+
+    fs::write(&input, "fn main() -> i32 { len(\"hi\") }\n").unwrap();
+    let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W1: unsupported"));
+    fs::write(&input, "fn main() -> i32 { true }\n").unwrap();
+    let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("error: "));
+
+    let wasm = compile_wasm(&tir_driver).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let status = Command::new(&old_stage).arg("selfhost/wasm_tir_driver.heme").arg(&old_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&old_out).unwrap()).unwrap();
+
+    // The Heme-written compiler builds a TIR-WASM driver that emits the same bytes.
+    let stage1 = temp_path("tir-wasm-stage1");
+    write_native_executable(&load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(), &stage1).unwrap();
+    let stage1_tir = temp_path("tir-wasm-stage1-driver");
+    let status = Command::new(&stage1).arg("selfhost/wasm_tir_driver.heme").arg(&stage1_tir).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    for program in &programs {
+        let status = Command::new(&tir_stage).arg(program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let status = run_with_args(&stage1_tir, program, &old_out);
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(fs::read(&tir_out).unwrap(), fs::read(&old_out).unwrap(), "{}: stage1 TIR-WASM bytes", program.display());
+    }
+
+    for path in [&tir_stage, &old_stage, &tir_out, &old_out, &native, &input, &stage1, &stage1_tir] {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";

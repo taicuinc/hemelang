@@ -1,0 +1,31 @@
+# Nested loops with break/continue, early returns, forward and mutual calls.
+fn main() -> i32 {
+  let mut total = 0;
+  let mut i = 0;
+  while i < 6 {
+    i = i + 1;
+    if i == 2 { continue; } else { 0 };
+    let mut j = 0;
+    while true {
+      j = j + 1;
+      if j > i { break; } else { 0 };
+      if (i + j) % 3 == 0 { continue; } else { 0 };
+      total = total + j;
+    }
+    if i == 5 { break; } else { 0 };
+  }
+  total + first_multiple(7, 5) + if is_even(10) { 100 } else { 0 } + if is_odd(7) { 50 } else { 0 }
+}
+
+fn first_multiple(n: i32, from: i32) -> i32 {
+  let mut k = from;
+  while k < 1000 {
+    if k % n == 0 { return k; } else { 0 };
+    k = k + 1;
+  }
+  0 - 1
+}
+
+fn is_even(n: i32) -> bool { if n == 0 { true } else { is_odd(n - 1) } }
+
+fn is_odd(n: i32) -> bool { if n == 0 { false } else { is_even(n - 1) } }
