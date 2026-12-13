@@ -1858,7 +1858,7 @@ fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
         assert!(!stdout.contains("FAIL "), "{stdout}");
         assert_eq!(stdout.matches("ELAB examples/").count(), 24, "{stdout}");
         assert_eq!(stdout.matches("SAME selfhost/testdata/").count(), 7, "{stdout}");
-        assert_eq!(stdout.matches("OK golden ").count(), 2, "{stdout}");
+        assert_eq!(stdout.matches("OK golden ").count(), 6, "{stdout}");
     }
 
     let module = load_module(&PathBuf::from("selfhost/elab_test.heme")).unwrap();

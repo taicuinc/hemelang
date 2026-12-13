@@ -5,7 +5,7 @@ t2 = bool : size=4 align=4 val=i1 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
 t3 = str : size=4 align=4 val=ptr stride=1 tag=0 payload=4 heap=-1/4 offsets=[]
 t4 = unit : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
 t5 = never : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
-elab funcs=2 locals=1 blocks=4 stmts=0 exprs=16 loops=0 opaque=0
+elab funcs=2 locals=1 blocks=4 stmts=0 exprs=16 loops=0 arms=0
 f0 fib[l0] -> t0 = b2
 f1 main[] -> t0 = b3
 l0 n: t0 param i32 f0

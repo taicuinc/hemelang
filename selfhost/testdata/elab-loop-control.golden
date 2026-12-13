@@ -5,7 +5,7 @@ t2 = bool : size=4 align=4 val=i1 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
 t3 = str : size=4 align=4 val=ptr stride=1 tag=0 payload=4 heap=-1/4 offsets=[]
 t4 = unit : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
 t5 = never : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
-elab funcs=1 locals=2 blocks=6 stmts=9 exprs=22 loops=1 opaque=0
+elab funcs=1 locals=2 blocks=6 stmts=9 exprs=22 loops=1 arms=0
 f0 main[] -> t0 = b5
 l0 i: t0 let mut i32 f0
 l1 acc: t0 let mut i32 f0
