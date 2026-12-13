@@ -281,6 +281,32 @@ fn llvm_file_errors_trap_instead_of_silent_empty_results() {
 }
 
 #[test]
+fn llvm_read_and_write_file_handle_large_regular_files() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let input = temp_path("llvm-large-read-input");
+    let output = temp_path("llvm-large-write-output");
+    fs::write(&input, vec![b'a'; 1_500_037]).unwrap();
+    let source = format!(
+        "fn main() -> i32 with fs {{ let data = read_file(\"{}\"); write_file(\"{}\", data); len(read_file(\"{}\")) }}\n",
+        input.display(), output.display(), output.display()
+    );
+    let module = parse(&source).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-large-file");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let written_len = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(written_len, 1_500_037);
+    assert_eq!(status.code(), Some((1_500_037usize % 256) as i32));
+}
+
+#[test]
 fn llvm_backend_compiles_selfhosted_wasm_driver() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;
