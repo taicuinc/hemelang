@@ -297,7 +297,7 @@ impl<'m> FunctionCompiler<'m> {
                 {
                     return Ok(Type::Str);
                 }
-                if name == "write_file" {
+                if name == "write_file" || name == "print" {
                     return Ok(Type::Unit);
                 }
                 let Some((params, result)) = self.signatures.get(name) else {
@@ -704,6 +704,7 @@ impl<'m> FunctionCompiler<'m> {
         } else {
             (merge_label.clone(), rhs_label.clone())
         };
+        self.emit(format!("store i1 {}, i1* {result_ptr}", lhs.0));
         self.emit(format!(
             "br i1 {}, label %{true_label}, label %{false_label}",
             lhs.0
@@ -1321,7 +1322,11 @@ impl<'m> FunctionCompiler<'m> {
             std::mem::swap(&mut clone_scopes, &mut self.scopes);
             inferred?
         };
-        let result_ptr = self.fresh_alloca(&result_type)?;
+        let result_ptr = if result_type == Type::Unit || result_type == Type::Never {
+            None
+        } else {
+            Some(self.fresh_alloca(&result_type)?)
+        };
         let then_label = self.fresh_label("if.then");
         let else_label = self.fresh_label("if.else");
         let merge_label = self.fresh_label("if.end");
@@ -1334,16 +1339,18 @@ impl<'m> FunctionCompiler<'m> {
         self.emit_label(&then_label);
         let then_result = self.compile_block(then_block)?;
         if !self.terminated {
-            if let Some((value, typ)) = then_result {
-                let value = self.compile_conversion((value, typ), &result_type)?;
-                let llvm = llvm_type(&result_type)?;
-                self.emit(format!("store {llvm} {}, {llvm}* {result_ptr}", value.0));
-            } else {
-                let llvm = llvm_type(&result_type)?;
-                self.emit(format!(
-                    "store {llvm} {}, {llvm}* {result_ptr}",
-                    zero_value(&result_type)?
-                ));
+            if let Some(result_ptr) = &result_ptr {
+                if let Some((value, typ)) = then_result {
+                    let value = self.compile_conversion((value, typ), &result_type)?;
+                    let llvm = llvm_type(&result_type)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {result_ptr}", value.0));
+                } else {
+                    let llvm = llvm_type(&result_type)?;
+                    self.emit(format!(
+                        "store {llvm} {}, {llvm}* {result_ptr}",
+                        zero_value(&result_type)?
+                    ));
+                }
             }
             self.emit(format!("br label %{merge_label}"));
             self.terminated = true;
@@ -1352,26 +1359,32 @@ impl<'m> FunctionCompiler<'m> {
         self.emit_label(&else_label);
         let else_result = self.compile_block(else_block)?;
         if !self.terminated {
-            if let Some((value, typ)) = else_result {
-                let value = self.compile_conversion((value, typ), &result_type)?;
-                let llvm = llvm_type(&result_type)?;
-                self.emit(format!("store {llvm} {}, {llvm}* {result_ptr}", value.0));
-            } else {
-                let llvm = llvm_type(&result_type)?;
-                self.emit(format!(
-                    "store {llvm} {}, {llvm}* {result_ptr}",
-                    zero_value(&result_type)?
-                ));
+            if let Some(result_ptr) = &result_ptr {
+                if let Some((value, typ)) = else_result {
+                    let value = self.compile_conversion((value, typ), &result_type)?;
+                    let llvm = llvm_type(&result_type)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {result_ptr}", value.0));
+                } else {
+                    let llvm = llvm_type(&result_type)?;
+                    self.emit(format!(
+                        "store {llvm} {}, {llvm}* {result_ptr}",
+                        zero_value(&result_type)?
+                    ));
+                }
             }
             self.emit(format!("br label %{merge_label}"));
             self.terminated = true;
         }
 
         self.emit_label(&merge_label);
-        let temp = self.fresh_temp();
-        let llvm = llvm_type(&result_type)?;
-        self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
-        Ok((temp, result_type))
+        if let Some(result_ptr) = result_ptr {
+            let temp = self.fresh_temp();
+            let llvm = llvm_type(&result_type)?;
+            self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
+            Ok((temp, result_type))
+        } else {
+            Ok(("void".to_string(), result_type))
+        }
     }
 
     fn compile_match_expr(
@@ -1823,6 +1836,27 @@ grow:
   store i64 %aligned, i64* @heme_heap_offset
   store i64 %capacity, i64* @heme_heap_end
   ret i8* %map
+}
+
+define i8* @memcpy(i8* %dst, i8* %src, i64 %len) {
+entry:
+  %dstint = ptrtoint i8* %dst to i64
+  %srcint = ptrtoint i8* %src to i64
+  call void asm sideeffect "rep movsb", "{rdi},{rsi},{rcx},~{memory},~{flags}"(i64 %dstint, i64 %srcint, i64 %len)
+  ret i8* %dst
+}
+
+define i8* @memset(i8* %dst, i32 %value, i64 %len) {
+entry:
+  %dstint = ptrtoint i8* %dst to i64
+  call void asm sideeffect "rep stosb", "{rdi},{eax},{rcx},~{memory},~{flags}"(i64 %dstint, i32 %value, i64 %len)
+  ret i8* %dst
+}
+
+define i8* @memmove(i8* %dst, i8* %src, i64 %len) {
+entry:
+  %result = call i8* @memcpy(i8* %dst, i8* %src, i64 %len)
+  ret i8* %result
 }
 
 define internal void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len) {

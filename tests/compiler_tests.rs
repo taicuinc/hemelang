@@ -239,6 +239,56 @@ fn main() -> i32 with console, fs {
     let _ = fs::remove_file(path.with_extension("ll"));
 }
 
+
+#[test]
+fn llvm_backend_preserves_short_circuit_function_results() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn is_alpha(c: i32) -> bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+fn main() -> i32 {
+  let a = if is_alpha(102) { 1 } else { 0 };
+  let s = "f";
+  let b = if is_alpha(s[0]) { 1 } else { 0 };
+  a * 10 + b
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-shortcircuit");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    assert_eq!(status.code(), Some(11));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+}
+
+#[test]
+fn llvm_backend_compiles_selfhosted_wasm_driver() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let stage = temp_path("llvm-wasm-driver");
+    write_llvm_executable(&module, &stage).unwrap();
+    let input = temp_path("llvm-wasm-input.heme");
+    let output = temp_path("llvm-wasm-output.wasm");
+    fs::write(&input, "fn main() -> i32 { 42 }
+").unwrap();
+    let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let wasm = fs::read(&output).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    assert_eq!(wasm.len(), 354);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&stage);
+    let _ = fs::remove_file(stage.with_extension("ll"));
+}
+
 #[test]
 fn wasm_backend_emits_valid_module_header() {
     let source = r#"
