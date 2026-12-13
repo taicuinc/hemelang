@@ -1851,6 +1851,61 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
 }
 
 #[test]
+fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
+    fn assert_elab_output(output: &Output) {
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        assert!(!stdout.contains("FAIL "), "{stdout}");
+        assert_eq!(stdout.matches("ELAB examples/").count(), 24, "{stdout}");
+        assert_eq!(stdout.matches("SAME selfhost/testdata/").count(), 7, "{stdout}");
+        assert_eq!(stdout.matches("OK golden ").count(), 2, "{stdout}");
+    }
+
+    let module = load_module(&PathBuf::from("selfhost/elab_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let binary = temp_path("selfhost-elab-native");
+    write_native_executable(&module, &binary).unwrap();
+    assert_elab_output(&run_executable_output(&binary));
+
+    let mut sources: Vec<PathBuf> = fs::read_dir("selfhost")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "heme"))
+        .collect();
+    sources.sort();
+    assert!(sources.len() >= 18);
+    for source in &sources {
+        let output = Command::new(&binary).arg(source).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}: {stdout}", source.display());
+        assert!(stdout.starts_with(&format!("ELAB {}", source.display())), "{stdout}");
+    }
+    let _ = fs::remove_file(&binary);
+
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    let stage1 = temp_path("selfhost-elab-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+    let stage1_binary = temp_path("selfhost-elab-stage1-output");
+    let status = Command::new(&stage1).arg("selfhost/elab_test.heme").arg(&stage1_binary).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_elab_output(&run_executable_output(&stage1_binary));
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage1_binary);
+
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    let wasm_stage = temp_path("selfhost-elab-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_output = temp_path("selfhost-elab-output.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/elab_test.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&wasm_output).unwrap()).unwrap();
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_output);
+}
+
+#[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";
     let ours = "fn main() -> i32 { 1 }\n\nfn ours() -> i32 { 2 }\n";
