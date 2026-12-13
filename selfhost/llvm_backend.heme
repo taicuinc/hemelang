@@ -7,12 +7,12 @@ enum LlvmResult {
 
 enum LlvmEnv {
   LEmpty,
-  LCons({ name: str, ptr: str, typ: i32, parent: LlvmEnv })
+  LCons({ name: str, ptr: str, typ: i32, node: TypeNode, parent: LlvmEnv })
 }
 
 enum LlvmFns {
   FEmpty,
-  FCons({ name: str, ret: i32, param_count: i32, parent: LlvmFns })
+  FCons({ name: str, ret: i32, ret_node: TypeNode, param_count: i32, parent: LlvmFns })
 }
 
 fn int_to_string(n: i32) -> str {
@@ -50,8 +50,8 @@ fn llvm_type_code(typ: TypeNode) -> i32 {
     TypeNode::TArray(x) => { 10 + llvm_type_code(x.elem) }
     TypeNode::TSlice(x) => { 10 + llvm_type_code(x.elem) }
     TypeNode::TMutSlice(x) => { 10 + llvm_type_code(x.elem) }
-    TypeNode::TTuple(x) => { -1 }
-    TypeNode::TRecord(x) => { -1 }
+    TypeNode::TTuple(x) => { 101 }
+    TypeNode::TRecord(x) => { 100 }
     TypeNode::TEnum(x) => { -1 }
   }
 }
@@ -100,7 +100,7 @@ fn llvm_scan_fns(functions: [mut FunctionNode], index: i32, out: LlvmFns) -> Llv
   if index < len(functions) {
     match functions[index] {
       FunctionNode::Function(f) => {
-        llvm_scan_fns(functions, index + 1, LlvmFns::FCons({ name: f.name, ret: llvm_type_code(f.return_type), param_count: len(f.params), parent: out }))
+        llvm_scan_fns(functions, index + 1, LlvmFns::FCons({ name: f.name, ret: llvm_type_code(f.return_type), ret_node: llvm_normalize_type(f.return_type), param_count: len(f.params), parent: out }))
       }
     }
   } else {
@@ -126,12 +126,21 @@ fn llvm_fn_params(fns: LlvmFns, name: str) -> i32 {
   }
 }
 
-fn llvm_lookup(env: LlvmEnv, name: str) -> { found: bool, ptr: str, typ: i32 } {
+fn llvm_fn_ret_node(fns: LlvmFns, name: str) -> TypeNode {
+  match fns {
+    LlvmFns::FEmpty => { TypeNode::TNever }
+    LlvmFns::FCons(f) => {
+      if f.name == name { f.ret_node } else { llvm_fn_ret_node(f.parent, name) }
+    }
+  }
+}
+
+fn llvm_lookup(env: LlvmEnv, name: str) -> { found: bool, ptr: str, typ: i32, node: TypeNode } {
   match env {
-    LlvmEnv::LEmpty => { { found: false, ptr: "", typ: 0 } }
+    LlvmEnv::LEmpty => { { found: false, ptr: "", typ: 0, node: TypeNode::TNever } }
     LlvmEnv::LCons(x) => {
       if x.name == name {
-        { found: true, ptr: x.ptr, typ: x.typ }
+        { found: true, ptr: x.ptr, typ: x.typ, node: x.node }
       } else {
         llvm_lookup(x.parent, name)
       }
@@ -159,12 +168,199 @@ fn llvm_unsupported_expr(next: i32) -> { out: str, next: i32, value: str, typ: i
   llvm_expr_error(next, "self-hosted LLVM emitter only supports scalar i32/bool expressions")
 }
 
+fn llvm_exact_scalar(code: i32) -> TypeNode {
+  if code == 1 {
+    TypeNode::TI32
+  } else {
+    if code == 2 {
+      TypeNode::TI64
+    } else {
+      if code == 3 {
+        TypeNode::TBool
+      } else {
+        if code == 4 { TypeNode::TStr } else { TypeNode::TNever }
+      }
+    }
+  }
+}
+
+fn llvm_record_field_type(fields: [mut TypeFieldNode], name: str, index: i32) -> TypeNode {
+  if index < len(fields) {
+    match fields[index] {
+      TypeFieldNode::TypeField(field) => {
+        if field.name == name { field.typ } else { llvm_record_field_type(fields, name, index + 1) }
+      }
+    }
+  } else {
+    TypeNode::TNever
+  }
+}
+
+fn llvm_record_type(fields: [mut RecordFieldNode], env: LlvmEnv, fns: LlvmFns) -> [mut TypeFieldNode] {
+  let mut out = array(len(fields), TypeFieldNode::TypeField({ name: "", typ: TypeNode::TNever }));
+  let mut i = 0;
+  while i < len(fields) {
+    match fields[i] {
+      RecordFieldNode::RecordField(field) => {
+        out[i] = TypeFieldNode::TypeField({ name: field.name, typ: llvm_infer_exact_expr(field.value, env, fns) });
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_tuple_type(args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns) -> [mut TypeNode] {
+  let mut out = array(len(args), TypeNode::TNever);
+  let mut i = 0;
+  while i < len(args) {
+    out[i] = llvm_infer_exact_expr(args[i], env, fns);
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_infer_exact_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: LlvmFns) -> TypeNode {
+  if index < len(stmts) {
+    match stmts[index] {
+      StmtNode::SLet(x) => {
+        let exact = if x.has_type { x.typ } else { llvm_infer_exact_expr(x.value, env, fns) };
+        llvm_infer_exact_block(stmts, index + 1, LlvmEnv::LCons({ name: x.name, ptr: "", typ: llvm_type_code(exact), node: exact, parent: env }), fns)
+      }
+      StmtNode::SExpr(x) => { llvm_infer_exact_block(stmts, index + 1, env, fns) }
+      StmtNode::SFinal(x) => { llvm_infer_exact_expr(x, env, fns) }
+      StmtNode::SAssign(x) => { llvm_infer_exact_block(stmts, index + 1, env, fns) }
+      StmtNode::SIndexAssign(x) => { llvm_infer_exact_block(stmts, index + 1, env, fns) }
+      StmtNode::SReturn(x) => { llvm_infer_exact_expr(x, env, fns) }
+      StmtNode::SWhile(x) => { llvm_infer_exact_block(stmts, index + 1, env, fns) }
+      StmtNode::SBreak => { llvm_infer_exact_block(stmts, index + 1, env, fns) }
+      StmtNode::SContinue => { llvm_infer_exact_block(stmts, index + 1, env, fns) }
+    }
+  } else {
+    TypeNode::TUnit
+  }
+}
+
+fn llvm_infer_exact_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> TypeNode {
+  match expr {
+    ExprNode::EInt(x) => { TypeNode::TI32 }
+    ExprNode::EI64(x) => { TypeNode::TI64 }
+    ExprNode::EBool(x) => { TypeNode::TBool }
+    ExprNode::EString(x) => { TypeNode::TStr }
+    ExprNode::EVar(name) => { llvm_lookup(env, name).node }
+    ExprNode::EUnary(x) => {
+      if x.op == "!" { TypeNode::TBool } else { llvm_infer_exact_expr(x.expr, env, fns) }
+    }
+    ExprNode::EBinary(x) => {
+      if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" {
+        TypeNode::TBool
+      } else {
+        llvm_infer_exact_expr(x.left, env, fns)
+      }
+    }
+    ExprNode::ECall(x) => {
+      if x.name == "tuple" {
+        TypeNode::TTuple(llvm_tuple_type(x.args, env, fns))
+      } else {
+      if x.name == "array" {
+        if len(x.args) == 2 { TypeNode::TMutSlice({ elem: llvm_infer_exact_expr(x.args[1], env, fns) }) } else { TypeNode::TNever }
+      } else {
+      if x.name == "i32" { TypeNode::TI32 } else {
+        if x.name == "i64" { TypeNode::TI64 } else {
+          if x.name == "len" || x.name == "arg_count" { TypeNode::TI32 } else {
+            if x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "arg" || x.name == "read_file" { TypeNode::TStr } else {
+              if x.name == "print" || x.name == "write_file" { TypeNode::TUnit } else { llvm_fn_ret_node(fns, x.name) }
+            }
+          }
+        }
+      }
+      }
+      }
+    }
+    ExprNode::EIf(x) => {
+      let then_type = llvm_infer_exact_block(x.then_body, 0, env, fns);
+      match then_type {
+        TypeNode::TUnit => { llvm_infer_exact_block(x.else_body, 0, env, fns) }
+        TypeNode::TI32 => { then_type }
+        TypeNode::TI64 => { then_type }
+        TypeNode::TBool => { then_type }
+        TypeNode::TStr => { then_type }
+        TypeNode::TNever => { llvm_infer_exact_block(x.else_body, 0, env, fns) }
+        TypeNode::TArray(t) => { then_type }
+        TypeNode::TSlice(t) => { then_type }
+        TypeNode::TMutSlice(t) => { then_type }
+        TypeNode::TTuple(t) => { then_type }
+        TypeNode::TRecord(t) => { then_type }
+        TypeNode::TEnum(t) => { then_type }
+      }
+    }
+    ExprNode::EArray(xs) => {
+      if len(xs) == 0 { TypeNode::TNever } else { TypeNode::TMutSlice({ elem: llvm_infer_exact_expr(xs[0], env, fns) }) }
+    }
+    ExprNode::EIndex(x) => {
+      match llvm_infer_exact_expr(x.target, env, fns) {
+        TypeNode::TStr => { TypeNode::TI32 }
+        TypeNode::TArray(t) => { t.elem }
+        TypeNode::TSlice(t) => { t.elem }
+        TypeNode::TMutSlice(t) => { t.elem }
+        TypeNode::TI32 => { TypeNode::TNever }
+        TypeNode::TI64 => { TypeNode::TNever }
+        TypeNode::TBool => { TypeNode::TNever }
+        TypeNode::TUnit => { TypeNode::TNever }
+        TypeNode::TNever => { TypeNode::TNever }
+        TypeNode::TTuple(t) => { TypeNode::TNever }
+        TypeNode::TRecord(t) => { TypeNode::TNever }
+        TypeNode::TEnum(t) => { TypeNode::TNever }
+      }
+    }
+    ExprNode::ETupleIndex(x) => {
+      match llvm_infer_exact_expr(x.target, env, fns) {
+        TypeNode::TTuple(items) => {
+          if x.index < len(items) { items[x.index] } else { TypeNode::TNever }
+        }
+        TypeNode::TI32 => { TypeNode::TNever }
+        TypeNode::TI64 => { TypeNode::TNever }
+        TypeNode::TBool => { TypeNode::TNever }
+        TypeNode::TStr => { TypeNode::TNever }
+        TypeNode::TUnit => { TypeNode::TNever }
+        TypeNode::TNever => { TypeNode::TNever }
+        TypeNode::TArray(t) => { TypeNode::TNever }
+        TypeNode::TSlice(t) => { TypeNode::TNever }
+        TypeNode::TMutSlice(t) => { TypeNode::TNever }
+        TypeNode::TRecord(t) => { TypeNode::TNever }
+        TypeNode::TEnum(t) => { TypeNode::TNever }
+      }
+    }
+    ExprNode::ERecord(fields) => {
+      TypeNode::TRecord(llvm_sort_type_fields(llvm_record_type(fields, env, fns)))
+    }
+    ExprNode::EField(x) => {
+      match llvm_infer_exact_expr(x.target, env, fns) {
+        TypeNode::TRecord(fields) => { llvm_record_field_type(fields, x.name, 0) }
+        TypeNode::TI32 => { TypeNode::TNever }
+        TypeNode::TI64 => { TypeNode::TNever }
+        TypeNode::TBool => { TypeNode::TNever }
+        TypeNode::TStr => { TypeNode::TNever }
+        TypeNode::TUnit => { TypeNode::TNever }
+        TypeNode::TNever => { TypeNode::TNever }
+        TypeNode::TArray(t) => { TypeNode::TNever }
+        TypeNode::TSlice(t) => { TypeNode::TNever }
+        TypeNode::TMutSlice(t) => { TypeNode::TNever }
+        TypeNode::TTuple(t) => { TypeNode::TNever }
+        TypeNode::TEnum(t) => { TypeNode::TNever }
+      }
+    }
+    ExprNode::EEnumConstruct(x) => { TypeNode::TEnum(x.enum_name) }
+    ExprNode::EMatch(x) => { TypeNode::TNever }
+  }
+}
+
 fn llvm_infer_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: LlvmFns) -> i32 {
   if index < len(stmts) {
     match stmts[index] {
       StmtNode::SLet(x) => {
         let inferred = if x.has_type { llvm_type_code(x.typ) } else { llvm_infer_expr(x.value, env, fns) };
-        llvm_infer_block(stmts, index + 1, LlvmEnv::LCons({ name: x.name, ptr: "", typ: inferred, parent: env }), fns)
+        llvm_infer_block(stmts, index + 1, LlvmEnv::LCons({ name: x.name, ptr: "", typ: inferred, node: llvm_exact_scalar(inferred), parent: env }), fns)
       }
       StmtNode::SExpr(x) => { llvm_infer_block(stmts, index + 1, env, fns) }
       StmtNode::SFinal(x) => { llvm_infer_expr(x, env, fns) }
@@ -203,6 +399,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     ExprNode::ECall(x) => {
       if x.name == "i32" { 1 } else {
         if x.name == "i64" { 2 } else {
+          if x.name == "tuple" { 101 } else {
           if x.name == "array" {
             if len(x.args) == 2 { 10 + llvm_infer_expr(x.args[1], env, fns) } else { -1 }
           } else {
@@ -216,6 +413,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
             }
           }
         }
+      }
       }
       }
     }
@@ -232,9 +430,9 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
         if target_type >= 10 { llvm_array_elem(target_type) } else { -1 }
       }
     }
-    ExprNode::ETupleIndex(x) => { -1 }
-    ExprNode::ERecord(xs) => { -1 }
-    ExprNode::EField(x) => { -1 }
+    ExprNode::ETupleIndex(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
+    ExprNode::ERecord(xs) => { 100 }
+    ExprNode::EField(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
     ExprNode::EEnumConstruct(x) => { -1 }
     ExprNode::EMatch(x) => { -1 }
   }
@@ -447,6 +645,217 @@ fn llvm_compile_array_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, ne
   }
 }
 
+fn llvm_storage_suffix(code: i32) -> str {
+  if code == 1 || code == 2 || code == 3 { llvm_scalar_suffix(code) } else { "ptr" }
+}
+
+fn llvm_compile_composite_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_type: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let mut values = array(len(xs), "");
+  let mut types = array(len(xs), 0);
+  let mut out = "";
+  let mut current_next = next;
+  let mut failed = false;
+  let mut error = "";
+  let mut i = 0;
+  while i < len(xs) && !failed {
+    let compiled = llvm_compile_expr(xs[i], env, fns, current_next);
+    if compiled.failed {
+      failed = true;
+      error = compiled.err;
+    } else {
+      out = concat(out, compiled.out);
+      values[i] = compiled.value;
+      types[i] = compiled.typ;
+      current_next = compiled.next;
+    };
+    i = i + 1;
+  }
+  if failed {
+    llvm_expr_error(current_next, error)
+  } else {
+    let composite = llvm_temp("t", current_next);
+    out = concat(out, concat(concat(concat("  ", composite), " = call i8* @heme_composite_alloc(i32 "), concat(int_to_string(len(xs)), ")\n")));
+    let mut j = 0;
+    while j < len(xs) {
+      let suffix = llvm_storage_suffix(types[j]);
+      out = concat(out, concat(concat(concat(concat(concat(concat(concat(concat("  call void @heme_composite_set_", suffix), "(i8* "), composite), ", i32 "), int_to_string(j)), ", "), llvm_type_name(types[j])), " "));
+      out = concat(out, concat(values[j], ")\n"));
+      j = j + 1;
+    }
+    { out: out, next: current_next + 1, value: composite, typ: result_type, err: "", failed: false, terminated: false }
+  }
+}
+
+fn llvm_str_less(a: str, b: str) -> bool {
+  let mut i = 0;
+  let mut out = false;
+  let mut decided = false;
+  while !decided {
+    if i >= len(a) && i >= len(b) {
+      decided = true;
+    } else {
+      if i >= len(a) {
+        out = true;
+        decided = true;
+      } else {
+        if i >= len(b) {
+          out = false;
+          decided = true;
+        } else {
+          if a[i] != b[i] {
+            out = a[i] < b[i];
+            decided = true;
+          } else {
+          };
+        }
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_copy_record_fields(fields: [mut RecordFieldNode]) -> [mut RecordFieldNode] {
+  let mut out = array(len(fields), RecordFieldNode::RecordField({ name: "", value: ExprNode::EInt(0) }));
+  let mut i = 0;
+  while i < len(fields) {
+    out[i] = fields[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_sort_record_fields(fields: [mut RecordFieldNode]) -> [mut RecordFieldNode] {
+  let mut out = llvm_copy_record_fields(fields);
+  let mut i = 0;
+  while i < len(out) {
+    let mut j = i + 1;
+    while j < len(out) {
+      match out[i] {
+        RecordFieldNode::RecordField(a) => {
+          match out[j] {
+            RecordFieldNode::RecordField(b) => {
+              if llvm_str_less(b.name, a.name) {
+                let tmp = out[i];
+                out[i] = out[j];
+                out[j] = tmp;
+              } else {
+              };
+            }
+          };
+        }
+      };
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_copy_type_fields(fields: [mut TypeFieldNode]) -> [mut TypeFieldNode] {
+  let mut out = array(len(fields), TypeFieldNode::TypeField({ name: "", typ: TypeNode::TNever }));
+  let mut i = 0;
+  while i < len(fields) {
+    out[i] = fields[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_sort_type_fields(fields: [mut TypeFieldNode]) -> [mut TypeFieldNode] {
+  let mut out = llvm_copy_type_fields(fields);
+  let mut i = 0;
+  while i < len(out) {
+    let mut j = i + 1;
+    while j < len(out) {
+      match out[i] {
+        TypeFieldNode::TypeField(a) => {
+          match out[j] {
+            TypeFieldNode::TypeField(b) => {
+              if llvm_str_less(b.name, a.name) {
+                let tmp = out[i];
+                out[i] = out[j];
+                out[j] = tmp;
+              } else {
+              };
+            }
+          };
+        }
+      };
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_normalize_type(typ: TypeNode) -> TypeNode {
+  match typ {
+    TypeNode::TRecord(fields) => { TypeNode::TRecord(llvm_sort_type_fields(fields)) }
+    TypeNode::TI32 => { typ }
+    TypeNode::TI64 => { typ }
+    TypeNode::TBool => { typ }
+    TypeNode::TStr => { typ }
+    TypeNode::TUnit => { typ }
+    TypeNode::TNever => { typ }
+    TypeNode::TArray(x) => { typ }
+    TypeNode::TSlice(x) => { typ }
+    TypeNode::TMutSlice(x) => { typ }
+    TypeNode::TTuple(x) => { typ }
+    TypeNode::TEnum(x) => { typ }
+  }
+}
+
+fn llvm_record_exprs(input_fields: [mut RecordFieldNode]) -> [mut ExprNode] {
+  let fields = llvm_sort_record_fields(input_fields);
+  let mut out = array(len(fields), ExprNode::EInt(0));
+  let mut i = 0;
+  while i < len(fields) {
+    match fields[i] {
+      RecordFieldNode::RecordField(field) => {
+        out[i] = field.value;
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn llvm_record_field_index(fields: [mut TypeFieldNode], name: str, index: i32) -> i32 {
+  if index < len(fields) {
+    match fields[index] {
+      TypeFieldNode::TypeField(field) => {
+        if field.name == name { index } else { llvm_record_field_index(fields, name, index + 1) }
+      }
+    }
+  } else {
+    -1
+  }
+}
+
+fn llvm_compile_composite_get(target: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32, index: i32, typ: TypeNode) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let compiled = llvm_compile_expr(target, env, fns, next);
+  if compiled.failed {
+    compiled
+  } else {
+    let code = llvm_type_code(typ);
+    let suffix = llvm_storage_suffix(code);
+    let temp = llvm_temp("t", compiled.next);
+    let mut line = concat(compiled.out, "  ");
+    line = concat(line, temp);
+    line = concat(line, " = call ");
+    line = concat(line, llvm_type_name(code));
+    line = concat(line, " @heme_composite_get_");
+    line = concat(line, suffix);
+    line = concat(line, "(i8* ");
+    line = concat(line, compiled.value);
+    line = concat(line, ", i32 ");
+    line = concat(line, int_to_string(index));
+    line = concat(line, ")\n");
+    { out: line, next: compiled.next + 1, value: temp, typ: code, err: "", failed: false, terminated: false }
+  }
+}
+
 fn llvm_compile_conversion_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(args) != 1 {
     llvm_expr_error(next, "integer conversion expects one argument")
@@ -655,6 +1064,9 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       }
     }
     ExprNode::ECall(x) => {
+      if x.name == "tuple" {
+        llvm_compile_composite_literal(x.args, env, fns, next, 101)
+      } else {
       if x.name == "array" {
         llvm_compile_array_new(x.args, env, fns, next)
       } else {
@@ -710,6 +1122,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
             }
           }
         }
+      }
       }
       }
       }
@@ -842,9 +1255,44 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
         }
       }
     }
-    ExprNode::ETupleIndex(x) => { llvm_unsupported_expr(next) }
-    ExprNode::ERecord(xs) => { llvm_unsupported_expr(next) }
-    ExprNode::EField(x) => { llvm_unsupported_expr(next) }
+    ExprNode::ETupleIndex(x) => {
+      match llvm_infer_exact_expr(x.target, env, fns) {
+        TypeNode::TTuple(items) => {
+          if x.index < len(items) { llvm_compile_composite_get(x.target, env, fns, next, x.index, items[x.index]) } else { llvm_expr_error(next, "tuple index out of range") }
+        }
+        TypeNode::TI32 => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TI64 => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TBool => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TStr => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TUnit => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TNever => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TArray(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TSlice(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TMutSlice(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TRecord(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TEnum(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
+      }
+    }
+    ExprNode::ERecord(xs) => { llvm_compile_composite_literal(llvm_record_exprs(xs), env, fns, next, 100) }
+    ExprNode::EField(x) => {
+      match llvm_infer_exact_expr(x.target, env, fns) {
+        TypeNode::TRecord(fields) => {
+          let index = llvm_record_field_index(fields, x.name, 0);
+          if index < 0 { llvm_expr_error(next, concat("unknown record field ", x.name)) } else { llvm_compile_composite_get(x.target, env, fns, next, index, llvm_record_field_type(fields, x.name, 0)) }
+        }
+        TypeNode::TI32 => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TI64 => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TBool => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TStr => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TUnit => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TNever => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TArray(t) => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TSlice(t) => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TMutSlice(t) => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TTuple(t) => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TEnum(t) => { llvm_expr_error(next, "field access requires record target") }
+      }
+    }
     ExprNode::EEnumConstruct(x) => { llvm_unsupported_expr(next) }
     ExprNode::EMatch(x) => { llvm_unsupported_expr(next) }
   }
@@ -853,6 +1301,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
 fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   match stmt {
     StmtNode::SLet(x) => {
+      let exact_type = if x.has_type { llvm_normalize_type(x.typ) } else { llvm_infer_exact_expr(x.value, env, fns) };
       let value_type = if x.has_type { llvm_type_code(x.typ) } else { llvm_infer_expr(x.value, env, fns) };
       if value_type <= 0 {
         llvm_stmt_error(next, env, "self-hosted LLVM emitter only supports scalar local variables")
@@ -867,7 +1316,7 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
           {
             out: concat(concat(alloca_out, value.out), concat(concat(concat(concat("  store ", ty), " "), concat(value.value, ", ")), concat(concat(ty, "* "), concat(ptr, "\n")))),
             next: value.next,
-            env: LlvmEnv::LCons({ name: x.name, ptr: ptr, typ: value_type, parent: env }),
+            env: LlvmEnv::LCons({ name: x.name, ptr: ptr, typ: value_type, node: exact_type, parent: env }),
             value: "0",
             typ: 0,
             err: "",
@@ -995,7 +1444,7 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
       if cond.failed {
         llvm_stmt_error(cond.next, env, cond.err)
       } else {
-        let loop_env = LlvmEnv::LCons({ name: "$break", ptr: end_label, typ: 0, parent: LlvmEnv::LCons({ name: "$continue", ptr: cond_label, typ: 0, parent: env }) });
+        let loop_env = LlvmEnv::LCons({ name: "$break", ptr: end_label, typ: 0, node: TypeNode::TNever, parent: LlvmEnv::LCons({ name: "$continue", ptr: cond_label, typ: 0, node: TypeNode::TNever, parent: env }) });
         let body = llvm_compile_block(x.body, 0, loop_env, fns, cond.next, false);
         if body.failed {
           llvm_stmt_error(body.next, env, body.err)
@@ -1085,7 +1534,7 @@ fn llvm_bind_params(params: [mut ParamNode], index: i32, env: LlvmEnv, next: i32
         let ty = llvm_type_name(tycode);
         let alloca = concat(concat(concat(concat("  ", ptr), " = alloca "), ty), "\n");
         let store = concat(concat(concat(concat(concat(concat("  store ", ty), " %arg_"), p.name), ", "), concat(ty, "* ")), concat(ptr, "\n"));
-        llvm_bind_params(params, index + 1, LlvmEnv::LCons({ name: p.name, ptr: ptr, typ: tycode, parent: env }), next + 1, concat(out, concat(alloca, store)))
+        llvm_bind_params(params, index + 1, LlvmEnv::LCons({ name: p.name, ptr: ptr, typ: tycode, node: llvm_normalize_type(p.typ), parent: env }), next + 1, concat(out, concat(alloca, store)))
       }
     }
   } else {
@@ -1533,6 +1982,83 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "trap:\n");
   out = concat(out, "  call void @llvm.trap()\n");
   out = concat(out, "  unreachable\n");
+  out = concat(out, "}\n");
+  out = concat(out, "define internal i8* @heme_composite_alloc(i32 %fields) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %bytes32 = mul i32 %fields, 8\n");
+  out = concat(out, "  %bytes = zext i32 %bytes32 to i64\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %bytes)\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_composite_slot(i8* %composite, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %index64 = zext i32 %index to i64\n");
+  out = concat(out, "  %bytes = mul i64 %index64, 8\n");
+  out = concat(out, "  %slot = getelementptr i8, i8* %composite, i64 %bytes\n");
+  out = concat(out, "  ret i8* %slot\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_composite_set_i32(i8* %composite, i32 %index, i32 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
+  out = concat(out, "  store i32 %value, i32* %p\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i32 @heme_composite_get_i32(i8* %composite, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
+  out = concat(out, "  %v = load i32, i32* %p\n");
+  out = concat(out, "  ret i32 %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_composite_set_i64(i8* %composite, i32 %index, i64 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
+  out = concat(out, "  store i64 %value, i64* %p\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i64 @heme_composite_get_i64(i8* %composite, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
+  out = concat(out, "  %v = load i64, i64* %p\n");
+  out = concat(out, "  ret i64 %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_composite_set_bool(i8* %composite, i32 %index, i1 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %wide = zext i1 %value to i32\n");
+  out = concat(out, "  call void @heme_composite_set_i32(i8* %composite, i32 %index, i32 %wide)\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i1 @heme_composite_get_bool(i8* %composite, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %v = call i32 @heme_composite_get_i32(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %b = trunc i32 %v to i1\n");
+  out = concat(out, "  ret i1 %b\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_composite_set_ptr(i8* %composite, i32 %index, i8* %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
+  out = concat(out, "  store i8* %value, i8** %p\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_composite_get_ptr(i8* %composite, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
+  out = concat(out, "  %v = load i8*, i8** %p\n");
+  out = concat(out, "  ret i8* %v\n");
   out = concat(out, "}\n");
   out
 }

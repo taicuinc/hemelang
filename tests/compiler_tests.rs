@@ -316,6 +316,9 @@ fn main() -> i32 { i32(big(20i64) - 7i64) }
 ", 112),
         ("fn main() -> i32 { let xs = [4, 5, 6]; let mut ys = array(3, 7); ys[1] = 20; xs[0] + xs[1] + xs[2] + ys[0] + ys[1] + ys[2] + len(xs) }
 ", 52),
+        ("fn token(kind: i32, start: i32, len: i32) -> { kind: i32, start: i32, len: i32, wide: i64, tag: str } { { len: len, wide: 30i64, kind: kind, tag: \"id\", start: start } }
+fn main() -> i32 { let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64 } = token(7, 20, 3); let p = tuple(5, 20i64, true); t.kind + i32(t.wide) + len(t.tag) + t.start + t.len + p.0 + i32(p.1) + (if p.2 { 1 } else { 0 }) }
+", 88),
     ] {
         let input = temp_path("selfhost-llvm-input.heme");
         let ir = temp_path("selfhost-llvm-output.ll");
