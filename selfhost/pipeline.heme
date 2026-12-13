@@ -5,12 +5,179 @@ enum FrontendResult {
   FrontendError(str)
 }
 
+fn stamp_exprs_origin(xs: [mut ExprNode], origin_id: i32) -> [mut ExprNode] {
+  let mut out = array(len(xs), dummy_expr());
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = stamp_expr_origin(xs[i], origin_id);
+    i = i + 1;
+  }
+  out
+}
+
+fn stamp_record_fields_origin(xs: [mut RecordFieldNode], origin_id: i32) -> [mut RecordFieldNode] {
+  let mut out = array(len(xs), RecordFieldNode::RecordField({ name: "", value: dummy_expr() }));
+  let mut i = 0;
+  while i < len(xs) {
+    match xs[i] {
+      RecordFieldNode::RecordField(f) => {
+        out[i] = RecordFieldNode::RecordField({ name: f.name, value: stamp_expr_origin(f.value, origin_id) });
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn stamp_arms_origin(xs: [mut MatchArmNode], origin_id: i32) -> [mut MatchArmNode] {
+  let mut out = array(len(xs), MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, span: span_none(), variant: "" }));
+  let mut i = 0;
+  while i < len(xs) {
+    match xs[i] {
+      MatchArmNode::Arm(a) => {
+        out[i] = MatchArmNode::Arm({
+          binding: a.binding,
+          body: stamp_stmts_origin(a.body, origin_id),
+          enum_name: a.enum_name,
+          has_binding: a.has_binding,
+          span: span_with_origin(a.span, origin_id),
+          variant: a.variant
+        });
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn stamp_expr_origin(expr: ExprNode, origin_id: i32) -> ExprNode {
+  match expr {
+    ExprNode::EInt(x) => { ExprNode::EInt(x) }
+    ExprNode::EI64(x) => { ExprNode::EI64(x) }
+    ExprNode::EBool(x) => { ExprNode::EBool(x) }
+    ExprNode::EString(x) => { ExprNode::EString(x) }
+    ExprNode::EVar(x) => { ExprNode::EVar(x) }
+    ExprNode::EUnary(x) => {
+      ExprNode::EUnary({ expr: stamp_expr_origin(x.expr, origin_id), op: x.op, span: span_with_origin(x.span, origin_id) })
+    }
+    ExprNode::EBinary(x) => {
+      ExprNode::EBinary({ left: stamp_expr_origin(x.left, origin_id), op: x.op, right: stamp_expr_origin(x.right, origin_id), span: span_with_origin(x.span, origin_id) })
+    }
+    ExprNode::ECall(x) => {
+      ExprNode::ECall({ args: stamp_exprs_origin(x.args, origin_id), name: x.name, span: span_with_origin(x.span, origin_id) })
+    }
+    ExprNode::EIf(x) => {
+      ExprNode::EIf({ cond: stamp_expr_origin(x.cond, origin_id), else_body: stamp_stmts_origin(x.else_body, origin_id), span: span_with_origin(x.span, origin_id), then_body: stamp_stmts_origin(x.then_body, origin_id) })
+    }
+    ExprNode::EArray(xs) => { ExprNode::EArray(stamp_exprs_origin(xs, origin_id)) }
+    ExprNode::EIndex(x) => {
+      ExprNode::EIndex({ index: stamp_expr_origin(x.index, origin_id), span: span_with_origin(x.span, origin_id), target: stamp_expr_origin(x.target, origin_id) })
+    }
+    ExprNode::ETupleIndex(x) => {
+      ExprNode::ETupleIndex({ index: x.index, span: span_with_origin(x.span, origin_id), target: stamp_expr_origin(x.target, origin_id) })
+    }
+    ExprNode::ERecord(xs) => { ExprNode::ERecord(stamp_record_fields_origin(xs, origin_id)) }
+    ExprNode::EField(x) => {
+      ExprNode::EField({ name: x.name, span: span_with_origin(x.span, origin_id), target: stamp_expr_origin(x.target, origin_id) })
+    }
+    ExprNode::EEnumConstruct(x) => {
+      ExprNode::EEnumConstruct({ enum_name: x.enum_name, has_payload: x.has_payload, payload: stamp_expr_origin(x.payload, origin_id), span: span_with_origin(x.span, origin_id), variant: x.variant })
+    }
+    ExprNode::EMatch(x) => {
+      ExprNode::EMatch({ arms: stamp_arms_origin(x.arms, origin_id), scrutinee: stamp_expr_origin(x.scrutinee, origin_id), span: span_with_origin(x.span, origin_id) })
+    }
+  }
+}
+
+fn stamp_stmt_origin(stmt: StmtNode, origin_id: i32) -> StmtNode {
+  match stmt {
+    StmtNode::SLet(x) => {
+      StmtNode::SLet({ has_type: x.has_type, mutable: x.mutable, name: x.name, span: span_with_origin(x.span, origin_id), typ: x.typ, value: stamp_expr_origin(x.value, origin_id) })
+    }
+    StmtNode::SExpr(x) => { StmtNode::SExpr(stamp_expr_origin(x, origin_id)) }
+    StmtNode::SFinal(x) => { StmtNode::SFinal(stamp_expr_origin(x, origin_id)) }
+    StmtNode::SAssign(x) => {
+      StmtNode::SAssign({ name: x.name, span: span_with_origin(x.span, origin_id), value: stamp_expr_origin(x.value, origin_id) })
+    }
+    StmtNode::SIndexAssign(x) => {
+      StmtNode::SIndexAssign({ index: stamp_expr_origin(x.index, origin_id), span: span_with_origin(x.span, origin_id), target: stamp_expr_origin(x.target, origin_id), value: stamp_expr_origin(x.value, origin_id) })
+    }
+    StmtNode::SReturn(x) => { StmtNode::SReturn(stamp_expr_origin(x, origin_id)) }
+    StmtNode::SWhile(x) => {
+      StmtNode::SWhile({ body: stamp_stmts_origin(x.body, origin_id), cond: stamp_expr_origin(x.cond, origin_id), span: span_with_origin(x.span, origin_id) })
+    }
+    StmtNode::SBreak => { StmtNode::SBreak }
+    StmtNode::SContinue => { StmtNode::SContinue }
+  }
+}
+
+fn stamp_stmts_origin(xs: [mut StmtNode], origin_id: i32) -> [mut StmtNode] {
+  let mut out = array(len(xs), dummy_stmt());
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = stamp_stmt_origin(xs[i], origin_id);
+    i = i + 1;
+  }
+  out
+}
+
+fn stamp_params_origin(xs: [mut ParamNode], origin_id: i32) -> [mut ParamNode] {
+  let mut out = array(len(xs), dummy_param());
+  let mut i = 0;
+  while i < len(xs) {
+    match xs[i] {
+      ParamNode::Param(p) => {
+        out[i] = ParamNode::Param({ name: p.name, span: span_with_origin(p.span, origin_id), typ: p.typ });
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn stamp_function_origin(f: FunctionNode, origin_id: i32) -> FunctionNode {
+  match f {
+    FunctionNode::Function(x) => {
+      FunctionNode::Function({
+        body: stamp_stmts_origin(x.body, origin_id),
+        effects: x.effects,
+        name: x.name,
+        params: stamp_params_origin(x.params, origin_id),
+        return_type: x.return_type,
+        span: span_with_origin(x.span, origin_id)
+      })
+    }
+  }
+}
+
+fn stamp_module_functions_origin(module: ModuleNode, origin_id: i32) -> ModuleNode {
+  match module {
+    ModuleNode::Module(m) => {
+      let mut out = array(len(m.functions), dummy_function());
+      let mut i = 0;
+      while i < len(m.functions) {
+        out[i] = stamp_function_origin(m.functions[i], origin_id);
+        i = i + 1;
+      }
+      ModuleNode::Module({
+        enums: m.enums,
+        functions: out,
+        imports: m.imports,
+        origins: m.origins,
+        span: span_with_origin(m.span, origin_id)
+      })
+    }
+  }
+}
+
 # Phase 0 identity hook for Phase 3 macro expansion (selfhost/expand.heme).
+# Preserves AST source spans and the module OriginTable.
 fn expand_module(module: ModuleNode) -> FrontendResult {
   FrontendResult::FrontendOk(module)
 }
 
 # Phase 0 identity hook for Phase 2 template specialization (selfhost/specialize.heme).
+# Preserves AST source spans and the module OriginTable.
 fn specialize_module(module: ModuleNode) -> FrontendResult {
   FrontendResult::FrontendOk(module)
 }
@@ -27,11 +194,15 @@ fn run_frontend_passes(module: ModuleNode) -> FrontendResult {
   }
 }
 
-fn compile_frontend_source(source: str) -> FrontendResult {
-  match parse_module_source(source) {
+fn compile_frontend_source_with_path(path: str, source: str) -> FrontendResult {
+  match parse_module_source_with_path(path, source) {
     ModuleResult::Error(message) => { FrontendResult::FrontendError(message) }
     ModuleResult::ModuleOk(parsed) => { run_frontend_passes(parsed.value) }
   }
+}
+
+fn compile_frontend_source(source: str) -> FrontendResult {
+  compile_frontend_source_with_path("<source>", source)
 }
 
 fn compile_frontend_file(path: str) -> FrontendResult with fs {

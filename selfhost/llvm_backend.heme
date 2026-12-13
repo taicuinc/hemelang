@@ -1028,7 +1028,7 @@ fn llvm_compile_composite_get(in_buf: { chunks: [mut str], meta: [mut i32] }, ta
   }
 }
 
-fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { scrutinee: ExprNode, arms: [mut MatchArmNode] }, env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span }, env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let scrutinee = node.scrutinee;
   let arms = node.arms;
   let result_type = llvm_type_code(result_node);
@@ -1252,12 +1252,12 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprN
       if x.op == "&&" {
         let then_body = array(1, StmtNode::SFinal(x.right));
         let else_body = array(1, StmtNode::SFinal(ExprNode::EBool(false)));
-        llvm_compile_expr(in_buf, ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
+        llvm_compile_expr(in_buf, ExprNode::EIf({ cond: x.left, else_body: else_body, span: x.span, then_body: then_body }), env, fns, next)
       } else {
       if x.op == "||" {
         let then_body = array(1, StmtNode::SFinal(ExprNode::EBool(true)));
         let else_body = array(1, StmtNode::SFinal(x.right));
-        llvm_compile_expr(in_buf, ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
+        llvm_compile_expr(in_buf, ExprNode::EIf({ cond: x.left, else_body: else_body, span: x.span, then_body: then_body }), env, fns, next)
       } else {
         let left = llvm_compile_expr(in_buf, x.left, env, fns, next);
         if left.failed {
