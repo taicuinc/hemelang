@@ -44,7 +44,7 @@ fn llvm_type_code(typ: TypeNode) -> i32 {
     TypeNode::TI32 => { 1 }
     TypeNode::TI64 => { 2 }
     TypeNode::TBool => { 3 }
-    TypeNode::TStr => { -1 }
+    TypeNode::TStr => { 4 }
     TypeNode::TUnit => { 0 }
     TypeNode::TNever => { 0 }
     TypeNode::TArray(x) => { -1 }
@@ -66,7 +66,11 @@ fn llvm_type_name(code: i32) -> str {
       if code == 3 {
         "i1"
       } else {
-        "void"
+        if code == 4 {
+          "i8*"
+        } else {
+          "void"
+        }
       }
     }
   }
@@ -161,7 +165,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     ExprNode::EInt(x) => { 1 }
     ExprNode::EI64(x) => { 2 }
     ExprNode::EBool(x) => { 3 }
-    ExprNode::EString(x) => { -1 }
+    ExprNode::EString(x) => { 4 }
     ExprNode::EVar(name) => {
       let found = llvm_lookup(env, name);
       if found.found { found.typ } else { -1 }
@@ -178,7 +182,13 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     }
     ExprNode::ECall(x) => {
       if x.name == "i32" { 1 } else {
-        if x.name == "i64" { 2 } else { llvm_fn_ret(fns, x.name) }
+        if x.name == "i64" { 2 } else {
+          if x.name == "len" { 1 } else {
+            if x.name == "concat" || x.name == "substring" || x.name == "byte_string" { 4 } else {
+              if x.name == "print" { 0 } else { llvm_fn_ret(fns, x.name) }
+            }
+          }
+        }
       }
     }
     ExprNode::EIf(x) => {
@@ -192,6 +202,108 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     ExprNode::EField(x) => { -1 }
     ExprNode::EEnumConstruct(x) => { -1 }
     ExprNode::EMatch(x) => { -1 }
+  }
+}
+
+fn llvm_compile_string_literal(value: str, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let raw = llvm_temp("t", next);
+  let lenptr = llvm_temp("t", next + 1);
+  let mut out = concat(concat(concat(concat("  ", raw), " = call i8* @malloc(i64 "), int_to_string(len(value) + 5)), ")\n");
+  out = concat(out, concat(concat(concat(concat(concat("  ", lenptr), " = bitcast i8* "), raw), " to i32*\n"), ""));
+  out = concat(out, concat(concat(concat("  store i32 ", int_to_string(len(value))), ", i32* "), concat(lenptr, "\n")));
+  let mut i = 0;
+  let mut use_next = next + 2;
+  while i < len(value) {
+    let ptr = llvm_temp("t", use_next);
+    out = concat(out, concat(concat(concat(concat(concat(concat("  ", ptr), " = getelementptr i8, i8* "), raw), ", i64 "), int_to_string(4 + i)), "\n"));
+    out = concat(out, concat(concat(concat("  store i8 ", int_to_string(value[i])), ", i8* "), concat(ptr, "\n")));
+    use_next = use_next + 1;
+    i = i + 1;
+  }
+  let endptr = llvm_temp("t", use_next);
+  out = concat(out, concat(concat(concat(concat(concat(concat("  ", endptr), " = getelementptr i8, i8* "), raw), ", i64 "), int_to_string(4 + len(value))), "\n"));
+  out = concat(out, concat("  store i8 0, i8* ", concat(endptr, "\n")));
+  { out: out, next: use_next + 1, value: raw, typ: 4, err: "", failed: false, terminated: false }
+}
+
+fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, argc: i32 } {
+  if name == "len" {
+    { valid: true, ret: 1, symbol: "@heme_str_len", argc: 1 }
+  } else {
+    if name == "concat" {
+      { valid: true, ret: 4, symbol: "@heme_str_concat", argc: 2 }
+    } else {
+      if name == "substring" {
+        { valid: true, ret: 4, symbol: "@heme_str_substring", argc: 3 }
+      } else {
+        if name == "byte_string" {
+          { valid: true, ret: 4, symbol: "@heme_byte_string", argc: 1 }
+        } else {
+          if name == "print" {
+            { valid: true, ret: 0, symbol: "@heme_print", argc: 1 }
+          } else {
+            { valid: false, ret: 0, symbol: "", argc: 0 }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let info = llvm_builtin_call_info(name);
+  if !info.valid {
+    llvm_expr_error(next, concat("unknown builtin ", name))
+  } else {
+    if len(args) != info.argc {
+      llvm_expr_error(next, concat("wrong argument count for ", name))
+    } else {
+      let mut out = "";
+      let mut operands = "";
+      let mut argnext = next;
+      let mut failed = false;
+      let mut error = "";
+      let mut i = 0;
+      while i < len(args) && !failed {
+        let compiled = llvm_compile_expr(args[i], env, fns, argnext);
+        if compiled.failed {
+          failed = true;
+          error = compiled.err;
+        } else {
+          out = concat(out, compiled.out);
+          argnext = compiled.next;
+          let piece = concat(concat(llvm_type_name(compiled.typ), " "), compiled.value);
+          if i == 0 { operands = piece; } else { operands = concat(operands, concat(", ", piece)); };
+        };
+        i = i + 1;
+      }
+      if failed {
+        llvm_expr_error(argnext, error)
+      } else {
+        if info.ret == 0 {
+          {
+            out: concat(concat(concat(concat(out, "  call void "), info.symbol), "("), concat(operands, ")\n")),
+            next: argnext,
+            value: "0",
+            typ: 0,
+            err: "",
+            failed: false,
+            terminated: false
+          }
+        } else {
+          let temp = llvm_temp("t", argnext);
+          {
+            out: concat(concat(concat(concat(concat(concat(concat(out, "  "), temp), " = call "), llvm_type_name(info.ret)), concat(" ", info.symbol)), "("), concat(operands, ")\n")),
+            next: argnext + 1,
+            value: temp,
+            typ: info.ret,
+            err: "",
+            failed: false,
+            terminated: false
+          }
+        }
+      }
+    }
   }
 }
 
@@ -251,7 +363,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
         { out: "", next: next, value: "false", typ: 3, err: "", failed: false, terminated: false }
       }
     }
-    ExprNode::EString(value) => { llvm_expr_error(next, "self-hosted LLVM emitter does not support strings yet") }
+    ExprNode::EString(value) => { llvm_compile_string_literal(value, next) }
     ExprNode::EVar(name) => {
       let found = llvm_lookup(env, name);
       if found.found {
@@ -322,6 +434,23 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
           if right.failed {
             right
           } else {
+          if left.typ == 4 && (x.op == "==" || x.op == "!=") {
+            let temp = llvm_temp("t", right.next);
+            let mut line = concat(concat(left.out, right.out), "  ");
+            line = concat(line, temp);
+            line = concat(line, " = call i1 @heme_str_eq(i8* ");
+            line = concat(line, left.value);
+            line = concat(line, ", i8* ");
+            line = concat(line, right.value);
+            line = concat(line, ")\n");
+            if x.op == "==" {
+              { out: line, next: right.next + 1, value: temp, typ: 3, err: "", failed: false, terminated: false }
+            } else {
+              let inv = llvm_temp("t", right.next + 1);
+              line = concat(line, concat(concat(concat("  ", inv), " = xor i1 "), concat(temp, ", true\n")));
+              { out: line, next: right.next + 2, value: inv, typ: 3, err: "", failed: false, terminated: false }
+            }
+          } else {
             let temp = llvm_temp("t", right.next);
             let ty = llvm_type_name(left.typ);
             let opname = if x.op == "+" { "add" } else {
@@ -383,8 +512,12 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
         }
       }
       }
+      }
     }
     ExprNode::ECall(x) => {
+      if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "print" {
+        llvm_compile_builtin_call(x.name, x.args, env, fns, next)
+      } else {
       if x.name == "i32" || x.name == "i64" {
         llvm_compile_conversion_call(x.name, x.args, env, fns, next)
       } else {
@@ -434,6 +567,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
             }
           }
         }
+      }
       }
       }
     }
@@ -505,7 +639,32 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       }
     }
     ExprNode::EArray(xs) => { llvm_unsupported_expr(next) }
-    ExprNode::EIndex(x) => { llvm_unsupported_expr(next) }
+    ExprNode::EIndex(x) => {
+      if llvm_infer_expr(x.target, env, fns) == 4 {
+        let target = llvm_compile_expr(x.target, env, fns, next);
+        if target.failed {
+          target
+        } else {
+          let index = llvm_compile_expr(x.index, env, fns, target.next);
+          if index.failed {
+            index
+          } else {
+            let temp = llvm_temp("t", index.next);
+            {
+              out: concat(concat(target.out, index.out), concat(concat(concat(concat("  ", temp), " = call i32 @heme_str_get(i8* "), target.value), concat(", i32 ", concat(index.value, ")\n")))),
+              next: index.next + 1,
+              value: temp,
+              typ: 1,
+              err: "",
+              failed: false,
+              terminated: false
+            }
+          }
+        }
+      } else {
+        llvm_expr_error(next, "self-hosted LLVM emitter only supports string indexing")
+      }
+    }
     ExprNode::ETupleIndex(x) => { llvm_unsupported_expr(next) }
     ExprNode::ERecord(xs) => { llvm_unsupported_expr(next) }
     ExprNode::EField(x) => { llvm_unsupported_expr(next) }
@@ -759,6 +918,133 @@ fn llvm_compile_functions(functions: [mut FunctionNode], index: i32, fns: LlvmFn
   }
 }
 
+fn llvm_runtime_prelude() -> str {
+  let mut out = "";
+  out = concat(out, "declare i8* @malloc(i64)\n");
+  out = concat(out, "declare i8* @memcpy(i8*, i8*, i64)\n");
+  out = concat(out, "declare i32 @memcmp(i8*, i8*, i64)\n");
+  out = concat(out, "declare i64 @write(i32, i8*, i64)\n");
+  out = concat(out, "declare void @llvm.trap()\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i32 @heme_str_len(i8* %s) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %p = bitcast i8* %s to i32*\n");
+  out = concat(out, "  %v = load i32, i32* %p\n");
+  out = concat(out, "  ret i32 %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_str_concat(i8* %a, i8* %b) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %la = call i32 @heme_str_len(i8* %a)\n");
+  out = concat(out, "  %lb = call i32 @heme_str_len(i8* %b)\n");
+  out = concat(out, "  %sum = add i32 %la, %lb\n");
+  out = concat(out, "  %sum64 = zext i32 %sum to i64\n");
+  out = concat(out, "  %allocsize = add i64 %sum64, 5\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
+  out = concat(out, "  store i32 %sum, i32* %outlenp\n");
+  out = concat(out, "  %la64 = zext i32 %la to i64\n");
+  out = concat(out, "  %lb64 = zext i32 %lb to i64\n");
+  out = concat(out, "  %dst0 = getelementptr i8, i8* %out, i64 4\n");
+  out = concat(out, "  %srca = getelementptr i8, i8* %a, i64 4\n");
+  out = concat(out, "  %copya = call i8* @memcpy(i8* %dst0, i8* %srca, i64 %la64)\n");
+  out = concat(out, "  %off1 = add i64 %la64, 4\n");
+  out = concat(out, "  %dst1 = getelementptr i8, i8* %out, i64 %off1\n");
+  out = concat(out, "  %srcb = getelementptr i8, i8* %b, i64 4\n");
+  out = concat(out, "  %copyb = call i8* @memcpy(i8* %dst1, i8* %srcb, i64 %lb64)\n");
+  out = concat(out, "  %nulloff = add i64 %off1, %lb64\n");
+  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  out = concat(out, "  store i8 0, i8* %nulp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i32 @heme_str_get(i8* %s, i32 %i) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %len = call i32 @heme_str_len(i8* %s)\n");
+  out = concat(out, "  %ok = icmp ult i32 %i, %len\n");
+  out = concat(out, "  br i1 %ok, label %in, label %trap\n");
+  out = concat(out, "in:\n");
+  out = concat(out, "  %i64 = zext i32 %i to i64\n");
+  out = concat(out, "  %off = add i64 %i64, 4\n");
+  out = concat(out, "  %p = getelementptr i8, i8* %s, i64 %off\n");
+  out = concat(out, "  %b = load i8, i8* %p\n");
+  out = concat(out, "  %v = zext i8 %b to i32\n");
+  out = concat(out, "  ret i32 %v\n");
+  out = concat(out, "trap:\n");
+  out = concat(out, "  call void @llvm.trap()\n");
+  out = concat(out, "  unreachable\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i1 @heme_str_eq(i8* %a, i8* %b) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %la = call i32 @heme_str_len(i8* %a)\n");
+  out = concat(out, "  %lb = call i32 @heme_str_len(i8* %b)\n");
+  out = concat(out, "  %same = icmp eq i32 %la, %lb\n");
+  out = concat(out, "  br i1 %same, label %compare, label %false\n");
+  out = concat(out, "compare:\n");
+  out = concat(out, "  %la64 = zext i32 %la to i64\n");
+  out = concat(out, "  %pa = getelementptr i8, i8* %a, i64 4\n");
+  out = concat(out, "  %pb = getelementptr i8, i8* %b, i64 4\n");
+  out = concat(out, "  %cmp = call i32 @memcmp(i8* %pa, i8* %pb, i64 %la64)\n");
+  out = concat(out, "  %eq = icmp eq i32 %cmp, 0\n");
+  out = concat(out, "  ret i1 %eq\n");
+  out = concat(out, "false:\n");
+  out = concat(out, "  ret i1 false\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_str_substring(i8* %s, i32 %start, i32 %count) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %len = call i32 @heme_str_len(i8* %s)\n");
+  out = concat(out, "  %startok = icmp ule i32 %start, %len\n");
+  out = concat(out, "  %end = add i32 %start, %count\n");
+  out = concat(out, "  %endok = icmp ule i32 %end, %len\n");
+  out = concat(out, "  %ok = and i1 %startok, %endok\n");
+  out = concat(out, "  br i1 %ok, label %copy, label %trap\n");
+  out = concat(out, "copy:\n");
+  out = concat(out, "  %count64 = zext i32 %count to i64\n");
+  out = concat(out, "  %allocsize = add i64 %count64, 5\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
+  out = concat(out, "  store i32 %count, i32* %outlenp\n");
+  out = concat(out, "  %start64 = zext i32 %start to i64\n");
+  out = concat(out, "  %srcoff = add i64 %start64, 4\n");
+  out = concat(out, "  %src = getelementptr i8, i8* %s, i64 %srcoff\n");
+  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
+  out = concat(out, "  %copyed = call i8* @memcpy(i8* %dst, i8* %src, i64 %count64)\n");
+  out = concat(out, "  %nulloff = add i64 %count64, 4\n");
+  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  out = concat(out, "  store i8 0, i8* %nulp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "trap:\n");
+  out = concat(out, "  call void @llvm.trap()\n");
+  out = concat(out, "  unreachable\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_byte_string(i32 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 6)\n");
+  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
+  out = concat(out, "  store i32 1, i32* %outlenp\n");
+  out = concat(out, "  %byte = trunc i32 %value to i8\n");
+  out = concat(out, "  %p = getelementptr i8, i8* %out, i64 4\n");
+  out = concat(out, "  store i8 %byte, i8* %p\n");
+  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 5\n");
+  out = concat(out, "  store i8 0, i8* %nulp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_print(i8* %s) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %len = call i32 @heme_str_len(i8* %s)\n");
+  out = concat(out, "  %len64 = zext i32 %len to i64\n");
+  out = concat(out, "  %p = getelementptr i8, i8* %s, i64 4\n");
+  out = concat(out, "  %written = call i64 @write(i32 1, i8* %p, i64 %len64)\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out
+}
+
 fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
   match module {
     ModuleNode::Module(m) => {
@@ -773,7 +1059,7 @@ fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
           if compiled.failed {
             LlvmResult::LlvmError(compiled.err)
           } else {
-            LlvmResult::LlvmOk(concat("target triple = \"x86_64-pc-linux-gnu\"\n\n", compiled.out))
+            LlvmResult::LlvmOk(concat(concat("target triple = \"x86_64-pc-linux-gnu\"\n\n", llvm_runtime_prelude()), compiled.out))
           }
         }
       }

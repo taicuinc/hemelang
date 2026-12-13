@@ -312,6 +312,8 @@ fn main() -> i32 { if alpha(102) { 42 } else { 1 } }
         ("fn big(n: i64) -> i64 { n * 3i64 + 7i64 }
 fn main() -> i32 { i32(big(20i64) - 7i64) }
 ", 60),
+        ("fn main() -> i32 with console { let s = substring(\"abcdef\", 2, 3); let eq = if s == \"cde\" { 10 } else { 1 }; print(s); eq + len(s) + s[0] }
+", 112),
     ] {
         let input = temp_path("selfhost-llvm-input.heme");
         let ir = temp_path("selfhost-llvm-output.ll");
