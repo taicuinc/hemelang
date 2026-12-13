@@ -20,6 +20,7 @@ enum SourceFileLookup {
 
 enum OriginKind {
   OriginSource,
+  OriginComptime,
   OriginMacroExpand,
   OriginSpecialize,
   OriginSynthetic
@@ -290,6 +291,7 @@ fn format_span_location(table: OriginTable, span: Span) -> str {
 fn origin_kind_name(kind: OriginKind) -> str {
   match kind {
     OriginKind::OriginSource => { "source" }
+    OriginKind::OriginComptime => { "comptime" }
     OriginKind::OriginMacroExpand => { "macro" }
     OriginKind::OriginSpecialize => { "specialization" }
     OriginKind::OriginSynthetic => { "synthetic" }
