@@ -2113,15 +2113,14 @@ fn ct_eval_block(
           };
         } else {
           let root = ct_root_var_name(sia.target);
-          if len(root) == 0 {
-            return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be rooted in a local variable in comptime"));
+          if len(root) > 0 {
+            match ct_env_get(cur_env, root) {
+              CtBindingLookup::CBindMissing => {
+                return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot index-assign to undefined or const ", root)));
+              }
+              CtBindingLookup::CBindFound(b) => { }
+            };
           } else { };
-          match ct_env_get(cur_env, root) {
-            CtBindingLookup::CBindMissing => {
-              return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot index-assign to undefined or const ", root)));
-            }
-            CtBindingLookup::CBindFound(b) => { }
-          };
         };
         match ct_eval_expr(sia.target, cur_env, ctx, sia.span, cur_fuel) {
           CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }

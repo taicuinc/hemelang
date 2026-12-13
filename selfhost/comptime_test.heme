@@ -327,9 +327,9 @@ fn test_array_aliasing_and_shared_results() -> i32 with console {
   let repro_expected = "fn main() -> i32 {\n  7\n}\n";
   errors = errors + expect_ok_canonical_eq("alias_repro.heme", repro_src, "alias_repro_exp.heme", repro_expected);
 
-  # 2. Aliasing through helper call, record field, nested array, and array(2, a)
-  let complex_alias_src = "fn write0(xs: [mut i32], v: i32) -> i32 {\n  let mut m = xs;\n  m[0] = v;\n  0\n}\nfn main() -> i32 {\n  comptime {\n    let mut a = array(2, 0);\n    let mut b = a;\n    write0(b, 10);\n    let r = { xs: a };\n    r.xs[1] = 5;\n    let mut c = array(1, 0);\n    let mut dup = array(2, c);\n    dup[0][0] = 7;\n    a[0] + a[1] + dup[1][0]\n  }\n}\n";
-  let complex_alias_expected = "fn write0(xs: [mut i32], v: i32) -> i32 {\n  let mut m = xs;\n  m[0] = v;\n  0\n}\nfn main() -> i32 {\n  22\n}\n";
+  # 2. Aliasing through helper call, returned array view, record field, nested array, and array(2, a)
+  let complex_alias_src = "fn write0(xs: [mut i32], v: i32) -> i32 {\n  let mut m = xs;\n  m[0] = v;\n  0\n}\nfn view(xs: [mut i32]) -> [mut i32] {\n  xs\n}\nfn main() -> i32 {\n  comptime {\n    let mut a = array(2, 0);\n    let mut b = a;\n    write0(b, 10);\n    let r = { xs: a };\n    r.xs[1] = 5;\n    let mut c = array(1, 0);\n    let mut dup = array(2, c);\n    view(dup[0])[0] = 7;\n    a[0] + a[1] + dup[1][0]\n  }\n}\n";
+  let complex_alias_expected = "fn write0(xs: [mut i32], v: i32) -> i32 {\n  let mut m = xs;\n  m[0] = v;\n  0\n}\nfn view(xs: [mut i32]) -> [mut i32] {\n  xs\n}\nfn main() -> i32 {\n  22\n}\n";
   errors = errors + expect_ok_canonical_eq("alias_complex.heme", complex_alias_src, "alias_complex_exp.heme", complex_alias_expected);
 
   # 3. Non-shared composite result after internal aliasing is accepted
