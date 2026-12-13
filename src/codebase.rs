@@ -109,6 +109,7 @@ fn referenced_type_names(typ: &Type, names: &mut HashSet<String>) {
         Type::Tuple(items) => for item in items { referenced_type_names(item, names); },
         Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => referenced_type_names(elem, names),
         Type::Record(fields) => for (_, item) in fields { referenced_type_names(item, names); },
+        Type::Borrow { elem, .. } => referenced_type_names(elem, names),
         _ => {}
     }
 }
@@ -125,6 +126,7 @@ fn called_functions(f: &Function) -> HashSet<String> {
                 walk_expr(right, names);
             }
             Expr::Unary(_, inner) => walk_expr(inner, names),
+            Expr::Borrow { target, .. } => walk_expr(target, names),
             Expr::If(cond, then_block, else_block) => {
                 walk_expr(cond, names);
                 walk_block(then_block, names);
@@ -181,6 +183,7 @@ fn type_dependencies(f: &Function) -> HashSet<String> {
                 walk_expr(right, names);
             }
             Expr::Unary(_, inner) => walk_expr(inner, names),
+            Expr::Borrow { target, .. } => walk_expr(target, names),
             Expr::If(cond, then_block, else_block) => {
                 walk_expr(cond, names);
                 walk_block(then_block, names);
@@ -378,6 +381,13 @@ fn pretty_expr(expr: &Expr) -> String {
                 pretty_block(&arm.body)
             )).collect::<Vec<_>>().join(" ")
         ),
+        Expr::Borrow { target, mutable } => {
+            if *mutable {
+                format!("(&mut {})", pretty_expr(target))
+            } else {
+                format!("(&{})", pretty_expr(target))
+            }
+        }
     }
 }
 
@@ -472,6 +482,11 @@ fn merge_expr(base: &Expr, ours: &Expr, theirs: &Expr) -> Option<Expr> {
     match (base, ours, theirs) {
         (Expr::Unary(bop, b), Expr::Unary(oop, o), Expr::Unary(top, t)) if bop == oop && bop == top => {
             merge_expr(b, o, t).map(|inner| Expr::Unary(oop.clone(), Box::new(inner)))
+        }
+        (Expr::Borrow { target: b, mutable: bm }, Expr::Borrow { target: o, mutable: om }, Expr::Borrow { target: t, mutable: tm })
+            if bm == om && bm == tm =>
+        {
+            merge_expr(b, o, t).map(|target| Expr::Borrow { target: Box::new(target), mutable: *om })
         }
         (Expr::Binary(bop, bl, br), Expr::Binary(oop, ol, or), Expr::Binary(top, tl, tr)) if bop == oop && bop == top => {
             let left = merge_expr(bl, ol, tl)?;
