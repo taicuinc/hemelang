@@ -2576,8 +2576,12 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     assert_eq!(old_rejected, ["unit-fn.heme"]);
 
     let input = temp_path("tir-wasm-input.heme");
-    // A unit-typed `let` (the bootstrap WASM backend emits an invalid module for it).
-    fs::write(&input, "fn touch(x: i32) -> unit { let y = x; }\nfn main() -> i32 { let u = touch(3); 42 }\n").unwrap();
+    // A unit-typed `let` (the bootstrap WASM backend emits an invalid module for it) and a unit parameter.
+    fs::write(
+        &input,
+        "fn touch(x: i32) -> unit { let y = x; }\nfn twice(u: unit, x: i32) -> i32 { let v = u; x * 2 }\nfn main() -> i32 { let u = touch(3); twice(u, 21) }\n",
+    )
+    .unwrap();
     let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
     assert_eq!(status.code(), Some(0));
     let tir = fs::read(&tir_out).unwrap();

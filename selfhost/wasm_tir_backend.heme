@@ -247,17 +247,19 @@ fn tw_block(buf: [mut i32], st: TwState, id: i32, depth: i32) -> TwEmit {
 
 fn tw_func_type(b: Builder, func: i32) -> TwEmit {
   let params = elab_func_params(b, func);
-  let mut out = push_uleb(wbuf_push(wbuf_new(16), 96), len(params));
+  let mut valtypes = wbuf_new(16);
   let mut i = 0;
   while i < len(params) {
     let ty = elab_local_ty(b, params[i]);
-    if !tw_scalar(ty) || tw_valtype(ty) == 0 {
+    if !tw_scalar(ty) {
       return tw_unsupported(concat(concat("parameter type in ", elab_func_name(b, func)), concat(": ", tir_type_text(elab_module(b), ty))));
     } else {
     };
-    out = wbuf_push(out, tw_valtype(ty));
+    if tw_valtype(ty) != 0 { valtypes = wbuf_push(valtypes, tw_valtype(ty)); } else {
+    };
     i = i + 1;
   }
+  let out = append_buf(push_uleb(wbuf_push(wbuf_new(16), 96), wbuf_len(valtypes)), valtypes);
   let ret = elab_func_ret(b, func);
   if !tw_scalar(ret) {
     return tw_unsupported(concat(concat("return type of ", elab_func_name(b, func)), concat(": ", tir_type_text(elab_module(b), ret))));
@@ -266,28 +268,45 @@ fn tw_func_type(b: Builder, func: i32) -> TwEmit {
   if tw_valtype(ret) == 0 { TwEmit::TwOk(wbuf_push(out, 0)) } else { TwEmit::TwOk(wbuf_bytes(out, [1, tw_valtype(ret)], 0)) }
 }
 
-# Params take wasm locals 0..n-1; the function's other value locals follow in LocalId order.
-fn tw_func_code(b: Builder, func: i32) -> TwEmit {
-  let locals = elab_local_count(b);
-  let mut slots = array(locals, 0 - 1);
-  let params = elab_func_params(b, func);
+# Value params take wasm locals 0..n-1; the function's other value locals follow
+# in LocalId order. Unit params and locals have no slot. LocalIds and LoopIds are
+# module-wide, so one slots/brk/cont table serves every function.
+fn tw_is_param(params: [mut i32], local: i32) -> bool {
   let mut i = 0;
   while i < len(params) {
-    slots[params[i]] = i;
+    if params[i] == local { return true; } else {
+    };
+    i = i + 1;
+  }
+  false
+}
+
+fn tw_func_code(b: Builder, func: i32, shared_slots: [mut i32], brk: [mut i32], cont: [mut i32]) -> TwEmit {
+  let locals = elab_local_count(b);
+  let mut slots = shared_slots;
+  let params = elab_func_params(b, func);
+  let mut nparams = 0;
+  let mut i = 0;
+  while i < len(params) {
+    if tw_valtype(elab_local_ty(b, params[i])) != 0 {
+      slots[params[i]] = nparams;
+      nparams = nparams + 1;
+    } else {
+    };
     i = i + 1;
   }
   let mut decls = wbuf_new(16);
   let mut extra = 0;
   i = 0;
   while i < locals {
-    if elab_local_func(b, i) == func && slots[i] < 0 {
+    if elab_local_func(b, i) == func && !tw_is_param(params, i) {
       let ty = elab_local_ty(b, i);
       if !tw_scalar(ty) {
         return tw_unsupported(concat(concat("local type in ", elab_func_name(b, func)), concat(": ", tir_type_text(elab_module(b), ty))));
       } else {
       };
       if tw_valtype(ty) != 0 {
-        slots[i] = len(params) + extra;
+        slots[i] = nparams + extra;
         extra = extra + 1;
         decls = wbuf_bytes(decls, [1, tw_valtype(ty)], 0);
       } else {
@@ -296,8 +315,7 @@ fn tw_func_code(b: Builder, func: i32) -> TwEmit {
     };
     i = i + 1;
   }
-  let loops = elab_loop_count(b);
-  let st = TwState::TwS({ b: b, brk: array(loops + 1, 0), cont: array(loops + 1, 0), slots: slots });
+  let st = TwState::TwS({ b: b, brk: brk, cont: cont, slots: slots });
   match tw_block(append_buf(push_uleb(wbuf_new(64), extra), decls), st, elab_func_body(b, func), 0) {
     TwEmit::TwError(message) => { TwEmit::TwError(concat(concat(message, " in "), elab_func_name(b, func))) }
     TwEmit::TwOk(body) => {
@@ -321,6 +339,9 @@ fn compile_tir_wasm(b: Builder) -> WasmResult {
   let mut funcs = push_uleb(wbuf_new(64), count);
   let mut codes = push_uleb(wbuf_new(256), count);
   let mut main_index = 0 - 1;
+  let slots = array(elab_local_count(b), 0 - 1);
+  let brk = array(elab_loop_count(b) + 1, 0);
+  let cont = array(elab_loop_count(b) + 1, 0);
   let mut i = 0;
   while i < count {
     if elab_func_name(b, i) == "main" { main_index = i; } else {
@@ -330,7 +351,7 @@ fn compile_tir_wasm(b: Builder) -> WasmResult {
       TwEmit::TwOk(entry) => { types = append_buf(types, entry); }
     };
     funcs = push_uleb(funcs, i);
-    match tw_func_code(b, i) {
+    match tw_func_code(b, i, slots, brk, cont) {
       TwEmit::TwError(message) => { return WasmResult::WasmError(message); }
       TwEmit::TwOk(code) => { codes = append_buf(codes, code); }
     };
