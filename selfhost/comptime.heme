@@ -1586,6 +1586,167 @@ fn ct_eval_expr(
   }
 }
 
+fn ct_eval_block_expr(
+  ex: ExprNode,
+  env: [mut CtBinding],
+  ctx: CtEvalCtx,
+  sspan: Span,
+  fuel: i32
+) -> CtBlockResult {
+  let origins = ct_ctx_origins(ctx);
+  match ex {
+    ExprNode::EIf(if_node) => {
+      match ct_eval_expr(if_node.cond, env, ctx, if_node.span, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(cres) => {
+          match cres.value {
+            ComptimeVal::CVBool(cv) => {
+              let branch = if cv { if_node.then_body } else { if_node.else_body };
+              match ct_eval_block(branch, cres.env, ctx, if_node.span, cres.fuel) {
+                CtBlockResult::CtBlockErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+                CtBlockResult::CtBlockOk(bres) => {
+                  let mut trimmed = array(len(cres.env), ct_dummy_binding());
+                  let mut k = 0;
+                  while k < len(cres.env) {
+                    trimmed[k] = bres.env[k];
+                    k = k + 1;
+                  }
+                  CtBlockResult::CtBlockOk({ env: trimmed, flow: bres.flow, fuel: bres.fuel, value: bres.value })
+                }
+              }
+            }
+            ComptimeVal::CVInt(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVI64(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVString(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVUnit => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVArray(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVTuple(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVRecord(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVEnum(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+          }
+        }
+      }
+    }
+    ExprNode::EMatch(mnode) => {
+      match ct_eval_expr(mnode.scrutinee, env, ctx, mnode.span, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(sres) => {
+          match sres.value {
+            ComptimeVal::CVEnum(ev) => {
+              let mut a = 0;
+              while a < len(mnode.arms) {
+                match mnode.arms[a] {
+                  MatchArmNode::Arm(arm) => {
+                    if arm.enum_name == ev.enum_name && arm.variant == ev.variant {
+                      let arm_env = if arm.has_binding {
+                        ct_push_binding(sres.env, CtBinding::CBind({ mutable: false, name: arm.binding, value: ev.payload }))
+                      } else {
+                        sres.env
+                      };
+                      match ct_eval_block(arm.body, arm_env, ctx, arm.span, sres.fuel) {
+                        CtBlockResult::CtBlockErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+                        CtBlockResult::CtBlockOk(bres) => {
+                          let mut trimmed = array(len(sres.env), ct_dummy_binding());
+                          let mut k = 0;
+                          while k < len(sres.env) {
+                            trimmed[k] = bres.env[k];
+                            k = k + 1;
+                          }
+                          return CtBlockResult::CtBlockOk({ env: trimmed, flow: bres.flow, fuel: bres.fuel, value: bres.value });
+                        }
+                      }
+                    } else { };
+                  }
+                };
+                a = a + 1;
+              }
+              CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "no matching arm in comptime match"))
+            }
+            ComptimeVal::CVInt(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVI64(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVBool(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVString(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVUnit => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVArray(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVTuple(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVRecord(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+          }
+        }
+      }
+    }
+    ExprNode::EInt(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVInt(x) }) }
+    ExprNode::EI64(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVI64(x) }) }
+    ExprNode::EBool(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVBool(x) }) }
+    ExprNode::EString(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVString(x) }) }
+    ExprNode::EVar(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EUnary(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EBinary(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::ECall(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EArray(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EIndex(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::ETupleIndex(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::ERecord(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EField(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EEnumConstruct(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+    ExprNode::EComptime(x) => {
+      match ct_eval_expr(ex, env, ctx, sspan, fuel) {
+        CtEvalResult::CtErr(msg) => { CtBlockResult::CtBlockErr(msg) }
+        CtEvalResult::CtOk(res) => { CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowNext, fuel: res.fuel, value: res.value }) }
+      }
+    }
+  }
+}
+
 fn ct_eval_block(
   stmts: [mut StmtNode],
   env: [mut CtBinding],
@@ -1625,132 +1786,32 @@ fn ct_eval_block(
         };
       }
       StmtNode::SExpr(ex) => {
-        # Special-case statement-position `if` so `break`/`continue`/`return` propagate cleanly!
-        match ex {
-          ExprNode::EIf(if_node) => {
-            match ct_eval_expr(if_node.cond, cur_env, ctx, if_node.span, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(cres) => {
-                match cres.value {
-                  ComptimeVal::CVBool(cv) => {
-                    let branch = if cv { if_node.then_body } else { if_node.else_body };
-                    match ct_eval_block(branch, cres.env, ctx, if_node.span, cres.fuel) {
-                      CtBlockResult::CtBlockErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-                      CtBlockResult::CtBlockOk(bres) => {
-                        let mut trimmed = array(len(cres.env), ct_dummy_binding());
-                        let mut k = 0;
-                        while k < len(cres.env) {
-                          trimmed[k] = bres.env[k];
-                          k = k + 1;
-                        }
-                        cur_env = trimmed;
-                        cur_fuel = bres.fuel;
-                        match bres.flow {
-                          CtFlow::FlowNext => { last_val = ComptimeVal::CVUnit; }
-                          CtFlow::FlowBreak => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowBreak, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
-                          CtFlow::FlowContinue => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowContinue, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
-                          CtFlow::FlowReturn(rv) => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowReturn(rv), fuel: cur_fuel, value: rv }); }
-                        }
-                      }
-                    }
-                  }
-                  ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                  ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
-                }
-              }
-            }
-          }
-          ExprNode::EInt(x) => { last_val = ComptimeVal::CVUnit; }
-          ExprNode::EI64(x) => { last_val = ComptimeVal::CVUnit; }
-          ExprNode::EBool(x) => { last_val = ComptimeVal::CVUnit; }
-          ExprNode::EString(x) => { last_val = ComptimeVal::CVUnit; }
-          ExprNode::EVar(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EUnary(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EBinary(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::ECall(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EArray(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EIndex(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::ETupleIndex(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::ERecord(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EField(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EEnumConstruct(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EMatch(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
-            }
-          }
-          ExprNode::EComptime(x) => {
-            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+        match ct_eval_block_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+          CtBlockResult::CtBlockErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtBlockResult::CtBlockOk(bres) => {
+            cur_env = bres.env;
+            cur_fuel = bres.fuel;
+            match bres.flow {
+              CtFlow::FlowNext => { last_val = ComptimeVal::CVUnit; }
+              CtFlow::FlowBreak => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowBreak, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
+              CtFlow::FlowContinue => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowContinue, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
+              CtFlow::FlowReturn(rv) => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowReturn(rv), fuel: cur_fuel, value: rv }); }
             }
           }
         };
       }
       StmtNode::SFinal(ex) => {
-        match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
-          CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
-          CtEvalResult::CtOk(res) => {
-            cur_env = res.env;
-            cur_fuel = res.fuel;
-            last_val = res.value;
+        match ct_eval_block_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+          CtBlockResult::CtBlockErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtBlockResult::CtBlockOk(bres) => {
+            cur_env = bres.env;
+            cur_fuel = bres.fuel;
+            match bres.flow {
+              CtFlow::FlowNext => { last_val = bres.value; }
+              CtFlow::FlowBreak => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowBreak, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
+              CtFlow::FlowContinue => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowContinue, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
+              CtFlow::FlowReturn(rv) => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowReturn(rv), fuel: cur_fuel, value: rv }); }
+            }
           }
         };
       }
