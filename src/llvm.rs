@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -786,7 +786,7 @@ impl<'m> FunctionCompiler<'m> {
     }
 }
 
-fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlobals) -> Result<String> {
+fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlobals, symbol_override: Option<&str>) -> Result<String> {
     let mut compiler = FunctionCompiler::new(module, strings);
     let mut params = Vec::new();
     for param in &function.params {
@@ -822,11 +822,13 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
         }
     }
     let result_type = llvm_type(&function.return_type)?;
-    let symbol = if function.name == "main" {
-        "heme_user_main".to_string()
-    } else {
-        format!("heme_{}", function.name)
-    };
+    let symbol = symbol_override.map(str::to_string).unwrap_or_else(|| {
+        if function.name == "main" {
+            "heme_user_main".to_string()
+        } else {
+            format!("heme_{}", function.name)
+        }
+    });
     let linkage = "internal ";
     let mut text = format!(
         "define {linkage}{result_type} @{symbol}({}) {{\n",
@@ -839,6 +841,106 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
     Ok(text)
 }
 
+
+
+fn expr_calls_function(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => false,
+        Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+            expr_calls_function(inner, name)
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            expr_calls_function(left, name) || expr_calls_function(right, name)
+        }
+        Expr::Call(call_name, args) => {
+            call_name == name || args.iter().any(|arg| expr_calls_function(arg, name))
+        }
+        Expr::If(cond, then_block, else_block) => {
+            expr_calls_function(cond, name)
+                || block_calls_function(then_block, name)
+                || block_calls_function(else_block, name)
+        }
+        Expr::ArrayLit(items) => items.iter().any(|item| expr_calls_function(item, name)),
+        Expr::RecordLit(fields) => fields.iter().any(|(_, value)| expr_calls_function(value, name)),
+        Expr::EnumConstruct { payload, .. } => payload
+            .as_ref()
+            .is_some_and(|payload| expr_calls_function(payload, name)),
+        Expr::Match(target, arms) => {
+            expr_calls_function(target, name)
+                || arms.iter().any(|arm| block_calls_function(&arm.body, name))
+        }
+    }
+}
+
+fn block_calls_function(block: &Block, name: &str) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Stmt::Let { expr, .. }
+        | Stmt::Assign { expr, .. }
+        | Stmt::Return(expr)
+        | Stmt::ExprStmt(expr)
+        | Stmt::FinalExpr(expr) => expr_calls_function(expr, name),
+        Stmt::While { cond, body } => {
+            expr_calls_function(cond, name) || block_calls_function(body, name)
+        }
+        Stmt::IndexAssign { array, index, expr } => {
+            expr_calls_function(array, name)
+                || expr_calls_function(index, name)
+                || expr_calls_function(expr, name)
+        }
+        Stmt::Break | Stmt::Continue => false,
+    })
+}
+
+fn memoization_candidate(function: &Function) -> bool {
+    function.effects.is_empty()
+        && function.params.len() == 1
+        && function.params[0].typ == Type::I32
+        && function.return_type == Type::I32
+        && function.name != "main"
+        && block_calls_function(&function.body, &function.name)
+}
+
+fn compile_memo_wrapper(function: &Function) -> String {
+    let name = &function.name;
+    format!(
+        r#"@heme_memo_{name} = internal global [3072 x i32] zeroinitializer
+
+define internal i32 @heme_{name}(i32 %arg_value) {{
+entry:
+  %masked = and i32 %arg_value, 1023
+  %slotbase = mul i32 %masked, 3
+  %base64 = zext i32 %slotbase to i64
+  %validptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %base64
+  %keyindex = add i64 %base64, 1
+  %keyptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %keyindex
+  %valid = load i32, i32* %validptr
+  %hasvalue = icmp ne i32 %valid, 0
+  br i1 %hasvalue, label %checkkey, label %miss
+
+checkkey:
+  %key = load i32, i32* %keyptr
+  %samekey = icmp eq i32 %key, %arg_value
+  br i1 %samekey, label %hit, label %miss
+
+hit:
+  %valueindex = add i64 %base64, 2
+  %valueptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %valueindex
+  %cached = load i32, i32* %valueptr
+  ret i32 %cached
+
+miss:
+  %result = call i32 @heme_impl_{name}(i32 %arg_value)
+  store i32 1, i32* %validptr
+  store i32 %arg_value, i32* %keyptr
+  %resultindex = add i64 %base64, 2
+  %resultptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %resultindex
+  store i32 %result, i32* %resultptr
+  ret i32 %result
+}}
+
+"#
+    )
+}
 
 fn collect_expr_strings(expr: &Expr, literals: &mut Vec<String>) {
     match expr {
@@ -1100,8 +1202,26 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
     let strings = collect_string_globals(module);
     let mut out = String::from("target triple = \"x86_64-pc-linux-gnu\"\n\n");
     out.push_str(&strings.definitions);
+    let memoized: HashSet<String> = module
+        .functions
+        .iter()
+        .filter(|function| memoization_candidate(function))
+        .map(|function| function.name.clone())
+        .collect();
     for function in &module.functions {
-        out.push_str(&compile_function(module, function, &strings)?);
+        if memoized.contains(&function.name) {
+            out.push_str(&compile_memo_wrapper(function));
+            let mut implementation = function.clone();
+            implementation.name = format!("__unused_{}", function.name);
+            out.push_str(&compile_function(
+                module,
+                &implementation,
+                &strings,
+                Some(&format!("heme_impl_{}", function.name)),
+            )?);
+        } else {
+            out.push_str(&compile_function(module, function, &strings, None)?);
+        }
     }
     out.push_str(LLVM_RUNTIME_IR);
     out.push_str(MAIN_WRAPPER_IR);

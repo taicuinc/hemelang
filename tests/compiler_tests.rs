@@ -49,11 +49,32 @@ fn main() -> i32 { fib(10) }
     typecheck(&module).unwrap();
     let ir = compile_llvm_ir(&module).unwrap();
     assert!(ir.contains("define internal i32 @heme_fib"));
+    assert!(ir.contains("@heme_memo_fib"));
+    assert!(ir.contains("define internal i32 @heme_impl_fib"));
     assert!(ir.contains("icmp slt i32"));
     assert!(ir.contains("call i32 @heme_fib"));
     assert!(ir.contains("define i32 @main"));
 }
 
+
+
+#[test]
+fn llvm_backend_executes_memoized_recursive_fib() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn main() -> i32 { fib(10) }
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-memo-fib");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    assert_eq!(status.code(), Some(55));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+}
 
 #[test]
 fn llvm_backend_executes_args_strings_and_console_output() {
