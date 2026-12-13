@@ -483,15 +483,149 @@ fn circular_imports_are_rejected() {
     assert!(error.contains("circular import"));
 }
 
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+fn parse_elf64_phdrs(elf: &[u8]) -> (u64, Vec<Elf64Phdr>) {
+    assert_eq!(&elf[0..4], b"\x7fELF");
+    assert_eq!(elf[4], 2, "expected ELF64");
+    let e_entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
+    let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+    assert_eq!(e_phentsize, 56);
+    let mut phdrs = Vec::with_capacity(e_phnum);
+    for i in 0..e_phnum {
+        let base = e_phoff + i * e_phentsize;
+        phdrs.push(Elf64Phdr {
+            p_type: u32::from_le_bytes(elf[base..base + 4].try_into().unwrap()),
+            p_flags: u32::from_le_bytes(elf[base + 4..base + 8].try_into().unwrap()),
+            p_offset: u64::from_le_bytes(elf[base + 8..base + 16].try_into().unwrap()),
+            p_vaddr: u64::from_le_bytes(elf[base + 16..base + 24].try_into().unwrap()),
+            p_filesz: u64::from_le_bytes(elf[base + 32..base + 40].try_into().unwrap()),
+            p_memsz: u64::from_le_bytes(elf[base + 40..base + 48].try_into().unwrap()),
+            p_align: u64::from_le_bytes(elf[base + 48..base + 56].try_into().unwrap()),
+        });
+    }
+    (e_entry, phdrs)
+}
+
 #[test]
 fn native_backend_reserves_compiler_scale_heap_virtual_memory() {
     let module = parse("fn main() -> i32 { 42 }\n").unwrap();
     typecheck(&module).unwrap();
     let elf = compile_native_elf(&module).unwrap();
-    assert_eq!(&elf[0..4], b"\x7fELF");
-    let phdr = 64usize;
-    let memory_size = u64::from_le_bytes(elf[phdr + 40..phdr + 48].try_into().unwrap());
-    assert!(memory_size >= 1024 * 1024 * 1024);
+    let (_, phdrs) = parse_elf64_phdrs(&elf);
+    assert!(phdrs.iter().all(|p| (p.p_flags & 3) != 3), "no segment may be both writable and executable");
+    let rw_load = phdrs
+        .iter()
+        .find(|p| p.p_type == 1 && p.p_flags == 6)
+        .expect("expected RW PT_LOAD heap segment");
+    assert_eq!(rw_load.p_filesz, 0, "heap segment should be zero-filled");
+    assert!(rw_load.p_memsz >= 1024 * 1024 * 1024);
+}
+
+#[test]
+fn native_backend_emits_hardened_non_rwx_elf_segments() {
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
+
+    let rodata_source = r#"
+fn main() -> i32 with console, args, fs {
+  let msg = concat("heme-rodata-", arg(1));
+  let mut xs = array(2, 10);
+  xs[1] = 32;
+  print(msg);
+  print("\n");
+  print(read_file("/proc/self/maps"));
+  xs[0] + xs[1]
+}
+"#;
+    let rodata_module = parse(rodata_source).unwrap();
+    typecheck(&rodata_module).unwrap();
+    let rodata_elf = compile_native_elf(&rodata_module).unwrap();
+    let (e_entry, phdrs) = parse_elf64_phdrs(&rodata_elf);
+
+    let loads: Vec<&Elf64Phdr> = phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
+    assert_eq!(loads.len(), 3, "expected RX, R, and RW PT_LOAD segments");
+    assert_eq!(loads[0].p_flags, PF_R | PF_X);
+    assert_eq!(loads[1].p_flags, PF_R);
+    assert_eq!(loads[2].p_flags, PF_R | PF_W);
+
+    for p in &phdrs {
+        assert_ne!(p.p_flags & (PF_W | PF_X), PF_W | PF_X, "W^X violated");
+    }
+    let gnu_stack = phdrs.iter().find(|p| p.p_type == PT_GNU_STACK).expect("expected PT_GNU_STACK");
+    assert_eq!(gnu_stack.p_flags, PF_R | PF_W);
+
+    assert!(e_entry >= loads[0].p_vaddr && e_entry < loads[0].p_vaddr + loads[0].p_memsz);
+    let mut prev_end_page = 0u64;
+    for load in &loads {
+        assert_eq!(load.p_align, 0x1000);
+        assert_eq!(load.p_offset % load.p_align, load.p_vaddr % load.p_align);
+        assert!(load.p_vaddr >= prev_end_page, "PT_LOAD segments must not overlap pages");
+        prev_end_page = (load.p_vaddr + load.p_memsz + 0xfff) & !0xfff;
+    }
+    assert_eq!(loads[2].p_filesz, 0);
+    assert!(loads[2].p_memsz >= 1024 * 1024 * 1024);
+
+    let rodata_slice = &rodata_elf[loads[1].p_offset as usize..(loads[1].p_offset + loads[1].p_filesz) as usize];
+    assert!(
+        rodata_slice.windows(b"heme-rodata-".len()).any(|w| w == b"heme-rodata-"),
+        "expected string literal in read-only PT_LOAD segment"
+    );
+
+    let rodata_path = temp_path("hardened-rodata");
+    write_native_executable(&rodata_module, &rodata_path).unwrap();
+
+    if let Ok(readelf) = Command::new("readelf").arg("-lW").arg(&rodata_path).output() {
+        assert!(readelf.status.success());
+        let text = String::from_utf8_lossy(&readelf.stdout);
+        assert!(!text.contains("RWE"), "readelf reported RWX segment:\n{text}");
+        let load_lines: Vec<&str> = text.lines().filter(|l| l.trim_start().starts_with("LOAD")).collect();
+        assert_eq!(load_lines.len(), 3, "unexpected readelf LOAD lines:\n{text}");
+        assert!(load_lines[0].contains(" R E "), "expected RX text segment:\n{text}");
+        assert!(load_lines[1].contains(" R   "), "expected R rodata segment:\n{text}");
+        assert!(load_lines[2].contains(" RW  "), "expected RW heap segment:\n{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("GNU_STACK") && l.contains(" RW ")),
+            "expected non-executable GNU_STACK:\n{text}"
+        );
+    }
+
+    let exec_out = Command::new(&rodata_path).arg("ok").output().unwrap();
+    let _ = fs::remove_file(&rodata_path);
+    assert_eq!(exec_out.status.code(), Some(42));
+    let stdout = String::from_utf8_lossy(&exec_out.stdout);
+    assert!(stdout.starts_with("heme-rodata-ok\n"), "unexpected stdout: {stdout}");
+    assert!(stdout.contains("00400000-") && stdout.contains(" r-xp "), "expected r-xp text VMA:\n{stdout}");
+    assert!(stdout.contains(" r--p "), "expected r--p rodata VMA:\n{stdout}");
+    assert!(stdout.contains("00500000-") && stdout.contains(" rw-p "), "expected rw-p heap VMA:\n{stdout}");
+    assert!(!stdout.contains("rwxp"), "process had an rwxp VMA:\n{stdout}");
+
+    let pure_module = parse("fn main() -> i32 { 40 + 2 }\n").unwrap();
+    typecheck(&pure_module).unwrap();
+    let pure_elf = compile_native_elf(&pure_module).unwrap();
+    let (_, pure_phdrs) = parse_elf64_phdrs(&pure_elf);
+    let pure_loads: Vec<&Elf64Phdr> = pure_phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
+    assert_eq!(pure_loads.len(), 2, "program without strings should omit empty rodata segment");
+    assert_eq!(pure_loads[0].p_flags, PF_R | PF_X);
+    assert_eq!(pure_loads[1].p_flags, PF_R | PF_W);
+
+    let pure_path = temp_path("hardened-pure");
+    write_native_executable(&pure_module, &pure_path).unwrap();
+    assert_eq!(run_executable(&pure_path).code(), Some(42));
+    let _ = fs::remove_file(&pure_path);
 }
 
 #[test]
@@ -1210,7 +1344,7 @@ fn main() -> i32 { fib(10) }
     let static_path = temp_path("folded-fib-native");
     write_native_executable(&static_module, &static_path).unwrap();
     assert_eq!(run_executable(&static_path).code(), Some(55));
-    assert_eq!(fs::metadata(&static_path).unwrap().len(), 171);
+    assert_eq!(fs::metadata(&static_path).unwrap().len(), 283);
     let _ = fs::remove_file(&static_path);
 
     let dynamic_module = parse(r#"
