@@ -39,6 +39,106 @@ fn i64_to_string(n: i64) -> str {
   }
 }
 
+fn sb_new(cap: i32) -> { chunks: [mut str], meta: [mut i32] } {
+  { chunks: array(cap, ""), meta: array(2, 0) }
+}
+
+fn sb_push(buf: { chunks: [mut str], meta: [mut i32] }, text: str) -> { chunks: [mut str], meta: [mut i32] } {
+  let slen = len(text);
+  if slen == 0 {
+    buf
+  } else {
+    let mut chunks = buf.chunks;
+    let mut meta = buf.meta;
+    let count = meta[0];
+    if count < len(chunks) {
+      chunks[count] = text;
+      meta[0] = count + 1;
+      meta[1] = meta[1] + slen;
+      buf
+    } else {
+      let mut grown = array(len(chunks) * 2, "");
+      let mut i = 0;
+      while i < count {
+        grown[i] = chunks[i];
+        i = i + 1;
+      }
+      grown[count] = text;
+      meta[0] = count + 1;
+      meta[1] = meta[1] + slen;
+      { chunks: grown, meta: meta }
+    }
+  }
+}
+
+fn sb_push2(buf: { chunks: [mut str], meta: [mut i32] }, a: str, b: str) -> { chunks: [mut str], meta: [mut i32] } {
+  sb_push(sb_push(buf, a), b)
+}
+
+fn sb_push3(buf: { chunks: [mut str], meta: [mut i32] }, a: str, b: str, c: str) -> { chunks: [mut str], meta: [mut i32] } {
+  sb_push(sb_push(sb_push(buf, a), b), c)
+}
+
+fn sb_push4(buf: { chunks: [mut str], meta: [mut i32] }, a: str, b: str, c: str, d: str) -> { chunks: [mut str], meta: [mut i32] } {
+  sb_push(sb_push(sb_push(sb_push(buf, a), b), c), d)
+}
+
+fn sb_reserve(buf: { chunks: [mut str], meta: [mut i32] }) -> { buf: { chunks: [mut str], meta: [mut i32] }, slot: i32 } {
+  let mut chunks = buf.chunks;
+  let mut meta = buf.meta;
+  let count = meta[0];
+  if count < len(chunks) {
+    chunks[count] = "";
+    meta[0] = count + 1;
+    { buf: buf, slot: count }
+  } else {
+    let mut grown = array(len(chunks) * 2, "");
+    let mut i = 0;
+    while i < count {
+      grown[i] = chunks[i];
+      i = i + 1;
+    }
+    grown[count] = "";
+    meta[0] = count + 1;
+    { buf: { chunks: grown, meta: meta }, slot: count }
+  }
+}
+
+fn sb_patch(buf: { chunks: [mut str], meta: [mut i32] }, slot: i32, text: str) -> { chunks: [mut str], meta: [mut i32] } {
+  let slen = len(text);
+  if slen == 0 {
+    buf
+  } else {
+    let mut chunks = buf.chunks;
+    let mut meta = buf.meta;
+    chunks[slot] = text;
+    meta[1] = meta[1] + slen;
+    buf
+  }
+}
+
+fn sb_finish(buf: { chunks: [mut str], meta: [mut i32] }) -> str {
+  let chunks = buf.chunks;
+  let meta = buf.meta;
+  let count = meta[0];
+  let total = meta[1];
+  let mut exact = array(total, 0);
+  let mut pos = 0;
+  let mut i = 0;
+  while i < count {
+    let piece = chunks[i];
+    let plen = len(piece);
+    let mut j = 0;
+    while j < plen {
+      exact[pos] = piece[j];
+      pos = pos + 1;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  bytepack(exact)
+}
+
 fn llvm_type_code(typ: TypeNode) -> i32 {
   match typ {
     TypeNode::TI32 => { 1 }
@@ -198,16 +298,16 @@ fn llvm_label(id: i32) -> str {
   concat("bb", int_to_string(id))
 }
 
-fn llvm_expr_error(next: i32, err: str) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
-  { out: "", next: next, value: "0", typ: 0, err: err, failed: true, terminated: false }
+fn llvm_expr_error(buf: { chunks: [mut str], meta: [mut i32] }, next: i32, err: str) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  { buf: buf, next: next, value: "0", typ: 0, err: err, failed: true, terminated: false }
 }
 
-fn llvm_stmt_error(next: i32, env: LlvmEnv, err: str) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
-  { out: "", next: next, env: env, value: "0", typ: 0, err: err, failed: true, terminated: false }
+fn llvm_stmt_error(buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, err: str) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  { buf: buf, next: next, env: env, value: "0", typ: 0, err: err, failed: true, terminated: false }
 }
 
-fn llvm_unsupported_expr(next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
-  llvm_expr_error(next, "self-hosted LLVM emitter only supports scalar i32/bool expressions")
+fn llvm_unsupported_expr(buf: { chunks: [mut str], meta: [mut i32] }, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  llvm_expr_error(buf, next, "self-hosted LLVM emitter only supports scalar i32/bool expressions")
 }
 
 fn llvm_exact_scalar(code: i32) -> TypeNode {
@@ -507,25 +607,28 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
   }
 }
 
-fn llvm_compile_string_literal(value: str, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_string_literal(in_buf: { chunks: [mut str], meta: [mut i32] }, value: str, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let raw = llvm_temp("t", next);
   let lenptr = llvm_temp("t", next + 1);
-  let mut out = concat(concat(concat(concat("  ", raw), " = call i8* @malloc(i64 "), int_to_string(len(value) + 5)), ")\n");
-  out = concat(out, concat(concat(concat(concat(concat("  ", lenptr), " = bitcast i8* "), raw), " to i32*\n"), ""));
-  out = concat(out, concat(concat(concat("  store i32 ", int_to_string(len(value))), ", i32* "), concat(lenptr, "\n")));
+  let mut buf = sb_push4(in_buf, "  ", raw, " = call i8* @heme_rt_malloc(i64 ", int_to_string(len(value) + 5));
+  buf = sb_push4(buf, ")\n  ", lenptr, " = bitcast i8* ", raw);
+  buf = sb_push4(buf, " to i32*\n  store i32 ", int_to_string(len(value)), ", i32* ", lenptr);
+  buf = sb_push(buf, "\n");
   let mut i = 0;
   let mut use_next = next + 2;
   while i < len(value) {
     let ptr = llvm_temp("t", use_next);
-    out = concat(out, concat(concat(concat(concat(concat(concat("  ", ptr), " = getelementptr i8, i8* "), raw), ", i64 "), int_to_string(4 + i)), "\n"));
-    out = concat(out, concat(concat(concat("  store i8 ", int_to_string(value[i])), ", i8* "), concat(ptr, "\n")));
+    buf = sb_push4(buf, "  ", ptr, " = getelementptr i8, i8* ", raw);
+    buf = sb_push4(buf, ", i64 ", int_to_string(4 + i), "\n  store i8 ", int_to_string(value[i]));
+    buf = sb_push3(buf, ", i8* ", ptr, "\n");
     use_next = use_next + 1;
     i = i + 1;
   }
   let endptr = llvm_temp("t", use_next);
-  out = concat(out, concat(concat(concat(concat(concat(concat("  ", endptr), " = getelementptr i8, i8* "), raw), ", i64 "), int_to_string(4 + len(value))), "\n"));
-  out = concat(out, concat("  store i8 0, i8* ", concat(endptr, "\n")));
-  { out: out, next: use_next + 1, value: raw, typ: 4, err: "", failed: false, terminated: false }
+  buf = sb_push4(buf, "  ", endptr, " = getelementptr i8, i8* ", raw);
+  buf = sb_push4(buf, ", i64 ", int_to_string(4 + len(value)), "\n  store i8 0, i8* ", endptr);
+  buf = sb_push(buf, "\n");
+  { buf: buf, next: use_next + 1, value: raw, typ: 4, err: "", failed: false, terminated: false }
 }
 
 fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, argc: i32 } {
@@ -572,15 +675,15 @@ fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, ar
   }
 }
 
-fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_builtin_call(in_buf: { chunks: [mut str], meta: [mut i32] }, name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let info = llvm_builtin_call_info(name);
   if !info.valid {
-    llvm_expr_error(next, concat("unknown builtin ", name))
+    llvm_expr_error(in_buf, next, concat("unknown builtin ", name))
   } else {
     if len(args) != info.argc {
-      llvm_expr_error(next, concat("wrong argument count for ", name))
+      llvm_expr_error(in_buf, next, concat("wrong argument count for ", name))
     } else {
-      let mut out = "";
+      let mut buf = in_buf;
       let mut operands = "";
       let mut argnext = next;
       let mut failed = false;
@@ -588,12 +691,13 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
       let mut firsttyp = 0;
       let mut i = 0;
       while i < len(args) && !failed {
-        let compiled = llvm_compile_expr(args[i], env, fns, argnext);
+        let compiled = llvm_compile_expr(buf, args[i], env, fns, argnext);
         if compiled.failed {
+          buf = compiled.buf;
           failed = true;
           error = compiled.err;
         } else {
-          out = concat(out, compiled.out);
+          buf = compiled.buf;
           argnext = compiled.next;
           if i == 0 { firsttyp = compiled.typ; } else {
           };
@@ -603,12 +707,14 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
         i = i + 1;
       }
       if failed {
-        llvm_expr_error(argnext, error)
+        llvm_expr_error(buf, argnext, error)
       } else {
         let symbol = if name == "len" && firsttyp >= 10 { "@heme_array_len" } else { info.symbol };
         if info.ret == 0 {
+          buf = sb_push4(buf, "  call void ", symbol, "(", operands);
+          buf = sb_push(buf, ")\n");
           {
-            out: concat(concat(concat(concat(out, "  call void "), symbol), "("), concat(operands, ")\n")),
+            buf: buf,
             next: argnext,
             value: "0",
             typ: 0,
@@ -618,8 +724,11 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
           }
         } else {
           let temp = llvm_temp("t", argnext);
+          buf = sb_push4(buf, "  ", temp, " = call ", llvm_type_name(info.ret));
+          buf = sb_push4(buf, " ", symbol, "(", operands);
+          buf = sb_push(buf, ")\n");
           {
-            out: concat(concat(concat(concat(concat(concat(concat(out, "  "), temp), " = call "), llvm_type_name(info.ret)), concat(" ", symbol)), "("), concat(operands, ")\n")),
+            buf: buf,
             next: argnext + 1,
             value: temp,
             typ: info.ret,
@@ -637,59 +746,52 @@ fn llvm_array_stride(code: i32) -> i32 {
   if code == 1 || code == 3 { 4 } else { 8 }
 }
 
-fn llvm_compile_array_new(args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_array_new(in_buf: { chunks: [mut str], meta: [mut i32] }, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(args) != 2 {
-    llvm_expr_error(next, "array expects two arguments")
+    llvm_expr_error(in_buf, next, "array expects two arguments")
   } else {
-    let length = llvm_compile_expr(args[0], env, fns, next);
+    let length = llvm_compile_expr(in_buf, args[0], env, fns, next);
     if length.failed {
       length
     } else {
-      let initial = llvm_compile_expr(args[1], env, fns, length.next);
+      let initial = llvm_compile_expr(length.buf, args[1], env, fns, length.next);
       if initial.failed {
         initial
       } else {
         let suffix = llvm_array_elem_suffix(initial.typ);
         if len(suffix) == 0 {
-          llvm_expr_error(initial.next, "self-hosted LLVM emitter does not support this array element type")
+          llvm_expr_error(initial.buf, initial.next, "self-hosted LLVM emitter does not support this array element type")
         } else {
           let temp = llvm_temp("t", initial.next);
-          let mut line = concat(concat(length.out, initial.out), "  ");
-          line = concat(line, temp);
-          line = concat(line, " = call i8* @heme_array_new_");
-          line = concat(line, suffix);
-          line = concat(line, "(i32 ");
-          line = concat(line, length.value);
-          line = concat(line, ", ");
-          line = concat(line, llvm_type_name(initial.typ));
-          line = concat(line, " ");
-          line = concat(line, initial.value);
-          line = concat(line, ")\n");
-          { out: line, next: initial.next + 1, value: temp, typ: 10 + initial.typ, err: "", failed: false, terminated: false }
+          let mut buf = sb_push4(initial.buf, "  ", temp, " = call i8* @heme_array_new_", suffix);
+          buf = sb_push4(buf, "(i32 ", length.value, ", ", llvm_type_name(initial.typ));
+          buf = sb_push3(buf, " ", initial.value, ")\n");
+          { buf: buf, next: initial.next + 1, value: temp, typ: 10 + initial.typ, err: "", failed: false, terminated: false }
         }
       }
     }
   }
 }
 
-fn llvm_compile_array_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_array_literal(in_buf: { chunks: [mut str], meta: [mut i32] }, xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(xs) == 0 {
-    llvm_expr_error(next, "empty array literals need element type inference")
+    llvm_expr_error(in_buf, next, "empty array literals need element type inference")
   } else {
     let mut values = array(len(xs), "");
     let mut types = array(len(xs), 0);
-    let mut out = "";
+    let mut buf = in_buf;
     let mut current_next = next;
     let mut failed = false;
     let mut error = "";
     let mut i = 0;
     while i < len(xs) && !failed {
-      let compiled = llvm_compile_expr(xs[i], env, fns, current_next);
+      let compiled = llvm_compile_expr(buf, xs[i], env, fns, current_next);
       if compiled.failed {
+        buf = compiled.buf;
         failed = true;
         error = compiled.err;
       } else {
-        out = concat(out, compiled.out);
+        buf = compiled.buf;
         values[i] = compiled.value;
         types[i] = compiled.typ;
         current_next = compiled.next;
@@ -697,22 +799,24 @@ fn llvm_compile_array_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, ne
       i = i + 1;
     }
     if failed {
-      llvm_expr_error(current_next, error)
+      llvm_expr_error(buf, current_next, error)
     } else {
       let elem = types[0];
       let suffix = llvm_array_elem_suffix(elem);
       if len(suffix) == 0 {
-        llvm_expr_error(current_next, "self-hosted LLVM emitter does not support this array element type")
+        llvm_expr_error(buf, current_next, "self-hosted LLVM emitter does not support this array element type")
       } else {
         let arr = llvm_temp("t", current_next);
-        out = concat(out, concat(concat(concat(concat(concat("  ", arr), " = call i8* @heme_array_alloc(i32 "), int_to_string(len(xs))), ", i32 "), concat(int_to_string(llvm_array_stride(elem)), ")\n")));
+        buf = sb_push4(buf, "  ", arr, " = call i8* @heme_array_alloc(i32 ", int_to_string(len(xs)));
+        buf = sb_push3(buf, ", i32 ", int_to_string(llvm_array_stride(elem)), ")\n");
         let mut j = 0;
         while j < len(xs) {
-          out = concat(out, concat(concat(concat(concat(concat(concat(concat(concat("  call void @heme_array_set_", suffix), "(i8* "), arr), ", i32 "), int_to_string(j)), ", "), llvm_type_name(elem)), " "));
-          out = concat(out, concat(values[j], ")\n"));
+          buf = sb_push4(buf, "  call void @heme_array_set_", suffix, "(i8* ", arr);
+          buf = sb_push4(buf, ", i32 ", int_to_string(j), ", ", llvm_type_name(elem));
+          buf = sb_push3(buf, " ", values[j], ")\n");
           j = j + 1;
         }
-        { out: out, next: current_next + 1, value: arr, typ: 10 + elem, err: "", failed: false, terminated: false }
+        { buf: buf, next: current_next + 1, value: arr, typ: 10 + elem, err: "", failed: false, terminated: false }
       }
     }
   }
@@ -722,21 +826,22 @@ fn llvm_storage_suffix(code: i32) -> str {
   if code == 1 || code == 2 || code == 3 { llvm_scalar_suffix(code) } else { "ptr" }
 }
 
-fn llvm_compile_composite_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_type: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_composite_literal(in_buf: { chunks: [mut str], meta: [mut i32] }, xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_type: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let mut values = array(len(xs), "");
   let mut types = array(len(xs), 0);
-  let mut out = "";
+  let mut buf = in_buf;
   let mut current_next = next;
   let mut failed = false;
   let mut error = "";
   let mut i = 0;
   while i < len(xs) && !failed {
-    let compiled = llvm_compile_expr(xs[i], env, fns, current_next);
+    let compiled = llvm_compile_expr(buf, xs[i], env, fns, current_next);
     if compiled.failed {
+      buf = compiled.buf;
       failed = true;
       error = compiled.err;
     } else {
-      out = concat(out, compiled.out);
+      buf = compiled.buf;
       values[i] = compiled.value;
       types[i] = compiled.typ;
       current_next = compiled.next;
@@ -744,18 +849,20 @@ fn llvm_compile_composite_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns
     i = i + 1;
   }
   if failed {
-    llvm_expr_error(current_next, error)
+    llvm_expr_error(buf, current_next, error)
   } else {
     let composite = llvm_temp("t", current_next);
-    out = concat(out, concat(concat(concat("  ", composite), " = call i8* @heme_composite_alloc(i32 "), concat(int_to_string(len(xs)), ")\n")));
+    buf = sb_push4(buf, "  ", composite, " = call i8* @heme_composite_alloc(i32 ", int_to_string(len(xs)));
+    buf = sb_push(buf, ")\n");
     let mut j = 0;
     while j < len(xs) {
       let suffix = llvm_storage_suffix(types[j]);
-      out = concat(out, concat(concat(concat(concat(concat(concat(concat(concat("  call void @heme_composite_set_", suffix), "(i8* "), composite), ", i32 "), int_to_string(j)), ", "), llvm_type_name(types[j])), " "));
-      out = concat(out, concat(values[j], ")\n"));
+      buf = sb_push4(buf, "  call void @heme_composite_set_", suffix, "(i8* ", composite);
+      buf = sb_push4(buf, ", i32 ", int_to_string(j), ", ", llvm_type_name(types[j]));
+      buf = sb_push3(buf, " ", values[j], ")\n");
       j = j + 1;
     }
-    { out: out, next: current_next + 1, value: composite, typ: result_type, err: "", failed: false, terminated: false }
+    { buf: buf, next: current_next + 1, value: composite, typ: result_type, err: "", failed: false, terminated: false }
   }
 }
 
@@ -906,47 +1013,43 @@ fn llvm_record_field_index(fields: [mut TypeFieldNode], name: str, index: i32) -
   }
 }
 
-fn llvm_compile_composite_get(target: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32, index: i32, typ: TypeNode) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
-  let compiled = llvm_compile_expr(target, env, fns, next);
+fn llvm_compile_composite_get(in_buf: { chunks: [mut str], meta: [mut i32] }, target: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32, field: { index: i32, typ: TypeNode }) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let compiled = llvm_compile_expr(in_buf, target, env, fns, next);
   if compiled.failed {
     compiled
   } else {
-    let code = llvm_type_code(typ);
+    let code = llvm_type_code(field.typ);
     let suffix = llvm_storage_suffix(code);
     let temp = llvm_temp("t", compiled.next);
-    let mut line = concat(compiled.out, "  ");
-    line = concat(line, temp);
-    line = concat(line, " = call ");
-    line = concat(line, llvm_type_name(code));
-    line = concat(line, " @heme_composite_get_");
-    line = concat(line, suffix);
-    line = concat(line, "(i8* ");
-    line = concat(line, compiled.value);
-    line = concat(line, ", i32 ");
-    line = concat(line, int_to_string(index));
-    line = concat(line, ")\n");
-    { out: line, next: compiled.next + 1, value: temp, typ: code, err: "", failed: false, terminated: false }
+    let mut buf = sb_push4(compiled.buf, "  ", temp, " = call ", llvm_type_name(code));
+    buf = sb_push4(buf, " @heme_composite_get_", suffix, "(i8* ", compiled.value);
+    buf = sb_push3(buf, ", i32 ", int_to_string(field.index), ")\n");
+    { buf: buf, next: compiled.next + 1, value: temp, typ: code, err: "", failed: false, terminated: false }
   }
 }
 
-fn llvm_compile_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { scrutinee: ExprNode, arms: [mut MatchArmNode] }, env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let scrutinee = node.scrutinee;
+  let arms = node.arms;
   let result_type = llvm_type_code(result_node);
-  let compiled = llvm_compile_expr(scrutinee, env, fns, next + 1);
+  let compiled = llvm_compile_expr(in_buf, scrutinee, env, fns, next + 1);
   if compiled.failed {
     compiled
   } else {
     let tag_temp = llvm_temp("t", compiled.next);
     let result_ptr = if result_type <= 0 { "" } else { llvm_temp("s", compiled.next + 1) };
     let mut current_next = compiled.next + 2;
-    let mut out = compiled.out;
+    let mut buf = compiled.buf;
     if result_type > 0 {
-      out = concat(out, concat(concat(concat(concat("  ", result_ptr), " = alloca "), llvm_type_name(result_type)), "\n"));
+      buf = sb_push4(buf, "  ", result_ptr, " = alloca ", llvm_type_name(result_type));
+      buf = sb_push(buf, "\n");
     } else {
     };
-    out = concat(out, concat(concat(concat(concat("  ", tag_temp), " = call i32 @heme_composite_get_i32(i8* "), compiled.value), ", i32 0)\n"));
+    buf = sb_push4(buf, "  ", tag_temp, " = call i32 @heme_composite_get_i32(i8* ", compiled.value);
+    buf = sb_push(buf, ", i32 0)\n");
     let merge_label = llvm_label(next);
     if len(arms) > 0 {
-      out = concat(out, concat("  br label %", concat(llvm_label(current_next), "\n")));
+      buf = sb_push3(buf, "  br label %", llvm_label(current_next), "\n");
     } else {
     };
     let mut failed = false;
@@ -965,10 +1068,12 @@ fn llvm_compile_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: LlvmEn
             failed = true;
             error = concat("unknown match variant ", a.variant);
           } else {
-            out = concat(out, concat(check_label, ":\n"));
-            out = concat(out, concat(concat(concat(concat(concat("  ", cmp_temp), " = icmp eq i32 "), tag_temp), ", "), concat(int_to_string(info.tag), "\n")));
-            out = concat(out, concat(concat(concat(concat("  br i1 ", cmp_temp), ", label %"), concat(body_label, concat(", label %", next_label))), "\n"));
-            out = concat(out, concat(body_label, ":\n"));
+            buf = sb_push2(buf, check_label, ":\n");
+            buf = sb_push4(buf, "  ", cmp_temp, " = icmp eq i32 ", tag_temp);
+            buf = sb_push3(buf, ", ", int_to_string(info.tag), "\n");
+            buf = sb_push4(buf, "  br i1 ", cmp_temp, ", label %", body_label);
+            buf = sb_push3(buf, ", label %", next_label, "\n");
+            buf = sb_push2(buf, body_label, ":\n");
             let mut arm_env = env;
             if a.has_binding && info.has_payload {
               let payload_ptr = llvm_temp("s", current_next);
@@ -977,30 +1082,39 @@ fn llvm_compile_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: LlvmEn
               let payload_code = llvm_type_code(info.payload);
               let payload_ty = llvm_type_name(payload_code);
               let suffix = llvm_storage_suffix(payload_code);
-              out = concat(out, concat(concat(concat(concat("  ", payload_ptr), " = alloca "), payload_ty), "\n"));
-              out = concat(out, concat(concat(concat(concat(concat(concat(concat("  ", payload_temp), " = call "), payload_ty), " @heme_composite_get_"), suffix), "(i8* "), concat(compiled.value, ", i32 1)\n")));
-              out = concat(out, concat(concat(concat(concat("  store ", payload_ty), " "), concat(payload_temp, ", ")), concat(concat(payload_ty, "* "), concat(payload_ptr, "\n"))));
+              buf = sb_push4(buf, "  ", payload_ptr, " = alloca ", payload_ty);
+              buf = sb_push(buf, "\n");
+              buf = sb_push4(buf, "  ", payload_temp, " = call ", payload_ty);
+              buf = sb_push4(buf, " @heme_composite_get_", suffix, "(i8* ", compiled.value);
+              buf = sb_push(buf, ", i32 1)\n");
+              buf = sb_push4(buf, "  store ", payload_ty, " ", payload_temp);
+              buf = sb_push4(buf, ", ", payload_ty, "* ", payload_ptr);
+              buf = sb_push(buf, "\n");
               arm_env = LlvmEnv::LCons({ name: a.binding, ptr: payload_ptr, typ: payload_code, node: info.payload, parent: env });
             } else {
             };
-            let body = llvm_compile_block(a.body, 0, arm_env, fns, current_next, false);
+            let body = llvm_compile_block(buf, a.body, arm_env, fns, current_next, false);
             if body.failed {
+              buf = body.buf;
               failed = true;
               error = body.err;
             } else {
-              out = concat(out, body.out);
+              buf = body.buf;
               current_next = body.next;
               if !body.terminated {
                 if result_type > 0 {
-                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(llvm_store_value(body.value, result_type), ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                  let rty = llvm_type_name(result_type);
+                  buf = sb_push4(buf, "  store ", rty, " ", llvm_store_value(body.value, result_type));
+                  buf = sb_push4(buf, ", ", rty, "* ", result_ptr);
+                  buf = sb_push(buf, "\n");
                 } else {
                 };
-                out = concat(out, concat("  br label %", concat(merge_label, "\n")));
+                buf = sb_push3(buf, "  br label %", merge_label, "\n");
               } else {
               };
-              out = concat(out, concat(next_label, ":\n"));
+              buf = sb_push2(buf, next_label, ":\n");
               if i + 1 < len(arms) {
-                out = concat(out, concat("  br label %", concat(llvm_label(current_next), "\n")));
+                buf = sb_push3(buf, "  br label %", llvm_label(current_next), "\n");
               } else {
               };
             }
@@ -1010,27 +1124,29 @@ fn llvm_compile_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: LlvmEn
       i = i + 1;
     }
     if failed {
-      llvm_expr_error(current_next, error)
+      llvm_expr_error(buf, current_next, error)
     } else {
-      out = concat(out, "  call void @llvm.trap()\n  unreachable\n");
-      out = concat(out, concat(merge_label, ":\n"));
+      buf = sb_push3(buf, "  call void @llvm.trap()\n  unreachable\n", merge_label, ":\n");
       if result_type <= 0 {
-        { out: out, next: current_next, value: "0", typ: 0, err: "", failed: false, terminated: false }
+        { buf: buf, next: current_next, value: "0", typ: 0, err: "", failed: false, terminated: false }
       } else {
         let result_temp = llvm_temp("t", current_next);
-        out = concat(out, concat(concat(concat(concat(concat("  ", result_temp), " = load "), llvm_type_name(result_type)), ", "), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
-        { out: out, next: current_next + 1, value: result_temp, typ: result_type, err: "", failed: false, terminated: false }
+        let rty = llvm_type_name(result_type);
+        buf = sb_push4(buf, "  ", result_temp, " = load ", rty);
+        buf = sb_push4(buf, ", ", rty, "* ", result_ptr);
+        buf = sb_push(buf, "\n");
+        { buf: buf, next: current_next + 1, value: result_temp, typ: result_type, err: "", failed: false, terminated: false }
       }
     }
   }
 }
 
-fn llvm_compile_conversion_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_conversion_call(in_buf: { chunks: [mut str], meta: [mut i32] }, name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(args) != 1 {
-    llvm_expr_error(next, "integer conversion expects one argument")
+    llvm_expr_error(in_buf, next, "integer conversion expects one argument")
   } else {
     let target = if name == "i32" { 1 } else { 2 };
-    let value = llvm_compile_expr(args[0], env, fns, next);
+    let value = llvm_compile_expr(in_buf, args[0], env, fns, next);
     if value.failed {
       value
     } else {
@@ -1041,19 +1157,11 @@ fn llvm_compile_conversion_call(name: str, args: [mut ExprNode], env: LlvmEnv, f
         let to_bits = if target == 1 { 32 } else { 64 };
         let op = if from_bits < to_bits { if value.typ == 3 { "zext" } else { "sext" } } else { "trunc" };
         let temp = llvm_temp("t", value.next);
-        let mut line = concat(value.out, "  ");
-        line = concat(line, temp);
-        line = concat(line, " = ");
-        line = concat(line, op);
-        line = concat(line, " ");
-        line = concat(line, llvm_type_name(value.typ));
-        line = concat(line, " ");
-        line = concat(line, value.value);
-        line = concat(line, " to ");
-        line = concat(line, llvm_type_name(target));
-        line = concat(line, "\n");
+        let mut buf = sb_push4(value.buf, "  ", temp, " = ", op);
+        buf = sb_push4(buf, " ", llvm_type_name(value.typ), " ", value.value);
+        buf = sb_push3(buf, " to ", llvm_type_name(target), "\n");
         {
-          out: line,
+          buf: buf,
           next: value.next + 1,
           value: temp,
           typ: target,
@@ -1066,29 +1174,32 @@ fn llvm_compile_conversion_call(name: str, args: [mut ExprNode], env: LlvmEnv, f
   }
 }
 
-fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   match expr {
     ExprNode::EInt(value) => {
-      { out: "", next: next, value: int_to_string(value), typ: 1, err: "", failed: false, terminated: false }
+      { buf: in_buf, next: next, value: int_to_string(value), typ: 1, err: "", failed: false, terminated: false }
     }
     ExprNode::EI64(value) => {
-      { out: "", next: next, value: i64_to_string(value), typ: 2, err: "", failed: false, terminated: false }
+      { buf: in_buf, next: next, value: i64_to_string(value), typ: 2, err: "", failed: false, terminated: false }
     }
     ExprNode::EBool(value) => {
       if value {
-        { out: "", next: next, value: "true", typ: 3, err: "", failed: false, terminated: false }
+        { buf: in_buf, next: next, value: "true", typ: 3, err: "", failed: false, terminated: false }
       } else {
-        { out: "", next: next, value: "false", typ: 3, err: "", failed: false, terminated: false }
+        { buf: in_buf, next: next, value: "false", typ: 3, err: "", failed: false, terminated: false }
       }
     }
-    ExprNode::EString(value) => { llvm_compile_string_literal(value, next) }
+    ExprNode::EString(value) => { llvm_compile_string_literal(in_buf, value, next) }
     ExprNode::EVar(name) => {
       let found = llvm_lookup(env, name);
       if found.found {
         let temp = llvm_temp("t", next);
         let ty = llvm_type_name(found.typ);
+        let mut buf = sb_push4(in_buf, "  ", temp, " = load ", ty);
+        buf = sb_push4(buf, ", ", ty, "* ", found.ptr);
+        buf = sb_push(buf, "\n");
         {
-          out: concat(concat(concat(concat(concat(concat(concat("  ", temp), " = load "), ty), ", "), ty), "* "), concat(found.ptr, "\n")),
+          buf: buf,
           next: next + 1,
           value: temp,
           typ: found.typ,
@@ -1097,18 +1208,20 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
           terminated: false
         }
       } else {
-        llvm_expr_error(next, concat("unknown variable ", name))
+        llvm_expr_error(in_buf, next, concat("unknown variable ", name))
       }
     }
     ExprNode::EUnary(x) => {
-      let inner = llvm_compile_expr(x.expr, env, fns, next);
+      let inner = llvm_compile_expr(in_buf, x.expr, env, fns, next);
       if inner.failed {
         inner
       } else {
         let temp = llvm_temp("t", inner.next);
         if x.op == "!" {
+          let mut buf = sb_push4(inner.buf, "  ", temp, " = xor i1 ", inner.value);
+          buf = sb_push(buf, ", true\n");
           {
-            out: concat(inner.out, concat(concat(concat("  ", temp), " = xor i1 "), concat(inner.value, ", true\n"))),
+            buf: buf,
             next: inner.next + 1,
             value: temp,
             typ: 3,
@@ -1118,8 +1231,10 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
           }
         } else {
           if x.op == "-" {
+            let mut buf = sb_push4(inner.buf, "  ", temp, " = sub i32 0, ", inner.value);
+            buf = sb_push(buf, "\n");
             {
-              out: concat(inner.out, concat(concat(concat("  ", temp), " = sub i32 0, "), concat(inner.value, "\n"))),
+              buf: buf,
               next: inner.next + 1,
               value: temp,
               typ: 1,
@@ -1128,7 +1243,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
               terminated: false
             }
           } else {
-            llvm_expr_error(inner.next, concat("unsupported unary operator ", x.op))
+            llvm_expr_error(inner.buf, inner.next, concat("unsupported unary operator ", x.op))
           }
         }
       }
@@ -1137,36 +1252,32 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       if x.op == "&&" {
         let then_body = array(1, StmtNode::SFinal(x.right));
         let else_body = array(1, StmtNode::SFinal(ExprNode::EBool(false)));
-        llvm_compile_expr(ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
+        llvm_compile_expr(in_buf, ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
       } else {
       if x.op == "||" {
         let then_body = array(1, StmtNode::SFinal(ExprNode::EBool(true)));
         let else_body = array(1, StmtNode::SFinal(x.right));
-        llvm_compile_expr(ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
+        llvm_compile_expr(in_buf, ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
       } else {
-        let left = llvm_compile_expr(x.left, env, fns, next);
+        let left = llvm_compile_expr(in_buf, x.left, env, fns, next);
         if left.failed {
           left
         } else {
-          let right = llvm_compile_expr(x.right, env, fns, left.next);
+          let right = llvm_compile_expr(left.buf, x.right, env, fns, left.next);
           if right.failed {
             right
           } else {
           if left.typ == 4 && (x.op == "==" || x.op == "!=") {
             let temp = llvm_temp("t", right.next);
-            let mut line = concat(concat(left.out, right.out), "  ");
-            line = concat(line, temp);
-            line = concat(line, " = call i1 @heme_str_eq(i8* ");
-            line = concat(line, left.value);
-            line = concat(line, ", i8* ");
-            line = concat(line, right.value);
-            line = concat(line, ")\n");
+            let mut buf = sb_push4(right.buf, "  ", temp, " = call i1 @heme_str_eq(i8* ", left.value);
+            buf = sb_push3(buf, ", i8* ", right.value, ")\n");
             if x.op == "==" {
-              { out: line, next: right.next + 1, value: temp, typ: 3, err: "", failed: false, terminated: false }
+              { buf: buf, next: right.next + 1, value: temp, typ: 3, err: "", failed: false, terminated: false }
             } else {
               let inv = llvm_temp("t", right.next + 1);
-              line = concat(line, concat(concat(concat("  ", inv), " = xor i1 "), concat(temp, ", true\n")));
-              { out: line, next: right.next + 2, value: inv, typ: 3, err: "", failed: false, terminated: false }
+              buf = sb_push4(buf, "  ", inv, " = xor i1 ", temp);
+              buf = sb_push(buf, ", true\n");
+              { buf: buf, next: right.next + 2, value: inv, typ: 3, err: "", failed: false, terminated: false }
             }
           } else {
             let temp = llvm_temp("t", right.next);
@@ -1191,8 +1302,11 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
               }
             };
             if len(opname) != 0 {
+              let mut buf = sb_push4(right.buf, "  ", temp, " = ", opname);
+              buf = sb_push4(buf, " ", ty, " ", left.value);
+              buf = sb_push3(buf, ", ", right.value, "\n");
               {
-                out: concat(concat(left.out, right.out), concat(concat(concat(concat(concat(concat("  ", temp), " = "), opname), " "), concat(ty, " ")), concat(concat(left.value, ", "), concat(right.value, "\n")))),
+                buf: buf,
                 next: right.next + 1,
                 value: temp,
                 typ: left.typ,
@@ -1213,10 +1327,13 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
                 }
               };
               if len(predicate) == 0 {
-                llvm_expr_error(right.next, concat("unsupported binary operator ", x.op))
+                llvm_expr_error(right.buf, right.next, concat("unsupported binary operator ", x.op))
               } else {
+                let mut buf = sb_push4(right.buf, "  ", temp, " = icmp ", predicate);
+                buf = sb_push4(buf, " ", ty, " ", left.value);
+                buf = sb_push3(buf, ", ", right.value, "\n");
                 {
-                  out: concat(concat(left.out, right.out), concat(concat(concat(concat(concat("  ", temp), " = icmp "), predicate), " "), concat(concat(concat(ty, " "), concat(left.value, ", ")), concat(right.value, "\n")))),
+                  buf: buf,
                   next: right.next + 1,
                   value: temp,
                   typ: 3,
@@ -1234,40 +1351,41 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
     }
     ExprNode::ECall(x) => {
       if x.name == "tuple" {
-        llvm_compile_composite_literal(x.args, env, fns, next, 101)
+        llvm_compile_composite_literal(in_buf, x.args, env, fns, next, 101)
       } else {
       if x.name == "array" {
-        llvm_compile_array_new(x.args, env, fns, next)
+        llvm_compile_array_new(in_buf, x.args, env, fns, next)
       } else {
       if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "bytepack" || x.name == "print" || x.name == "arg_count" || x.name == "arg" || x.name == "read_file" || x.name == "write_file" {
-        llvm_compile_builtin_call(x.name, x.args, env, fns, next)
+        llvm_compile_builtin_call(in_buf, x.name, x.args, env, fns, next)
       } else {
       if x.name == "i32" || x.name == "i64" {
-        llvm_compile_conversion_call(x.name, x.args, env, fns, next)
+        llvm_compile_conversion_call(in_buf, x.name, x.args, env, fns, next)
       } else {
       let ret = llvm_fn_ret(fns, x.name);
       if ret < 0 {
-        llvm_expr_error(next, concat("unknown or unsupported function ", x.name))
+        llvm_expr_error(in_buf, next, concat("unknown or unsupported function ", x.name))
       } else {
         if false {
-          llvm_expr_error(next, "unreachable")
+          llvm_expr_error(in_buf, next, "unreachable")
         } else {
           if len(x.args) != llvm_fn_params(fns, x.name) {
-            llvm_expr_error(next, concat("wrong argument count for ", x.name))
+            llvm_expr_error(in_buf, next, concat("wrong argument count for ", x.name))
           } else {
-            let mut out = "";
+            let mut buf = in_buf;
             let mut operands = "";
             let mut argnext = next;
             let mut failed = false;
             let mut error = "";
             let mut i = 0;
             while i < len(x.args) && !failed {
-              let compiled = llvm_compile_expr(x.args[i], env, fns, argnext);
+              let compiled = llvm_compile_expr(buf, x.args[i], env, fns, argnext);
               if compiled.failed {
+                buf = compiled.buf;
                 failed = true;
                 error = compiled.err;
               } else {
-                out = concat(out, compiled.out);
+                buf = compiled.buf;
                 argnext = compiled.next;
                 let piece = concat(concat(llvm_type_name(compiled.typ), " "), compiled.value);
                 if i == 0 { operands = piece; } else { operands = concat(operands, concat(", ", piece)); };
@@ -1275,13 +1393,15 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
               i = i + 1;
             }
             if failed {
-              llvm_expr_error(argnext, error)
+              llvm_expr_error(buf, argnext, error)
             } else {
               let temp = llvm_temp("t", argnext);
               let fname = if x.name == "main" { "@main" } else { concat("@heme_", x.name) };
               if ret == 0 {
+                buf = sb_push4(buf, "  call void ", fname, "(", operands);
+                buf = sb_push(buf, ")\n");
                 {
-                  out: concat(out, concat(concat("  call void ", fname), concat(concat("(", operands), ")\n"))),
+                  buf: buf,
                   next: argnext,
                   value: "0",
                   typ: 0,
@@ -1290,8 +1410,11 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
                   terminated: false
                 }
               } else {
+                buf = sb_push4(buf, "  ", temp, " = call ", llvm_type_name(ret));
+                buf = sb_push4(buf, " ", fname, "(", operands);
+                buf = sb_push(buf, ")\n");
                 {
-                  out: concat(out, concat(concat(concat(concat(concat(concat("  ", temp), " = call "), llvm_type_name(ret)), " "), fname), concat(concat("(", operands), ")\n"))),
+                  buf: buf,
                   next: argnext + 1,
                   value: temp,
                   typ: ret,
@@ -1312,9 +1435,10 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
     ExprNode::EIf(x) => {
       let result_type = llvm_infer_expr(expr, env, fns);
       if result_type < 0 {
-        llvm_expr_error(next, "unsupported typed if expression")
+        llvm_expr_error(in_buf, next, "unsupported typed if expression")
       } else {
-        let cond = llvm_compile_expr(x.cond, env, fns, next + 3);
+        let reserved = if result_type == 0 { { buf: in_buf, slot: -1 } } else { sb_reserve(in_buf) };
+        let cond = llvm_compile_expr(reserved.buf, x.cond, env, fns, next + 3);
         if cond.failed {
           cond
         } else {
@@ -1323,46 +1447,59 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
           let merge_label = llvm_label(next + 2);
           let result_ptr = if result_type == 0 { "" } else { llvm_temp("s", cond.next) };
           let alloca_next = if result_type == 0 { cond.next } else { cond.next + 1 };
-          let alloca_out = if result_type == 0 { "" } else {
-            concat(concat(concat(concat("  ", result_ptr), " = alloca "), llvm_type_name(result_type)), "\n")
-          };
-          let then_part = llvm_compile_block(x.then_body, 0, env, fns, alloca_next, false);
-          if then_part.failed {
-            llvm_expr_error(then_part.next, then_part.err)
+          let mut buf = if result_type == 0 {
+            cond.buf
           } else {
-            let else_part = llvm_compile_block(x.else_body, 0, env, fns, then_part.next, false);
-            if else_part.failed {
-              llvm_expr_error(else_part.next, else_part.err)
-            } else {
-              let mut out = concat(alloca_out, cond.out);
-              out = concat(out, concat(concat(concat(concat("  br i1 ", cond.value), ", label %"), then_label), concat(", label %", concat(else_label, "\n"))));
-              out = concat(out, concat(then_label, ":\n"));
-              out = concat(out, then_part.out);
-              if !then_part.terminated {
-                if result_type != 0 {
-                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(llvm_store_value(then_part.value, result_type), ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
-                } else {
-                };
-                out = concat(out, concat("  br label %", concat(merge_label, "\n")));
+            let alloca_out = concat(concat(concat(concat("  ", result_ptr), " = alloca "), llvm_type_name(result_type)), "\n");
+            sb_patch(cond.buf, reserved.slot, alloca_out)
+          };
+          buf = sb_push4(buf, "  br i1 ", cond.value, ", label %", then_label);
+          buf = sb_push4(buf, ", label %", else_label, "\n", then_label);
+          buf = sb_push(buf, ":\n");
+          let then_part = llvm_compile_block(buf, x.then_body, env, fns, alloca_next, false);
+          if then_part.failed {
+            llvm_expr_error(then_part.buf, then_part.next, then_part.err)
+          } else {
+            buf = then_part.buf;
+            if !then_part.terminated {
+              if result_type != 0 {
+                let rty = llvm_type_name(result_type);
+                buf = sb_push4(buf, "  store ", rty, " ", llvm_store_value(then_part.value, result_type));
+                buf = sb_push4(buf, ", ", rty, "* ", result_ptr);
+                buf = sb_push(buf, "\n");
               } else {
               };
-              out = concat(out, concat(else_label, ":\n"));
-              out = concat(out, else_part.out);
+              buf = sb_push3(buf, "  br label %", merge_label, "\n");
+            } else {
+            };
+            buf = sb_push2(buf, else_label, ":\n");
+            let else_part = llvm_compile_block(buf, x.else_body, env, fns, then_part.next, false);
+            if else_part.failed {
+              llvm_expr_error(else_part.buf, else_part.next, else_part.err)
+            } else {
+              buf = else_part.buf;
               if !else_part.terminated {
                 if result_type != 0 {
-                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(llvm_store_value(else_part.value, result_type), ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                  let rty = llvm_type_name(result_type);
+                  buf = sb_push4(buf, "  store ", rty, " ", llvm_store_value(else_part.value, result_type));
+                  buf = sb_push4(buf, ", ", rty, "* ", result_ptr);
+                  buf = sb_push(buf, "\n");
                 } else {
                 };
-                out = concat(out, concat("  br label %", concat(merge_label, "\n")));
+                buf = sb_push3(buf, "  br label %", merge_label, "\n");
               } else {
               };
-              out = concat(out, concat(merge_label, ":\n"));
+              buf = sb_push2(buf, merge_label, ":\n");
               if result_type == 0 {
-                { out: out, next: else_part.next, value: "0", typ: 0, err: "", failed: false, terminated: then_part.terminated && else_part.terminated }
+                { buf: buf, next: else_part.next, value: "0", typ: 0, err: "", failed: false, terminated: then_part.terminated && else_part.terminated }
               } else {
                 let temp = llvm_temp("t", else_part.next);
+                let rty = llvm_type_name(result_type);
+                buf = sb_push4(buf, "  ", temp, " = load ", rty);
+                buf = sb_push4(buf, ", ", rty, "* ", result_ptr);
+                buf = sb_push(buf, "\n");
                 {
-                  out: concat(out, concat(concat(concat(concat("  ", temp), " = load "), llvm_type_name(result_type)), concat(concat(", ", concat(llvm_type_name(result_type), "* ")), concat(result_ptr, "\n")))),
+                  buf: buf,
                   next: else_part.next + 1,
                   value: temp,
                   typ: result_type,
@@ -1376,21 +1513,23 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
         }
       }
     }
-    ExprNode::EArray(xs) => { llvm_compile_array_literal(xs, env, fns, next) }
+    ExprNode::EArray(xs) => { llvm_compile_array_literal(in_buf, xs, env, fns, next) }
     ExprNode::EIndex(x) => {
       let target_type = llvm_infer_expr(x.target, env, fns);
       if target_type == 4 {
-        let target = llvm_compile_expr(x.target, env, fns, next);
+        let target = llvm_compile_expr(in_buf, x.target, env, fns, next);
         if target.failed {
           target
         } else {
-          let index = llvm_compile_expr(x.index, env, fns, target.next);
+          let index = llvm_compile_expr(target.buf, x.index, env, fns, target.next);
           if index.failed {
             index
           } else {
             let temp = llvm_temp("t", index.next);
+            let mut buf = sb_push4(index.buf, "  ", temp, " = call i32 @heme_str_get(i8* ", target.value);
+            buf = sb_push3(buf, ", i32 ", index.value, ")\n");
             {
-              out: concat(concat(target.out, index.out), concat(concat(concat(concat("  ", temp), " = call i32 @heme_str_get(i8* "), target.value), concat(", i32 ", concat(index.value, ")\n")))),
+              buf: buf,
               next: index.next + 1,
               value: temp,
               typ: 1,
@@ -1405,119 +1544,117 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
           let elem = llvm_array_elem(target_type);
           let suffix = llvm_array_elem_suffix(elem);
           if len(suffix) == 0 {
-            llvm_expr_error(next, "self-hosted LLVM emitter does not support this array element type")
+            llvm_expr_error(in_buf, next, "self-hosted LLVM emitter does not support this array element type")
           } else {
-            let target = llvm_compile_expr(x.target, env, fns, next);
+            let target = llvm_compile_expr(in_buf, x.target, env, fns, next);
             if target.failed {
               target
             } else {
-              let index = llvm_compile_expr(x.index, env, fns, target.next);
+              let index = llvm_compile_expr(target.buf, x.index, env, fns, target.next);
               if index.failed {
                 index
               } else {
                 let temp = llvm_temp("t", index.next);
-                let mut line = concat(concat(target.out, index.out), "  ");
-                line = concat(line, temp);
-                line = concat(line, " = call ");
-                line = concat(line, llvm_type_name(elem));
-                line = concat(line, " @heme_array_get_");
-                line = concat(line, suffix);
-                line = concat(line, "(i8* ");
-                line = concat(line, target.value);
-                line = concat(line, ", i32 ");
-                line = concat(line, index.value);
-                line = concat(line, ")\n");
-                { out: line, next: index.next + 1, value: temp, typ: elem, err: "", failed: false, terminated: false }
+                let mut buf = sb_push4(index.buf, "  ", temp, " = call ", llvm_type_name(elem));
+                buf = sb_push4(buf, " @heme_array_get_", suffix, "(i8* ", target.value);
+                buf = sb_push3(buf, ", i32 ", index.value, ")\n");
+                { buf: buf, next: index.next + 1, value: temp, typ: elem, err: "", failed: false, terminated: false }
               }
             }
           }
         } else {
-          llvm_expr_error(next, "self-hosted LLVM emitter only supports string and array indexing")
+          llvm_expr_error(in_buf, next, "self-hosted LLVM emitter only supports string and array indexing")
         }
       }
     }
     ExprNode::ETupleIndex(x) => {
       match llvm_infer_exact_expr(x.target, env, fns) {
         TypeNode::TTuple(items) => {
-          if x.index < len(items) { llvm_compile_composite_get(x.target, env, fns, next, x.index, items[x.index]) } else { llvm_expr_error(next, "tuple index out of range") }
+          if x.index < len(items) { llvm_compile_composite_get(in_buf, x.target, env, fns, next, { index: x.index, typ: items[x.index] }) } else { llvm_expr_error(in_buf, next, "tuple index out of range") }
         }
-        TypeNode::TI32 => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TI64 => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TBool => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TStr => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TUnit => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TNever => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TArray(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TSlice(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TMutSlice(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TRecord(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
-        TypeNode::TEnum(t) => { llvm_expr_error(next, "tuple access requires tuple target") }
+        TypeNode::TI32 => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TI64 => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TBool => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TStr => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TUnit => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TNever => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TArray(t) => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TSlice(t) => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TMutSlice(t) => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TRecord(t) => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
+        TypeNode::TEnum(t) => { llvm_expr_error(in_buf, next, "tuple access requires tuple target") }
       }
     }
-    ExprNode::ERecord(xs) => { llvm_compile_composite_literal(llvm_record_exprs(xs), env, fns, next, 100) }
+    ExprNode::ERecord(xs) => { llvm_compile_composite_literal(in_buf, llvm_record_exprs(xs), env, fns, next, 100) }
     ExprNode::EField(x) => {
       match llvm_infer_exact_expr(x.target, env, fns) {
         TypeNode::TRecord(fields) => {
           let index = llvm_record_field_index(fields, x.name, 0);
-          if index < 0 { llvm_expr_error(next, concat("unknown record field ", x.name)) } else { llvm_compile_composite_get(x.target, env, fns, next, index, llvm_record_field_type(fields, x.name, 0)) }
+          if index < 0 { llvm_expr_error(in_buf, next, concat("unknown record field ", x.name)) } else { llvm_compile_composite_get(in_buf, x.target, env, fns, next, { index: index, typ: llvm_record_field_type(fields, x.name, 0) }) }
         }
-        TypeNode::TI32 => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TI64 => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TBool => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TStr => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TUnit => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TNever => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TArray(t) => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TSlice(t) => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TMutSlice(t) => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TTuple(t) => { llvm_expr_error(next, "field access requires record target") }
-        TypeNode::TEnum(t) => { llvm_expr_error(next, "field access requires record target") }
+        TypeNode::TI32 => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TI64 => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TBool => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TStr => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TUnit => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TNever => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TArray(t) => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TSlice(t) => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TMutSlice(t) => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TTuple(t) => { llvm_expr_error(in_buf, next, "field access requires record target") }
+        TypeNode::TEnum(t) => { llvm_expr_error(in_buf, next, "field access requires record target") }
       }
     }
     ExprNode::EEnumConstruct(x) => {
       let info = llvm_variant_info(fns, x.enum_name, x.variant);
       if !info.found {
-        llvm_expr_error(next, concat(concat("unknown enum variant ", x.enum_name), concat("::", x.variant)))
+        llvm_expr_error(in_buf, next, concat(concat("unknown enum variant ", x.enum_name), concat("::", x.variant)))
       } else {
         let object = llvm_temp("t", next);
-        let mut line = concat(concat(concat("  ", object), " = call i8* @heme_composite_alloc(i32 2)\n"), "");
-        line = concat(line, concat(concat(concat("  call void @heme_composite_set_i32(i8* ", object), ", i32 0, i32 "), concat(int_to_string(info.tag), ")\n")));
+        let mut buf = sb_push3(in_buf, "  ", object, " = call i8* @heme_composite_alloc(i32 2)\n");
+        buf = sb_push4(buf, "  call void @heme_composite_set_i32(i8* ", object, ", i32 0, i32 ", int_to_string(info.tag));
+        buf = sb_push(buf, ")\n");
         if info.has_payload {
-          let payload = llvm_compile_expr(x.payload, env, fns, next + 1);
+          let payload = llvm_compile_expr(buf, x.payload, env, fns, next + 1);
           if payload.failed {
-            return llvm_expr_error(payload.next, payload.err);
+            return llvm_expr_error(payload.buf, payload.next, payload.err);
           } else {
           };
-          line = concat(line, payload.out);
           let suffix = llvm_storage_suffix(payload.typ);
-          line = concat(line, concat(concat(concat(concat(concat(concat(concat("  call void @heme_composite_set_", suffix), "(i8* "), object), ", i32 1, "), llvm_type_name(payload.typ)), " "), concat(payload.value, ")\n")));
-          return { out: line, next: payload.next + 1, value: object, typ: 102, err: "", failed: false, terminated: false };
+          buf = sb_push4(payload.buf, "  call void @heme_composite_set_", suffix, "(i8* ", object);
+          buf = sb_push4(buf, ", i32 1, ", llvm_type_name(payload.typ), " ", payload.value);
+          buf = sb_push(buf, ")\n");
+          return { buf: buf, next: payload.next + 1, value: object, typ: 102, err: "", failed: false, terminated: false };
         } else {
         };
-        return { out: line, next: next + 1, value: object, typ: 102, err: "", failed: false, terminated: false };
+        return { buf: buf, next: next + 1, value: object, typ: 102, err: "", failed: false, terminated: false };
       }
     }
-    ExprNode::EMatch(x) => { llvm_compile_match(x.scrutinee, x.arms, env, fns, next, llvm_infer_exact_expr(expr, env, fns)) }
+    ExprNode::EMatch(x) => { llvm_compile_match(in_buf, x, env, fns, next, llvm_infer_exact_expr(expr, env, fns)) }
   }
 }
 
-fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_stmt(in_buf: { chunks: [mut str], meta: [mut i32] }, stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   match stmt {
     StmtNode::SLet(x) => {
       let exact_type = if x.has_type { llvm_normalize_type(x.typ) } else { llvm_infer_exact_expr(x.value, env, fns) };
       let value_type = if x.has_type { llvm_type_code(x.typ) } else { llvm_infer_expr(x.value, env, fns) };
       if value_type <= 0 {
-        llvm_stmt_error(next, env, "self-hosted LLVM emitter only supports scalar local variables")
+        llvm_stmt_error(in_buf, next, env, "self-hosted LLVM emitter only supports scalar local variables")
       } else {
         let ptr = llvm_temp("s", next);
         let ty = llvm_type_name(value_type);
-        let alloca_out = concat(concat(concat(concat("  ", ptr), " = alloca "), ty), "\n");
-        let value = llvm_compile_expr(x.value, env, fns, next + 1);
+        let mut buf = sb_push4(in_buf, "  ", ptr, " = alloca ", ty);
+        buf = sb_push(buf, "\n");
+        let value = llvm_compile_expr(buf, x.value, env, fns, next + 1);
         if value.failed {
-          llvm_stmt_error(value.next, env, value.err)
+          llvm_stmt_error(value.buf, value.next, env, value.err)
         } else {
+          buf = sb_push4(value.buf, "  store ", ty, " ", value.value);
+          buf = sb_push4(buf, ", ", ty, "* ", ptr);
+          buf = sb_push(buf, "\n");
           {
-            out: concat(concat(alloca_out, value.out), concat(concat(concat(concat("  store ", ty), " "), concat(value.value, ", ")), concat(concat(ty, "* "), concat(ptr, "\n")))),
+            buf: buf,
             next: value.next,
             env: LlvmEnv::LCons({ name: x.name, ptr: ptr, typ: value_type, node: exact_type, parent: env }),
             value: "0",
@@ -1530,21 +1667,28 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
       }
     }
     StmtNode::SExpr(x) => {
-      let compiled = llvm_compile_expr(x, env, fns, next);
+      let compiled = llvm_compile_expr(in_buf, x, env, fns, next);
       if compiled.failed {
-        llvm_stmt_error(compiled.next, env, compiled.err)
+        llvm_stmt_error(compiled.buf, compiled.next, env, compiled.err)
       } else {
-        { out: compiled.out, next: compiled.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: compiled.terminated }
+        { buf: compiled.buf, next: compiled.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: compiled.terminated }
       }
     }
     StmtNode::SFinal(x) => {
-      let compiled = llvm_compile_expr(x, env, fns, next);
+      let compiled = llvm_compile_expr(in_buf, x, env, fns, next);
       if compiled.failed {
-        llvm_stmt_error(compiled.next, env, compiled.err)
+        llvm_stmt_error(compiled.buf, compiled.next, env, compiled.err)
       } else {
         if tail_result {
+          let mut buf = compiled.buf;
+          if compiled.typ <= 0 {
+            buf = sb_push(buf, "  ret void\n");
+          } else {
+            buf = sb_push4(buf, "  ret ", llvm_type_name(compiled.typ), " ", compiled.value);
+            buf = sb_push(buf, "\n");
+          };
           {
-            out: if compiled.typ <= 0 { concat(compiled.out, "  ret void\n") } else { concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))) },
+            buf: buf,
             next: compiled.next,
             env: env,
             value: compiled.value,
@@ -1554,22 +1698,25 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
             terminated: true
           }
         } else {
-          { out: compiled.out, next: compiled.next, env: env, value: compiled.value, typ: compiled.typ, err: "", failed: false, terminated: compiled.terminated }
+          { buf: compiled.buf, next: compiled.next, env: env, value: compiled.value, typ: compiled.typ, err: "", failed: false, terminated: compiled.terminated }
         }
       }
     }
     StmtNode::SAssign(x) => {
       let found = llvm_lookup(env, x.name);
       if !found.found {
-        llvm_stmt_error(next, env, concat("unknown mutable variable ", x.name))
+        llvm_stmt_error(in_buf, next, env, concat("unknown mutable variable ", x.name))
       } else {
-        let value = llvm_compile_expr(x.value, env, fns, next);
+        let value = llvm_compile_expr(in_buf, x.value, env, fns, next);
         if value.failed {
-          llvm_stmt_error(value.next, env, value.err)
+          llvm_stmt_error(value.buf, value.next, env, value.err)
         } else {
           let ty = llvm_type_name(found.typ);
+          let mut buf = sb_push4(value.buf, "  store ", ty, " ", value.value);
+          buf = sb_push4(buf, ", ", ty, "* ", found.ptr);
+          buf = sb_push(buf, "\n");
           {
-            out: concat(value.out, concat(concat(concat(concat("  store ", ty), " "), concat(value.value, ", ")), concat(concat(ty, "* "), concat(found.ptr, "\n")))),
+            buf: buf,
             next: value.next,
             env: env,
             value: "0",
@@ -1584,38 +1731,29 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
     StmtNode::SIndexAssign(x) => {
       let target_type = llvm_infer_expr(x.target, env, fns);
       if target_type < 10 {
-        llvm_stmt_error(next, env, "self-hosted LLVM emitter only supports array element assignment")
+        llvm_stmt_error(in_buf, next, env, "self-hosted LLVM emitter only supports array element assignment")
       } else {
         let elem = llvm_array_elem(target_type);
         let suffix = llvm_array_elem_suffix(elem);
         if len(suffix) == 0 {
-          llvm_stmt_error(next, env, "self-hosted LLVM emitter does not support this array element type")
+          llvm_stmt_error(in_buf, next, env, "self-hosted LLVM emitter does not support this array element type")
         } else {
-          let target = llvm_compile_expr(x.target, env, fns, next);
+          let target = llvm_compile_expr(in_buf, x.target, env, fns, next);
           if target.failed {
-            llvm_stmt_error(target.next, env, target.err)
+            llvm_stmt_error(target.buf, target.next, env, target.err)
           } else {
-            let index = llvm_compile_expr(x.index, env, fns, target.next);
+            let index = llvm_compile_expr(target.buf, x.index, env, fns, target.next);
             if index.failed {
-              llvm_stmt_error(index.next, env, index.err)
+              llvm_stmt_error(index.buf, index.next, env, index.err)
             } else {
-              let value = llvm_compile_expr(x.value, env, fns, index.next);
+              let value = llvm_compile_expr(index.buf, x.value, env, fns, index.next);
               if value.failed {
-                llvm_stmt_error(value.next, env, value.err)
+                llvm_stmt_error(value.buf, value.next, env, value.err)
               } else {
-                let mut line = concat(concat(target.out, index.out), value.out);
-                line = concat(line, "  call void @heme_array_set_");
-                line = concat(line, suffix);
-                line = concat(line, "(i8* ");
-                line = concat(line, target.value);
-                line = concat(line, ", i32 ");
-                line = concat(line, index.value);
-                line = concat(line, ", ");
-                line = concat(line, llvm_type_name(elem));
-                line = concat(line, " ");
-                line = concat(line, value.value);
-                line = concat(line, ")\n");
-                { out: line, next: value.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: false }
+                let mut buf = sb_push4(value.buf, "  call void @heme_array_set_", suffix, "(i8* ", target.value);
+                buf = sb_push4(buf, ", i32 ", index.value, ", ", llvm_type_name(elem));
+                buf = sb_push3(buf, " ", value.value, ")\n");
+                { buf: buf, next: value.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: false }
               }
             }
           }
@@ -1623,12 +1761,19 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
       }
     }
     StmtNode::SReturn(x) => {
-      let compiled = llvm_compile_expr(x, env, fns, next);
+      let compiled = llvm_compile_expr(in_buf, x, env, fns, next);
       if compiled.failed {
-        llvm_stmt_error(compiled.next, env, compiled.err)
+        llvm_stmt_error(compiled.buf, compiled.next, env, compiled.err)
       } else {
+        let mut buf = compiled.buf;
+        if compiled.typ <= 0 {
+          buf = sb_push(buf, "  ret void\n");
+        } else {
+          buf = sb_push4(buf, "  ret ", llvm_type_name(compiled.typ), " ", compiled.value);
+          buf = sb_push(buf, "\n");
+        };
         {
-          out: if compiled.typ <= 0 { concat(compiled.out, "  ret void\n") } else { concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))) },
+          buf: buf,
           next: compiled.next,
           env: env,
           value: compiled.value,
@@ -1643,51 +1788,51 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
       let cond_label = llvm_label(next);
       let body_label = llvm_label(next + 1);
       let end_label = llvm_label(next + 2);
-      let cond = llvm_compile_expr(x.cond, env, fns, next + 3);
+      let mut buf = sb_push4(in_buf, "  br label %", cond_label, "\n", cond_label);
+      buf = sb_push(buf, ":\n");
+      let cond = llvm_compile_expr(buf, x.cond, env, fns, next + 3);
       if cond.failed {
-        llvm_stmt_error(cond.next, env, cond.err)
+        llvm_stmt_error(cond.buf, cond.next, env, cond.err)
       } else {
+        buf = sb_push4(cond.buf, "  br i1 ", cond.value, ", label %", body_label);
+        buf = sb_push4(buf, ", label %", end_label, "\n", body_label);
+        buf = sb_push(buf, ":\n");
         let loop_env = LlvmEnv::LCons({ name: "$break", ptr: end_label, typ: 0, node: TypeNode::TNever, parent: LlvmEnv::LCons({ name: "$continue", ptr: cond_label, typ: 0, node: TypeNode::TNever, parent: env }) });
-        let body = llvm_compile_block(x.body, 0, loop_env, fns, cond.next, false);
+        let body = llvm_compile_block(buf, x.body, loop_env, fns, cond.next, false);
         if body.failed {
-          llvm_stmt_error(body.next, env, body.err)
+          llvm_stmt_error(body.buf, body.next, env, body.err)
         } else {
-          let mut out = concat("  br label %", concat(cond_label, "\n"));
-          out = concat(out, concat(cond_label, ":\n"));
-          out = concat(out, cond.out);
-          out = concat(out, concat(concat(concat(concat("  br i1 ", cond.value), ", label %"), body_label), concat(", label %", concat(end_label, "\n"))));
-          out = concat(out, concat(body_label, ":\n"));
-          out = concat(out, body.out);
+          buf = body.buf;
           if !body.terminated {
-            out = concat(out, concat("  br label %", concat(cond_label, "\n")));
+            buf = sb_push3(buf, "  br label %", cond_label, "\n");
           } else {
           };
-          out = concat(out, concat(end_label, ":\n"));
-          { out: out, next: body.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: false }
+          buf = sb_push2(buf, end_label, ":\n");
+          { buf: buf, next: body.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: false }
         }
       }
     }
     StmtNode::SBreak => {
       let found = llvm_lookup(env, "$break");
       if !found.found {
-        llvm_stmt_error(next, env, "break outside loop")
+        llvm_stmt_error(in_buf, next, env, "break outside loop")
       } else {
-        { out: concat("  br label %", concat(found.ptr, "\n")), next: next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: true }
+        { buf: sb_push3(in_buf, "  br label %", found.ptr, "\n"), next: next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: true }
       }
     }
     StmtNode::SContinue => {
       let found = llvm_lookup(env, "$continue");
       if !found.found {
-        llvm_stmt_error(next, env, "continue outside loop")
+        llvm_stmt_error(in_buf, next, env, "continue outside loop")
       } else {
-        { out: concat("  br label %", concat(found.ptr, "\n")), next: next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: true }
+        { buf: sb_push3(in_buf, "  br label %", found.ptr, "\n"), next: next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: true }
       }
     }
   }
 }
 
-fn llvm_compile_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
-  let mut out = "";
+fn llvm_compile_block(in_buf: { chunks: [mut str], meta: [mut i32] }, stmts: [mut StmtNode], env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let mut buf = in_buf;
   let mut current_env = env;
   let mut current_next = next;
   let mut value = "0";
@@ -1695,14 +1840,14 @@ fn llvm_compile_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: Llvm
   let mut failed = false;
   let mut error = "";
   let mut terminated = false;
-  let mut i = index;
+  let mut i = 0;
   while i < len(stmts) && !failed && !terminated {
-    let compiled = llvm_compile_stmt(stmts[i], current_env, fns, current_next, tail_result);
+    let compiled = llvm_compile_stmt(buf, stmts[i], current_env, fns, current_next, tail_result);
+    buf = compiled.buf;
     if compiled.failed {
       failed = true;
       error = compiled.err;
     } else {
-      out = concat(out, compiled.out);
       current_next = compiled.next;
       current_env = compiled.env;
       value = compiled.value;
@@ -1711,7 +1856,7 @@ fn llvm_compile_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: Llvm
     };
     i = i + 1;
   }
-  { out: out, next: current_next, env: current_env, value: value, typ: typ, err: error, failed: failed, terminated: terminated }
+  { buf: buf, next: current_next, env: current_env, value: value, typ: typ, err: error, failed: failed, terminated: terminated }
 }
 
 fn llvm_param_text(params: [mut ParamNode], index: i32, out: str) -> str {
@@ -1728,41 +1873,53 @@ fn llvm_param_text(params: [mut ParamNode], index: i32, out: str) -> str {
   }
 }
 
-fn llvm_bind_params(params: [mut ParamNode], index: i32, env: LlvmEnv, next: i32, out: str) -> { out: str, next: i32, env: LlvmEnv } {
-  if index < len(params) {
-    match params[index] {
+fn llvm_bind_params(in_buf: { chunks: [mut str], meta: [mut i32] }, params: [mut ParamNode], index: i32, env: LlvmEnv, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv } {
+  let mut buf = in_buf;
+  let mut cur_env = env;
+  let mut cur_next = next;
+  let mut i = index;
+  while i < len(params) {
+    match params[i] {
       ParamNode::Param(p) => {
-        let ptr = llvm_temp("s", next);
+        let ptr = llvm_temp("s", cur_next);
         let tycode = llvm_type_code(p.typ);
         let ty = llvm_type_name(tycode);
-        let alloca = concat(concat(concat(concat("  ", ptr), " = alloca "), ty), "\n");
-        let store = concat(concat(concat(concat(concat(concat("  store ", ty), " %arg_"), p.name), ", "), concat(ty, "* ")), concat(ptr, "\n"));
-        llvm_bind_params(params, index + 1, LlvmEnv::LCons({ name: p.name, ptr: ptr, typ: tycode, node: llvm_normalize_type(p.typ), parent: env }), next + 1, concat(out, concat(alloca, store)))
+        buf = sb_push4(buf, "  ", ptr, " = alloca ", ty);
+        buf = sb_push4(buf, "\n  store ", ty, " %arg_", p.name);
+        buf = sb_push4(buf, ", ", ty, "* ", ptr);
+        buf = sb_push(buf, "\n");
+        cur_env = LlvmEnv::LCons({ name: p.name, ptr: ptr, typ: tycode, node: llvm_normalize_type(p.typ), parent: cur_env });
+        cur_next = cur_next + 1;
       }
-    }
-  } else {
-    { out: out, next: next, env: env }
+    };
+    i = i + 1;
   }
+  { buf: buf, next: cur_next, env: cur_env }
 }
 
-fn llvm_compile_function(fnode: FunctionNode, fns: LlvmFns) -> { out: str, err: str, failed: bool } {
+fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32] }, fnode: FunctionNode, fns: LlvmFns) -> { buf: { chunks: [mut str], meta: [mut i32] }, err: str, failed: bool } {
   match fnode {
     FunctionNode::Function(f) => {
       let ret = llvm_type_code(f.return_type);
-      let bound = llvm_bind_params(f.params, 0, LlvmEnv::LEmpty, 1, "");
-      let body = llvm_compile_block(f.body, 0, bound.env, fns, bound.next, true);
+      let fname = if f.name == "main" { "@main" } else { concat("@heme_", f.name) };
+      let define_prefix = if f.name == "main" { "define " } else { "define internal " };
+      let params_text = if f.name == "main" { "i32 %argc, i8** %argv" } else { llvm_param_text(f.params, 0, "") };
+      let mut buf = sb_push4(in_buf, define_prefix, llvm_type_name(ret), " ", fname);
+      buf = sb_push3(buf, "(", params_text, ") {\nentry:\n");
+      if f.name == "main" {
+        buf = sb_push(buf, "  call void @heme_store_args(i32 %argc, i8** %argv)\n");
+      } else {
+      };
+      let bound = llvm_bind_params(buf, f.params, 0, LlvmEnv::LEmpty, 1);
+      let body = llvm_compile_block(bound.buf, f.body, bound.env, fns, bound.next, true);
       if body.failed {
-        { out: "", err: concat(concat("in function ", f.name), concat(": ", body.err)), failed: true }
+        { buf: body.buf, err: concat(concat("in function ", f.name), concat(": ", body.err)), failed: true }
       } else {
         if !body.terminated {
-          { out: "", err: concat("missing return in function ", f.name), failed: true }
+          { buf: body.buf, err: concat("missing return in function ", f.name), failed: true }
         } else {
-          let fname = if f.name == "main" { "@main" } else { concat("@heme_", f.name) };
-          let internal = if f.name == "main" { concat("define ", concat(llvm_type_name(ret), " ")) } else { concat("define internal ", concat(llvm_type_name(ret), " ")) };
-          let params_text = if f.name == "main" { "i32 %argc, i8** %argv" } else { llvm_param_text(f.params, 0, "") };
-          let prologue = if f.name == "main" { "  call void @heme_store_args(i32 %argc, i8** %argv)\n" } else { "" };
           {
-            out: concat(concat(concat(concat(internal, fname), "("), params_text), concat(concat(") {\nentry:\n", prologue), concat(concat(bound.out, body.out), "}\n\n"))),
+            buf: sb_push(body.buf, "}\n\n"),
             err: "",
             failed: false
           }
@@ -1772,525 +1929,565 @@ fn llvm_compile_function(fnode: FunctionNode, fns: LlvmFns) -> { out: str, err: 
   }
 }
 
-fn llvm_compile_functions(functions: [mut FunctionNode], index: i32, fns: LlvmFns, out: str) -> { out: str, err: str, failed: bool } {
-  if index < len(functions) {
-    let compiled = llvm_compile_function(functions[index], fns);
+fn llvm_compile_functions(in_buf: { chunks: [mut str], meta: [mut i32] }, functions: [mut FunctionNode], index: i32, fns: LlvmFns) -> { buf: { chunks: [mut str], meta: [mut i32] }, err: str, failed: bool } {
+  let mut buf = in_buf;
+  let mut failed = false;
+  let mut error = "";
+  let mut i = index;
+  while i < len(functions) && !failed {
+    let compiled = llvm_compile_function(buf, functions[i], fns);
+    buf = compiled.buf;
     if compiled.failed {
-      compiled
+      failed = true;
+      error = compiled.err;
     } else {
-      llvm_compile_functions(functions, index + 1, fns, concat(out, compiled.out))
-    }
-  } else {
-    { out: out, err: "", failed: false }
+    };
+    i = i + 1;
   }
+  { buf: buf, err: error, failed: failed }
 }
 
-fn llvm_runtime_prelude() -> str {
-  let mut out = "";
-  out = concat(out, "declare i8* @malloc(i64)\n");
-  out = concat(out, "declare i8* @memcpy(i8*, i8*, i64)\n");
-  out = concat(out, "declare i32 @memcmp(i8*, i8*, i64)\n");
-  out = concat(out, "declare i64 @write(i32, i8*, i64)\n");
-  out = concat(out, "declare void @llvm.trap()\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i32 @heme_str_len(i8* %s) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %p = bitcast i8* %s to i32*\n");
-  out = concat(out, "  %v = load i32, i32* %p\n");
-  out = concat(out, "  ret i32 %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_str_concat(i8* %a, i8* %b) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %la = call i32 @heme_str_len(i8* %a)\n");
-  out = concat(out, "  %lb = call i32 @heme_str_len(i8* %b)\n");
-  out = concat(out, "  %sum = add i32 %la, %lb\n");
-  out = concat(out, "  %sum64 = zext i32 %sum to i64\n");
-  out = concat(out, "  %allocsize = add i64 %sum64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
-  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
-  out = concat(out, "  store i32 %sum, i32* %outlenp\n");
-  out = concat(out, "  %la64 = zext i32 %la to i64\n");
-  out = concat(out, "  %lb64 = zext i32 %lb to i64\n");
-  out = concat(out, "  %dst0 = getelementptr i8, i8* %out, i64 4\n");
-  out = concat(out, "  %srca = getelementptr i8, i8* %a, i64 4\n");
-  out = concat(out, "  %copya = call i8* @memcpy(i8* %dst0, i8* %srca, i64 %la64)\n");
-  out = concat(out, "  %off1 = add i64 %la64, 4\n");
-  out = concat(out, "  %dst1 = getelementptr i8, i8* %out, i64 %off1\n");
-  out = concat(out, "  %srcb = getelementptr i8, i8* %b, i64 4\n");
-  out = concat(out, "  %copyb = call i8* @memcpy(i8* %dst1, i8* %srcb, i64 %lb64)\n");
-  out = concat(out, "  %nulloff = add i64 %off1, %lb64\n");
-  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
-  out = concat(out, "  store i8 0, i8* %nulp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i32 @heme_str_get(i8* %s, i32 %i) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %len = call i32 @heme_str_len(i8* %s)\n");
-  out = concat(out, "  %ok = icmp ult i32 %i, %len\n");
-  out = concat(out, "  br i1 %ok, label %in, label %trap\n");
-  out = concat(out, "in:\n");
-  out = concat(out, "  %i64 = zext i32 %i to i64\n");
-  out = concat(out, "  %off = add i64 %i64, 4\n");
-  out = concat(out, "  %p = getelementptr i8, i8* %s, i64 %off\n");
-  out = concat(out, "  %b = load i8, i8* %p\n");
-  out = concat(out, "  %v = zext i8 %b to i32\n");
-  out = concat(out, "  ret i32 %v\n");
-  out = concat(out, "trap:\n");
-  out = concat(out, "  call void @llvm.trap()\n");
-  out = concat(out, "  unreachable\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i1 @heme_str_eq(i8* %a, i8* %b) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %la = call i32 @heme_str_len(i8* %a)\n");
-  out = concat(out, "  %lb = call i32 @heme_str_len(i8* %b)\n");
-  out = concat(out, "  %same = icmp eq i32 %la, %lb\n");
-  out = concat(out, "  br i1 %same, label %compare, label %false\n");
-  out = concat(out, "compare:\n");
-  out = concat(out, "  %la64 = zext i32 %la to i64\n");
-  out = concat(out, "  %pa = getelementptr i8, i8* %a, i64 4\n");
-  out = concat(out, "  %pb = getelementptr i8, i8* %b, i64 4\n");
-  out = concat(out, "  %cmp = call i32 @memcmp(i8* %pa, i8* %pb, i64 %la64)\n");
-  out = concat(out, "  %eq = icmp eq i32 %cmp, 0\n");
-  out = concat(out, "  ret i1 %eq\n");
-  out = concat(out, "false:\n");
-  out = concat(out, "  ret i1 false\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_str_substring(i8* %s, i32 %start, i32 %count) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %len = call i32 @heme_str_len(i8* %s)\n");
-  out = concat(out, "  %startok = icmp ule i32 %start, %len\n");
-  out = concat(out, "  %end = add i32 %start, %count\n");
-  out = concat(out, "  %endok = icmp ule i32 %end, %len\n");
-  out = concat(out, "  %ok = and i1 %startok, %endok\n");
-  out = concat(out, "  br i1 %ok, label %copy, label %trap\n");
-  out = concat(out, "copy:\n");
-  out = concat(out, "  %count64 = zext i32 %count to i64\n");
-  out = concat(out, "  %allocsize = add i64 %count64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
-  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
-  out = concat(out, "  store i32 %count, i32* %outlenp\n");
-  out = concat(out, "  %start64 = zext i32 %start to i64\n");
-  out = concat(out, "  %srcoff = add i64 %start64, 4\n");
-  out = concat(out, "  %src = getelementptr i8, i8* %s, i64 %srcoff\n");
-  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
-  out = concat(out, "  %copyed = call i8* @memcpy(i8* %dst, i8* %src, i64 %count64)\n");
-  out = concat(out, "  %nulloff = add i64 %count64, 4\n");
-  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
-  out = concat(out, "  store i8 0, i8* %nulp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "trap:\n");
-  out = concat(out, "  call void @llvm.trap()\n");
-  out = concat(out, "  unreachable\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_byte_string(i32 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 6)\n");
-  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
-  out = concat(out, "  store i32 1, i32* %outlenp\n");
-  out = concat(out, "  %byte = trunc i32 %value to i8\n");
-  out = concat(out, "  %p = getelementptr i8, i8* %out, i64 4\n");
-  out = concat(out, "  store i8 %byte, i8* %p\n");
-  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 5\n");
-  out = concat(out, "  store i8 0, i8* %nulp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_print(i8* %s) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %len = call i32 @heme_str_len(i8* %s)\n");
-  out = concat(out, "  %len64 = zext i32 %len to i64\n");
-  out = concat(out, "  %p = getelementptr i8, i8* %s, i64 4\n");
-  out = concat(out, "  %written = call i64 @write(i32 1, i8* %p, i64 %len64)\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_alloc(i32 %len, i32 %stride) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %elemsize = mul i32 %len, %stride\n");
-  out = concat(out, "  %size32 = add i32 %elemsize, 8\n");
-  out = concat(out, "  %size = zext i32 %size32 to i64\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %size)\n");
-  out = concat(out, "  %len64 = zext i32 %len to i64\n");
-  out = concat(out, "  %lenp = bitcast i8* %out to i64*\n");
-  out = concat(out, "  store i64 %len64, i64* %lenp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i32 @heme_array_len(i8* %arr) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %lenp = bitcast i8* %arr to i64*\n");
-  out = concat(out, "  %len64 = load i64, i64* %lenp\n");
-  out = concat(out, "  %len = trunc i64 %len64 to i32\n");
-  out = concat(out, "  ret i32 %len\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_slot(i8* %arr, i32 %index, i32 %stride) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %len = call i32 @heme_array_len(i8* %arr)\n");
-  out = concat(out, "  %ok = icmp ult i32 %index, %len\n");
-  out = concat(out, "  br i1 %ok, label %in, label %trap\n");
-  out = concat(out, "in:\n");
-  out = concat(out, "  %index64 = zext i32 %index to i64\n");
-  out = concat(out, "  %stride64 = zext i32 %stride to i64\n");
-  out = concat(out, "  %bytes = mul i64 %index64, %stride64\n");
-  out = concat(out, "  %off = add i64 %bytes, 8\n");
-  out = concat(out, "  %slot = getelementptr i8, i8* %arr, i64 %off\n");
-  out = concat(out, "  ret i8* %slot\n");
-  out = concat(out, "trap:\n");
-  out = concat(out, "  call void @llvm.trap()\n");
-  out = concat(out, "  unreachable\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i32 @heme_array_get_i32(i8* %arr, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 4)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
-  out = concat(out, "  %v = load i32, i32* %p\n");
-  out = concat(out, "  ret i32 %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_array_set_i32(i8* %arr, i32 %index, i32 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 4)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
-  out = concat(out, "  store i32 %value, i32* %p\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i64 @heme_array_get_i64(i8* %arr, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
-  out = concat(out, "  %v = load i64, i64* %p\n");
-  out = concat(out, "  ret i64 %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_array_set_i64(i8* %arr, i32 %index, i64 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
-  out = concat(out, "  store i64 %value, i64* %p\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i1 @heme_array_get_bool(i8* %arr, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %v = call i32 @heme_array_get_i32(i8* %arr, i32 %index)\n");
-  out = concat(out, "  %b = trunc i32 %v to i1\n");
-  out = concat(out, "  ret i1 %b\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_array_set_bool(i8* %arr, i32 %index, i1 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %v = zext i1 %value to i32\n");
-  out = concat(out, "  call void @heme_array_set_i32(i8* %arr, i32 %index, i32 %v)\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_get_str(i8* %arr, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
-  out = concat(out, "  %v = load i8*, i8** %p\n");
-  out = concat(out, "  ret i8* %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_array_set_str(i8* %arr, i32 %index, i8* %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
-  out = concat(out, "  store i8* %value, i8** %p\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_new_i32(i32 %len, i32 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 4)\n");
-  out = concat(out, "  %ip = alloca i32\n");
-  out = concat(out, "  store i32 0, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "cond:\n");
-  out = concat(out, "  %i = load i32, i32* %ip\n");
-  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
-  out = concat(out, "  br i1 %ok, label %body, label %done\n");
-  out = concat(out, "body:\n");
-  out = concat(out, "  call void @heme_array_set_i32(i8* %arr, i32 %i, i32 %value)\n");
-  out = concat(out, "  %next = add i32 %i, 1\n");
-  out = concat(out, "  store i32 %next, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "done:\n");
-  out = concat(out, "  ret i8* %arr\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_new_i64(i32 %len, i64 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 8)\n");
-  out = concat(out, "  %ip = alloca i32\n");
-  out = concat(out, "  store i32 0, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "cond:\n");
-  out = concat(out, "  %i = load i32, i32* %ip\n");
-  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
-  out = concat(out, "  br i1 %ok, label %body, label %done\n");
-  out = concat(out, "body:\n");
-  out = concat(out, "  call void @heme_array_set_i64(i8* %arr, i32 %i, i64 %value)\n");
-  out = concat(out, "  %next = add i32 %i, 1\n");
-  out = concat(out, "  store i32 %next, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "done:\n");
-  out = concat(out, "  ret i8* %arr\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_new_bool(i32 %len, i1 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 4)\n");
-  out = concat(out, "  %ip = alloca i32\n");
-  out = concat(out, "  store i32 0, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "cond:\n");
-  out = concat(out, "  %i = load i32, i32* %ip\n");
-  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
-  out = concat(out, "  br i1 %ok, label %body, label %done\n");
-  out = concat(out, "body:\n");
-  out = concat(out, "  call void @heme_array_set_bool(i8* %arr, i32 %i, i1 %value)\n");
-  out = concat(out, "  %next = add i32 %i, 1\n");
-  out = concat(out, "  store i32 %next, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "done:\n");
-  out = concat(out, "  ret i8* %arr\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_array_new_str(i32 %len, i8* %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 8)\n");
-  out = concat(out, "  %ip = alloca i32\n");
-  out = concat(out, "  store i32 0, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "cond:\n");
-  out = concat(out, "  %i = load i32, i32* %ip\n");
-  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
-  out = concat(out, "  br i1 %ok, label %body, label %done\n");
-  out = concat(out, "body:\n");
-  out = concat(out, "  call void @heme_array_set_str(i8* %arr, i32 %i, i8* %value)\n");
-  out = concat(out, "  %next = add i32 %i, 1\n");
-  out = concat(out, "  store i32 %next, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "done:\n");
-  out = concat(out, "  ret i8* %arr\n");
-  out = concat(out, "}\n");
-  out = concat(out, "@heme_argc = global i32 0\n");
-  out = concat(out, "@heme_argv = global i8** null\n");
-  out = concat(out, "@heme_mode_rb = constant [3 x i8] c\"rb\\00\"\n");
-  out = concat(out, "@heme_mode_wb = constant [3 x i8] c\"wb\\00\"\n");
-  out = concat(out, "\n");
-  out = concat(out, "declare i64 @strlen(i8*)\n");
-  out = concat(out, "declare i8* @fopen(i8*, i8*)\n");
-  out = concat(out, "declare i32 @fclose(i8*)\n");
-  out = concat(out, "declare i32 @fseek(i8*, i64, i32)\n");
-  out = concat(out, "declare i64 @ftell(i8*)\n");
-  out = concat(out, "declare i64 @fread(i8*, i64, i64, i8*)\n");
-  out = concat(out, "declare i64 @fwrite(i8*, i64, i64, i8*)\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_store_args(i32 %argc, i8** %argv) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  store i32 %argc, i32* @heme_argc\n");
-  out = concat(out, "  store i8** %argv, i8*** @heme_argv\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i32 @heme_arg_count() {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %v = load i32, i32* @heme_argc\n");
-  out = concat(out, "  ret i32 %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_arg(i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %argc = call i32 @heme_arg_count()\n");
-  out = concat(out, "  %ok = icmp ult i32 %index, %argc\n");
-  out = concat(out, "  br i1 %ok, label %valid, label %trap\n");
-  out = concat(out, "valid:\n");
-  out = concat(out, "  %argv = load i8**, i8*** @heme_argv\n");
-  out = concat(out, "  %index64 = zext i32 %index to i64\n");
-  out = concat(out, "  %slot = getelementptr i8*, i8** %argv, i64 %index64\n");
-  out = concat(out, "  %cstr = load i8*, i8** %slot\n");
-  out = concat(out, "  %len64 = call i64 @strlen(i8* %cstr)\n");
-  out = concat(out, "  %len = trunc i64 %len64 to i32\n");
-  out = concat(out, "  %allocsize = add i64 %len64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
-  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
-  out = concat(out, "  store i32 %len, i32* %outlenp\n");
-  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
-  out = concat(out, "  %copy = call i8* @memcpy(i8* %dst, i8* %cstr, i64 %len64)\n");
-  out = concat(out, "  %nulloff = add i64 %len64, 4\n");
-  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
-  out = concat(out, "  store i8 0, i8* %nulp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "trap:\n");
-  out = concat(out, "  call void @llvm.trap()\n");
-  out = concat(out, "  unreachable\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_read_file(i8* %path) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %cpath = getelementptr i8, i8* %path, i64 4\n");
-  out = concat(out, "  %mode = getelementptr [3 x i8], [3 x i8]* @heme_mode_rb, i64 0, i64 0\n");
-  out = concat(out, "  %fp = call i8* @fopen(i8* %cpath, i8* %mode)\n");
-  out = concat(out, "  %isnull = icmp eq i8* %fp, null\n");
-  out = concat(out, "  br i1 %isnull, label %trap, label %opened\n");
-  out = concat(out, "opened:\n");
-  out = concat(out, "  %seekend = call i32 @fseek(i8* %fp, i64 0, i32 2)\n");
-  out = concat(out, "  %size64 = call i64 @ftell(i8* %fp)\n");
-  out = concat(out, "  %seekstart = call i32 @fseek(i8* %fp, i64 0, i32 0)\n");
-  out = concat(out, "  %allocsize = add i64 %size64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
-  out = concat(out, "  %size32 = trunc i64 %size64 to i32\n");
-  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
-  out = concat(out, "  store i32 %size32, i32* %outlenp\n");
-  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
-  out = concat(out, "  %got = call i64 @fread(i8* %dst, i64 1, i64 %size64, i8* %fp)\n");
-  out = concat(out, "  %closed = call i32 @fclose(i8* %fp)\n");
-  out = concat(out, "  %nulloff = add i64 %size64, 4\n");
-  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
-  out = concat(out, "  store i8 0, i8* %nulp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "trap:\n");
-  out = concat(out, "  call void @llvm.trap()\n");
-  out = concat(out, "  unreachable\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_write_file(i8* %path, i8* %bytes) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %cpath = getelementptr i8, i8* %path, i64 4\n");
-  out = concat(out, "  %mode = getelementptr [3 x i8], [3 x i8]* @heme_mode_wb, i64 0, i64 0\n");
-  out = concat(out, "  %fp = call i8* @fopen(i8* %cpath, i8* %mode)\n");
-  out = concat(out, "  %isnull = icmp eq i8* %fp, null\n");
-  out = concat(out, "  br i1 %isnull, label %trap, label %opened\n");
-  out = concat(out, "opened:\n");
-  out = concat(out, "  %len = call i32 @heme_str_len(i8* %bytes)\n");
-  out = concat(out, "  %len64 = zext i32 %len to i64\n");
-  out = concat(out, "  %data = getelementptr i8, i8* %bytes, i64 4\n");
-  out = concat(out, "  %written = call i64 @fwrite(i8* %data, i64 1, i64 %len64, i8* %fp)\n");
-  out = concat(out, "  %closed = call i32 @fclose(i8* %fp)\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "trap:\n");
-  out = concat(out, "  call void @llvm.trap()\n");
-  out = concat(out, "  unreachable\n");
-  out = concat(out, "}\n");
-  out = concat(out, "define internal i8* @heme_composite_alloc(i32 %fields) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %bytes32 = mul i32 %fields, 8\n");
-  out = concat(out, "  %bytes = zext i32 %bytes32 to i64\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %bytes)\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_composite_slot(i8* %composite, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %index64 = zext i32 %index to i64\n");
-  out = concat(out, "  %bytes = mul i64 %index64, 8\n");
-  out = concat(out, "  %slot = getelementptr i8, i8* %composite, i64 %bytes\n");
-  out = concat(out, "  ret i8* %slot\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_composite_set_i32(i8* %composite, i32 %index, i32 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
-  out = concat(out, "  store i32 %value, i32* %p\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i32 @heme_composite_get_i32(i8* %composite, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
-  out = concat(out, "  %v = load i32, i32* %p\n");
-  out = concat(out, "  ret i32 %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_composite_set_i64(i8* %composite, i32 %index, i64 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
-  out = concat(out, "  store i64 %value, i64* %p\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i64 @heme_composite_get_i64(i8* %composite, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
-  out = concat(out, "  %v = load i64, i64* %p\n");
-  out = concat(out, "  ret i64 %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_composite_set_bool(i8* %composite, i32 %index, i1 %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %wide = zext i1 %value to i32\n");
-  out = concat(out, "  call void @heme_composite_set_i32(i8* %composite, i32 %index, i32 %wide)\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i1 @heme_composite_get_bool(i8* %composite, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %v = call i32 @heme_composite_get_i32(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %b = trunc i32 %v to i1\n");
-  out = concat(out, "  ret i1 %b\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal void @heme_composite_set_ptr(i8* %composite, i32 %index, i8* %value) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
-  out = concat(out, "  store i8* %value, i8** %p\n");
-  out = concat(out, "  ret void\n");
-  out = concat(out, "}\n");
-  out = concat(out, "\n");
-  out = concat(out, "define internal i8* @heme_composite_get_ptr(i8* %composite, i32 %index) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
-  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
-  out = concat(out, "  %v = load i8*, i8** %p\n");
-  out = concat(out, "  ret i8* %v\n");
-  out = concat(out, "}\n");
-  out = concat(out, "define internal i8* @heme_bytepack(i8* %arr) {\n");
-  out = concat(out, "entry:\n");
-  out = concat(out, "  %len = call i32 @heme_array_len(i8* %arr)\n");
-  out = concat(out, "  %len64 = zext i32 %len to i64\n");
-  out = concat(out, "  %allocsize = add i64 %len64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
-  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
-  out = concat(out, "  store i32 %len, i32* %outlenp\n");
-  out = concat(out, "  %ip = alloca i32\n");
-  out = concat(out, "  store i32 0, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "cond:\n");
-  out = concat(out, "  %i = load i32, i32* %ip\n");
-  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
-  out = concat(out, "  br i1 %ok, label %body, label %done\n");
-  out = concat(out, "body:\n");
-  out = concat(out, "  %value = call i32 @heme_array_get_i32(i8* %arr, i32 %i)\n");
-  out = concat(out, "  %byte = trunc i32 %value to i8\n");
-  out = concat(out, "  %i64v = zext i32 %i to i64\n");
-  out = concat(out, "  %off = add i64 %i64v, 4\n");
-  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 %off\n");
-  out = concat(out, "  store i8 %byte, i8* %dst\n");
-  out = concat(out, "  %next = add i32 %i, 1\n");
-  out = concat(out, "  store i32 %next, i32* %ip\n");
-  out = concat(out, "  br label %cond\n");
-  out = concat(out, "done:\n");
-  out = concat(out, "  %nulloff = add i64 %len64, 4\n");
-  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
-  out = concat(out, "  store i8 0, i8* %nulp\n");
-  out = concat(out, "  ret i8* %out\n");
-  out = concat(out, "}\n");
-  out
+fn llvm_runtime_prelude(in_buf: { chunks: [mut str], meta: [mut i32] }) -> { chunks: [mut str], meta: [mut i32] } {
+  let mut buf = in_buf;
+  buf = sb_push(buf, "@heme_heap_base = internal global i8* null\n");
+  buf = sb_push(buf, "@heme_heap_offset = internal global i64 0\n");
+  buf = sb_push(buf, "@heme_heap_end = internal global i64 0\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "declare i8* @memcpy(i8*, i8*, i64)\n");
+  buf = sb_push(buf, "declare i32 @memcmp(i8*, i8*, i64)\n");
+  buf = sb_push(buf, "declare i64 @write(i32, i8*, i64)\n");
+  buf = sb_push(buf, "declare void @llvm.trap()\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %ret = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}\"(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6)\n");
+  buf = sb_push(buf, "  ret i64 %ret\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_rt_malloc(i64 %size) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %aligned0 = add i64 %size, 15\n");
+  buf = sb_push(buf, "  %aligned = and i64 %aligned0, -16\n");
+  buf = sb_push(buf, "  %offset = load i64, i64* @heme_heap_offset\n");
+  buf = sb_push(buf, "  %end = load i64, i64* @heme_heap_end\n");
+  buf = sb_push(buf, "  %remaining = sub i64 %end, %offset\n");
+  buf = sb_push(buf, "  %fits = icmp uge i64 %remaining, %aligned\n");
+  buf = sb_push(buf, "  br i1 %fits, label %current, label %grow\n");
+  buf = sb_push(buf, "current:\n");
+  buf = sb_push(buf, "  %base = load i8*, i8** @heme_heap_base\n");
+  buf = sb_push(buf, "  %ptr = getelementptr i8, i8* %base, i64 %offset\n");
+  buf = sb_push(buf, "  %newoffset = add i64 %offset, %aligned\n");
+  buf = sb_push(buf, "  store i64 %newoffset, i64* @heme_heap_offset\n");
+  buf = sb_push(buf, "  ret i8* %ptr\n");
+  buf = sb_push(buf, "grow:\n");
+  buf = sb_push(buf, "  %big = icmp ugt i64 %aligned, 1048576\n");
+  buf = sb_push(buf, "  %capacity = select i1 %big, i64 %aligned, i64 1048576\n");
+  buf = sb_push(buf, "  %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)\n");
+  buf = sb_push(buf, "  %map = inttoptr i64 %mapint to i8*\n");
+  buf = sb_push(buf, "  store i8* %map, i8** @heme_heap_base\n");
+  buf = sb_push(buf, "  store i64 %aligned, i64* @heme_heap_offset\n");
+  buf = sb_push(buf, "  store i64 %capacity, i64* @heme_heap_end\n");
+  buf = sb_push(buf, "  ret i8* %map\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i32 @heme_str_len(i8* %s) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %s to i32*\n");
+  buf = sb_push(buf, "  %v = load i32, i32* %p\n");
+  buf = sb_push(buf, "  ret i32 %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_str_concat(i8* %a, i8* %b) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %la = call i32 @heme_str_len(i8* %a)\n");
+  buf = sb_push(buf, "  %lb = call i32 @heme_str_len(i8* %b)\n");
+  buf = sb_push(buf, "  %sum = add i32 %la, %lb\n");
+  buf = sb_push(buf, "  %sum64 = zext i32 %sum to i64\n");
+  buf = sb_push(buf, "  %allocsize = add i64 %sum64, 5\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
+  buf = sb_push(buf, "  %outlenp = bitcast i8* %out to i32*\n");
+  buf = sb_push(buf, "  store i32 %sum, i32* %outlenp\n");
+  buf = sb_push(buf, "  %la64 = zext i32 %la to i64\n");
+  buf = sb_push(buf, "  %lb64 = zext i32 %lb to i64\n");
+  buf = sb_push(buf, "  %dst0 = getelementptr i8, i8* %out, i64 4\n");
+  buf = sb_push(buf, "  %srca = getelementptr i8, i8* %a, i64 4\n");
+  buf = sb_push(buf, "  %copya = call i8* @memcpy(i8* %dst0, i8* %srca, i64 %la64)\n");
+  buf = sb_push(buf, "  %off1 = add i64 %la64, 4\n");
+  buf = sb_push(buf, "  %dst1 = getelementptr i8, i8* %out, i64 %off1\n");
+  buf = sb_push(buf, "  %srcb = getelementptr i8, i8* %b, i64 4\n");
+  buf = sb_push(buf, "  %copyb = call i8* @memcpy(i8* %dst1, i8* %srcb, i64 %lb64)\n");
+  buf = sb_push(buf, "  %nulloff = add i64 %off1, %lb64\n");
+  buf = sb_push(buf, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  buf = sb_push(buf, "  store i8 0, i8* %nulp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i32 @heme_str_get(i8* %s, i32 %i) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %len = call i32 @heme_str_len(i8* %s)\n");
+  buf = sb_push(buf, "  %ok = icmp ult i32 %i, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %in, label %trap\n");
+  buf = sb_push(buf, "in:\n");
+  buf = sb_push(buf, "  %i64 = zext i32 %i to i64\n");
+  buf = sb_push(buf, "  %off = add i64 %i64, 4\n");
+  buf = sb_push(buf, "  %p = getelementptr i8, i8* %s, i64 %off\n");
+  buf = sb_push(buf, "  %b = load i8, i8* %p\n");
+  buf = sb_push(buf, "  %v = zext i8 %b to i32\n");
+  buf = sb_push(buf, "  ret i32 %v\n");
+  buf = sb_push(buf, "trap:\n");
+  buf = sb_push(buf, "  call void @llvm.trap()\n");
+  buf = sb_push(buf, "  unreachable\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i1 @heme_str_eq(i8* %a, i8* %b) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %la = call i32 @heme_str_len(i8* %a)\n");
+  buf = sb_push(buf, "  %lb = call i32 @heme_str_len(i8* %b)\n");
+  buf = sb_push(buf, "  %same = icmp eq i32 %la, %lb\n");
+  buf = sb_push(buf, "  br i1 %same, label %compare, label %false\n");
+  buf = sb_push(buf, "compare:\n");
+  buf = sb_push(buf, "  %la64 = zext i32 %la to i64\n");
+  buf = sb_push(buf, "  %pa = getelementptr i8, i8* %a, i64 4\n");
+  buf = sb_push(buf, "  %pb = getelementptr i8, i8* %b, i64 4\n");
+  buf = sb_push(buf, "  %cmp = call i32 @memcmp(i8* %pa, i8* %pb, i64 %la64)\n");
+  buf = sb_push(buf, "  %eq = icmp eq i32 %cmp, 0\n");
+  buf = sb_push(buf, "  ret i1 %eq\n");
+  buf = sb_push(buf, "false:\n");
+  buf = sb_push(buf, "  ret i1 false\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_str_substring(i8* %s, i32 %start, i32 %count) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %len = call i32 @heme_str_len(i8* %s)\n");
+  buf = sb_push(buf, "  %startok = icmp ule i32 %start, %len\n");
+  buf = sb_push(buf, "  %end = add i32 %start, %count\n");
+  buf = sb_push(buf, "  %endok = icmp ule i32 %end, %len\n");
+  buf = sb_push(buf, "  %ok = and i1 %startok, %endok\n");
+  buf = sb_push(buf, "  br i1 %ok, label %copy, label %trap\n");
+  buf = sb_push(buf, "copy:\n");
+  buf = sb_push(buf, "  %count64 = zext i32 %count to i64\n");
+  buf = sb_push(buf, "  %allocsize = add i64 %count64, 5\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
+  buf = sb_push(buf, "  %outlenp = bitcast i8* %out to i32*\n");
+  buf = sb_push(buf, "  store i32 %count, i32* %outlenp\n");
+  buf = sb_push(buf, "  %start64 = zext i32 %start to i64\n");
+  buf = sb_push(buf, "  %srcoff = add i64 %start64, 4\n");
+  buf = sb_push(buf, "  %src = getelementptr i8, i8* %s, i64 %srcoff\n");
+  buf = sb_push(buf, "  %dst = getelementptr i8, i8* %out, i64 4\n");
+  buf = sb_push(buf, "  %copyed = call i8* @memcpy(i8* %dst, i8* %src, i64 %count64)\n");
+  buf = sb_push(buf, "  %nulloff = add i64 %count64, 4\n");
+  buf = sb_push(buf, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  buf = sb_push(buf, "  store i8 0, i8* %nulp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "trap:\n");
+  buf = sb_push(buf, "  call void @llvm.trap()\n");
+  buf = sb_push(buf, "  unreachable\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_byte_string(i32 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 6)\n");
+  buf = sb_push(buf, "  %outlenp = bitcast i8* %out to i32*\n");
+  buf = sb_push(buf, "  store i32 1, i32* %outlenp\n");
+  buf = sb_push(buf, "  %byte = trunc i32 %value to i8\n");
+  buf = sb_push(buf, "  %p = getelementptr i8, i8* %out, i64 4\n");
+  buf = sb_push(buf, "  store i8 %byte, i8* %p\n");
+  buf = sb_push(buf, "  %nulp = getelementptr i8, i8* %out, i64 5\n");
+  buf = sb_push(buf, "  store i8 0, i8* %nulp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_print(i8* %s) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %len = call i32 @heme_str_len(i8* %s)\n");
+  buf = sb_push(buf, "  %len64 = zext i32 %len to i64\n");
+  buf = sb_push(buf, "  %p = getelementptr i8, i8* %s, i64 4\n");
+  buf = sb_push(buf, "  %written = call i64 @write(i32 1, i8* %p, i64 %len64)\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_alloc(i32 %len, i32 %stride) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %elemsize = mul i32 %len, %stride\n");
+  buf = sb_push(buf, "  %size32 = add i32 %elemsize, 8\n");
+  buf = sb_push(buf, "  %size = zext i32 %size32 to i64\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %size)\n");
+  buf = sb_push(buf, "  %len64 = zext i32 %len to i64\n");
+  buf = sb_push(buf, "  %lenp = bitcast i8* %out to i64*\n");
+  buf = sb_push(buf, "  store i64 %len64, i64* %lenp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i32 @heme_array_len(i8* %arr) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %lenp = bitcast i8* %arr to i64*\n");
+  buf = sb_push(buf, "  %len64 = load i64, i64* %lenp\n");
+  buf = sb_push(buf, "  %len = trunc i64 %len64 to i32\n");
+  buf = sb_push(buf, "  ret i32 %len\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_slot(i8* %arr, i32 %index, i32 %stride) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %len = call i32 @heme_array_len(i8* %arr)\n");
+  buf = sb_push(buf, "  %ok = icmp ult i32 %index, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %in, label %trap\n");
+  buf = sb_push(buf, "in:\n");
+  buf = sb_push(buf, "  %index64 = zext i32 %index to i64\n");
+  buf = sb_push(buf, "  %stride64 = zext i32 %stride to i64\n");
+  buf = sb_push(buf, "  %bytes = mul i64 %index64, %stride64\n");
+  buf = sb_push(buf, "  %off = add i64 %bytes, 8\n");
+  buf = sb_push(buf, "  %slot = getelementptr i8, i8* %arr, i64 %off\n");
+  buf = sb_push(buf, "  ret i8* %slot\n");
+  buf = sb_push(buf, "trap:\n");
+  buf = sb_push(buf, "  call void @llvm.trap()\n");
+  buf = sb_push(buf, "  unreachable\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i32 @heme_array_get_i32(i8* %arr, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 4)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i32*\n");
+  buf = sb_push(buf, "  %v = load i32, i32* %p\n");
+  buf = sb_push(buf, "  ret i32 %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_array_set_i32(i8* %arr, i32 %index, i32 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 4)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i32*\n");
+  buf = sb_push(buf, "  store i32 %value, i32* %p\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i64 @heme_array_get_i64(i8* %arr, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i64*\n");
+  buf = sb_push(buf, "  %v = load i64, i64* %p\n");
+  buf = sb_push(buf, "  ret i64 %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_array_set_i64(i8* %arr, i32 %index, i64 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i64*\n");
+  buf = sb_push(buf, "  store i64 %value, i64* %p\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i1 @heme_array_get_bool(i8* %arr, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %v = call i32 @heme_array_get_i32(i8* %arr, i32 %index)\n");
+  buf = sb_push(buf, "  %b = trunc i32 %v to i1\n");
+  buf = sb_push(buf, "  ret i1 %b\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_array_set_bool(i8* %arr, i32 %index, i1 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %v = zext i1 %value to i32\n");
+  buf = sb_push(buf, "  call void @heme_array_set_i32(i8* %arr, i32 %index, i32 %v)\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_get_str(i8* %arr, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i8**\n");
+  buf = sb_push(buf, "  %v = load i8*, i8** %p\n");
+  buf = sb_push(buf, "  ret i8* %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_array_set_str(i8* %arr, i32 %index, i8* %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i8**\n");
+  buf = sb_push(buf, "  store i8* %value, i8** %p\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_new_i32(i32 %len, i32 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 4)\n");
+  buf = sb_push(buf, "  %ip = alloca i32\n");
+  buf = sb_push(buf, "  store i32 0, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "cond:\n");
+  buf = sb_push(buf, "  %i = load i32, i32* %ip\n");
+  buf = sb_push(buf, "  %ok = icmp slt i32 %i, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %body, label %done\n");
+  buf = sb_push(buf, "body:\n");
+  buf = sb_push(buf, "  call void @heme_array_set_i32(i8* %arr, i32 %i, i32 %value)\n");
+  buf = sb_push(buf, "  %next = add i32 %i, 1\n");
+  buf = sb_push(buf, "  store i32 %next, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "done:\n");
+  buf = sb_push(buf, "  ret i8* %arr\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_new_i64(i32 %len, i64 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 8)\n");
+  buf = sb_push(buf, "  %ip = alloca i32\n");
+  buf = sb_push(buf, "  store i32 0, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "cond:\n");
+  buf = sb_push(buf, "  %i = load i32, i32* %ip\n");
+  buf = sb_push(buf, "  %ok = icmp slt i32 %i, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %body, label %done\n");
+  buf = sb_push(buf, "body:\n");
+  buf = sb_push(buf, "  call void @heme_array_set_i64(i8* %arr, i32 %i, i64 %value)\n");
+  buf = sb_push(buf, "  %next = add i32 %i, 1\n");
+  buf = sb_push(buf, "  store i32 %next, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "done:\n");
+  buf = sb_push(buf, "  ret i8* %arr\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_new_bool(i32 %len, i1 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 4)\n");
+  buf = sb_push(buf, "  %ip = alloca i32\n");
+  buf = sb_push(buf, "  store i32 0, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "cond:\n");
+  buf = sb_push(buf, "  %i = load i32, i32* %ip\n");
+  buf = sb_push(buf, "  %ok = icmp slt i32 %i, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %body, label %done\n");
+  buf = sb_push(buf, "body:\n");
+  buf = sb_push(buf, "  call void @heme_array_set_bool(i8* %arr, i32 %i, i1 %value)\n");
+  buf = sb_push(buf, "  %next = add i32 %i, 1\n");
+  buf = sb_push(buf, "  store i32 %next, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "done:\n");
+  buf = sb_push(buf, "  ret i8* %arr\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_array_new_str(i32 %len, i8* %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 8)\n");
+  buf = sb_push(buf, "  %ip = alloca i32\n");
+  buf = sb_push(buf, "  store i32 0, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "cond:\n");
+  buf = sb_push(buf, "  %i = load i32, i32* %ip\n");
+  buf = sb_push(buf, "  %ok = icmp slt i32 %i, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %body, label %done\n");
+  buf = sb_push(buf, "body:\n");
+  buf = sb_push(buf, "  call void @heme_array_set_str(i8* %arr, i32 %i, i8* %value)\n");
+  buf = sb_push(buf, "  %next = add i32 %i, 1\n");
+  buf = sb_push(buf, "  store i32 %next, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "done:\n");
+  buf = sb_push(buf, "  ret i8* %arr\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "@heme_argc = global i32 0\n");
+  buf = sb_push(buf, "@heme_argv = global i8** null\n");
+  buf = sb_push(buf, "@heme_mode_rb = constant [3 x i8] c\"rb\\00\"\n");
+  buf = sb_push(buf, "@heme_mode_wb = constant [3 x i8] c\"wb\\00\"\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "declare i64 @strlen(i8*)\n");
+  buf = sb_push(buf, "declare i8* @fopen(i8*, i8*)\n");
+  buf = sb_push(buf, "declare i32 @fclose(i8*)\n");
+  buf = sb_push(buf, "declare i32 @fseek(i8*, i64, i32)\n");
+  buf = sb_push(buf, "declare i64 @ftell(i8*)\n");
+  buf = sb_push(buf, "declare i64 @fread(i8*, i64, i64, i8*)\n");
+  buf = sb_push(buf, "declare i64 @fwrite(i8*, i64, i64, i8*)\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_store_args(i32 %argc, i8** %argv) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  store i32 %argc, i32* @heme_argc\n");
+  buf = sb_push(buf, "  store i8** %argv, i8*** @heme_argv\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i32 @heme_arg_count() {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %v = load i32, i32* @heme_argc\n");
+  buf = sb_push(buf, "  ret i32 %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_arg(i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %argc = call i32 @heme_arg_count()\n");
+  buf = sb_push(buf, "  %ok = icmp ult i32 %index, %argc\n");
+  buf = sb_push(buf, "  br i1 %ok, label %valid, label %trap\n");
+  buf = sb_push(buf, "valid:\n");
+  buf = sb_push(buf, "  %argv = load i8**, i8*** @heme_argv\n");
+  buf = sb_push(buf, "  %index64 = zext i32 %index to i64\n");
+  buf = sb_push(buf, "  %slot = getelementptr i8*, i8** %argv, i64 %index64\n");
+  buf = sb_push(buf, "  %cstr = load i8*, i8** %slot\n");
+  buf = sb_push(buf, "  %len64 = call i64 @strlen(i8* %cstr)\n");
+  buf = sb_push(buf, "  %len = trunc i64 %len64 to i32\n");
+  buf = sb_push(buf, "  %allocsize = add i64 %len64, 5\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
+  buf = sb_push(buf, "  %outlenp = bitcast i8* %out to i32*\n");
+  buf = sb_push(buf, "  store i32 %len, i32* %outlenp\n");
+  buf = sb_push(buf, "  %dst = getelementptr i8, i8* %out, i64 4\n");
+  buf = sb_push(buf, "  %copy = call i8* @memcpy(i8* %dst, i8* %cstr, i64 %len64)\n");
+  buf = sb_push(buf, "  %nulloff = add i64 %len64, 4\n");
+  buf = sb_push(buf, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  buf = sb_push(buf, "  store i8 0, i8* %nulp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "trap:\n");
+  buf = sb_push(buf, "  call void @llvm.trap()\n");
+  buf = sb_push(buf, "  unreachable\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_read_file(i8* %path) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %cpath = getelementptr i8, i8* %path, i64 4\n");
+  buf = sb_push(buf, "  %mode = getelementptr [3 x i8], [3 x i8]* @heme_mode_rb, i64 0, i64 0\n");
+  buf = sb_push(buf, "  %fp = call i8* @fopen(i8* %cpath, i8* %mode)\n");
+  buf = sb_push(buf, "  %isnull = icmp eq i8* %fp, null\n");
+  buf = sb_push(buf, "  br i1 %isnull, label %trap, label %opened\n");
+  buf = sb_push(buf, "opened:\n");
+  buf = sb_push(buf, "  %seekend = call i32 @fseek(i8* %fp, i64 0, i32 2)\n");
+  buf = sb_push(buf, "  %size64 = call i64 @ftell(i8* %fp)\n");
+  buf = sb_push(buf, "  %seekstart = call i32 @fseek(i8* %fp, i64 0, i32 0)\n");
+  buf = sb_push(buf, "  %allocsize = add i64 %size64, 5\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
+  buf = sb_push(buf, "  %size32 = trunc i64 %size64 to i32\n");
+  buf = sb_push(buf, "  %outlenp = bitcast i8* %out to i32*\n");
+  buf = sb_push(buf, "  store i32 %size32, i32* %outlenp\n");
+  buf = sb_push(buf, "  %dst = getelementptr i8, i8* %out, i64 4\n");
+  buf = sb_push(buf, "  %got = call i64 @fread(i8* %dst, i64 1, i64 %size64, i8* %fp)\n");
+  buf = sb_push(buf, "  %closed = call i32 @fclose(i8* %fp)\n");
+  buf = sb_push(buf, "  %nulloff = add i64 %size64, 4\n");
+  buf = sb_push(buf, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  buf = sb_push(buf, "  store i8 0, i8* %nulp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "trap:\n");
+  buf = sb_push(buf, "  call void @llvm.trap()\n");
+  buf = sb_push(buf, "  unreachable\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_write_file(i8* %path, i8* %bytes) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %cpath = getelementptr i8, i8* %path, i64 4\n");
+  buf = sb_push(buf, "  %mode = getelementptr [3 x i8], [3 x i8]* @heme_mode_wb, i64 0, i64 0\n");
+  buf = sb_push(buf, "  %fp = call i8* @fopen(i8* %cpath, i8* %mode)\n");
+  buf = sb_push(buf, "  %isnull = icmp eq i8* %fp, null\n");
+  buf = sb_push(buf, "  br i1 %isnull, label %trap, label %opened\n");
+  buf = sb_push(buf, "opened:\n");
+  buf = sb_push(buf, "  %len = call i32 @heme_str_len(i8* %bytes)\n");
+  buf = sb_push(buf, "  %len64 = zext i32 %len to i64\n");
+  buf = sb_push(buf, "  %data = getelementptr i8, i8* %bytes, i64 4\n");
+  buf = sb_push(buf, "  %written = call i64 @fwrite(i8* %data, i64 1, i64 %len64, i8* %fp)\n");
+  buf = sb_push(buf, "  %closed = call i32 @fclose(i8* %fp)\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "trap:\n");
+  buf = sb_push(buf, "  call void @llvm.trap()\n");
+  buf = sb_push(buf, "  unreachable\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "define internal i8* @heme_composite_alloc(i32 %fields) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %bytes32 = mul i32 %fields, 8\n");
+  buf = sb_push(buf, "  %bytes = zext i32 %bytes32 to i64\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %bytes)\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_composite_slot(i8* %composite, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %index64 = zext i32 %index to i64\n");
+  buf = sb_push(buf, "  %bytes = mul i64 %index64, 8\n");
+  buf = sb_push(buf, "  %slot = getelementptr i8, i8* %composite, i64 %bytes\n");
+  buf = sb_push(buf, "  ret i8* %slot\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_composite_set_i32(i8* %composite, i32 %index, i32 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i32*\n");
+  buf = sb_push(buf, "  store i32 %value, i32* %p\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i32 @heme_composite_get_i32(i8* %composite, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i32*\n");
+  buf = sb_push(buf, "  %v = load i32, i32* %p\n");
+  buf = sb_push(buf, "  ret i32 %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_composite_set_i64(i8* %composite, i32 %index, i64 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i64*\n");
+  buf = sb_push(buf, "  store i64 %value, i64* %p\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i64 @heme_composite_get_i64(i8* %composite, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i64*\n");
+  buf = sb_push(buf, "  %v = load i64, i64* %p\n");
+  buf = sb_push(buf, "  ret i64 %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_composite_set_bool(i8* %composite, i32 %index, i1 %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %wide = zext i1 %value to i32\n");
+  buf = sb_push(buf, "  call void @heme_composite_set_i32(i8* %composite, i32 %index, i32 %wide)\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i1 @heme_composite_get_bool(i8* %composite, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %v = call i32 @heme_composite_get_i32(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %b = trunc i32 %v to i1\n");
+  buf = sb_push(buf, "  ret i1 %b\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal void @heme_composite_set_ptr(i8* %composite, i32 %index, i8* %value) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i8**\n");
+  buf = sb_push(buf, "  store i8* %value, i8** %p\n");
+  buf = sb_push(buf, "  ret void\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "\n");
+  buf = sb_push(buf, "define internal i8* @heme_composite_get_ptr(i8* %composite, i32 %index) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %slot = call i8* @heme_composite_slot(i8* %composite, i32 %index)\n");
+  buf = sb_push(buf, "  %p = bitcast i8* %slot to i8**\n");
+  buf = sb_push(buf, "  %v = load i8*, i8** %p\n");
+  buf = sb_push(buf, "  ret i8* %v\n");
+  buf = sb_push(buf, "}\n");
+  buf = sb_push(buf, "define internal i8* @heme_bytepack(i8* %arr) {\n");
+  buf = sb_push(buf, "entry:\n");
+  buf = sb_push(buf, "  %len = call i32 @heme_array_len(i8* %arr)\n");
+  buf = sb_push(buf, "  %len64 = zext i32 %len to i64\n");
+  buf = sb_push(buf, "  %allocsize = add i64 %len64, 5\n");
+  buf = sb_push(buf, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
+  buf = sb_push(buf, "  %outlenp = bitcast i8* %out to i32*\n");
+  buf = sb_push(buf, "  store i32 %len, i32* %outlenp\n");
+  buf = sb_push(buf, "  %ip = alloca i32\n");
+  buf = sb_push(buf, "  store i32 0, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "cond:\n");
+  buf = sb_push(buf, "  %i = load i32, i32* %ip\n");
+  buf = sb_push(buf, "  %ok = icmp slt i32 %i, %len\n");
+  buf = sb_push(buf, "  br i1 %ok, label %body, label %done\n");
+  buf = sb_push(buf, "body:\n");
+  buf = sb_push(buf, "  %value = call i32 @heme_array_get_i32(i8* %arr, i32 %i)\n");
+  buf = sb_push(buf, "  %byte = trunc i32 %value to i8\n");
+  buf = sb_push(buf, "  %i64v = zext i32 %i to i64\n");
+  buf = sb_push(buf, "  %off = add i64 %i64v, 4\n");
+  buf = sb_push(buf, "  %dst = getelementptr i8, i8* %out, i64 %off\n");
+  buf = sb_push(buf, "  store i8 %byte, i8* %dst\n");
+  buf = sb_push(buf, "  %next = add i32 %i, 1\n");
+  buf = sb_push(buf, "  store i32 %next, i32* %ip\n");
+  buf = sb_push(buf, "  br label %cond\n");
+  buf = sb_push(buf, "done:\n");
+  buf = sb_push(buf, "  %nulloff = add i64 %len64, 4\n");
+  buf = sb_push(buf, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  buf = sb_push(buf, "  store i8 0, i8* %nulp\n");
+  buf = sb_push(buf, "  ret i8* %out\n");
+  buf = sb_push(buf, "}\n");
+  buf
 }
 
 fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
@@ -2300,11 +2497,14 @@ fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
         LlvmResult::LlvmError("missing main function")
       } else {
         let fns = llvm_scan_enums(m.enums, 0, llvm_scan_fns(m.functions, 0, LlvmFns::FEmpty));
-        let compiled = llvm_compile_functions(m.functions, 0, fns, "");
+        let mut buf = sb_new(4096);
+        buf = sb_push(buf, "target triple = \"x86_64-pc-linux-gnu\"\n\n");
+        buf = llvm_runtime_prelude(buf);
+        let compiled = llvm_compile_functions(buf, m.functions, 0, fns);
         if compiled.failed {
           LlvmResult::LlvmError(compiled.err)
         } else {
-          LlvmResult::LlvmOk(concat(concat("target triple = \"x86_64-pc-linux-gnu\"\n\n", llvm_runtime_prelude()), compiled.out))
+          LlvmResult::LlvmOk(sb_finish(compiled.buf))
         }
       }
     }

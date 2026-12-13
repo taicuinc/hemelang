@@ -499,6 +499,31 @@ fn main() -> i32 with console { say(); 42 }
 }
 
 #[test]
+fn self_hosted_llvm_backend_uses_nolibc_mmap_allocator() {
+    let module = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let stage = temp_path("selfhost-llvm-driver-native");
+    write_native_executable(&module, &stage).unwrap();
+
+    let ir = temp_path("selfhost-llvm-variants.ll");
+    let status = Command::new(&stage)
+        .arg("examples/variants.heme")
+        .arg(&ir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let ir_text = fs::read_to_string(&ir).unwrap();
+    assert!(ir_text.contains("define internal i64 @heme_rt_syscall("));
+    assert!(ir_text.contains("define internal i8* @heme_rt_malloc("));
+    assert!(ir_text.contains("call i8* @heme_rt_malloc("));
+    assert!(!ir_text.contains("declare i8* @malloc"));
+    assert!(!ir_text.contains("@malloc("));
+
+    let _ = fs::remove_file(&ir);
+    let _ = fs::remove_file(&stage);
+}
+
+#[test]
 fn wasm_backend_emits_valid_module_header() {
     let source = r#"
 fn fib(n: i32) -> i32 {
@@ -1657,6 +1682,124 @@ fn self_hosted_wasm_backend_validates_deeply_nested_concat() {
     let _ = fs::remove_file(&native_output);
 }
 
+fn inspect_wasm_memory_and_growth(wasm: &[u8]) -> (u64, Option<u64>, bool, bool, bool) {
+    wasmparser::Validator::new().validate_all(wasm).unwrap();
+    let mut initial = None;
+    let mut maximum = None;
+    let mut has_memory_size = false;
+    let mut has_memory_grow = false;
+    let mut has_oom_trap = false;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        match payload.unwrap() {
+            wasmparser::Payload::MemorySection(reader) => {
+                for mem in reader {
+                    let mem = mem.unwrap();
+                    initial = Some(mem.initial);
+                    maximum = mem.maximum;
+                }
+            }
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                let ops: Vec<_> = body
+                    .get_operators_reader()
+                    .unwrap()
+                    .into_iter()
+                    .map(|op| op.unwrap())
+                    .collect();
+                for window in ops.windows(5) {
+                    if matches!(window[0], wasmparser::Operator::MemoryGrow { .. })
+                        && matches!(window[1], wasmparser::Operator::I32Const { value: -1 })
+                        && matches!(window[2], wasmparser::Operator::I32Eq)
+                        && matches!(window[3], wasmparser::Operator::If { .. })
+                        && matches!(window[4], wasmparser::Operator::Unreachable)
+                    {
+                        has_oom_trap = true;
+                    }
+                }
+                for op in &ops {
+                    if matches!(op, wasmparser::Operator::MemorySize { .. }) {
+                        has_memory_size = true;
+                    }
+                    if matches!(op, wasmparser::Operator::MemoryGrow { .. }) {
+                        has_memory_grow = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (initial.expect("missing WASM memory section"), maximum, has_memory_size, has_memory_grow, has_oom_trap)
+}
+
+#[test]
+fn wasm_backends_grow_linear_memory_past_two_mib_and_trap_on_oom() {
+    let wasm_module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_module).unwrap();
+    let wasm_stage = temp_path("heme-wasm-grow-stage");
+    write_native_executable(&wasm_module, &wasm_stage).unwrap();
+
+    let native_module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_module).unwrap();
+    let native_stage = temp_path("heme-native-grow-stage");
+    write_native_executable(&native_module, &native_stage).unwrap();
+
+    let input = temp_path("wasm-grow-input.heme");
+    let wasm_output = temp_path("wasm-grow-output.wasm");
+    let native_output = temp_path("wasm-grow-output-bin");
+
+    // 4 MiB i32 array (65 pages > old 32-page / 2 MiB fixed cap)
+    let large_i32_array = "fn main() -> i32 {\n  let mut xs = array(1048576, 3);\n  xs[0] = 10;\n  xs[1048575] = 29;\n  xs[0] + xs[524288] + xs[1048575]\n}\n";
+    // 4 MiB i64 array (65 pages > old 32-page / 2 MiB fixed cap)
+    let large_i64_array = "fn main() -> i32 {\n  let mut xs = array(524288, 7i64);\n  xs[524287] = 35i64;\n  i32(xs[0] + xs[524287])\n}\n";
+    // 4 MiB runtime string via doubling concat (~8 MiB total bump allocations > old 2 MiB cap)
+    let large_string = "fn main() -> i32 {\n  let mut s = \"abcdefgh\";\n  let mut i = 0;\n  while i < 19 {\n    s = concat(s, s);\n    i = i + 1;\n  }\n  if len(s) == 4194304 && s[0] == 97 && s[4194303] == 104 { 42 } else { 1 }\n}\n";
+
+    for source in [large_i32_array, large_i64_array, large_string] {
+        let rust_wasm = compile_source_wasm(source).unwrap();
+        let (init, max, has_size, has_grow, has_oom_trap) = inspect_wasm_memory_and_growth(&rust_wasm);
+        assert_eq!(init, 1);
+        assert_eq!(max, None);
+        assert!(has_size && has_grow && has_oom_trap);
+
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&wasm_stage).arg(&input).arg(&wasm_output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let selfhost_wasm = fs::read(&wasm_output).unwrap();
+        let (init, max, has_size, has_grow, has_oom_trap) = inspect_wasm_memory_and_growth(&selfhost_wasm);
+        assert_eq!(init, 1);
+        assert_eq!(max, None);
+        assert!(has_size && has_grow && has_oom_trap);
+
+        let status = Command::new(&native_stage).arg(&input).arg(&native_output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(run_executable(&native_output).code(), Some(42));
+    }
+
+    // Compiler-scale WASM fixed point with updated bump allocator
+    let wasm_stage_selfhosted = temp_path("heme-wasm-grow-selfhosted");
+    let status = Command::new(&native_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_stage_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let wasm_output_selfhosted = temp_path("wasm-grow-compiler-selfhosted.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let status = Command::new(&wasm_stage_selfhosted).arg("selfhost/wasm_driver.heme").arg(&wasm_output_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let compiler_wasm_1 = fs::read(&wasm_output).unwrap();
+    let compiler_wasm_2 = fs::read(&wasm_output_selfhosted).unwrap();
+    assert_eq!(compiler_wasm_1, compiler_wasm_2);
+    let (_init, max, has_size, has_grow, has_oom_trap) = inspect_wasm_memory_and_growth(&compiler_wasm_1);
+    assert_eq!(max, None);
+    assert!(has_size && has_grow && has_oom_trap);
+
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_stage_selfhosted);
+    let _ = fs::remove_file(&native_stage);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&wasm_output);
+    let _ = fs::remove_file(&wasm_output_selfhosted);
+    let _ = fs::remove_file(&native_output);
+}
+
 #[test]
 fn self_hosted_backend_compiles_integer_literal_programs() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
@@ -1827,6 +1970,61 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
     let _ = fs::remove_file(&llvm_stage);
     let _ = fs::remove_file(&ir);
     let _ = fs::remove_file(&llvm_binary);
+}
+
+#[test]
+fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
+    fn assert_elab_output(output: &Output) {
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        assert!(!stdout.contains("FAIL "), "{stdout}");
+        assert_eq!(stdout.matches("ELAB examples/").count(), 24, "{stdout}");
+        assert_eq!(stdout.matches("SAME selfhost/testdata/").count(), 7, "{stdout}");
+        assert_eq!(stdout.matches("OK golden ").count(), 6, "{stdout}");
+    }
+
+    let module = load_module(&PathBuf::from("selfhost/elab_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let binary = temp_path("selfhost-elab-native");
+    write_native_executable(&module, &binary).unwrap();
+    assert_elab_output(&run_executable_output(&binary));
+
+    let mut sources: Vec<PathBuf> = fs::read_dir("selfhost")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "heme"))
+        .collect();
+    sources.sort();
+    assert!(sources.len() >= 18);
+    for source in &sources {
+        let output = Command::new(&binary).arg(source).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}: {stdout}", source.display());
+        assert!(stdout.starts_with(&format!("ELAB {}", source.display())), "{stdout}");
+    }
+    let _ = fs::remove_file(&binary);
+
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    let stage1 = temp_path("selfhost-elab-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+    let stage1_binary = temp_path("selfhost-elab-stage1-output");
+    let status = Command::new(&stage1).arg("selfhost/elab_test.heme").arg(&stage1_binary).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_elab_output(&run_executable_output(&stage1_binary));
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage1_binary);
+
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    let wasm_stage = temp_path("selfhost-elab-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_output = temp_path("selfhost-elab-output.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/elab_test.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&wasm_output).unwrap()).unwrap();
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_output);
 }
 
 #[test]

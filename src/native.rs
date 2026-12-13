@@ -877,7 +877,6 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
         self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
-        self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
 
         self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)

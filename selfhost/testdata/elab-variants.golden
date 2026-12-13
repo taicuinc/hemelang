@@ -1,0 +1,43 @@
+tir target=wasm32 ptr=4 types=8 enums=1
+e0 Tree
+  v0 Leaf t0
+  v1 Node t7
+t0 = i32 : size=4 align=4 val=i32 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t1 = i64 : size=8 align=8 val=i64 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t2 = bool : size=4 align=4 val=i1 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t3 = str : size=4 align=4 val=ptr stride=1 tag=0 payload=4 heap=-1/4 offsets=[]
+t4 = unit : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t5 = never : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t6 = Tree : size=4 align=4 val=ptr stride=0 tag=4 payload=8 heap=12/4 offsets=[]
+t7 = { left: Tree, right: Tree } : size=4 align=4 val=ptr stride=0 tag=0 payload=0 heap=12/4 offsets=[4,8]
+elab funcs=2 locals=3 blocks=4 stmts=0 exprs=21 loops=0 arms=2
+f0 sum_tree[l0] -> t0 = b2
+f1 main[] -> t0 = b3
+l0 t: t6 param ptr f0
+l1 x: t0 bind i32 f0
+l2 n: t7 bind ptr f0
+b0: t0 i32 [] tail=e1
+b1: t0 i32 [] tail=e8
+b2: t0 i32 [] tail=e9
+b3: t0 i32 [] tail=e20
+e0: t6 KLocal l0
+e1: t0 KLocal l1
+e2: t7 KLocal l2
+e3: t6 KProject e2 .0
+e4: t0 KCall f0 [e3]
+e5: t7 KLocal l2
+e6: t6 KProject e5 .1
+e7: t0 KCall f0 [e6]
+e8: t0 KBinary AddI32 e4 e7
+e9: t0 KMatch e0 [t0:l1->b0 t1:l2->b1]
+e10: t0 KI32 7
+e11: t6 KVariant Tree::Leaf tag=0 e10
+e12: t0 KI32 3
+e13: t6 KVariant Tree::Leaf tag=0 e12
+e14: t7 KAggregate [e13 e11] order=[1 0]
+e15: t6 KVariant Tree::Node tag=1 e14
+e16: t0 KI32 20
+e17: t6 KVariant Tree::Leaf tag=0 e16
+e18: t7 KAggregate [e17 e15] order=[1 0]
+e19: t6 KVariant Tree::Node tag=1 e18
+e20: t0 KCall f0 [e19]

@@ -1,0 +1,44 @@
+tir target=wasm32 ptr=4 types=7 enums=0
+t0 = i32 : size=4 align=4 val=i32 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t1 = i64 : size=8 align=8 val=i64 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t2 = bool : size=4 align=4 val=i1 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t3 = str : size=4 align=4 val=ptr stride=1 tag=0 payload=4 heap=-1/4 offsets=[]
+t4 = unit : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t5 = never : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t6 = { kind: i32, len: i32, start: i32, tag: str, wide: i64 } : size=4 align=4 val=ptr stride=0 tag=0 payload=0 heap=32/8 offsets=[4,8,12,16,24]
+elab funcs=2 locals=4 blocks=2 stmts=1 exprs=26 loops=0 arms=0
+f0 token[l0 l1 l2] -> t6 = b0
+f1 main[] -> t0 = b1
+l0 kind: t0 param i32 f0
+l1 start: t0 param i32 f0
+l2 len: t0 param i32 f0
+l3 t: t6 let ptr f1
+b0: t6 ptr [] tail=e5
+b1: t0 i32 [s0] tail=e25
+s0 let l3 = e9
+e0: t0 KLocal l2
+e1: t1 KI64 30
+e2: t0 KLocal l0
+e3: t3 KStr s0
+e4: t0 KLocal l1
+e5: t6 KAggregate [e2 e0 e4 e3 e1] order=[1 4 0 3 2]
+e6: t0 KI32 7
+e7: t0 KI32 20
+e8: t0 KI32 3
+e9: t6 KCall f0 [e6 e7 e8]
+e10: t6 KLocal l3
+e11: t0 KProject e10 .0
+e12: t6 KLocal l3
+e13: t1 KProject e12 .4
+e14: t0 KIntrinsic ToI32 [e13]
+e15: t0 KBinary AddI32 e11 e14
+e16: t6 KLocal l3
+e17: t3 KProject e16 .3
+e18: t0 KIntrinsic Len [e17]
+e19: t0 KBinary AddI32 e15 e18
+e20: t6 KLocal l3
+e21: t0 KProject e20 .2
+e22: t0 KBinary AddI32 e19 e21
+e23: t6 KLocal l3
+e24: t0 KProject e23 .1
+e25: t0 KBinary AddI32 e22 e24
