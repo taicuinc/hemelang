@@ -593,6 +593,54 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
   }
 }
 
+fn ct_val_node_count(val: ComptimeVal, budget: i32) -> i32 {
+  if budget <= 0 {
+    return 0 - 1;
+  } else { };
+  let mut rem = budget - 1;
+  match val {
+    ComptimeVal::CVInt(x) => { rem }
+    ComptimeVal::CVI64(x) => { rem }
+    ComptimeVal::CVBool(x) => { rem }
+    ComptimeVal::CVString(x) => { rem }
+    ComptimeVal::CVUnit => { rem }
+    ComptimeVal::CVArray(xs) => {
+      let mut i = 0;
+      while i < len(xs) {
+        rem = ct_val_node_count(xs[i], rem);
+        if rem < 0 { return rem; } else { };
+        i = i + 1;
+      }
+      rem
+    }
+    ComptimeVal::CVTuple(xs) => {
+      let mut i = 0;
+      while i < len(xs) {
+        rem = ct_val_node_count(xs[i], rem);
+        if rem < 0 { return rem; } else { };
+        i = i + 1;
+      }
+      rem
+    }
+    ComptimeVal::CVRecord(fs) => {
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          ComptimeField::CField(f) => {
+            rem = ct_val_node_count(f.value, rem);
+            if rem < 0 { return rem; } else { };
+          }
+        };
+        i = i + 1;
+      }
+      rem
+    }
+    ComptimeVal::CVEnum(ev) => {
+      if ev.has_payload { ct_val_node_count(ev.payload, rem) } else { rem }
+    }
+  }
+}
+
 fn ct_val_to_expr(val: ComptimeVal, span: Span) -> ExprNode {
   match val {
     ComptimeVal::CVInt(x) => { ExprNode::EInt(x) }
@@ -787,7 +835,13 @@ fn ct_eval_builtin(
     match args[0] {
       ComptimeVal::CVString(a) => {
         match args[1] {
-          ComptimeVal::CVString(b) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(concat(a, b)) }); }
+          ComptimeVal::CVString(b) => {
+            let cost = len(a) + len(b);
+            if cost > fuel {
+              return CtEvalResult::CtErr(ct_err(origins, span, "comptime fuel exhausted"));
+            } else { };
+            return CtEvalResult::CtOk({ env: env, fuel: fuel - cost, value: ComptimeVal::CVString(concat(a, b)) });
+          }
           ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
           ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
           ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
@@ -837,7 +891,10 @@ fn ct_eval_builtin(
                 if start < 0 || count < 0 || start + count > len(s) {
                   return CtEvalResult::CtErr(ct_err(origins, span, "comptime substring bounds out of range"));
                 } else { };
-                return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(substring(s, start, count)) });
+                if count > fuel {
+                  return CtEvalResult::CtErr(ct_err(origins, span, "comptime fuel exhausted"));
+                } else { };
+                return CtEvalResult::CtOk({ env: env, fuel: fuel - count, value: ComptimeVal::CVString(substring(s, start, count)) });
               }
               ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
               ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
@@ -878,7 +935,10 @@ fn ct_eval_builtin(
         if n < 0 || n > ct_max_array_len() {
           return CtEvalResult::CtErr(ct_err(origins, span, "comptime array length out of bounds"));
         } else { };
-        return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVArray(array(n, args[1])) });
+        if n > fuel {
+          return CtEvalResult::CtErr(ct_err(origins, span, "comptime fuel exhausted"));
+        } else { };
+        return CtEvalResult::CtOk({ env: env, fuel: fuel - n, value: ComptimeVal::CVArray(array(n, args[1])) });
       }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
@@ -2123,6 +2183,9 @@ fn ct_lower_expr(
           CtConstLookup::CConstFound(entry) => {
             match entry {
               CtConstEntry::CConst(c) => {
+                if ct_val_node_count(c.value, ct_max_array_len()) < 0 {
+                  return CtLowerExprResult::CtLowerExprErr(ct_err(origins, c.span, "comptime lowered AST size limit exceeded"));
+                } else { };
                 CtLowerExprResult::CtLowerExprOk({
                   expr: ct_val_to_expr(c.value, span_with_origin(c.span, c.origin_id)),
                   fuel: fuel,
@@ -2335,18 +2398,26 @@ fn ct_lower_expr(
             CtBlockResult::CtBlockOk(bres) => {
               match bres.flow {
                 CtFlow::FlowNext => {
-                  CtLowerExprResult::CtLowerExprOk({
-                    expr: ct_val_to_expr(bres.value, eval_span),
-                    fuel: bres.fuel,
-                    origins: added.table
-                  })
+                  if ct_val_node_count(bres.value, ct_max_array_len()) < 0 {
+                    CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
+                  } else {
+                    CtLowerExprResult::CtLowerExprOk({
+                      expr: ct_val_to_expr(bres.value, eval_span),
+                      fuel: bres.fuel,
+                      origins: added.table
+                    })
+                  }
                 }
                 CtFlow::FlowReturn(rv) => {
-                  CtLowerExprResult::CtLowerExprOk({
-                    expr: ct_val_to_expr(rv, eval_span),
-                    fuel: bres.fuel,
-                    origins: added.table
-                  })
+                  if ct_val_node_count(rv, ct_max_array_len()) < 0 {
+                    CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
+                  } else {
+                    CtLowerExprResult::CtLowerExprOk({
+                      expr: ct_val_to_expr(rv, eval_span),
+                      fuel: bres.fuel,
+                      origins: added.table
+                    })
+                  }
                 }
                 CtFlow::FlowBreak => { CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "unexpected break in comptime block")) }
                 CtFlow::FlowContinue => { CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "unexpected continue in comptime block")) }
