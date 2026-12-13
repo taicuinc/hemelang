@@ -521,6 +521,7 @@ fn llvm_infer_exact_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> TypeNode
         }
       }
     }
+    ExprNode::EComptime(x) => { llvm_infer_exact_block(x.body, 0, env, fns) }
   }
 }
 
@@ -604,6 +605,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     ExprNode::EField(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
     ExprNode::EEnumConstruct(x) => { 102 }
     ExprNode::EMatch(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
+    ExprNode::EComptime(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
   }
 }
 
@@ -1631,6 +1633,7 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprN
       }
     }
     ExprNode::EMatch(x) => { llvm_compile_match(in_buf, x, env, fns, next, llvm_infer_exact_expr(expr, env, fns)) }
+    ExprNode::EComptime(x) => { llvm_expr_error(in_buf, next, "unexpanded comptime block reached llvm backend") }
   }
 }
 

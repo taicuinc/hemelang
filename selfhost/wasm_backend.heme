@@ -282,6 +282,7 @@ fn wasm_expr_width(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     ExprNode::EField(x) => { wasm_type_width(wasm_record_field_type(x.target, x.name, env, fns)) }
     ExprNode::EEnumConstruct(x) => { 32 }
     ExprNode::EMatch(x) => { wasm_match_result_width(x.arms, env, fns) }
+    ExprNode::EComptime(x) => { 32 }
   }
 }
 
@@ -352,6 +353,7 @@ fn wasm_expr_type_node(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> TypeNode {
     ExprNode::EField(x) => { wasm_record_field_type(x.target, x.name, env, fns) }
     ExprNode::EEnumConstruct(x) => { TypeNode::TEnum(x.enum_name) }
     ExprNode::EMatch(x) => { wasm_match_result_type(x.arms, 0, env, fns) }
+    ExprNode::EComptime(x) => { TypeNode::TI32 }
   }
 }
 
@@ -528,6 +530,7 @@ fn wasm_expr_calls_function(expr: ExprNode, name: str) -> bool {
     ExprNode::EField(x) => { wasm_expr_calls_function(x.target, name) }
     ExprNode::EEnumConstruct(x) => { if x.has_payload { wasm_expr_calls_function(x.payload, name) } else { false } }
     ExprNode::EMatch(x) => { wasm_expr_calls_function(x.scrutinee, name) || wasm_arms_call_function(x.arms, 0, name) }
+    ExprNode::EComptime(x) => { wasm_stmts_call_function(x.body, 0, name) }
   }
 }
 
@@ -723,6 +726,7 @@ fn wasm_scan_expr_strings(expr: ExprNode, env: WasmEnv, next_addr: i32) -> { env
       let scrut = wasm_scan_expr_strings(x.scrutinee, env, next_addr);
       wasm_scan_match_strings(x.arms, 0, scrut.env, scrut.next_addr)
     }
+    ExprNode::EComptime(x) => { wasm_scan_stmt_list_strings(x.body, 0, env, next_addr) }
   }
 }
 
@@ -978,6 +982,7 @@ fn wasm_expr_array_stride(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
     ExprNode::EField(x) => { wasm_type_array_stride(wasm_record_field_type(x.target, x.name, env, WasmEnv::WEmpty)) }
     ExprNode::EEnumConstruct(x) => { 0 }
     ExprNode::EMatch(x) => { 0 }
+    ExprNode::EComptime(x) => { 0 }
   }
 }
 
@@ -1215,6 +1220,7 @@ fn wasm_record_index(expr: ExprNode, name: str, env: WasmEnv, fns: WasmEnv) -> i
     ExprNode::EField(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
     ExprNode::EEnumConstruct(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
     ExprNode::EMatch(x) => { wasm_type_record_index(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EComptime(x) => { 0 - 1 }
   }
 }
 
@@ -1269,6 +1275,7 @@ fn wasm_record_field_type(expr: ExprNode, name: str, env: WasmEnv, fns: WasmEnv)
     ExprNode::EField(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
     ExprNode::EEnumConstruct(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
     ExprNode::EMatch(x) => { wasm_type_record_field_type(wasm_expr_type_node(expr, env, fns), name) }
+    ExprNode::EComptime(x) => { TypeNode::TI32 }
   }
 }
 
@@ -1788,6 +1795,7 @@ fn wasm_const_i32(expr: ExprNode) -> { present: bool, value: i32 } {
     ExprNode::EField(x) => { { present: false, value: 0 } }
     ExprNode::EEnumConstruct(x) => { { present: false, value: 0 } }
     ExprNode::EMatch(x) => { { present: false, value: 0 } }
+    ExprNode::EComptime(x) => { { present: false, value: 0 } }
   }
 }
 
@@ -2180,6 +2188,7 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
         }
       }
     }
+    ExprNode::EComptime(x) => { WasmEmit::WError("unexpanded comptime block reached wasm backend") }
   }
 }
 
@@ -2187,6 +2196,7 @@ fn wasm_unit_statement_expr(expr: ExprNode) -> bool {
   match expr {
     ExprNode::EIf(x) => { true }
     ExprNode::EMatch(x) => { true }
+    ExprNode::EComptime(x) => { false }
     ExprNode::EInt(v) => { false }
     ExprNode::EI64(v) => { false }
     ExprNode::EBool(v) => { false }
@@ -2401,6 +2411,7 @@ fn wasm_max_composite_depth_expr(expr: ExprNode) -> i32 {
     ExprNode::EField(x) => { wasm_max_composite_depth_expr(x.target) }
     ExprNode::EEnumConstruct(x) => { if x.has_payload { 1 + wasm_max_composite_depth_expr(x.payload) } else { 1 } }
     ExprNode::EMatch(x) => { 1 + wasm_max_i32(wasm_max_composite_depth_expr(x.scrutinee), wasm_max_composite_depth_arms(x.arms, 0)) }
+    ExprNode::EComptime(x) => { wasm_max_composite_depth_body(x.body, 0) }
   }
 }
 
@@ -2464,6 +2475,7 @@ fn wasm_count_lets_expr(expr: ExprNode) -> i32 {
     ExprNode::EField(x) => { wasm_count_lets_expr(x.target) }
     ExprNode::EEnumConstruct(x) => { if x.has_payload { wasm_count_lets_expr(x.payload) } else { 0 } }
     ExprNode::EMatch(x) => { wasm_count_lets_expr(x.scrutinee) + wasm_count_lets_arms(x.arms, 0) }
+    ExprNode::EComptime(x) => { wasm_count_lets_body(x.body, 0) }
   }
 }
 
