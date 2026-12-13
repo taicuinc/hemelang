@@ -593,6 +593,28 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_read_file_reads_regular_files_larger_than_one_mib() {
+    let input = temp_path("large-read-input");
+    fs::write(&input, vec![b'a'; 1_500_037]).unwrap();
+    let output = temp_path("large-write-output");
+    let source = format!(
+        "fn main() -> i32 with fs {{ let data = read_file(\"{}\"); write_file(\"{}\", data); len(read_file(\"{}\")) }}\n",
+        input.display(), output.display(), output.display()
+    );
+    let module = parse(&source).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("large-read-native");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let written_len = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&path);
+    assert_eq!(written_len, 1_500_037);
+    assert_eq!(status.code(), Some((1_500_037usize % 256) as i32));
+}
+
+#[test]
 fn console_print_is_effectful_and_executes_natively() {
     let rejected_source = r#"
 fn main() -> i32 {

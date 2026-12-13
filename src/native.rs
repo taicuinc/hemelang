@@ -650,7 +650,7 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_read_file(&mut self) {
-        const CAPACITY: usize = 1024 * 1024;
+        const MIN_CAPACITY: i32 = 1024 * 1024;
         self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (NUL-terminated path bytes)
@@ -663,24 +663,53 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x0f\x0b"); // ud2
         self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
 
-        self.emit_bump_alloc(CAPACITY + 5);
-        self.emit(b"\x48\x89\xc3"); // mov rbx,rax (output string)
+        // fstat(fd, rsp) gives regular files an exact size. Pseudo-files often
+        // report size zero, so retain the historical 1 MiB minimum capacity.
+        self.emit(b"\x48\x81\xec\xa0\x00\x00\x00"); // sub rsp,160
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13
+        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
+        self.emit(b"\xb8\x05\x00\x00\x00"); // mov eax,5 (fstat)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x4c\x8b\x74\x24\x30"); // mov r14,[rsp+48] (st_size)
+        self.emit(b"\x48\x81\xc4\xa0\x00\x00\x00"); // add rsp,160
+
+        self.emit(b"\x4c\x89\xf0"); // mov rax,r14
+        self.emit(b"\x48\xc7\xc2"); // mov rdx,MIN_CAPACITY
+        self.emit(&i32bytes(MIN_CAPACITY));
+        self.emit(b"\x48\x39\xd0"); // cmp rax,rdx
+        self.emit(b"\x48\x0f\x42\xc2"); // cmovb rax,rdx
+        self.emit(b"\x49\x89\xc6"); // mov r14,rax (capacity)
+        self.emit(b"\x4c\x89\xfb"); // mov rbx,r15 (output string)
+        self.emit(b"\x48\x83\xc0\x05"); // add rax,5 (header + NUL)
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes read)
+
+        let loop_start = self.buf.len();
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13 (fd)
-        self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4]
-        self.emit(b"\xba");
-        self.emit(&i32bytes(CAPACITY as i32)); // mov edx,CAPACITY
+        self.emit(b"\x4a\x8d\x74\x23\x04"); // lea rsi,[rbx+r12+4]
+        self.emit(b"\x4c\x89\xf2"); // mov rdx,r14
+        self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
         self.emit(b"\x31\xc0"); // xor eax,eax (read)
         self.emit(b"\x0f\x05"); // syscall
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
-        self.emit(b"\x49\x89\xc6"); // mov r14,rax (bytes read)
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x74\x08"); // jz done (+8)
+        self.emit(b"\x49\x01\xc4"); // add r12,rax
+        self.emit(b"\x4d\x39\xf4"); // cmp r12,r14
+        let back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x72"); // jb loop
+        self.emit(&[back as u8]);
 
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13 (fd)
         self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (close)
         self.emit(b"\x0f\x05"); // syscall
-        self.emit(b"\x44\x89\x33"); // mov [rbx],r14d (string length)
-        self.emit(b"\x4a\x8d\x44\x33\x04"); // lea rax,[rbx+r14+4]
+        self.emit(b"\x44\x89\x23"); // mov [rbx],r12d (string length)
+        self.emit(b"\x4a\x8d\x44\x23\x04"); // lea rax,[rbx+r12+4]
         self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
         self.emit(b"\x48\x89\xd8"); // mov rax,rbx
     }
@@ -698,14 +727,25 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x0f\x0b"); // ud2
         self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
 
+        self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)
+        let loop_start = self.buf.len();
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13
-        self.emit(b"\x49\x8d\x76\x04"); // lea rsi,[r14+4] (data bytes)
+        self.emit(b"\x4b\x8d\x74\x26\x04"); // lea rsi,[r14+r12+4]
         self.emit(b"\x41\x8b\x16"); // mov edx,[r14] (data length)
+        self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
         self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (write)
         self.emit(b"\x0f\x05"); // syscall
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x74\x0b"); // jz done (+11)
+        self.emit(b"\x49\x01\xc4"); // add r12,rax
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14]
+        self.emit(b"\x49\x39\xd4"); // cmp r12,rdx
+        let back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x72"); // jb loop
+        self.emit(&[back as u8]);
 
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13
         self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (close)
