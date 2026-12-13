@@ -1,0 +1,25 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn tak(x: i32, y: i32, z: i32) -> i32 {
+  if y < x {
+    tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y))
+  } else {
+    z
+  }
+}
+
+fn run(n: i32) -> i32 {
+  tak(n, n - 8, n - 16) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}

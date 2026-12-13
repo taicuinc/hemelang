@@ -2017,9 +2017,32 @@ entry:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %data = getelementptr i8, i8* %text, i64 4
-  %dataint = ptrtoint i8* %data to i64
-  %written = call i64 @heme_rt_syscall(i64 1, i64 1, i64 %dataint, i64 %len64, i64 0, i64 0, i64 0)
+  br label %printloop
+
+printloop:
+  %offset = phi i64 [ 0, %entry ], [ %nextoffset, %printcheck ]
+  %remaining = sub i64 %len64, %offset
+  %dest = getelementptr i8, i8* %data, i64 %offset
+  %destint = ptrtoint i8* %dest to i64
+  %chunk = call i64 @heme_rt_syscall(i64 1, i64 1, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
+  %printfailed = icmp sle i64 %chunk, 0
+  br i1 %printfailed, label %printcheckzero, label %printcheck
+
+printcheckzero:
+  %emptywrite = icmp eq i64 %remaining, 0
+  br i1 %emptywrite, label %printdone, label %printfail
+
+printcheck:
+  %nextoffset = add i64 %offset, %chunk
+  %atend = icmp eq i64 %nextoffset, %len64
+  br i1 %atend, label %printdone, label %printloop
+
+printdone:
   ret void
+
+printfail:
+  call void @abort()
+  unreachable
 }
 
 define internal i8* @heme_rt_concat(i8* %left, i8* %right) {
@@ -2174,8 +2197,33 @@ readblock:
   %len32 = trunc i64 %end to i32
   %out = call i8* @heme_rt_alloc_string(i32 %len32)
   %data = getelementptr i8, i8* %out, i64 4
-  %dataint = ptrtoint i8* %data to i64
-  %bytes = call i64 @heme_rt_syscall(i64 0, i64 %fd, i64 %dataint, i64 %end, i64 0, i64 0, i64 0)
+  br label %readloop
+
+readloop:
+  %offset = phi i64 [ 0, %readblock ], [ %nextoffset, %readmore ]
+  %remaining = sub i64 %end, %offset
+  %dest = getelementptr i8, i8* %data, i64 %offset
+  %destint = ptrtoint i8* %dest to i64
+  %chunk = call i64 @heme_rt_syscall(i64 0, i64 %fd, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
+  %readfailed = icmp slt i64 %chunk, 0
+  br i1 %readfailed, label %closefailed, label %readcheck
+
+readcheck:
+  %eof = icmp eq i64 %chunk, 0
+  br i1 %eof, label %readdone, label %readmore
+
+readmore:
+  %nextoffset = add i64 %offset, %chunk
+  %atend = icmp eq i64 %nextoffset, %end
+  br i1 %atend, label %readdone, label %readloop
+
+readdone:
+  %finaloffset = phi i64 [ %offset, %readcheck ], [ %nextoffset, %readmore ]
+  %final32 = trunc i64 %finaloffset to i32
+  %outlenptr = bitcast i8* %out to i32*
+  store i32 %final32, i32* %outlenptr
+  %finalnul = getelementptr i8, i8* %data, i64 %finaloffset
+  store i8 0, i8* %finalnul
   %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   ret i8* %out
 
@@ -2202,10 +2250,34 @@ writeblock:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %data = getelementptr i8, i8* %text, i64 4
-  %dataint = ptrtoint i8* %data to i64
-  %written = call i64 @heme_rt_syscall(i64 1, i64 %fd, i64 %dataint, i64 %len64, i64 0, i64 0, i64 0)
+  br label %writeloop
+
+writeloop:
+  %offset = phi i64 [ 0, %writeblock ], [ %nextoffset, %writecheck ]
+  %remaining = sub i64 %len64, %offset
+  %dest = getelementptr i8, i8* %data, i64 %offset
+  %destint = ptrtoint i8* %dest to i64
+  %chunk = call i64 @heme_rt_syscall(i64 1, i64 %fd, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
+  %writefailed = icmp sle i64 %chunk, 0
+  br i1 %writefailed, label %writecheckzero, label %writecheck
+
+writecheckzero:
+  %emptywrite = icmp eq i64 %remaining, 0
+  br i1 %emptywrite, label %writedone, label %closewritefailed
+
+writecheck:
+  %nextoffset = add i64 %offset, %chunk
+  %atend = icmp eq i64 %nextoffset, %len64
+  br i1 %atend, label %writedone, label %writeloop
+
+writedone:
   %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   ret void
+
+closewritefailed:
+  %closedbadwrite = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
+  call void @abort()
+  unreachable
 
 failed:
   call void @abort()

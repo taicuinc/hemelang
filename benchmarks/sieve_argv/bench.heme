@@ -1,0 +1,46 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn count_primes(n: i32) -> i32 {
+  if n < 2 {
+    0
+  } else {
+    let mut is_prime = array(n, 1);
+    is_prime[0] = 0;
+    is_prime[1] = 0;
+    let mut p = 2;
+    while p * p < n {
+      if is_prime[p] == 1 {
+        let mut m = p * p;
+        while m < n {
+          is_prime[m] = 0;
+          m = m + p;
+        }
+      } else {
+      };
+      p = p + 1;
+    }
+    let mut count = 0;
+    let mut i = 2;
+    while i < n {
+      count = count + is_prime[i];
+      i = i + 1;
+    }
+    count
+  }
+}
+
+fn run(n: i32) -> i32 {
+  count_primes(n) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}

@@ -1,0 +1,85 @@
+import "pipeline";
+import "canonical";
+
+fn expect_eq(label: str, actual: str, expected: str) -> i32 with console {
+  if actual == expected {
+    0
+  } else {
+    print(concat("FAIL ", concat(label, concat("\n  actual:   ", concat(actual, concat("\n  expected: ", concat(expected, "\n")))))));
+    1
+  }
+}
+
+fn canonical_from_source(source: str) -> str {
+  match compile_frontend_source(source) {
+    FrontendResult::FrontendError(message) => { concat("ERROR:", message) }
+    FrontendResult::FrontendOk(module) => { canonical_module(module) }
+  }
+}
+
+fn hash_from_source(source: str) -> str {
+  match compile_frontend_source(source) {
+    FrontendResult::FrontendError(message) => { concat("ERROR:", message) }
+    FrontendResult::FrontendOk(module) => { semantic_hash_module(module) }
+  }
+}
+
+fn main() -> i32 with console {
+  let mut errors = 0;
+
+  # FIPS 180-4 SHA-256 test vectors
+  errors = errors + expect_eq("sha256 empty", sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  errors = errors + expect_eq("sha256 abc", sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  errors = errors + expect_eq("sha256 multi-block", sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+  # JSON quoting and integer formatting edge cases
+  errors = errors + expect_eq("json_quote plain", json_quote("hello"), "\"hello\"");
+  errors = errors + expect_eq("json_quote escapes", json_quote("a\"b\\c\n\t\r"), "\"a\\\"b\\\\c\\n\\t\\r\"");
+  errors = errors + expect_eq("i32 min", canon_i32_text(0 - 2147483647 - 1), "-2147483648");
+  errors = errors + expect_eq("i64 min", canon_i64_text(0i64 - 9223372036854775807i64 - 1i64), "-9223372036854775808");
+
+  # Effect-row order and duplicate normalization
+  let eff_a = "fn main() -> i32 with fs, console { 42 }\n";
+  let eff_b = "fn main() -> i32 with console, fs, console { 42 }\n";
+  errors = errors + expect_eq("effect canonical json", canonical_from_source(eff_a), canonical_from_source(eff_b));
+  errors = errors + expect_eq("effect semantic hash", hash_from_source(eff_a), hash_from_source(eff_b));
+
+  # Record literal and record type field-order normalization
+  let rec_a = "fn f(r: { b: i32, a: str }) -> { y: i32, x: str } { { y: r.b, x: r.a } }\nfn main() -> i32 { f({ a: \"hi\", b: 7 }).y }\n";
+  let rec_b = "fn f(r: { a: str, b: i32 }) -> { x: str, y: i32 } { { x: r.a, y: r.b } }\nfn main() -> i32 { f({ b: 7, a: \"hi\" }).y }\n";
+  errors = errors + expect_eq("record canonical json", canonical_from_source(rec_a), canonical_from_source(rec_b));
+  errors = errors + expect_eq("record semantic hash", hash_from_source(rec_a), hash_from_source(rec_b));
+
+  # Whitespace and comment invariance
+  let ws_a = "fn main() -> i32 { let x = 1 + 2; x }\n";
+  let ws_b = "# leading comment\nfn main() -> i32 {\n  let x = 1+2; # inline\n  x\n}\n";
+  errors = errors + expect_eq("whitespace canonical json", canonical_from_source(ws_a), canonical_from_source(ws_b));
+  errors = errors + expect_eq("whitespace semantic hash", hash_from_source(ws_a), hash_from_source(ws_b));
+
+  # Semantic change must change hash
+  let diff_a = hash_from_source("fn main() -> i32 { 1 }\n");
+  let diff_b = hash_from_source("fn main() -> i32 { 2 }\n");
+  if diff_a == diff_b {
+    print("FAIL distinct programs produced identical hashes\n");
+    errors = errors + 1;
+  } else {
+  };
+
+  # Enum canonical serialization smoke check
+  match compile_frontend_source("enum Maybe { None, Some(i32) }\nfn main() -> i32 { match Maybe::Some(42) { Maybe::Some(v) => { v } Maybe::None => { 0 } } }\n") {
+    FrontendResult::FrontendError(message) => {
+      print(concat("FAIL enum frontend: ", concat(message, "\n")));
+      errors = errors + 1;
+    }
+    FrontendResult::FrontendOk(module) => {
+      let enums = module_enums(module);
+      errors = errors + expect_eq("canonical enum", canonical_enum(enums[0]), "{\"name\":\"Maybe\",\"variants\":[[\"None\",null],[\"Some\",\"i32\"]]}");
+    }
+  };
+
+  if errors == 0 {
+    print("OK canonical_test\n");
+  } else {
+  };
+  errors
+}

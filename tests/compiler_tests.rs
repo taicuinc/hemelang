@@ -4,7 +4,7 @@ use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
-use heme::compiler::{compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
+use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
 use heme::native::{compile_native_elf, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
@@ -281,6 +281,67 @@ fn llvm_file_errors_trap_instead_of_silent_empty_results() {
 }
 
 #[test]
+fn native_and_llvm_print_complete_large_strings() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn main() -> i32 with console {
+  let mut s = "";
+  let mut i = 0;
+  while i < 100 {
+    s = concat(s, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    i = i + 1;
+  }
+  print(s);
+  len(s)
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+
+    let native = temp_path("large-print-native");
+    write_native_executable(&module, &native).unwrap();
+    let native_output = Command::new(&native).output().unwrap();
+    assert_eq!(native_output.status.code(), Some(10_000 % 256));
+    assert_eq!(native_output.stdout, vec![b'a'; 10_000]);
+    let _ = fs::remove_file(&native);
+
+    let llvm = temp_path("large-print-llvm");
+    write_llvm_executable(&module, &llvm).unwrap();
+    let llvm_output = Command::new(&llvm).output().unwrap();
+    assert_eq!(llvm_output.status.code(), Some(10_000 % 256));
+    assert_eq!(llvm_output.stdout, vec![b'a'; 10_000]);
+    let _ = fs::remove_file(&llvm);
+    let _ = fs::remove_file(llvm.with_extension("ll"));
+}
+
+#[test]
+fn llvm_read_and_write_file_handle_large_regular_files() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let input = temp_path("llvm-large-read-input");
+    let output = temp_path("llvm-large-write-output");
+    fs::write(&input, vec![b'a'; 1_500_037]).unwrap();
+    let source = format!(
+        "fn main() -> i32 with fs {{ let data = read_file(\"{}\"); write_file(\"{}\", data); len(read_file(\"{}\")) }}\n",
+        input.display(), output.display(), output.display()
+    );
+    let module = parse(&source).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-large-file");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let written_len = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(written_len, 1_500_037);
+    assert_eq!(status.code(), Some((1_500_037usize % 256) as i32));
+}
+
+#[test]
 fn llvm_backend_compiles_selfhosted_wasm_driver() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;
@@ -483,15 +544,149 @@ fn circular_imports_are_rejected() {
     assert!(error.contains("circular import"));
 }
 
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+fn parse_elf64_phdrs(elf: &[u8]) -> (u64, Vec<Elf64Phdr>) {
+    assert_eq!(&elf[0..4], b"\x7fELF");
+    assert_eq!(elf[4], 2, "expected ELF64");
+    let e_entry = u64::from_le_bytes(elf[24..32].try_into().unwrap());
+    let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+    assert_eq!(e_phentsize, 56);
+    let mut phdrs = Vec::with_capacity(e_phnum);
+    for i in 0..e_phnum {
+        let base = e_phoff + i * e_phentsize;
+        phdrs.push(Elf64Phdr {
+            p_type: u32::from_le_bytes(elf[base..base + 4].try_into().unwrap()),
+            p_flags: u32::from_le_bytes(elf[base + 4..base + 8].try_into().unwrap()),
+            p_offset: u64::from_le_bytes(elf[base + 8..base + 16].try_into().unwrap()),
+            p_vaddr: u64::from_le_bytes(elf[base + 16..base + 24].try_into().unwrap()),
+            p_filesz: u64::from_le_bytes(elf[base + 32..base + 40].try_into().unwrap()),
+            p_memsz: u64::from_le_bytes(elf[base + 40..base + 48].try_into().unwrap()),
+            p_align: u64::from_le_bytes(elf[base + 48..base + 56].try_into().unwrap()),
+        });
+    }
+    (e_entry, phdrs)
+}
+
 #[test]
 fn native_backend_reserves_compiler_scale_heap_virtual_memory() {
     let module = parse("fn main() -> i32 { 42 }\n").unwrap();
     typecheck(&module).unwrap();
     let elf = compile_native_elf(&module).unwrap();
-    assert_eq!(&elf[0..4], b"\x7fELF");
-    let phdr = 64usize;
-    let memory_size = u64::from_le_bytes(elf[phdr + 40..phdr + 48].try_into().unwrap());
-    assert!(memory_size >= 1024 * 1024 * 1024);
+    let (_, phdrs) = parse_elf64_phdrs(&elf);
+    assert!(phdrs.iter().all(|p| (p.p_flags & 3) != 3), "no segment may be both writable and executable");
+    let rw_load = phdrs
+        .iter()
+        .find(|p| p.p_type == 1 && p.p_flags == 6)
+        .expect("expected RW PT_LOAD heap segment");
+    assert_eq!(rw_load.p_filesz, 0, "heap segment should be zero-filled");
+    assert!(rw_load.p_memsz >= 1024 * 1024 * 1024);
+}
+
+#[test]
+fn native_backend_emits_hardened_non_rwx_elf_segments() {
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
+
+    let rodata_source = r#"
+fn main() -> i32 with console, args, fs {
+  let msg = concat("heme-rodata-", arg(1));
+  let mut xs = array(2, 10);
+  xs[1] = 32;
+  print(msg);
+  print("\n");
+  print(read_file("/proc/self/maps"));
+  xs[0] + xs[1]
+}
+"#;
+    let rodata_module = parse(rodata_source).unwrap();
+    typecheck(&rodata_module).unwrap();
+    let rodata_elf = compile_native_elf(&rodata_module).unwrap();
+    let (e_entry, phdrs) = parse_elf64_phdrs(&rodata_elf);
+
+    let loads: Vec<&Elf64Phdr> = phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
+    assert_eq!(loads.len(), 3, "expected RX, R, and RW PT_LOAD segments");
+    assert_eq!(loads[0].p_flags, PF_R | PF_X);
+    assert_eq!(loads[1].p_flags, PF_R);
+    assert_eq!(loads[2].p_flags, PF_R | PF_W);
+
+    for p in &phdrs {
+        assert_ne!(p.p_flags & (PF_W | PF_X), PF_W | PF_X, "W^X violated");
+    }
+    let gnu_stack = phdrs.iter().find(|p| p.p_type == PT_GNU_STACK).expect("expected PT_GNU_STACK");
+    assert_eq!(gnu_stack.p_flags, PF_R | PF_W);
+
+    assert!(e_entry >= loads[0].p_vaddr && e_entry < loads[0].p_vaddr + loads[0].p_memsz);
+    let mut prev_end_page = 0u64;
+    for load in &loads {
+        assert_eq!(load.p_align, 0x1000);
+        assert_eq!(load.p_offset % load.p_align, load.p_vaddr % load.p_align);
+        assert!(load.p_vaddr >= prev_end_page, "PT_LOAD segments must not overlap pages");
+        prev_end_page = (load.p_vaddr + load.p_memsz + 0xfff) & !0xfff;
+    }
+    assert_eq!(loads[2].p_filesz, 0);
+    assert!(loads[2].p_memsz >= 1024 * 1024 * 1024);
+
+    let rodata_slice = &rodata_elf[loads[1].p_offset as usize..(loads[1].p_offset + loads[1].p_filesz) as usize];
+    assert!(
+        rodata_slice.windows(b"heme-rodata-".len()).any(|w| w == b"heme-rodata-"),
+        "expected string literal in read-only PT_LOAD segment"
+    );
+
+    let rodata_path = temp_path("hardened-rodata");
+    write_native_executable(&rodata_module, &rodata_path).unwrap();
+
+    if let Ok(readelf) = Command::new("readelf").arg("-lW").arg(&rodata_path).output() {
+        assert!(readelf.status.success());
+        let text = String::from_utf8_lossy(&readelf.stdout);
+        assert!(!text.contains("RWE"), "readelf reported RWX segment:\n{text}");
+        let load_lines: Vec<&str> = text.lines().filter(|l| l.trim_start().starts_with("LOAD")).collect();
+        assert_eq!(load_lines.len(), 3, "unexpected readelf LOAD lines:\n{text}");
+        assert!(load_lines[0].contains(" R E "), "expected RX text segment:\n{text}");
+        assert!(load_lines[1].contains(" R   "), "expected R rodata segment:\n{text}");
+        assert!(load_lines[2].contains(" RW  "), "expected RW heap segment:\n{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("GNU_STACK") && l.contains(" RW ")),
+            "expected non-executable GNU_STACK:\n{text}"
+        );
+    }
+
+    let exec_out = Command::new(&rodata_path).arg("ok").output().unwrap();
+    let _ = fs::remove_file(&rodata_path);
+    assert_eq!(exec_out.status.code(), Some(42));
+    let stdout = String::from_utf8_lossy(&exec_out.stdout);
+    assert!(stdout.starts_with("heme-rodata-ok\n"), "unexpected stdout: {stdout}");
+    assert!(stdout.contains("00400000-") && stdout.contains(" r-xp "), "expected r-xp text VMA:\n{stdout}");
+    assert!(stdout.contains(" r--p "), "expected r--p rodata VMA:\n{stdout}");
+    assert!(stdout.contains("00500000-") && stdout.contains(" rw-p "), "expected rw-p heap VMA:\n{stdout}");
+    assert!(!stdout.contains("rwxp"), "process had an rwxp VMA:\n{stdout}");
+
+    let pure_module = parse("fn main() -> i32 { 40 + 2 }\n").unwrap();
+    typecheck(&pure_module).unwrap();
+    let pure_elf = compile_native_elf(&pure_module).unwrap();
+    let (_, pure_phdrs) = parse_elf64_phdrs(&pure_elf);
+    let pure_loads: Vec<&Elf64Phdr> = pure_phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
+    assert_eq!(pure_loads.len(), 2, "program without strings should omit empty rodata segment");
+    assert_eq!(pure_loads[0].p_flags, PF_R | PF_X);
+    assert_eq!(pure_loads[1].p_flags, PF_R | PF_W);
+
+    let pure_path = temp_path("hardened-pure");
+    write_native_executable(&pure_module, &pure_path).unwrap();
+    assert_eq!(run_executable(&pure_path).code(), Some(42));
+    let _ = fs::remove_file(&pure_path);
 }
 
 #[test]
@@ -1210,7 +1405,7 @@ fn main() -> i32 { fib(10) }
     let static_path = temp_path("folded-fib-native");
     write_native_executable(&static_module, &static_path).unwrap();
     assert_eq!(run_executable(&static_path).code(), Some(55));
-    assert_eq!(fs::metadata(&static_path).unwrap().len(), 171);
+    assert_eq!(fs::metadata(&static_path).unwrap().len(), 283);
     let _ = fs::remove_file(&static_path);
 
     let dynamic_module = parse(r#"
@@ -1379,6 +1574,86 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
 }
 
 #[test]
+fn self_hosted_wasm_backend_validates_deeply_nested_concat() {
+    let wasm_module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_module).unwrap();
+    let wasm_stage = temp_path("heme-wasm-nested-concat-stage");
+    write_native_executable(&wasm_module, &wasm_stage).unwrap();
+
+    let native_module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_module).unwrap();
+    let native_stage = temp_path("heme-native-nested-concat-stage");
+    write_native_executable(&native_module, &native_stage).unwrap();
+
+    let input = temp_path("nested-concat-input.heme");
+    let wasm_output = temp_path("nested-concat-output.wasm");
+    let native_output = temp_path("nested-concat-output-bin");
+
+    // 12-deep left-nested concat (previously failed with `unknown local` past depth 7)
+    let left_nested = "fn main() -> i32 {\n  let s = concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(\"a\", \"b\"), \"c\"), \"d\"), \"e\"), \"f\"), \"g\"), \"h\"), \"i\"), \"j\"), \"k\"), \"l\"), \"m\");\n  if s == \"abcdefghijklm\" { len(s) } else { 1 }\n}\n";
+    // 10-deep nested concat with no `let` bindings at all
+    let no_lets = "fn main() -> i32 {\n  len(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(\"0\", \"1\"), \"2\"), \"3\"), \"4\"), \"5\"), \"6\"), \"7\"), \"8\"), \"9\"), \"a\"))\n}\n";
+    // 10-deep right-nested concat with surrounding user i32/i64/str locals to ensure scratch slots never collide with user locals
+    let right_nested_with_locals = "fn main() -> i32 {\n  let keep_i32 = 17;\n  let keep_i64 = 25i64;\n  let prefix = \"p\";\n  let joined = concat(prefix, concat(\"1\", concat(\"2\", concat(\"3\", concat(\"4\", concat(\"5\", concat(\"6\", concat(\"7\", concat(\"8\", concat(\"9\", \"0\"))))))))));\n  if joined == \"p1234567890\" { keep_i32 + i32(keep_i64) + len(joined) } else { 1 }\n}\n";
+    // Mixed composite nesting > 8 deep (concat + substring + byte_string + string equality)
+    let mixed_nested = "fn main() -> i32 {\n  let ok = concat(concat(concat(concat(concat(concat(concat(concat(substring(\"xxab\", 2, 2), byte_string(99)), \"d\"), \"e\"), \"f\"), \"g\"), \"h\"), \"i\"), \"j\") == \"abcdefghij\";\n  if ok { 42 } else { 1 }\n}\n";
+    // 16-deep nested concat inside a parameterized helper with branch-local `let`
+    let deep_param_helper = "fn join16(a: str, b: str) -> str {\n  if len(a) > 0 {\n    let tag = \"!\";\n    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(a, b), \"0\"), \"1\"), \"2\"), \"3\"), \"4\"), \"5\"), \"6\"), \"7\"), \"8\"), \"9\"), \"a\"), \"b\"), \"c\"), \"d\"), tag)\n  } else {\n    b\n  }\n}\nfn main() -> i32 {\n  let out = join16(\"x\", \"y\");\n  if out == \"xy0123456789abcd!\" { len(out) } else { 1 }\n}\n";
+
+    for (source, expected_exit) in [
+        (left_nested, 13),
+        (no_lets, 11),
+        (right_nested_with_locals, 53),
+        (mixed_nested, 42),
+        (deep_param_helper, 17),
+    ] {
+        fs::write(&input, source).unwrap();
+
+        let status = Command::new(&wasm_stage).arg(&input).arg(&wasm_output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let wasm = fs::read(&wasm_output).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+
+        let status = Command::new(&native_stage).arg(&input).arg(&native_output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(run_executable(&native_output).code(), Some(expected_exit));
+    }
+
+    // Verify self-hosted native-compiled wasm_driver matches Rust-compiled wasm_driver byte-for-byte
+    let wasm_stage_selfhosted = temp_path("heme-wasm-nested-concat-selfhosted");
+    let status = Command::new(&native_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_stage_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let wasm_output_selfhosted = temp_path("nested-concat-output-selfhosted.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let status = Command::new(&wasm_stage_selfhosted).arg("selfhost/wasm_driver.heme").arg(&wasm_output_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let compiler_wasm_1 = fs::read(&wasm_output).unwrap();
+    let compiler_wasm_2 = fs::read(&wasm_output_selfhosted).unwrap();
+    wasmparser::Validator::new().validate_all(&compiler_wasm_1).unwrap();
+    assert_eq!(compiler_wasm_1, compiler_wasm_2);
+
+    fs::write(&input, deep_param_helper).unwrap();
+    let status = Command::new(&wasm_stage).arg(&input).arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let status = Command::new(&wasm_stage_selfhosted).arg(&input).arg(&wasm_output_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let deep_wasm_1 = fs::read(&wasm_output).unwrap();
+    let deep_wasm_2 = fs::read(&wasm_output_selfhosted).unwrap();
+    wasmparser::Validator::new().validate_all(&deep_wasm_1).unwrap();
+    assert_eq!(deep_wasm_1, deep_wasm_2);
+
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_stage_selfhosted);
+    let _ = fs::remove_file(&native_stage);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&wasm_output);
+    let _ = fs::remove_file(&wasm_output_selfhosted);
+    let _ = fs::remove_file(&native_output);
+}
+
+#[test]
 fn self_hosted_backend_compiles_integer_literal_programs() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&module).unwrap();
@@ -1435,6 +1710,18 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(primitive_output.status.code(), Some(7));
     assert_eq!(fs::read("/tmp/heme-stage1-copy").unwrap(), b"abcdef\n");
 
+    fs::write("/tmp/heme-stage1-input", vec![b'a'; 1_500_037]).unwrap();
+    let primitive_output = Command::new(&output).arg("/tmp/heme-stage1-input").output().unwrap();
+    assert_eq!(primitive_output.status.code(), Some((1_500_037usize % 256) as i32));
+    assert_eq!(fs::metadata("/tmp/heme-stage1-copy").unwrap().len(), 1_500_037);
+
+    fs::write(&input, "fn main() -> i32 with console { let mut s = \"\"; let mut i = 0; while i < 100 { s = concat(s, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"); i = i + 1; } print(s); len(s) }\n").unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let print_output = Command::new(&output).output().unwrap();
+    assert_eq!(print_output.status.code(), Some(10_000 % 256));
+    assert_eq!(print_output.stdout, vec![b'a'; 10_000]);
+
     fs::write(&input, fs::read_to_string("examples/variants.heme").unwrap()).unwrap();
     let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
@@ -1482,6 +1769,60 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
     let _ = fs::remove_file(&output);
+}
+
+#[test]
+fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
+    fn assert_tir_output(output: &Output) {
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        assert_eq!(stdout.matches("OK ").count(), 15, "{stdout}");
+        assert!(!stdout.contains("FAIL "), "{stdout}");
+    }
+
+    let module = load_module(&PathBuf::from("selfhost/tir_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let bootstrap_binary = temp_path("selfhost-tir-native");
+    write_native_executable(&module, &bootstrap_binary).unwrap();
+    assert_tir_output(&run_executable_output(&bootstrap_binary));
+    let _ = fs::remove_file(&bootstrap_binary);
+
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    let stage1 = temp_path("selfhost-tir-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+    let stage1_binary = temp_path("selfhost-tir-stage1-output");
+    let status = Command::new(&stage1).arg("selfhost/tir_test.heme").arg(&stage1_binary).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_tir_output(&run_executable_output(&stage1_binary));
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage1_binary);
+
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    let wasm_stage = temp_path("selfhost-tir-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_output = temp_path("selfhost-tir-output.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/tir_test.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&wasm_output).unwrap()).unwrap();
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_output);
+
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    let llvm_stage = temp_path("selfhost-tir-llvm-stage");
+    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    let ir = temp_path("selfhost-tir.ll");
+    let llvm_binary = temp_path("selfhost-tir-llvm-bin");
+    assert_eq!(Command::new(&llvm_stage).arg("selfhost/tir_test.heme").arg(&ir).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new("clang").arg("-O2").arg(&ir).arg("-o").arg(&llvm_binary).status().unwrap().code(), Some(0));
+    assert_tir_output(&run_executable_output(&llvm_binary));
+    let _ = fs::remove_file(&llvm_stage);
+    let _ = fs::remove_file(&ir);
+    let _ = fs::remove_file(&llvm_binary);
 }
 
 #[test]
@@ -2068,4 +2409,163 @@ fn main() -> i32 {
     let status = run_executable(&native_path);
     let _ = fs::remove_file(&native_path);
     assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn self_hosted_pipeline_and_canonical_parity() {
+    let canonical_mod = load_module(&PathBuf::from("selfhost/canonical_test.heme")).unwrap();
+    typecheck(&canonical_mod).unwrap();
+
+    // 1. Run selfhost/canonical_test.heme compiled by the Rust bootstrap native backend.
+    let bootstrap_bin = temp_path("canonical-test-bootstrap");
+    write_native_executable(&canonical_mod, &bootstrap_bin).unwrap();
+    let bootstrap_out = run_executable_output(&bootstrap_bin);
+    assert_eq!(bootstrap_out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&bootstrap_out.stdout));
+    assert!(String::from_utf8_lossy(&bootstrap_out.stdout).contains("OK canonical_test"));
+
+    // 2. Compile and run selfhost/canonical_test.heme through the unified self-hosted native driver.
+    let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_driver).unwrap();
+    let stage1 = temp_path("canonical-stage1");
+    write_native_executable(&native_driver, &stage1).unwrap();
+    let selfhost_bin = temp_path("canonical-test-selfhost");
+    let status = Command::new(&stage1)
+        .arg("selfhost/canonical_test.heme")
+        .arg(&selfhost_bin)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let selfhost_out = run_executable_output(&selfhost_bin);
+    assert_eq!(selfhost_out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&selfhost_out.stdout));
+    assert!(String::from_utf8_lossy(&selfhost_out.stdout).contains("OK canonical_test"));
+
+    // 3. Compile selfhost/canonical_test.heme through the unified self-hosted WASM driver.
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_driver).unwrap();
+    let wasm_stage = temp_path("canonical-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_out = temp_path("canonical-test.wasm");
+    let status = Command::new(&wasm_stage)
+        .arg("selfhost/canonical_test.heme")
+        .arg(&wasm_out)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&wasm_out).unwrap()).unwrap();
+
+    // 4. Compile examples/fib.heme through the unified self-hosted LLVM driver.
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&llvm_driver).unwrap();
+    let llvm_stage = temp_path("canonical-llvm-stage");
+    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    let llvm_out = temp_path("canonical-fib.ll");
+    let status = Command::new(&llvm_stage)
+        .arg("examples/fib.heme")
+        .arg(&llvm_out)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let llvm_ir = fs::read_to_string(&llvm_out).unwrap();
+    assert!(llvm_ir.contains("target triple"));
+    assert!(llvm_ir.contains("define i32 @main("));
+
+    // 5. Assert byte-for-byte parity between selfhost/canonical.heme and Rust's canonical_module + codebase semantic_hash.
+    let fixture_source = "\
+enum Maybe { None, Some(i32) }
+fn helper(xs: [mut i32], r: { b: str, a: i64 }, p: (i32, bool)) -> i32 with fs, console, fs {
+  let mut buf = array(4, 0);
+  let mut i: i32 = 0;
+  let mut acc = 0;
+  while i < len(xs) && i < len(buf) {
+    if i == 1 { continue; } else { };
+    if i == 3 { break; } else { };
+    buf[i] = xs[i] + 1;
+    acc = acc + buf[i];
+    i = i + 1;
+  }
+  let rec = { z: \"hi\\n\\\"there\\\"\", a: r.a + 1i64 };
+  let picked = match Maybe::Some(acc) {
+    Maybe::Some(v) => { v + p.0 }
+    Maybe::None => { -1 }
+  };
+  if !p.1 { return 0; } else { };
+  picked + len(rec.z)
+}
+fn main() -> i32 { 42 }
+";
+    let fixture_path = temp_path("canonical-parity-fixture.heme");
+    fs::write(&fixture_path, fixture_source).unwrap();
+
+    let rust_module = parse(fixture_source).unwrap();
+    typecheck(&rust_module).unwrap();
+    let expected_json = canonical_module(&rust_module);
+
+    let db = temp_path("canonical-parity.db");
+    let conn = connect(&db).unwrap();
+    let hashes = ingest_source(&conn, &fixture_path, fixture_source).unwrap();
+    let expected_enum_hash: String = conn
+        .query_row(
+            "SELECT semantic_hash FROM defs WHERE hash=?1",
+            [hashes[0].clone()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_helper_hash: String = conn
+        .query_row(
+            "SELECT semantic_hash FROM defs WHERE hash=?1",
+            [hashes[1].clone()],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let parity_driver_src = "\
+import \"pipeline\";
+import \"canonical\";
+fn main() -> i32 with args, fs, console {
+  match compile_frontend_file(arg(1)) {
+    FrontendResult::FrontendError(message) => {
+      print(concat(\"ERR:\", message));
+      1
+    }
+    FrontendResult::FrontendOk(module) => {
+      let enums = module_enums(module);
+      let funcs = module_functions(module);
+      print(concat(canonical_module(module), concat(\"\\n\", concat(semantic_hash_enum(enums[0]), concat(\"\\n\", semantic_hash_function(funcs[0]))))));
+      0
+    }
+  }
+}
+";
+    let parity_driver_path = PathBuf::from("selfhost").join(format!(
+        "_canonical_parity_driver_{}.heme",
+        std::process::id()
+    ));
+    fs::write(&parity_driver_path, parity_driver_src).unwrap();
+    let parity_bin = temp_path("canonical-parity-bin");
+    let parity_mod = load_module(&parity_driver_path).unwrap();
+    let _ = fs::remove_file(&parity_driver_path);
+    typecheck(&parity_mod).unwrap();
+    write_native_executable(&parity_mod, &parity_bin).unwrap();
+
+    let parity_out = Command::new(&parity_bin).arg(&fixture_path).output().unwrap();
+    assert_eq!(parity_out.status.code(), Some(0));
+    let stdout = String::from_utf8(parity_out.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let actual_json = lines.next().unwrap();
+    let actual_enum_hash = lines.next().unwrap();
+    let actual_helper_hash = lines.next().unwrap();
+    assert_eq!(actual_json, expected_json);
+    assert_eq!(actual_enum_hash, expected_enum_hash);
+    assert_eq!(actual_helper_hash, expected_helper_hash);
+
+    let _ = fs::remove_file(&bootstrap_bin);
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&selfhost_bin);
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_out);
+    let _ = fs::remove_file(&llvm_stage);
+    let _ = fs::remove_file(&llvm_out);
+    let _ = fs::remove_file(&fixture_path);
+    let _ = fs::remove_file(&db);
+    let _ = fs::remove_file(&parity_bin);
 }

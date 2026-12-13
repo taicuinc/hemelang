@@ -1,15 +1,10 @@
-import "typecheck";
+import "pipeline";
 import "wasm_backend";
 
 fn compile_file(path: str) -> WasmResult with fs {
-  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
-    ModuleLoadResult::ModuleLoadError(message) => { WasmResult::WasmError(message) }
-    ModuleLoadResult::ModuleLoadOk(loaded) => {
-      match check_module(loaded.module) {
-        CheckResult::CheckError(message) => { WasmResult::WasmError(message) }
-        CheckResult::CheckOk => { compile_integer_main_wasm(loaded.module) }
-      }
-    }
+  match compile_frontend_file(path) {
+    FrontendResult::FrontendError(message) => { WasmResult::WasmError(message) }
+    FrontendResult::FrontendOk(module) => { compile_integer_main_wasm(module) }
   }
 }
 

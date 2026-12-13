@@ -385,15 +385,19 @@ fn wasm_scratch(env: WasmEnv, index: i32) -> i32 {
   wasm_env_slot(env, "$scratch") + wasm_composite_depth(env) * 12 + index
 }
 
+fn wasm_scratch_count(env: WasmEnv) -> i32 {
+  let count = wasm_env_slot(env, "$scratch_count");
+  if count < 96 { 96 } else { count }
+}
+
 fn wasm_local_type_at_slot(env: WasmEnv, slot: i32) -> TypeNode {
   let base = wasm_env_slot(env, "$scratch");
+  let scratch_count = wasm_scratch_count(env);
   let rel = slot - base;
-  if rel >= 0 && rel < 96 && rel % 12 == 8 {
-    TypeNode::TI64
+  if rel >= 0 && rel < scratch_count {
+    if rel % 12 == 8 || rel % 12 == 10 { TypeNode::TI64 } else { TypeNode::TI32 }
   } else {
-    if rel >= 0 && rel < 96 && rel % 12 == 10 { TypeNode::TI64 } else {
-      if rel >= 96 { TypeNode::TI64 } else { wasm_env_type_at_slot(env, slot) }
-    }
+    if rel >= scratch_count { TypeNode::TI64 } else { wasm_env_type_at_slot(env, slot) }
   }
 }
 
@@ -2359,7 +2363,84 @@ fn wasm_params_env(params: [mut ParamNode], index: i32, env: WasmEnv) -> WasmEnv
 }
 
 fn wasm_user_slot(env: WasmEnv, slot: i32) -> bool {
-  slot >= wasm_env_slot(env, "$scratch") + 96
+  slot >= wasm_env_slot(env, "$scratch") + wasm_scratch_count(env)
+}
+
+fn wasm_max_i32(a: i32, b: i32) -> i32 {
+  if a > b { a } else { b }
+}
+
+fn wasm_call_uses_composite_frame(name: str, arg_count: i32) -> bool {
+  (name == "bytepack" && arg_count == 1) || (name == "byte_string" && arg_count == 1) || name == "tuple" || (name == "array" && arg_count == 2) || (name == "concat" && arg_count == 2) || (name == "substring" && arg_count == 3)
+}
+
+fn wasm_max_composite_depth_expr(expr: ExprNode) -> i32 {
+  match expr {
+    ExprNode::EInt(value) => { 0 }
+    ExprNode::EI64(value) => { 0 }
+    ExprNode::EBool(value) => { 0 }
+    ExprNode::EString(value) => { 0 }
+    ExprNode::EVar(name) => { 0 }
+    ExprNode::EUnary(x) => { wasm_max_composite_depth_expr(x.expr) }
+    ExprNode::EBinary(x) => {
+      let child = wasm_max_i32(wasm_max_composite_depth_expr(x.left), wasm_max_composite_depth_expr(x.right));
+      if x.op == "==" || x.op == "!=" { 1 + child } else { child }
+    }
+    ExprNode::ECall(x) => {
+      let child = wasm_max_composite_depth_exprs(x.args, 0);
+      if wasm_call_uses_composite_frame(x.name, len(x.args)) { 1 + child } else { child }
+    }
+    ExprNode::EIf(x) => { wasm_max_i32(wasm_max_composite_depth_expr(x.cond), wasm_max_i32(wasm_max_composite_depth_body(x.then_body, 0), wasm_max_composite_depth_body(x.else_body, 0))) }
+    ExprNode::EArray(items) => { 1 + wasm_max_composite_depth_exprs(items, 0) }
+    ExprNode::EIndex(x) => { 1 + wasm_max_i32(wasm_max_composite_depth_expr(x.target), wasm_max_composite_depth_expr(x.index)) }
+    ExprNode::ETupleIndex(x) => { wasm_max_composite_depth_expr(x.target) }
+    ExprNode::ERecord(fields) => { 1 + wasm_max_composite_depth_record_exprs(fields, 0) }
+    ExprNode::EField(x) => { wasm_max_composite_depth_expr(x.target) }
+    ExprNode::EEnumConstruct(x) => { if x.has_payload { 1 + wasm_max_composite_depth_expr(x.payload) } else { 1 } }
+    ExprNode::EMatch(x) => { 1 + wasm_max_i32(wasm_max_composite_depth_expr(x.scrutinee), wasm_max_composite_depth_arms(x.arms, 0)) }
+  }
+}
+
+fn wasm_max_composite_depth_exprs(items: [mut ExprNode], index: i32) -> i32 {
+  if index >= len(items) { 0 } else { wasm_max_i32(wasm_max_composite_depth_expr(items[index]), wasm_max_composite_depth_exprs(items, index + 1)) }
+}
+
+fn wasm_max_composite_depth_record_exprs(fields: [mut RecordFieldNode], index: i32) -> i32 {
+  if index >= len(fields) {
+    0
+  } else {
+    match fields[index] {
+      RecordFieldNode::RecordField(f) => { wasm_max_i32(wasm_max_composite_depth_expr(f.value), wasm_max_composite_depth_record_exprs(fields, index + 1)) }
+    }
+  }
+}
+
+fn wasm_max_composite_depth_arms(arms: [mut MatchArmNode], index: i32) -> i32 {
+  if index >= len(arms) {
+    0
+  } else {
+    match arms[index] {
+      MatchArmNode::Arm(a) => { wasm_max_i32(wasm_max_composite_depth_body(a.body, 0), wasm_max_composite_depth_arms(arms, index + 1)) }
+    }
+  }
+}
+
+fn wasm_max_composite_depth_stmt(stmt: StmtNode) -> i32 {
+  match stmt {
+    StmtNode::SLet(x) => { wasm_max_composite_depth_expr(x.value) }
+    StmtNode::SExpr(x) => { wasm_max_composite_depth_expr(x) }
+    StmtNode::SFinal(x) => { wasm_max_composite_depth_expr(x) }
+    StmtNode::SAssign(x) => { wasm_max_composite_depth_expr(x.value) }
+    StmtNode::SIndexAssign(x) => { wasm_max_i32(wasm_max_composite_depth_expr(x.target), wasm_max_i32(wasm_max_composite_depth_expr(x.index), wasm_max_composite_depth_expr(x.value))) }
+    StmtNode::SReturn(x) => { wasm_max_composite_depth_expr(x) }
+    StmtNode::SWhile(x) => { wasm_max_i32(wasm_max_composite_depth_expr(x.cond), wasm_max_composite_depth_body(x.body, 0)) }
+    StmtNode::SBreak => { 0 }
+    StmtNode::SContinue => { 0 }
+  }
+}
+
+fn wasm_max_composite_depth_body(body: [mut StmtNode], index: i32) -> i32 {
+  if index >= len(body) { 0 } else { wasm_max_i32(wasm_max_composite_depth_stmt(body[index]), wasm_max_composite_depth_body(body, index + 1)) }
 }
 
 fn wasm_count_lets_expr(expr: ExprNode) -> i32 {
@@ -2425,27 +2506,31 @@ fn wasm_count_lets_body(body: [mut StmtNode], index: i32) -> i32 {
   if index >= len(body) { 0 } else { wasm_count_lets_stmt(body[index]) + wasm_count_lets_body(body, index + 1) }
 }
 
-fn wasm_initial_env(params: [mut ParamNode], param_count: i32) -> WasmEnv {
+fn wasm_initial_env(params: [mut ParamNode], param_count: i32, scratch_count: i32) -> WasmEnv {
   let base = wasm_params_env(params, 0, WasmEnv::WEmpty);
   let with_scratch = wasm_env_push(base, "$scratch", param_count, TypeNode::TI32);
-  let with_scratch64 = wasm_env_push(with_scratch, "$scratch64", param_count + 8, TypeNode::TI64);
+  let with_scratch_count = wasm_env_push(with_scratch, "$scratch_count", scratch_count, TypeNode::TI32);
+  let with_scratch64 = wasm_env_push(with_scratch_count, "$scratch64", param_count + 8, TypeNode::TI64);
   let with_payload64 = wasm_env_push(with_scratch64, "$payload64", param_count + 10, TypeNode::TI64);
   wasm_env_push(with_payload64, "$payload32", param_count + 11, TypeNode::TI32)
 }
 
 fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }, fns: WasmEnv) -> WasmEmit {
   let param_count = len(f.params);
-  let initial_env = wasm_initial_env(f.params, param_count);
+  let max_depth = wasm_max_composite_depth_body(f.body, 0);
+  let scratch_frames = if max_depth < 7 { 8 } else { max_depth + 1 };
+  let scratch_count = scratch_frames * 12;
+  let initial_env = wasm_initial_env(f.params, param_count, scratch_count);
   let memoized = wasm_memoizable_function(f);
   let function_id = wasm_env_slot(fns, f.name);
   let memo_base = wasm_env_slot(fns, "$memo_base");
   let start_buf = if memoized { wasm_encode_memo_probe(wbuf_new(256), initial_env, function_id, memo_base) } else { wbuf_new(256) };
-  match wasm_encode_stmt_list(start_buf, f.body, 0, initial_env, param_count + 96, fns) {
+  match wasm_encode_stmt_list(start_buf, f.body, 0, initial_env, param_count + scratch_count, fns) {
     WasmStmtEmit::WSError(message) => { WasmEmit::WError(message) }
     WasmStmtEmit::WSOk(done) => {
       if done.has_final {
         let counted = done.next_slot - param_count;
-        let required = 96 + wasm_count_lets_body(f.body, 0);
+        let required = scratch_count + wasm_count_lets_body(f.body, 0);
         let local_count = if counted > required { counted } else { required };
         let locals = wasm_locals_prefix(local_count, done.env, param_count);
         let body_bytes = if memoized { wasm_encode_memo_epilogue(done.buf, done.env, function_id, memo_base) } else { done.buf };
