@@ -762,8 +762,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4d\x01\xd1"); // add r9,r10 (sum mod 2^32)
 
         self.load_slot(acc_slot);
-        self.emit(b"\x44\x01\xc8"); // add eax,r9d
-        self.emit(b"\x48\x98"); // cdqe
+        self.emit(b"\x44\x01\xc8"); // add eax,r9d (zero-extends to rax, matching scalar i32 add)
         self.store_slot(acc_slot);
 
         self.emit(b"\x48\x89\xd0"); // mov rax,rdx (i = limit)

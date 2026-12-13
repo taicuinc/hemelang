@@ -2398,4 +2398,26 @@ fn main() -> i32 with args {
         );
     }
     let _ = fs::remove_file(&native_bin);
+
+    // Negative reduced sum must compare equal to a scalar-added negative i32.
+    let neg_sum_source = "\
+fn main() -> i32 {
+  let mut i = -10;
+  let mut acc = 0;
+  while i < 0 {
+    acc = acc + i;
+    i = i + 1;
+  }
+  let z = 0;
+  let expected = z + (-55);
+  if acc == expected { 1 } else { 0 }
+}
+";
+    let neg_sum_mod = parse(neg_sum_source).unwrap();
+    typecheck(&neg_sum_mod).unwrap();
+    let neg_sum_bin = temp_path("arith-prog-neg-cmp-native");
+    write_native_executable(&neg_sum_mod, &neg_sum_bin).unwrap();
+    let neg_sum_status = Command::new(&neg_sum_bin).status().unwrap();
+    assert_eq!(neg_sum_status.code(), Some(1));
+    let _ = fs::remove_file(&neg_sum_bin);
 }
