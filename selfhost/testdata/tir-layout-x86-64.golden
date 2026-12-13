@@ -1,0 +1,26 @@
+tir target=x86-64 ptr=8 types=19 enums=2
+e0 Tree
+  v0 Leaf t0
+  v1 Node t7
+e1 Maybe
+  v0 None -
+  v1 Some t1
+t0 = i32 : size=4 align=4 val=i32 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t1 = i64 : size=8 align=8 val=i64 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t2 = bool : size=4 align=4 val=i1 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t3 = str : size=8 align=8 val=ptr stride=1 tag=0 payload=4 heap=-1/4 offsets=[]
+t4 = unit : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t5 = never : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t6 = Tree : size=8 align=8 val=ptr stride=0 tag=4 payload=8 heap=16/8 offsets=[]
+t7 = { left: Tree, right: Tree } : size=8 align=8 val=ptr stride=0 tag=0 payload=0 heap=24/8 offsets=[8,16]
+t8 = Maybe : size=8 align=8 val=ptr stride=0 tag=4 payload=8 heap=16/8 offsets=[]
+t9 = [i32; 3] : size=8 align=8 val=ptr stride=4 tag=0 payload=4 heap=16/4 offsets=[]
+t10 = [i64; 2] : size=8 align=8 val=ptr stride=8 tag=0 payload=8 heap=24/8 offsets=[]
+t11 = [[i32; 3]; 2] : size=8 align=8 val=ptr stride=8 tag=0 payload=8 heap=24/8 offsets=[]
+t12 = [str] : size=8 align=8 val=ptr stride=8 tag=0 payload=8 heap=-1/8 offsets=[]
+t13 = [mut str] : size=8 align=8 val=ptr stride=8 tag=0 payload=8 heap=-1/8 offsets=[]
+t14 = [mut bool] : size=8 align=8 val=ptr stride=4 tag=0 payload=4 heap=-1/4 offsets=[]
+t15 = (i32, i64, bool) : size=8 align=8 val=ptr stride=0 tag=0 payload=0 heap=20/8 offsets=[4,8,16]
+t16 = (bool, str) : size=8 align=8 val=ptr stride=0 tag=0 payload=0 heap=16/8 offsets=[4,8]
+t17 = { id: i32, name: str, wide: i64 } : size=8 align=8 val=ptr stride=0 tag=0 payload=0 heap=24/8 offsets=[4,8,16]
+t18 = { flag: bool, maybe: Maybe, tree: Tree } : size=8 align=8 val=ptr stride=0 tag=0 payload=0 heap=24/8 offsets=[4,8,16]

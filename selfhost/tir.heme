@@ -1,0 +1,1025 @@
+# Heme typed IR (TIR), written in Heme. Milestone T0: the skeleton that the elaborator (T1/T2)
+# and the TIR backends will build on. It holds the interned type table, enum declarations, and
+# the per-target layout table, plus a stable textual dump for golden tests.
+#
+# Ids are i32 indexes into the TirModule arenas; -1 means "none".
+#   TypeId   index into TypeTable.items. LayoutId == TypeId.
+#   EnumId   index into TirModule.enums. A variant tag is its declaration index in the enum.
+# Primitive TypeIds are fixed: 0 i32, 1 i64, 2 bool, 3 str, 4 unit, 5 never.
+#
+# Arenas are amortized-doubling [mut T] buffers with an explicit count. Interning and
+# registration may update arena storage in place, so always continue with the returned module.
+
+enum ValKind {
+  VVoid,
+  VI1,
+  VI32,
+  VI64,
+  VPtr
+}
+
+enum Ty {
+  TyI32,
+  TyI64,
+  TyBool,
+  TyStr,
+  TyUnit,
+  TyNever,
+  TyArray({ elem: i32, len: i32 }),
+  TySlice({ elem: i32, mutable: bool }),
+  TyTuple([mut i32]),
+  TyRecord([mut TField]),
+  TyEnum(i32)
+}
+
+enum TField {
+  Field({ name: str, ty: i32 })
+}
+
+enum TypeTable {
+  Types({ items: [mut Ty], count: i32, buckets: [mut i32], next: [mut i32] })
+}
+
+enum TargetInfo {
+  Target({ name: str, ptr_bytes: i32 })
+}
+
+# size/align: storage slot of a value of the type inside a field, local slot or enum payload.
+# elem_stride: array/slice/str element stride. payload_offset: first element byte (arrays, str)
+# or enum payload offset. offsets: tuple/record field offsets in the heap object.
+# heap_size/heap_align: heap object size (unpadded end offset; -1 = dynamic) and alignment;
+# 0/0 for values that are not heap objects.
+enum LayoutInfo {
+  Layout({ size: i32, align: i32, val: ValKind, elem_stride: i32, offsets: [mut i32], tag_bytes: i32, payload_offset: i32, heap_size: i32, heap_align: i32 })
+}
+
+enum TVariant {
+  V({ name: str, payload: i32 })
+}
+
+enum TEnum {
+  En({ name: str, variants: [mut TVariant], count: i32 })
+}
+
+enum TirModule {
+  Tir({ target: TargetInfo, types: TypeTable, layouts: [mut LayoutInfo], layout_count: i32, enums: [mut TEnum], enum_count: i32, strings: [mut str], string_count: i32, host_caps: i32, entry: i32 })
+}
+
+# ---- targets ----
+
+fn tir_target_wasm32() -> TargetInfo {
+  TargetInfo::Target({ name: "wasm32", ptr_bytes: 4 })
+}
+
+fn tir_target_x86_64() -> TargetInfo {
+  TargetInfo::Target({ name: "x86-64", ptr_bytes: 8 })
+}
+
+fn tir_target_name(target: TargetInfo) -> str {
+  match target {
+    TargetInfo::Target(t) => { t.name }
+  }
+}
+
+fn tir_target_ptr_bytes(target: TargetInfo) -> i32 {
+  match target {
+    TargetInfo::Target(t) => { t.ptr_bytes }
+  }
+}
+
+# ---- primitive type ids ----
+
+fn tir_ty_i32() -> i32 { 0 }
+fn tir_ty_i64() -> i32 { 1 }
+fn tir_ty_bool() -> i32 { 2 }
+fn tir_ty_str() -> i32 { 3 }
+fn tir_ty_unit() -> i32 { 4 }
+fn tir_ty_never() -> i32 { 5 }
+
+# ---- small helpers ----
+
+fn tir_max(a: i32, b: i32) -> i32 {
+  if a > b { a } else { b }
+}
+
+fn tir_align_up(value: i32, align: i32) -> i32 {
+  if align <= 1 { value } else { ((value + align - 1) / align) * align }
+}
+
+fn tir_bool_code(value: bool) -> i32 {
+  if value { 1 } else { 0 }
+}
+
+fn tir_str_less(a: str, b: str) -> bool {
+  let mut i = 0;
+  let mut result = 0;
+  while result == 0 && i < len(a) && i < len(b) {
+    if a[i] < b[i] {
+      result = 1;
+    } else {
+      if a[i] > b[i] {
+        result = 2;
+      } else {
+      };
+    };
+    i = i + 1;
+  }
+  if result == 0 { len(a) < len(b) } else { result == 1 }
+}
+
+fn tir_int_text(n: i32) -> str {
+  if n < 0 {
+    concat("-", tir_int_text(0 - n))
+  } else {
+    if n < 10 {
+      byte_string(48 + n)
+    } else {
+      concat(tir_int_text(n / 10), byte_string(48 + (n % 10)))
+    }
+  }
+}
+
+# ---- arena buffers ----
+
+fn tir_push_i32(xs: [mut i32], count: i32, value: i32) -> [mut i32] {
+  let mut out = xs;
+  if count >= len(xs) {
+    out = array(len(xs) * 2 + 4, 0);
+    let mut i = 0;
+    while i < count {
+      out[i] = xs[i];
+      i = i + 1;
+    }
+  } else {
+  };
+  out[count] = value;
+  out
+}
+
+fn tir_push_ty(xs: [mut Ty], count: i32, value: Ty) -> [mut Ty] {
+  let mut out = xs;
+  if count >= len(xs) {
+    out = array(len(xs) * 2 + 4, Ty::TyUnit);
+    let mut i = 0;
+    while i < count {
+      out[i] = xs[i];
+      i = i + 1;
+    }
+  } else {
+  };
+  out[count] = value;
+  out
+}
+
+fn tir_push_layout(xs: [mut LayoutInfo], count: i32, value: LayoutInfo) -> [mut LayoutInfo] {
+  let mut out = xs;
+  if count >= len(xs) {
+    out = array(len(xs) * 2 + 4, tir_layout_none());
+    let mut i = 0;
+    while i < count {
+      out[i] = xs[i];
+      i = i + 1;
+    }
+  } else {
+  };
+  out[count] = value;
+  out
+}
+
+fn tir_push_enum(xs: [mut TEnum], count: i32, value: TEnum) -> [mut TEnum] {
+  let mut out = xs;
+  if count >= len(xs) {
+    out = array(len(xs) * 2 + 4, tir_enum_none());
+    let mut i = 0;
+    while i < count {
+      out[i] = xs[i];
+      i = i + 1;
+    }
+  } else {
+  };
+  out[count] = value;
+  out
+}
+
+fn tir_push_variant(xs: [mut TVariant], count: i32, value: TVariant) -> [mut TVariant] {
+  let mut out = xs;
+  if count >= len(xs) {
+    out = array(len(xs) * 2 + 4, TVariant::V({ name: "", payload: 0 - 1 }));
+    let mut i = 0;
+    while i < count {
+      out[i] = xs[i];
+      i = i + 1;
+    }
+  } else {
+  };
+  out[count] = value;
+  out
+}
+
+fn tir_i32_list(xs: [i32]) -> [mut i32] {
+  let mut out = array(len(xs), 0);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn tir_field_list(xs: [TField]) -> [mut TField] {
+  let mut out = array(len(xs), tir_field("", 0 - 1));
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+# ---- types: constructors and accessors ----
+
+fn tir_field(name: str, ty: i32) -> TField {
+  TField::Field({ name: name, ty: ty })
+}
+
+fn tir_field_name(field: TField) -> str {
+  match field {
+    TField::Field(f) => { f.name }
+  }
+}
+
+fn tir_field_ty(field: TField) -> i32 {
+  match field {
+    TField::Field(f) => { f.ty }
+  }
+}
+
+# Kind codes: 0 i32, 1 i64, 2 bool, 3 str, 4 unit, 5 never, 6 array, 7 slice, 8 tuple, 9 record, 10 enum.
+fn tir_kind(ty: Ty) -> i32 {
+  match ty {
+    Ty::TyI32 => { 0 }
+    Ty::TyI64 => { 1 }
+    Ty::TyBool => { 2 }
+    Ty::TyStr => { 3 }
+    Ty::TyUnit => { 4 }
+    Ty::TyNever => { 5 }
+    Ty::TyArray(a) => { 6 }
+    Ty::TySlice(s) => { 7 }
+    Ty::TyTuple(xs) => { 8 }
+    Ty::TyRecord(fs) => { 9 }
+    Ty::TyEnum(e) => { 10 }
+  }
+}
+
+fn tir_ty_elem(ty: Ty) -> i32 {
+  match ty {
+    Ty::TyI32 => { 0 - 1 }
+    Ty::TyI64 => { 0 - 1 }
+    Ty::TyBool => { 0 - 1 }
+    Ty::TyStr => { 0 - 1 }
+    Ty::TyUnit => { 0 - 1 }
+    Ty::TyNever => { 0 - 1 }
+    Ty::TyArray(a) => { a.elem }
+    Ty::TySlice(s) => { s.elem }
+    Ty::TyTuple(xs) => { 0 - 1 }
+    Ty::TyRecord(fs) => { 0 - 1 }
+    Ty::TyEnum(e) => { 0 - 1 }
+  }
+}
+
+fn tir_ty_len(ty: Ty) -> i32 {
+  match ty {
+    Ty::TyI32 => { 0 - 1 }
+    Ty::TyI64 => { 0 - 1 }
+    Ty::TyBool => { 0 - 1 }
+    Ty::TyStr => { 0 - 1 }
+    Ty::TyUnit => { 0 - 1 }
+    Ty::TyNever => { 0 - 1 }
+    Ty::TyArray(a) => { a.len }
+    Ty::TySlice(s) => { 0 - 1 }
+    Ty::TyTuple(xs) => { 0 - 1 }
+    Ty::TyRecord(fs) => { 0 - 1 }
+    Ty::TyEnum(e) => { 0 - 1 }
+  }
+}
+
+fn tir_ty_mutable(ty: Ty) -> bool {
+  match ty {
+    Ty::TyI32 => { false }
+    Ty::TyI64 => { false }
+    Ty::TyBool => { false }
+    Ty::TyStr => { false }
+    Ty::TyUnit => { false }
+    Ty::TyNever => { false }
+    Ty::TyArray(a) => { false }
+    Ty::TySlice(s) => { s.mutable }
+    Ty::TyTuple(xs) => { false }
+    Ty::TyRecord(fs) => { false }
+    Ty::TyEnum(e) => { false }
+  }
+}
+
+fn tir_ty_enum_id(ty: Ty) -> i32 {
+  match ty {
+    Ty::TyI32 => { 0 - 1 }
+    Ty::TyI64 => { 0 - 1 }
+    Ty::TyBool => { 0 - 1 }
+    Ty::TyStr => { 0 - 1 }
+    Ty::TyUnit => { 0 - 1 }
+    Ty::TyNever => { 0 - 1 }
+    Ty::TyArray(a) => { 0 - 1 }
+    Ty::TySlice(s) => { 0 - 1 }
+    Ty::TyTuple(xs) => { 0 - 1 }
+    Ty::TyRecord(fs) => { 0 - 1 }
+    Ty::TyEnum(e) => { e }
+  }
+}
+
+# Number of tuple elements or record fields; 0 for every other type.
+fn tir_ty_arity(ty: Ty) -> i32 {
+  match ty {
+    Ty::TyI32 => { 0 }
+    Ty::TyI64 => { 0 }
+    Ty::TyBool => { 0 }
+    Ty::TyStr => { 0 }
+    Ty::TyUnit => { 0 }
+    Ty::TyNever => { 0 }
+    Ty::TyArray(a) => { 0 }
+    Ty::TySlice(s) => { 0 }
+    Ty::TyTuple(xs) => { len(xs) }
+    Ty::TyRecord(fs) => { len(fs) }
+    Ty::TyEnum(e) => { 0 }
+  }
+}
+
+# TypeId of tuple element / record field `index` (canonical order).
+fn tir_ty_item(ty: Ty, index: i32) -> i32 {
+  match ty {
+    Ty::TyI32 => { 0 - 1 }
+    Ty::TyI64 => { 0 - 1 }
+    Ty::TyBool => { 0 - 1 }
+    Ty::TyStr => { 0 - 1 }
+    Ty::TyUnit => { 0 - 1 }
+    Ty::TyNever => { 0 - 1 }
+    Ty::TyArray(a) => { 0 - 1 }
+    Ty::TySlice(s) => { 0 - 1 }
+    Ty::TyTuple(xs) => { xs[index] }
+    Ty::TyRecord(fs) => { tir_field_ty(fs[index]) }
+    Ty::TyEnum(e) => { 0 - 1 }
+  }
+}
+
+fn tir_ty_item_name(ty: Ty, index: i32) -> str {
+  match ty {
+    Ty::TyI32 => { "" }
+    Ty::TyI64 => { "" }
+    Ty::TyBool => { "" }
+    Ty::TyStr => { "" }
+    Ty::TyUnit => { "" }
+    Ty::TyNever => { "" }
+    Ty::TyArray(a) => { "" }
+    Ty::TySlice(s) => { "" }
+    Ty::TyTuple(xs) => { "" }
+    Ty::TyRecord(fs) => { tir_field_name(fs[index]) }
+    Ty::TyEnum(e) => { "" }
+  }
+}
+
+fn tir_sort_fields(fields: [mut TField]) -> [mut TField] {
+  let mut out = tir_field_list(fields);
+  let mut i = 1;
+  while i < len(out) {
+    let current = out[i];
+    let mut j = i - 1;
+    while j >= 0 && tir_str_less(tir_field_name(current), tir_field_name(out[j])) {
+      out[j + 1] = out[j];
+      j = j - 1;
+    }
+    out[j + 1] = current;
+    i = i + 1;
+  }
+  out
+}
+
+# Interned types own their payload arrays; records are stored with fields sorted by name.
+fn tir_canonical(ty: Ty) -> Ty {
+  match ty {
+    Ty::TyI32 => { ty }
+    Ty::TyI64 => { ty }
+    Ty::TyBool => { ty }
+    Ty::TyStr => { ty }
+    Ty::TyUnit => { ty }
+    Ty::TyNever => { ty }
+    Ty::TyArray(a) => { ty }
+    Ty::TySlice(s) => { ty }
+    Ty::TyTuple(xs) => { Ty::TyTuple(tir_i32_list(xs)) }
+    Ty::TyRecord(fs) => { Ty::TyRecord(tir_sort_fields(fs)) }
+    Ty::TyEnum(e) => { ty }
+  }
+}
+
+# ---- type table (hash-consed) ----
+
+fn tir_hash_step(hash: i32, value: i32) -> i32 {
+  let reduced = value % 1000003;
+  let positive = if reduced < 0 { reduced + 1000003 } else { reduced };
+  (hash * 31 + positive) % 1000003
+}
+
+fn tir_hash_str(hash: i32, text: str) -> i32 {
+  let mut out = tir_hash_step(hash, len(text));
+  let mut i = 0;
+  while i < len(text) {
+    out = tir_hash_step(out, text[i]);
+    i = i + 1;
+  }
+  out
+}
+
+# Shallow structural hash: children are already-interned TypeIds.
+fn tir_hash_ty(ty: Ty) -> i32 {
+  let mut hash = tir_hash_step(17, tir_kind(ty));
+  hash = tir_hash_step(hash, tir_ty_elem(ty));
+  hash = tir_hash_step(hash, tir_ty_len(ty));
+  hash = tir_hash_step(hash, tir_bool_code(tir_ty_mutable(ty)));
+  hash = tir_hash_step(hash, tir_ty_enum_id(ty));
+  let arity = tir_ty_arity(ty);
+  hash = tir_hash_step(hash, arity);
+  let mut i = 0;
+  while i < arity {
+    hash = tir_hash_str(hash, tir_ty_item_name(ty, i));
+    hash = tir_hash_step(hash, tir_ty_item(ty, i));
+    i = i + 1;
+  }
+  hash
+}
+
+fn tir_ty_eq(a: Ty, b: Ty) -> bool {
+  if tir_kind(a) != tir_kind(b) || tir_ty_elem(a) != tir_ty_elem(b) || tir_ty_len(a) != tir_ty_len(b) {
+    false
+  } else {
+    if tir_bool_code(tir_ty_mutable(a)) != tir_bool_code(tir_ty_mutable(b)) || tir_ty_enum_id(a) != tir_ty_enum_id(b) || tir_ty_arity(a) != tir_ty_arity(b) {
+      false
+    } else {
+      let mut same = true;
+      let mut i = 0;
+      while same && i < tir_ty_arity(a) {
+        if tir_ty_item(a, i) != tir_ty_item(b, i) || tir_ty_item_name(a, i) != tir_ty_item_name(b, i) {
+          same = false;
+        } else {
+        };
+        i = i + 1;
+      }
+      same
+    }
+  }
+}
+
+fn tir_table_new() -> TypeTable {
+  TypeTable::Types({ buckets: array(16, 0 - 1), count: 0, items: array(16, Ty::TyUnit), next: array(16, 0 - 1) })
+}
+
+fn tir_table_count(table: TypeTable) -> i32 {
+  match table {
+    TypeTable::Types(t) => { t.count }
+  }
+}
+
+fn tir_table_get(table: TypeTable, id: i32) -> Ty {
+  match table {
+    TypeTable::Types(t) => { t.items[id] }
+  }
+}
+
+fn tir_table_find(table: TypeTable, ty: Ty, hash: i32) -> i32 {
+  match table {
+    TypeTable::Types(t) => {
+      let mut id = t.buckets[hash % len(t.buckets)];
+      let mut found = 0 - 1;
+      while found < 0 && id >= 0 {
+        if tir_ty_eq(t.items[id], ty) {
+          found = id;
+        } else {
+          id = t.next[id];
+        };
+      }
+      found
+    }
+  }
+}
+
+fn tir_table_rebuild(items: [mut Ty], count: i32, next: [mut i32], size: i32) -> [mut i32] {
+  let mut buckets = array(size, 0 - 1);
+  let mut links = next;
+  let mut i = 0;
+  while i < count {
+    let slot = tir_hash_ty(items[i]) % size;
+    links[i] = buckets[slot];
+    buckets[slot] = i;
+    i = i + 1;
+  }
+  buckets
+}
+
+fn tir_table_insert(table: TypeTable, ty: Ty, hash: i32) -> { id: i32, table: TypeTable } {
+  match table {
+    TypeTable::Types(t) => {
+      let id = t.count;
+      let items = tir_push_ty(t.items, id, ty);
+      let mut next = tir_push_i32(t.next, id, 0 - 1);
+      let mut buckets = t.buckets;
+      if id + 1 > len(buckets) {
+        buckets = tir_table_rebuild(items, id + 1, next, len(buckets) * 2);
+      } else {
+        let slot = hash % len(buckets);
+        next[id] = buckets[slot];
+        buckets[slot] = id;
+      };
+      { id: id, table: TypeTable::Types({ buckets: buckets, count: id + 1, items: items, next: next }) }
+    }
+  }
+}
+
+fn tir_table_intern(table: TypeTable, raw: Ty) -> { id: i32, table: TypeTable } {
+  let ty = tir_canonical(raw);
+  let hash = tir_hash_ty(ty);
+  let existing = tir_table_find(table, ty, hash);
+  if existing >= 0 {
+    { id: existing, table: table }
+  } else {
+    tir_table_insert(table, ty, hash)
+  }
+}
+
+# ---- layouts: constructors and accessors ----
+
+fn tir_layout_none() -> LayoutInfo {
+  LayoutInfo::Layout({ align: 0 - 1, elem_stride: 0, heap_align: 0, heap_size: 0, offsets: array(0, 0), payload_offset: 0, size: 0 - 1, tag_bytes: 0, val: ValKind::VVoid })
+}
+
+fn tir_layout_size(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.size }
+  }
+}
+
+fn tir_layout_align(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.align }
+  }
+}
+
+fn tir_layout_val(layout: LayoutInfo) -> ValKind {
+  match layout {
+    LayoutInfo::Layout(l) => { l.val }
+  }
+}
+
+fn tir_layout_elem_stride(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.elem_stride }
+  }
+}
+
+fn tir_layout_offsets(layout: LayoutInfo) -> [mut i32] {
+  match layout {
+    LayoutInfo::Layout(l) => { l.offsets }
+  }
+}
+
+fn tir_layout_tag_bytes(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.tag_bytes }
+  }
+}
+
+fn tir_layout_payload_offset(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.payload_offset }
+  }
+}
+
+fn tir_layout_heap_size(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.heap_size }
+  }
+}
+
+fn tir_layout_heap_align(layout: LayoutInfo) -> i32 {
+  match layout {
+    LayoutInfo::Layout(l) => { l.heap_align }
+  }
+}
+
+fn tir_val_code(val: ValKind) -> i32 {
+  match val {
+    ValKind::VVoid => { 0 }
+    ValKind::VI1 => { 1 }
+    ValKind::VI32 => { 2 }
+    ValKind::VI64 => { 3 }
+    ValKind::VPtr => { 4 }
+  }
+}
+
+fn tir_val_text(val: ValKind) -> str {
+  match val {
+    ValKind::VVoid => { "void" }
+    ValKind::VI1 => { "i1" }
+    ValKind::VI32 => { "i32" }
+    ValKind::VI64 => { "i64" }
+    ValKind::VPtr => { "ptr" }
+  }
+}
+
+# ---- enums ----
+
+fn tir_enum_none() -> TEnum {
+  TEnum::En({ count: 0, name: "", variants: array(0, TVariant::V({ name: "", payload: 0 - 1 })) })
+}
+
+fn tir_tenum_name(value: TEnum) -> str {
+  match value {
+    TEnum::En(e) => { e.name }
+  }
+}
+
+fn tir_tenum_count(value: TEnum) -> i32 {
+  match value {
+    TEnum::En(e) => { e.count }
+  }
+}
+
+fn tir_tenum_variant(value: TEnum, tag: i32) -> TVariant {
+  match value {
+    TEnum::En(e) => { e.variants[tag] }
+  }
+}
+
+fn tir_variant_name_of(value: TVariant) -> str {
+  match value {
+    TVariant::V(v) => { v.name }
+  }
+}
+
+fn tir_variant_payload_of(value: TVariant) -> i32 {
+  match value {
+    TVariant::V(v) => { v.payload }
+  }
+}
+
+# ---- module ----
+
+fn tir_module_target(m: TirModule) -> TargetInfo {
+  match m {
+    TirModule::Tir(r) => { r.target }
+  }
+}
+
+fn tir_module_types(m: TirModule) -> TypeTable {
+  match m {
+    TirModule::Tir(r) => { r.types }
+  }
+}
+
+fn tir_ptr_bytes(m: TirModule) -> i32 {
+  tir_target_ptr_bytes(tir_module_target(m))
+}
+
+fn tir_type_count(m: TirModule) -> i32 {
+  tir_table_count(tir_module_types(m))
+}
+
+fn tir_type(m: TirModule, id: i32) -> Ty {
+  tir_table_get(tir_module_types(m), id)
+}
+
+fn tir_enum_count(m: TirModule) -> i32 {
+  match m {
+    TirModule::Tir(r) => { r.enum_count }
+  }
+}
+
+fn tir_enum(m: TirModule, id: i32) -> TEnum {
+  match m {
+    TirModule::Tir(r) => { r.enums[id] }
+  }
+}
+
+fn tir_enum_name(m: TirModule, id: i32) -> str {
+  tir_tenum_name(tir_enum(m, id))
+}
+
+fn tir_variant_count(m: TirModule, enum_id: i32) -> i32 {
+  tir_tenum_count(tir_enum(m, enum_id))
+}
+
+fn tir_variant_name(m: TirModule, enum_id: i32, tag: i32) -> str {
+  tir_variant_name_of(tir_tenum_variant(tir_enum(m, enum_id), tag))
+}
+
+fn tir_variant_payload(m: TirModule, enum_id: i32, tag: i32) -> i32 {
+  tir_variant_payload_of(tir_tenum_variant(tir_enum(m, enum_id), tag))
+}
+
+fn tir_with_types(m: TirModule, types: TypeTable) -> TirModule {
+  match m {
+    TirModule::Tir(r) => {
+      TirModule::Tir({ entry: r.entry, enum_count: r.enum_count, enums: r.enums, host_caps: r.host_caps, layout_count: r.layout_count, layouts: r.layouts, string_count: r.string_count, strings: r.strings, target: r.target, types: types })
+    }
+  }
+}
+
+fn tir_with_enums(m: TirModule, enums: [mut TEnum], enum_count: i32) -> TirModule {
+  match m {
+    TirModule::Tir(r) => {
+      TirModule::Tir({ entry: r.entry, enum_count: enum_count, enums: enums, host_caps: r.host_caps, layout_count: r.layout_count, layouts: r.layouts, string_count: r.string_count, strings: r.strings, target: r.target, types: r.types })
+    }
+  }
+}
+
+fn tir_with_layouts(m: TirModule, layouts: [mut LayoutInfo], layout_count: i32) -> TirModule {
+  match m {
+    TirModule::Tir(r) => {
+      TirModule::Tir({ entry: r.entry, enum_count: r.enum_count, enums: r.enums, host_caps: r.host_caps, layout_count: layout_count, layouts: layouts, string_count: r.string_count, strings: r.strings, target: r.target, types: r.types })
+    }
+  }
+}
+
+fn tir_intern(m: TirModule, ty: Ty) -> { id: i32, module: TirModule } {
+  let result = tir_table_intern(tir_module_types(m), ty);
+  { id: result.id, module: tir_with_types(m, result.table) }
+}
+
+fn tir_module_new(target: TargetInfo) -> TirModule {
+  let mut m = TirModule::Tir({ entry: 0 - 1, enum_count: 0, enums: array(4, tir_enum_none()), host_caps: 0, layout_count: 0, layouts: array(16, tir_layout_none()), string_count: 0, strings: array(4, ""), target: target, types: tir_table_new() });
+  let i32_ty = tir_intern(m, Ty::TyI32);
+  m = i32_ty.module;
+  let i64_ty = tir_intern(m, Ty::TyI64);
+  m = i64_ty.module;
+  let bool_ty = tir_intern(m, Ty::TyBool);
+  m = bool_ty.module;
+  let str_ty = tir_intern(m, Ty::TyStr);
+  m = str_ty.module;
+  let unit_ty = tir_intern(m, Ty::TyUnit);
+  m = unit_ty.module;
+  let never_ty = tir_intern(m, Ty::TyNever);
+  never_ty.module
+}
+
+fn tir_array(m: TirModule, elem: i32, length: i32) -> { id: i32, module: TirModule } {
+  tir_intern(m, Ty::TyArray({ elem: elem, len: length }))
+}
+
+fn tir_slice(m: TirModule, elem: i32, mutable: bool) -> { id: i32, module: TirModule } {
+  tir_intern(m, Ty::TySlice({ elem: elem, mutable: mutable }))
+}
+
+fn tir_tuple(m: TirModule, elems: [i32]) -> { id: i32, module: TirModule } {
+  tir_intern(m, Ty::TyTuple(tir_i32_list(elems)))
+}
+
+fn tir_record(m: TirModule, fields: [TField]) -> { id: i32, module: TirModule } {
+  tir_intern(m, Ty::TyRecord(tir_field_list(fields)))
+}
+
+fn tir_enum_ty(m: TirModule, enum_id: i32) -> { id: i32, module: TirModule } {
+  tir_intern(m, Ty::TyEnum(enum_id))
+}
+
+fn tir_add_enum(m: TirModule, name: str) -> { id: i32, module: TirModule } {
+  match m {
+    TirModule::Tir(r) => {
+      let id = r.enum_count;
+      let fresh = TEnum::En({ count: 0, name: name, variants: array(4, TVariant::V({ name: "", payload: 0 - 1 })) });
+      { id: id, module: tir_with_enums(m, tir_push_enum(r.enums, id, fresh), id + 1) }
+    }
+  }
+}
+
+# payload: TypeId of the variant payload, or -1. The tag is the declaration index.
+fn tir_add_variant(m: TirModule, enum_id: i32, name: str, payload: i32) -> { tag: i32, module: TirModule } {
+  match m {
+    TirModule::Tir(r) => {
+      match r.enums[enum_id] {
+        TEnum::En(e) => {
+          let tag = e.count;
+          let variants = tir_push_variant(e.variants, tag, TVariant::V({ name: name, payload: payload }));
+          let mut enums = r.enums;
+          enums[enum_id] = TEnum::En({ count: tag + 1, name: e.name, variants: variants });
+          { module: m, tag: tag }
+        }
+      }
+    }
+  }
+}
+
+# ---- layout computation (the only target-dependent pass) ----
+
+fn tir_slot_size(m: TirModule, id: i32) -> i32 {
+  let k = tir_kind(tir_type(m, id));
+  if k == 0 || k == 2 { 4 } else { if k == 1 { 8 } else { if k == 4 || k == 5 { 0 } else { tir_ptr_bytes(m) } } }
+}
+
+fn tir_slot_align(m: TirModule, id: i32) -> i32 {
+  let k = tir_kind(tir_type(m, id));
+  if k == 0 || k == 2 { 4 } else { if k == 1 { 8 } else { if k == 4 || k == 5 { 1 } else { tir_ptr_bytes(m) } } }
+}
+
+fn tir_val_kind(m: TirModule, id: i32) -> ValKind {
+  let k = tir_kind(tir_type(m, id));
+  if k == 0 { ValKind::VI32 } else { if k == 1 { ValKind::VI64 } else { if k == 2 { ValKind::VI1 } else { if k == 4 || k == 5 { ValKind::VVoid } else { ValKind::VPtr } } } }
+}
+
+# Array element stride: 4 for i32/bool, 8 for everything else (one ABI for every backend).
+fn tir_elem_stride(m: TirModule, elem: i32) -> i32 {
+  let k = tir_kind(tir_type(m, elem));
+  if k == 0 || k == 2 { 4 } else { 8 }
+}
+
+fn tir_aggregate_layout(m: TirModule, ty: Ty, size: i32, align: i32) -> LayoutInfo {
+  let count = tir_ty_arity(ty);
+  let mut offsets = array(count, 0);
+  let mut offset = 4;
+  let mut heap_align = 4;
+  let mut i = 0;
+  while i < count {
+    let item = tir_ty_item(ty, i);
+    let item_align = tir_slot_align(m, item);
+    offset = tir_align_up(offset, item_align);
+    offsets[i] = offset;
+    offset = offset + tir_slot_size(m, item);
+    heap_align = tir_max(heap_align, item_align);
+    i = i + 1;
+  }
+  LayoutInfo::Layout({ align: align, elem_stride: 0, heap_align: heap_align, heap_size: offset, offsets: offsets, payload_offset: 0, size: size, tag_bytes: 0, val: ValKind::VPtr })
+}
+
+fn tir_enum_layout(m: TirModule, enum_id: i32, size: i32, align: i32) -> LayoutInfo {
+  let mut payload_size = 0;
+  let mut payload_align = 4;
+  let mut tag = 0;
+  while tag < tir_variant_count(m, enum_id) {
+    let payload = tir_variant_payload(m, enum_id, tag);
+    if payload >= 0 {
+      payload_size = tir_max(payload_size, tir_slot_size(m, payload));
+      payload_align = tir_max(payload_align, tir_slot_align(m, payload));
+    } else {
+    };
+    tag = tag + 1;
+  }
+  LayoutInfo::Layout({ align: align, elem_stride: 0, heap_align: payload_align, heap_size: 8 + payload_size, offsets: array(0, 0), payload_offset: 8, size: size, tag_bytes: 4, val: ValKind::VPtr })
+}
+
+fn tir_compute_layout(m: TirModule, id: i32) -> LayoutInfo {
+  let ty = tir_type(m, id);
+  let k = tir_kind(ty);
+  let size = tir_slot_size(m, id);
+  let align = tir_slot_align(m, id);
+  if k == 3 {
+    LayoutInfo::Layout({ align: align, elem_stride: 1, heap_align: 4, heap_size: 0 - 1, offsets: array(0, 0), payload_offset: 4, size: size, tag_bytes: 0, val: ValKind::VPtr })
+  } else {
+    if k == 6 || k == 7 {
+      let stride = tir_elem_stride(m, tir_ty_elem(ty));
+      let data = tir_align_up(4, stride);
+      let heap_size = if k == 6 { data + stride * tir_ty_len(ty) } else { 0 - 1 };
+      LayoutInfo::Layout({ align: align, elem_stride: stride, heap_align: tir_max(4, stride), heap_size: heap_size, offsets: array(0, 0), payload_offset: data, size: size, tag_bytes: 0, val: ValKind::VPtr })
+    } else {
+      if k == 8 || k == 9 {
+        tir_aggregate_layout(m, ty, size, align)
+      } else {
+        if k == 10 {
+          tir_enum_layout(m, tir_ty_enum_id(ty), size, align)
+        } else {
+          LayoutInfo::Layout({ align: align, elem_stride: 0, heap_align: 0, heap_size: 0, offsets: array(0, 0), payload_offset: 0, size: size, tag_bytes: 0, val: tir_val_kind(m, id) })
+        }
+      }
+    }
+  }
+}
+
+# Fills the layout table for every interned type (index = TypeId). Run after all enum
+# variants are declared; types interned later are computed on demand by tir_layout.
+fn tir_compute_layouts(m: TirModule) -> TirModule {
+  match m {
+    TirModule::Tir(r) => {
+      let count = tir_type_count(m);
+      let mut layouts = r.layouts;
+      let mut id = 0;
+      while id < count {
+        layouts = tir_push_layout(layouts, id, tir_compute_layout(m, id));
+        id = id + 1;
+      }
+      tir_with_layouts(m, layouts, count)
+    }
+  }
+}
+
+fn tir_layout(m: TirModule, id: i32) -> LayoutInfo {
+  match m {
+    TirModule::Tir(r) => {
+      if id < r.layout_count { r.layouts[id] } else { tir_compute_layout(m, id) }
+    }
+  }
+}
+
+# ---- stable textual dump ----
+
+fn tir_type_list_text(m: TirModule, ty: Ty) -> str {
+  let mut out = "";
+  let mut i = 0;
+  while i < tir_ty_arity(ty) {
+    if i > 0 {
+      out = concat(out, ", ");
+    } else {
+    };
+    let name = tir_ty_item_name(ty, i);
+    if len(name) > 0 {
+      out = concat(out, concat(name, ": "));
+    } else {
+    };
+    out = concat(out, tir_type_text(m, tir_ty_item(ty, i)));
+    i = i + 1;
+  }
+  out
+}
+
+fn tir_type_text(m: TirModule, id: i32) -> str {
+  let ty = tir_type(m, id);
+  let k = tir_kind(ty);
+  if k == 0 { "i32" } else {
+  if k == 1 { "i64" } else {
+  if k == 2 { "bool" } else {
+  if k == 3 { "str" } else {
+  if k == 4 { "unit" } else {
+  if k == 5 { "never" } else {
+  if k == 6 { concat("[", concat(tir_type_text(m, tir_ty_elem(ty)), concat("; ", concat(tir_int_text(tir_ty_len(ty)), "]")))) } else {
+  if k == 7 {
+    let prefix = if tir_ty_mutable(ty) { "[mut " } else { "[" };
+    concat(prefix, concat(tir_type_text(m, tir_ty_elem(ty)), "]"))
+  } else {
+  if k == 8 { concat("(", concat(tir_type_list_text(m, ty), ")")) } else {
+  if k == 9 { concat("{ ", concat(tir_type_list_text(m, ty), " }")) } else {
+    tir_enum_name(m, tir_ty_enum_id(ty))
+  } } } } } } } } } }
+}
+
+fn tir_offsets_text(offsets: [mut i32]) -> str {
+  let mut out = "[";
+  let mut i = 0;
+  while i < len(offsets) {
+    if i > 0 {
+      out = concat(out, ",");
+    } else {
+    };
+    out = concat(out, tir_int_text(offsets[i]));
+    i = i + 1;
+  }
+  concat(out, "]")
+}
+
+fn tir_layout_text(layout: LayoutInfo) -> str {
+  let a = concat("size=", concat(tir_int_text(tir_layout_size(layout)), concat(" align=", tir_int_text(tir_layout_align(layout)))));
+  let b = concat(" val=", concat(tir_val_text(tir_layout_val(layout)), concat(" stride=", tir_int_text(tir_layout_elem_stride(layout)))));
+  let c = concat(" tag=", concat(tir_int_text(tir_layout_tag_bytes(layout)), concat(" payload=", tir_int_text(tir_layout_payload_offset(layout)))));
+  let d = concat(" heap=", concat(tir_int_text(tir_layout_heap_size(layout)), concat("/", tir_int_text(tir_layout_heap_align(layout)))));
+  concat(a, concat(b, concat(c, concat(d, concat(" offsets=", tir_offsets_text(tir_layout_offsets(layout)))))))
+}
+
+fn tir_type_ref_text(id: i32) -> str {
+  if id < 0 { "-" } else { concat("t", tir_int_text(id)) }
+}
+
+fn tir_dump_enums(m: TirModule) -> str {
+  let mut out = "";
+  let mut e = 0;
+  while e < tir_enum_count(m) {
+    out = concat(out, concat("e", concat(tir_int_text(e), concat(" ", concat(tir_enum_name(m, e), "\n")))));
+    let mut tag = 0;
+    while tag < tir_variant_count(m, e) {
+      let head = concat("  v", concat(tir_int_text(tag), concat(" ", tir_variant_name(m, e, tag))));
+      out = concat(out, concat(head, concat(" ", concat(tir_type_ref_text(tir_variant_payload(m, e, tag)), "\n"))));
+      tag = tag + 1;
+    }
+    e = e + 1;
+  }
+  out
+}
+
+fn tir_dump_types(m: TirModule) -> str {
+  let mut out = "";
+  let mut id = 0;
+  while id < tir_type_count(m) {
+    let head = concat(tir_type_ref_text(id), concat(" = ", tir_type_text(m, id)));
+    out = concat(out, concat(head, concat(" : ", concat(tir_layout_text(tir_layout(m, id)), "\n"))));
+    id = id + 1;
+  }
+  out
+}
+
+# Stable T0 dump: header, enums (declaration order), then every type with its layout (TypeId order).
+fn tir_dump(m: TirModule) -> str {
+  let target = tir_module_target(m);
+  let head = concat("tir target=", concat(tir_target_name(target), concat(" ptr=", tir_int_text(tir_target_ptr_bytes(target)))));
+  let counts = concat(" types=", concat(tir_int_text(tir_type_count(m)), concat(" enums=", concat(tir_int_text(tir_enum_count(m)), "\n"))));
+  concat(head, concat(counts, concat(tir_dump_enums(m), tir_dump_types(m))))
+}
