@@ -366,6 +366,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
 fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleNode, budget: [mut i32]) -> bool {
   let mut rem = budget;
   if rem[0] <= 0 {
+    rem[0] = 0 - 1;
     return false;
   } else { };
   rem[0] = rem[0] - 1;
@@ -2170,7 +2171,7 @@ fn ct_eval_block(
               } else { };
               let vbudget = array(1, ct_max_ast_nodes());
               let ok = ct_val_matches_type_budgeted(res.value, sl.typ, module, vbudget);
-              if vbudget[0] <= 0 {
+              if vbudget[0] < 0 {
                 return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "comptime type validation budget exceeded"));
               } else { };
               if !ok {
