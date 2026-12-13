@@ -368,6 +368,7 @@ fn main() -> i32 { let leaf = Tree::Leaf(15); let mut trees = array(2, leaf); tr
     for (input, expected) in [
         ("selfhost/lexer_test.heme", 47),
         ("selfhost/parser_test.heme", 16),
+        ("selfhost/typecheck_test.heme", 0),
     ] {
         let ir = temp_path("selfhost-llvm-compiler-scale.ll");
         let binary = temp_path("selfhost-llvm-compiler-scale-bin");
@@ -376,6 +377,38 @@ fn main() -> i32 { let leaf = Tree::Leaf(15); let mut trees = array(2, leaf); tr
         assert_eq!(run_executable(&binary).code(), Some(expected));
         let _ = fs::remove_file(&ir);
         let _ = fs::remove_file(&binary);
+    }
+
+    let simple_input = temp_path("selfhost-llvm-simple.heme");
+    fs::write(&simple_input, "fn main() -> i32 { 42 }\n").unwrap();
+
+    let wasm_ir = temp_path("selfhost-llvm-wasm-driver.ll");
+    let wasm_stage = temp_path("selfhost-llvm-wasm-driver-bin");
+    let wasm_output = temp_path("selfhost-llvm-simple.wasm");
+    assert_eq!(Command::new(&stage).arg("selfhost/wasm_driver.heme").arg(&wasm_ir).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new("clang").arg("-O3").arg(&wasm_ir).arg("-o").arg(&wasm_stage).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new(&wasm_stage).arg(&simple_input).arg(&wasm_output).status().unwrap().code(), Some(0));
+    let wasm = fs::read(&wasm_output).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    assert_eq!(wasm.len(), 354);
+
+    let native_ir = temp_path("selfhost-llvm-native-driver.ll");
+    let native_stage = temp_path("selfhost-llvm-native-driver-bin");
+    let native_output = temp_path("selfhost-llvm-simple-native");
+    assert_eq!(Command::new(&stage).arg("selfhost/compiler_driver.heme").arg(&native_ir).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new("clang").arg("-O3").arg(&native_ir).arg("-o").arg(&native_stage).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new(&native_stage).arg(&simple_input).arg(&native_output).status().unwrap().code(), Some(0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&native_output).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&native_output, permissions).unwrap();
+    }
+    assert_eq!(run_executable(&native_output).code(), Some(42));
+
+    for path in [simple_input, wasm_ir, wasm_stage, wasm_output, native_ir, native_stage, native_output] {
+        let _ = fs::remove_file(path);
     }
 
     let _ = fs::remove_file(&stage);
