@@ -1,0 +1,33 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn concat_work(n: i32) -> i32 {
+  let mut acc = 0;
+  let mut i = 0;
+  while i < n {
+    let suffix = if (i & 1) == 0 { "bench-even" } else { "bench-odd!" };
+    let joined = concat("heme::", suffix);
+    let mid = substring(joined, 6, 5);
+    if mid == "bench" {
+      acc = acc + joined[i & 15];
+    } else {
+    };
+    i = i + 1;
+  }
+  acc
+}
+
+fn run(n: i32) -> i32 {
+  concat_work(n) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}

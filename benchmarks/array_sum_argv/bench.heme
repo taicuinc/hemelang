@@ -1,0 +1,33 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn sum_slice(xs: [i32]) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < len(xs) {
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc
+}
+
+fn run(n: i32) -> i32 {
+  let mut xs = array(n, 0);
+  let mut i = 0;
+  while i < n {
+    xs[i] = (i & 7) + 1;
+    i = i + 1;
+  }
+  sum_slice(xs) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}
