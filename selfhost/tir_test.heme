@@ -1,0 +1,178 @@
+import "tir";
+
+# T0 smoke test for selfhost/tir.heme: interning/deduplication plus layout goldens.
+# Prints OK/FAIL per check and returns the number of failures.
+
+fn tt_check(ok: bool, label: str) -> i32 with console {
+  if ok {
+    print(concat("OK ", concat(label, "\n")));
+    0
+  } else {
+    print(concat("FAIL ", concat(label, "\n")));
+    1
+  }
+}
+
+# Fixture types: primitives, arrays (nested, i64), slices, tuples, records (out of order),
+# and recursive/unit-variant enums.
+fn tt_fixture(target: TargetInfo) -> TirModule {
+  let mut m = tir_module_new(target);
+  let tree = tir_add_enum(m, "Tree");
+  m = tree.module;
+  let tree_ty = tir_enum_ty(m, tree.id);
+  m = tree_ty.module;
+  let node = tir_record(m, [tir_field("right", tree_ty.id), tir_field("left", tree_ty.id)]);
+  m = node.module;
+  let leaf = tir_add_variant(m, tree.id, "Leaf", tir_ty_i32());
+  m = leaf.module;
+  let node_variant = tir_add_variant(m, tree.id, "Node", node.id);
+  m = node_variant.module;
+  let maybe = tir_add_enum(m, "Maybe");
+  m = maybe.module;
+  let none_variant = tir_add_variant(m, maybe.id, "None", 0 - 1);
+  m = none_variant.module;
+  let some_variant = tir_add_variant(m, maybe.id, "Some", tir_ty_i64());
+  m = some_variant.module;
+  let maybe_ty = tir_enum_ty(m, maybe.id);
+  m = maybe_ty.module;
+  let a3 = tir_array(m, tir_ty_i32(), 3);
+  m = a3.module;
+  let a2_i64 = tir_array(m, tir_ty_i64(), 2);
+  m = a2_i64.module;
+  let nested = tir_array(m, a3.id, 2);
+  m = nested.module;
+  let strs = tir_slice(m, tir_ty_str(), false);
+  m = strs.module;
+  let mut_strs = tir_slice(m, tir_ty_str(), true);
+  m = mut_strs.module;
+  let mut_bools = tir_slice(m, tir_ty_bool(), true);
+  m = mut_bools.module;
+  let mixed = tir_tuple(m, [tir_ty_i32(), tir_ty_i64(), tir_ty_bool()]);
+  m = mixed.module;
+  let pair = tir_tuple(m, [tir_ty_bool(), tir_ty_str()]);
+  m = pair.module;
+  let token = tir_record(m, [tir_field("wide", tir_ty_i64()), tir_field("name", tir_ty_str()), tir_field("id", tir_ty_i32())]);
+  m = token.module;
+  let holder = tir_record(m, [tir_field("tree", tree_ty.id), tir_field("flag", tir_ty_bool()), tir_field("maybe", maybe_ty.id)]);
+  m = holder.module;
+  tir_compute_layouts(m)
+}
+
+fn tt_interning() -> i32 with console {
+  let mut failures = 0;
+  let mut m = tir_module_new(tir_target_wasm32());
+  failures = failures + tt_check(tir_type_count(m) == 6, "six primitive types pre-interned");
+  let i32_again = tir_intern(m, Ty::TyI32);
+  m = i32_again.module;
+  let never_again = tir_intern(m, Ty::TyNever);
+  m = never_again.module;
+  failures = failures + tt_check(i32_again.id == tir_ty_i32() && never_again.id == tir_ty_never() && tir_type_count(m) == 6, "primitive ids are fixed and deduplicated");
+
+  let a = tir_array(m, tir_ty_i32(), 3);
+  m = a.module;
+  let b = tir_array(m, tir_ty_i32(), 3);
+  m = b.module;
+  let c = tir_array(m, tir_ty_i32(), 4);
+  m = c.module;
+  failures = failures + tt_check(a.id == 6 && b.id == a.id && c.id == 7 && tir_type_count(m) == 8, "arrays dedupe by element and length");
+
+  let s = tir_slice(m, tir_ty_i32(), false);
+  m = s.module;
+  let ms = tir_slice(m, tir_ty_i32(), true);
+  m = ms.module;
+  let s2 = tir_slice(m, tir_ty_i32(), false);
+  m = s2.module;
+  failures = failures + tt_check(s.id != ms.id && s2.id == s.id, "slice mutability is part of identity");
+
+  let t1 = tir_tuple(m, [tir_ty_i32(), tir_ty_i64()]);
+  m = t1.module;
+  let t2 = tir_tuple(m, [tir_ty_i64(), tir_ty_i32()]);
+  m = t2.module;
+  let t3 = tir_tuple(m, [tir_ty_i32(), tir_ty_i64()]);
+  m = t3.module;
+  failures = failures + tt_check(t1.id != t2.id && t3.id == t1.id, "tuples are ordered and deduplicated");
+
+  let r1 = tir_record(m, [tir_field("b", tir_ty_str()), tir_field("a", tir_ty_i64())]);
+  m = r1.module;
+  let r2 = tir_record(m, [tir_field("a", tir_ty_i64()), tir_field("b", tir_ty_str())]);
+  m = r2.module;
+  let r3 = tir_record(m, [tir_field("a", tir_ty_i64()), tir_field("c", tir_ty_str())]);
+  m = r3.module;
+  let r1_ty = tir_type(m, r1.id);
+  failures = failures + tt_check(r2.id == r1.id && r3.id != r1.id, "records dedupe regardless of field order");
+  failures = failures + tt_check(tir_ty_item_name(r1_ty, 0) == "a" && tir_ty_item(r1_ty, 0) == tir_ty_i64() && tir_ty_item_name(r1_ty, 1) == "b", "record fields stored in canonical order");
+
+  let e1 = tir_add_enum(m, "One");
+  m = e1.module;
+  let e2 = tir_add_enum(m, "Two");
+  m = e2.module;
+  let e1_ty = tir_enum_ty(m, e1.id);
+  m = e1_ty.module;
+  let e2_ty = tir_enum_ty(m, e2.id);
+  m = e2_ty.module;
+  let e1_again = tir_enum_ty(m, e1.id);
+  m = e1_again.module;
+  failures = failures + tt_check(e1_ty.id != e2_ty.id && e1_again.id == e1_ty.id && tir_ty_enum_id(tir_type(m, e2_ty.id)) == e2.id, "enum types are nominal and deduplicated");
+
+  let before = tir_type_count(m);
+  let mut ids = array(300, 0);
+  let mut i = 0;
+  while i < 300 {
+    let t = tir_array(m, tir_ty_bool(), i);
+    m = t.module;
+    ids[i] = t.id;
+    i = i + 1;
+  }
+  let grown = tir_type_count(m);
+  let mut stable = grown == before + 300;
+  i = 0;
+  while i < 300 {
+    let t = tir_array(m, tir_ty_bool(), i);
+    m = t.module;
+    if t.id != ids[i] || tir_ty_len(tir_type(m, t.id)) != i {
+      stable = false;
+    } else {
+    };
+    i = i + 1;
+  }
+  failures = failures + tt_check(stable && tir_type_count(m) == grown, "ids stay stable across table growth and rehash");
+  failures
+}
+
+fn tt_layouts() -> i32 with console, fs {
+  let mut failures = 0;
+  let w = tt_fixture(tir_target_wasm32());
+  let x = tt_fixture(tir_target_x86_64());
+  failures = failures + tt_check(tir_type_count(w) == tir_type_count(x) && tir_dump(w) == tir_dump(tt_fixture(tir_target_wasm32())), "fixture interning is deterministic");
+
+  let w_str = tir_intern(w, Ty::TySlice({ elem: tir_ty_str(), mutable: false }));
+  let x_str = tir_intern(x, Ty::TySlice({ elem: tir_ty_str(), mutable: false }));
+  let wl = tir_layout(w, w_str.id);
+  let xl = tir_layout(x, x_str.id);
+  failures = failures + tt_check(tir_layout_size(wl) == 4 && tir_layout_size(xl) == 8 && tir_layout_elem_stride(wl) == 8 && tir_layout_elem_stride(xl) == 8, "pointer slots follow target, array stride does not");
+
+  let w_tuple = tir_tuple(w, [tir_ty_bool(), tir_ty_str()]);
+  let x_tuple = tir_tuple(x, [tir_ty_bool(), tir_ty_str()]);
+  let wt = tir_layout(w, w_tuple.id);
+  let xt = tir_layout(x, x_tuple.id);
+  failures = failures + tt_check(tir_layout_offsets(wt)[1] == 8 && tir_layout_heap_size(wt) == 12 && tir_layout_offsets(xt)[1] == 8 && tir_layout_heap_size(xt) == 16, "tuple field offsets are naturally aligned per target");
+  failures = failures + tt_check(tir_val_code(tir_layout_val(tir_layout(w, tir_ty_bool()))) == 1 && tir_layout_size(tir_layout(w, tir_ty_bool())) == 4, "bool is i1 in registers and 4 bytes in memory");
+
+  failures = failures + tt_golden(w, "selfhost/testdata/tir-layout-wasm32.golden");
+  failures = failures + tt_golden(x, "selfhost/testdata/tir-layout-x86-64.golden");
+  failures
+}
+
+fn tt_golden(m: TirModule, path: str) -> i32 with console, fs {
+  let dump = tir_dump(m);
+  if dump == read_file(path) {
+    tt_check(true, concat("layout golden ", path))
+  } else {
+    print(dump);
+    tt_check(false, concat("layout golden ", path))
+  }
+}
+
+fn main() -> i32 with console, fs {
+  tt_interning() + tt_layouts()
+}

@@ -1437,6 +1437,60 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
 }
 
 #[test]
+fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
+    fn assert_tir_output(output: &Output) {
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        assert_eq!(stdout.matches("OK ").count(), 15, "{stdout}");
+        assert!(!stdout.contains("FAIL "), "{stdout}");
+    }
+
+    let module = load_module(&PathBuf::from("selfhost/tir_test.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    let bootstrap_binary = temp_path("selfhost-tir-native");
+    write_native_executable(&module, &bootstrap_binary).unwrap();
+    assert_tir_output(&run_executable_output(&bootstrap_binary));
+    let _ = fs::remove_file(&bootstrap_binary);
+
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    let stage1 = temp_path("selfhost-tir-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+    let stage1_binary = temp_path("selfhost-tir-stage1-output");
+    let status = Command::new(&stage1).arg("selfhost/tir_test.heme").arg(&stage1_binary).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_tir_output(&run_executable_output(&stage1_binary));
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage1_binary);
+
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    let wasm_stage = temp_path("selfhost-tir-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_output = temp_path("selfhost-tir-output.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/tir_test.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&wasm_output).unwrap()).unwrap();
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_output);
+
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    let llvm_stage = temp_path("selfhost-tir-llvm-stage");
+    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    let ir = temp_path("selfhost-tir.ll");
+    let llvm_binary = temp_path("selfhost-tir-llvm-bin");
+    assert_eq!(Command::new(&llvm_stage).arg("selfhost/tir_test.heme").arg(&ir).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new("clang").arg("-O2").arg(&ir).arg("-o").arg(&llvm_binary).status().unwrap().code(), Some(0));
+    assert_tir_output(&run_executable_output(&llvm_binary));
+    let _ = fs::remove_file(&llvm_stage);
+    let _ = fs::remove_file(&ir);
+    let _ = fs::remove_file(&llvm_binary);
+}
+
+#[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";
     let ours = "fn main() -> i32 { 1 }\n\nfn ours() -> i32 { 2 }\n";
