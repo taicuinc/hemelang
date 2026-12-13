@@ -2611,6 +2611,37 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     let stage1_tir = temp_path("tir-wasm-stage1-driver");
     let status = Command::new(&stage1).arg("selfhost/wasm_tir_driver.heme").arg(&stage1_tir).status().unwrap();
     assert_eq!(status.code(), Some(0));
+
+    // `const`/`comptime` are expanded only by the self-hosted frontend, so these are
+    // checked against the self-hosted AST WASM backend and heme-stage1 native.
+    let comptime_expected = [("const-fold.heme", 594)];
+    let mut comptime: Vec<PathBuf> = fs::read_dir("selfhost/testdata/tir-wasm/comptime")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "heme"))
+        .collect();
+    comptime.sort();
+    assert_eq!(comptime.len(), comptime_expected.len());
+    for (program, (file, value)) in comptime.iter().zip(comptime_expected) {
+        let name = program.display();
+        assert_eq!(program.file_name().unwrap().to_string_lossy(), file);
+        let output = Command::new(&tir_stage).arg(program).arg(&tir_out).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{name}: TIR-WASM invalid: {e}"));
+        assert_eq!(run_wasm_main(&tir), WasmRun::Value(value), "{name}: TIR-WASM");
+        let status = Command::new(&old_stage).arg(program).arg(&old_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}: self-hosted WASM");
+        let old = fs::read(&old_out).unwrap();
+        wasmparser::Validator::new().validate_all(&old).unwrap();
+        assert_eq!(run_wasm_main(&old), WasmRun::Value(value), "{name}: self-hosted WASM");
+        assert_eq!(wasm_memories(&tir), wasm_memories(&old), "{name}: linear memory limits");
+        let status = run_with_args(&stage1, program, &native);
+        assert_eq!(status.code(), Some(0), "{name}: heme-stage1");
+        assert_eq!(run_executable(&native).code(), Some((value & 255) as i32), "{name}: heme-stage1 native");
+        println!("{name}: Value({value})");
+    }
+    programs.extend(comptime);
     for program in &programs {
         let status = Command::new(&tir_stage).arg(program).arg(&tir_out).status().unwrap();
         assert_eq!(status.code(), Some(0));

@@ -50,7 +50,9 @@ fn tw_valtype(ty: i32) -> i32 {
   if ty == tir_ty_i64() { 126 } else { if ty == tir_ty_unit() || ty == tir_ty_never() { 0 } else { 127 } }
 }
 
-# Does not call tw_valtype: heme-stage1 memoizes nested unary calls with the same argument into one slot.
+# Does not call tw_valtype: heme-stage1 memoizes nested unary calls with the same
+# argument into one slot (still present on main; fix tracked in PR #22). Drop this
+# duplication once that lands; the stage1 byte-identity test will confirm.
 fn tw_blocktype(ty: i32) -> i32 {
   if ty == tir_ty_i64() { 126 } else { if ty == tir_ty_unit() || ty == tir_ty_never() { 64 } else { 127 } }
 }
