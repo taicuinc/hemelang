@@ -1574,6 +1574,86 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
 }
 
 #[test]
+fn self_hosted_wasm_backend_validates_deeply_nested_concat() {
+    let wasm_module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_module).unwrap();
+    let wasm_stage = temp_path("heme-wasm-nested-concat-stage");
+    write_native_executable(&wasm_module, &wasm_stage).unwrap();
+
+    let native_module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_module).unwrap();
+    let native_stage = temp_path("heme-native-nested-concat-stage");
+    write_native_executable(&native_module, &native_stage).unwrap();
+
+    let input = temp_path("nested-concat-input.heme");
+    let wasm_output = temp_path("nested-concat-output.wasm");
+    let native_output = temp_path("nested-concat-output-bin");
+
+    // 12-deep left-nested concat (previously failed with `unknown local` past depth 7)
+    let left_nested = "fn main() -> i32 {\n  let s = concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(\"a\", \"b\"), \"c\"), \"d\"), \"e\"), \"f\"), \"g\"), \"h\"), \"i\"), \"j\"), \"k\"), \"l\"), \"m\");\n  if s == \"abcdefghijklm\" { len(s) } else { 1 }\n}\n";
+    // 10-deep nested concat with no `let` bindings at all
+    let no_lets = "fn main() -> i32 {\n  len(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(\"0\", \"1\"), \"2\"), \"3\"), \"4\"), \"5\"), \"6\"), \"7\"), \"8\"), \"9\"), \"a\"))\n}\n";
+    // 10-deep right-nested concat with surrounding user i32/i64/str locals to ensure scratch slots never collide with user locals
+    let right_nested_with_locals = "fn main() -> i32 {\n  let keep_i32 = 17;\n  let keep_i64 = 25i64;\n  let prefix = \"p\";\n  let joined = concat(prefix, concat(\"1\", concat(\"2\", concat(\"3\", concat(\"4\", concat(\"5\", concat(\"6\", concat(\"7\", concat(\"8\", concat(\"9\", \"0\"))))))))));\n  if joined == \"p1234567890\" { keep_i32 + i32(keep_i64) + len(joined) } else { 1 }\n}\n";
+    // Mixed composite nesting > 8 deep (concat + substring + byte_string + string equality)
+    let mixed_nested = "fn main() -> i32 {\n  let ok = concat(concat(concat(concat(concat(concat(concat(concat(substring(\"xxab\", 2, 2), byte_string(99)), \"d\"), \"e\"), \"f\"), \"g\"), \"h\"), \"i\"), \"j\") == \"abcdefghij\";\n  if ok { 42 } else { 1 }\n}\n";
+    // 16-deep nested concat inside a parameterized helper with branch-local `let`
+    let deep_param_helper = "fn join16(a: str, b: str) -> str {\n  if len(a) > 0 {\n    let tag = \"!\";\n    concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(concat(a, b), \"0\"), \"1\"), \"2\"), \"3\"), \"4\"), \"5\"), \"6\"), \"7\"), \"8\"), \"9\"), \"a\"), \"b\"), \"c\"), \"d\"), tag)\n  } else {\n    b\n  }\n}\nfn main() -> i32 {\n  let out = join16(\"x\", \"y\");\n  if out == \"xy0123456789abcd!\" { len(out) } else { 1 }\n}\n";
+
+    for (source, expected_exit) in [
+        (left_nested, 13),
+        (no_lets, 11),
+        (right_nested_with_locals, 53),
+        (mixed_nested, 42),
+        (deep_param_helper, 17),
+    ] {
+        fs::write(&input, source).unwrap();
+
+        let status = Command::new(&wasm_stage).arg(&input).arg(&wasm_output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let wasm = fs::read(&wasm_output).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+
+        let status = Command::new(&native_stage).arg(&input).arg(&native_output).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(run_executable(&native_output).code(), Some(expected_exit));
+    }
+
+    // Verify self-hosted native-compiled wasm_driver matches Rust-compiled wasm_driver byte-for-byte
+    let wasm_stage_selfhosted = temp_path("heme-wasm-nested-concat-selfhosted");
+    let status = Command::new(&native_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_stage_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let wasm_output_selfhosted = temp_path("nested-concat-output-selfhosted.wasm");
+    let status = Command::new(&wasm_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let status = Command::new(&wasm_stage_selfhosted).arg("selfhost/wasm_driver.heme").arg(&wasm_output_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let compiler_wasm_1 = fs::read(&wasm_output).unwrap();
+    let compiler_wasm_2 = fs::read(&wasm_output_selfhosted).unwrap();
+    wasmparser::Validator::new().validate_all(&compiler_wasm_1).unwrap();
+    assert_eq!(compiler_wasm_1, compiler_wasm_2);
+
+    fs::write(&input, deep_param_helper).unwrap();
+    let status = Command::new(&wasm_stage).arg(&input).arg(&wasm_output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let status = Command::new(&wasm_stage_selfhosted).arg(&input).arg(&wasm_output_selfhosted).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let deep_wasm_1 = fs::read(&wasm_output).unwrap();
+    let deep_wasm_2 = fs::read(&wasm_output_selfhosted).unwrap();
+    wasmparser::Validator::new().validate_all(&deep_wasm_1).unwrap();
+    assert_eq!(deep_wasm_1, deep_wasm_2);
+
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_stage_selfhosted);
+    let _ = fs::remove_file(&native_stage);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&wasm_output);
+    let _ = fs::remove_file(&wasm_output_selfhosted);
+    let _ = fs::remove_file(&native_output);
+}
+
+#[test]
 fn self_hosted_backend_compiles_integer_literal_programs() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&module).unwrap();
