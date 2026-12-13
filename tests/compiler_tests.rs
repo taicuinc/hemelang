@@ -136,6 +136,38 @@ fn main() -> i32 {
     let _ = fs::remove_file(path.with_extension("ll"));
 }
 
+
+#[test]
+fn llvm_backend_executes_recursive_enums_and_matches() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn sum_tree(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { sum_tree(n.left) + sum_tree(n.right) }
+  }
+}
+
+fn main() -> i32 {
+  sum_tree(Tree::Node({ right: Tree::Leaf(10), left: Tree::Leaf(20) }))
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-recursive-enums");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    assert_eq!(status.code(), Some(30));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+}
+
 #[test]
 fn llvm_backend_executes_args_strings_and_console_output() {
     if Command::new("clang").arg("--version").output().is_err() {

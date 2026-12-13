@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::compiler::{Block, CompileError, Expr, Function, ModuleAst, Stmt, Type};
+use crate::compiler::{Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
 
 pub type Result<T> = std::result::Result<T, CompileError>;
 
@@ -108,6 +108,7 @@ struct StringGlobals {
 struct FunctionCompiler<'m> {
     _module: &'m ModuleAst,
     signatures: HashMap<String, (Vec<Type>, Type)>,
+    enums: HashMap<String, EnumDecl>,
     strings: &'m StringGlobals,
     allocas: String,
     body: String,
@@ -137,9 +138,15 @@ impl<'m> FunctionCompiler<'m> {
                 )
             })
             .collect();
+        let enums = module
+            .enums
+            .iter()
+            .map(|declaration| (declaration.name.clone(), declaration.clone()))
+            .collect();
         Self {
             _module: module,
             signatures,
+            enums,
             strings,
             allocas: String::new(),
             body: String::new(),
@@ -344,8 +351,39 @@ impl<'m> FunctionCompiler<'m> {
                     .map(|(_, typ)| typ.clone())
                     .ok_or_else(|| CompileError(format!("llvm record has no field {field}")))
             }
-            Expr::EnumConstruct { .. }
-            | Expr::Match(_, _) => err("llvm backend does not yet support enums or matching"),
+            Expr::EnumConstruct { enum_name, .. } => Ok(Type::Enum(enum_name.clone())),
+            Expr::Match(scrutinee, arms) => {
+                let Type::Enum(enum_name) = self.infer_expr(scrutinee)? else {
+                    return err("llvm match scrutinee must be an enum");
+                };
+                let Some(declaration) = self.enums.get(&enum_name).cloned() else {
+                    return err(format!("llvm backend unknown enum {enum_name}"));
+                };
+                let mut result = Type::Never;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    if let (Some(variant), Some(binding)) = (
+                        declaration.variants.iter().find(|item| item.name == arm.variant),
+                        &arm.binding,
+                    ) {
+                        if let Some(payload) = &variant.payload {
+                            self.scopes.last_mut().unwrap().insert(
+                                binding.clone(),
+                                Binding {
+                                    ptr: String::new(),
+                                    typ: payload.clone(),
+                                },
+                            );
+                        }
+                    }
+                    let arm_type = self.infer_block(&arm.body)?;
+                    self.scopes.pop();
+                    if result == Type::Never {
+                        result = arm_type;
+                    }
+                }
+                Ok(result)
+            }
         }
     }
 
@@ -1097,8 +1135,26 @@ impl<'m> FunctionCompiler<'m> {
                 };
                 self.compile_composite_load(&record_value.0, index, element)
             }
-            Expr::EnumConstruct { .. }
-            | Expr::Match(_, _) => err("llvm backend does not yet support enums or matching"),
+            Expr::EnumConstruct { enum_name, variant, payload } => {
+                let Some(declaration) = self.enums.get(enum_name).cloned() else {
+                    return err(format!("llvm backend unknown enum {enum_name}"));
+                };
+                let Some(tag) = declaration.variants.iter().position(|item| item.name == *variant) else {
+                    return err(format!("llvm backend unknown variant {enum_name}::{variant}"));
+                };
+                let object = self.compile_composite_allocation(2)?;
+                self.compile_composite_store(&object, 0, &Type::I32, &tag.to_string())?;
+                if let (Some(payload_type), Some(payload_expr)) = (
+                    declaration.variants[tag].payload.clone(),
+                    payload.as_ref(),
+                ) {
+                    let value = self.compile_expr(payload_expr)?;
+                    let value = self.compile_conversion(value, &payload_type)?;
+                    self.compile_composite_store(&object, 1, &payload_type, &value.0)?;
+                }
+                Ok((object, Type::Enum(enum_name.clone())))
+            }
+            Expr::Match(scrutinee, arms) => self.compile_match_expr(scrutinee, arms),
         }
     }
 
@@ -1249,6 +1305,116 @@ impl<'m> FunctionCompiler<'m> {
         let llvm = llvm_type(&result_type)?;
         self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
         Ok((temp, result_type))
+    }
+
+    fn compile_match_expr(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[crate::compiler::MatchArm],
+    ) -> Result<(String, Type)> {
+        let scrutinee_value = self.compile_expr(scrutinee)?;
+        let Type::Enum(enum_name) = scrutinee_value.1.clone() else {
+            return err("llvm match scrutinee must be an enum");
+        };
+        let Some(declaration) = self.enums.get(&enum_name).cloned() else {
+            return err(format!("llvm backend unknown enum {enum_name}"));
+        };
+        let result_type = self.infer_expr(&Expr::Match(
+            Box::new(scrutinee.clone()),
+            arms.to_vec(),
+        ))?;
+        let result_ptr = if result_type == Type::Unit || result_type == Type::Never {
+            None
+        } else {
+            Some(self.fresh_alloca(&result_type)?)
+        };
+        let merge_label = self.fresh_label("match.end");
+        let tagptr = self.fresh_temp();
+        let tag = self.fresh_temp();
+        self.emit(format!("{tagptr} = bitcast i8* {} to i32*", scrutinee_value.0));
+        self.emit(format!("{tag} = load i32, i32* {tagptr}"));
+
+        let mut next_labels = Vec::new();
+        for _ in arms {
+            next_labels.push(self.fresh_label("match.next"));
+        }
+        for (arm_index, arm) in arms.iter().enumerate() {
+            let Some(tag_value) = declaration
+                .variants
+                .iter()
+                .position(|item| item.name == arm.variant)
+            else {
+                return err(format!(
+                    "llvm backend unknown variant {}::{}",
+                    arm.enum_name, arm.variant
+                ));
+            };
+            let arm_label = self.fresh_label("match.arm");
+            let next_label = next_labels[arm_index].clone();
+            let matches = self.fresh_temp();
+            self.emit(format!("{matches} = icmp eq i32 {tag}, {tag_value}"));
+            self.emit(format!(
+                "br i1 {matches}, label %{arm_label}, label %{next_label}"
+            ));
+            self.terminated = true;
+
+            self.emit_label(&arm_label);
+            self.scopes.push(HashMap::new());
+            if let (Some(variant), Some(binding)) = (
+                declaration.variants.iter().find(|item| item.name == arm.variant),
+                &arm.binding,
+            ) {
+                if let Some(payload_type) = &variant.payload {
+                    let payload = self.compile_composite_load(
+                        &scrutinee_value.0,
+                        1,
+                        payload_type,
+                    )?;
+                    let ptr = self.fresh_alloca(payload_type)?;
+                    let llvm = llvm_type(payload_type)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {ptr}", payload.0));
+                    self.scopes.last_mut().unwrap().insert(
+                        binding.clone(),
+                        Binding {
+                            ptr,
+                            typ: payload_type.clone(),
+                        },
+                    );
+                }
+            }
+            let arm_result = self.compile_block(&arm.body)?;
+            self.scopes.pop();
+            if !self.terminated {
+                if let Some(result_ptr) = &result_ptr {
+                    if let Some((value, typ)) = arm_result {
+                        let value = self.compile_conversion((value, typ), &result_type)?;
+                        let llvm = llvm_type(&result_type)?;
+                        self.emit(format!("store {llvm} {}, {llvm}* {result_ptr}", value.0));
+                    } else {
+                        let llvm = llvm_type(&result_type)?;
+                        self.emit(format!(
+                            "store {llvm} {}, {llvm}* {result_ptr}",
+                            zero_value(&result_type)?
+                        ));
+                    }
+                }
+                self.emit(format!("br label %{merge_label}"));
+                self.terminated = true;
+            }
+
+            self.emit_label(&next_label);
+        }
+        self.emit("unreachable");
+        self.terminated = true;
+        self.emit_label(&merge_label);
+        if let Some(result_ptr) = result_ptr {
+            let temp = self.fresh_temp();
+            let llvm = llvm_type(&result_type)?;
+            self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
+            Ok((temp, result_type))
+        } else {
+            Ok(("void".to_string(), result_type))
+        }
     }
 
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
@@ -1682,9 +1848,6 @@ merge:
 "#;
 
 pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
-    if !module.enums.is_empty() {
-        return err("llvm backend does not yet support enums");
-    }
     let Some(main_function) = module.functions.iter().find(|function| function.name == "main") else {
         return err("llvm backend requires a main function");
     };
