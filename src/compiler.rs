@@ -2083,6 +2083,31 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn encode_bump_alloc(&mut self, size_bytes: Vec<u8>, ptr_temp: usize) -> Vec<u8> {
+        let size_temp = self.alloc_temp();
+        let mut out = size_bytes;
+        out.extend(Self::local_set(size_temp));
+        out.extend([0x23, 0x00]); // global.get heap pointer
+        out.extend(Self::local_set(ptr_temp));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend(Self::local_get(size_temp));
+        out.push(0x6a); // i32.add -> new_end
+        out.extend(Self::local_set(size_temp));
+        out.extend(Self::local_get(size_temp));
+        out.extend(Self::local_get(ptr_temp));
+        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on 32-bit unsigned wraparound
+        out.extend(Self::local_get(size_temp));
+        out.extend([0x41, 0x01, 0x6b, 0x41, 0x10, 0x76, 0x41, 0x01, 0x6a, 0x3f, 0x00, 0x4b, 0x04, 0x40]);
+        out.extend(Self::local_get(size_temp));
+        out.extend([0x41, 0x01, 0x6b, 0x41, 0x10, 0x76, 0x41, 0x01, 0x6a, 0x3f, 0x00, 0x6b, 0x40, 0x00]);
+        out.extend(Self::i32_const(-1));
+        out.extend([0x46, 0x04, 0x40, 0x00, 0x0b, 0x0b]); // trap if memory.grow returns -1
+        out.extend(Self::local_get(size_temp));
+        out.extend([0x24, 0x00]); // global.set heap pointer
+        self.release_temp(size_temp);
+        out
+    }
+
     fn encode_string_concat(&mut self, left: &Expr, right: &Expr) -> Vec<u8> {
         let left_temp = self.alloc_temp();
         let right_temp = self.alloc_temp();
@@ -2107,15 +2132,21 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(right_len_temp));
         out.push(0x6a); // i32.add
         out.extend(Self::local_set(total_len_temp));
-
-        out.extend([0x23, 0x00]); // global.get heap pointer
-        out.extend([0x23, 0x00]);
         out.extend(Self::local_get(total_len_temp));
-        out.extend(Self::i32_const(5)); // length header + NUL terminator
-        out.push(0x6a); // i32.add
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(out_temp));
+        out.extend(Self::local_get(left_len_temp));
+        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on total_len overflow
+
+        let mut size_bytes = Self::local_get(total_len_temp);
+        size_bytes.extend(Self::i32_const(5)); // length header + NUL terminator
+        size_bytes.push(0x6a); // i32.add
+        let size_check_temp = self.alloc_temp();
+        out.extend(size_bytes);
+        out.extend(Self::local_set(size_check_temp));
+        out.extend(Self::local_get(size_check_temp));
+        out.extend(Self::local_get(total_len_temp));
+        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on +5 overflow
+        out.extend(self.encode_bump_alloc(Self::local_get(size_check_temp), out_temp));
+        self.release_temp(size_check_temp);
 
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(total_len_temp));
@@ -2153,14 +2184,10 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::i32_load(0));
         out.extend(Self::local_set(len_temp));
 
-        out.extend([0x23, 0x00]); // global.get heap pointer
-        out.extend([0x23, 0x00]);
-        out.extend(Self::local_get(len_temp));
-        out.extend(Self::i32_const(5));
-        out.push(0x6a); // i32.add
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(out_temp));
+        let mut size_bytes = Self::local_get(len_temp);
+        size_bytes.extend(Self::i32_const(5));
+        size_bytes.push(0x6a); // i32.add
+        out.extend(self.encode_bump_alloc(size_bytes, out_temp));
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(len_temp));
         out.extend(Self::i32_store(0));
@@ -2214,12 +2241,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let ptr_temp = self.alloc_temp();
         let mut out = self.encode_expr(arg);
         out.extend(Self::local_set(byte_temp));
-        out.extend([0x23, 0x00]); // global.get heap pointer
-        out.extend([0x23, 0x00]);
-        out.extend(Self::i32_const(6)); // header + one byte + NUL
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(ptr_temp));
+        out.extend(self.encode_bump_alloc(Self::i32_const(6), ptr_temp));
         out.extend(Self::local_get(ptr_temp));
         out.extend(Self::i32_const(1));
         out.extend(Self::i32_store(0));
@@ -2269,14 +2291,10 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.push(0x72); // i32.or
         out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
-        out.extend([0x23, 0x00]); // global.get heap pointer
-        out.extend([0x23, 0x00]);
-        out.extend(Self::local_get(len_temp));
-        out.extend(Self::i32_const(5)); // header + NUL
-        out.push(0x6a); // i32.add
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(out_temp));
+        let mut size_bytes = Self::local_get(len_temp);
+        size_bytes.extend(Self::i32_const(5)); // header + NUL
+        size_bytes.push(0x6a); // i32.add
+        out.extend(self.encode_bump_alloc(size_bytes, out_temp));
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(len_temp));
         out.extend(Self::i32_store(0));
@@ -2331,12 +2349,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let (offsets, total_bytes) = tuple_layout(&types);
         let ptr_temp = self.alloc_temp();
 
-        let mut out = vec![0x23, 0x00]; // global.get heap pointer
-        out.extend([0x23, 0x00]);
-        out.extend(Self::i32_const(total_bytes as i32));
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(ptr_temp));
+        let mut out = self.encode_bump_alloc(Self::i32_const(total_bytes as i32), ptr_temp);
 
         out.extend(Self::local_get(ptr_temp));
         out.extend(Self::i32_const(args.len() as i32));
@@ -2359,12 +2372,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let (offsets, total_bytes) = record_layout(&typed);
         let ptr_temp = self.alloc_temp();
 
-        let mut out = vec![0x23, 0x00]; // global.get heap pointer
-        out.extend([0x23, 0x00]);
-        out.extend(Self::i32_const(total_bytes as i32));
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(ptr_temp));
+        let mut out = self.encode_bump_alloc(Self::i32_const(total_bytes as i32), ptr_temp);
 
         out.extend(Self::local_get(ptr_temp));
         out.extend(Self::i32_const(fields.len() as i32));
@@ -2388,12 +2396,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let total_bytes = 4 + payload_type.as_ref().map(|typ| type_width(typ)).unwrap_or(0);
         let ptr_temp = self.alloc_temp();
 
-        let mut out = vec![0x23, 0x00]; // global.get heap pointer
-        out.extend([0x23, 0x00]);
-        out.extend(Self::i32_const(total_bytes as i32));
-        out.push(0x6a); // i32.add
-        out.extend([0x24, 0x00]); // global.set heap pointer
-        out.extend(Self::local_set(ptr_temp));
+        let mut out = self.encode_bump_alloc(Self::i32_const(total_bytes as i32), ptr_temp);
         out.extend(Self::local_get(ptr_temp));
         out.extend(Self::i32_const(tag));
         out.extend(Self::i32_store(0));
@@ -2613,12 +2616,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let width = type_width(&element_type);
                 let ptr_temp = self.alloc_temp();
                 let bytes = (4 + items.len() as u32 * width) as i32;
-                let mut out = vec![0x23, 0x00]; // global.get heap pointer
-                out.extend([0x23, 0x00]);
-                out.extend(Self::i32_const(bytes));
-                out.push(0x6a); // i32.add
-                out.extend([0x24, 0x00]); // global.set heap pointer
-                out.extend(Self::local_set(ptr_temp));
+                let mut out = self.encode_bump_alloc(Self::i32_const(bytes), ptr_temp);
 
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::i32_const(items.len() as i32));
@@ -2770,21 +2768,18 @@ impl<'a> WasmFunctionCompiler<'a> {
                     out.extend(self.encode_expr(&args[1]));
                     out.extend(Self::local_set(init_temp));
 
+                    let max_count = ((i32::MAX as u32 - 4) / width) as i32;
                     out.extend(Self::local_get(len_temp));
-                    out.extend(Self::i32_const(0));
-                    out.push(0x48); // i32.lt_s
+                    out.extend(Self::i32_const(max_count));
+                    out.push(0x4b); // i32.gt_u (rejects negative counts and len * width + 4 overflow)
                     out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
-                    out.extend([0x23, 0x00]); // global.get heap pointer
-                    out.extend([0x23, 0x00]);
-                    out.extend(Self::local_get(len_temp));
-                    out.extend(Self::i32_const(width as i32));
-                    out.push(0x6c); // i32.mul
-                    out.extend(Self::i32_const(4));
-                    out.push(0x6a); // i32.add
-                    out.push(0x6a); // i32.add
-                    out.extend([0x24, 0x00]); // global.set heap pointer
-                    out.extend(Self::local_set(ptr_temp));
+                    let mut size_bytes = Self::local_get(len_temp);
+                    size_bytes.extend(Self::i32_const(width as i32));
+                    size_bytes.push(0x6c); // i32.mul
+                    size_bytes.extend(Self::i32_const(4));
+                    size_bytes.push(0x6a); // i32.add
+                    out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
 
                     out.extend(Self::local_get(ptr_temp));
                     out.extend(Self::local_get(len_temp));
@@ -3165,8 +3160,11 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
         Some(section(2, vec_bytes(&imports)))
     };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
-    let memory_section = section(5, vec_bytes(&[vec![0x00, 0x20]])); // 32 pages = 2MiB bootstrap heap
     let heap_start = (next_string_offset + 3) & !3;
+    let initial_pages = ((heap_start as u64 + 65535) / 65536).max(1);
+    let mut memory_limits = vec![0x00];
+    memory_limits.extend(uleb(initial_pages));
+    let memory_section = section(5, vec_bytes(&[memory_limits]));
     let mut heap_global = vec![0x7f, 0x01, 0x41];
     heap_global.extend(sleb(heap_start as i64));
     heap_global.push(0x0b);
