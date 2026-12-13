@@ -47,9 +47,9 @@ fn llvm_type_code(typ: TypeNode) -> i32 {
     TypeNode::TStr => { 4 }
     TypeNode::TUnit => { 0 }
     TypeNode::TNever => { 0 }
-    TypeNode::TArray(x) => { -1 }
-    TypeNode::TSlice(x) => { -1 }
-    TypeNode::TMutSlice(x) => { -1 }
+    TypeNode::TArray(x) => { 10 + llvm_type_code(x.elem) }
+    TypeNode::TSlice(x) => { 10 + llvm_type_code(x.elem) }
+    TypeNode::TMutSlice(x) => { 10 + llvm_type_code(x.elem) }
     TypeNode::TTuple(x) => { -1 }
     TypeNode::TRecord(x) => { -1 }
     TypeNode::TEnum(x) => { -1 }
@@ -66,11 +66,31 @@ fn llvm_type_name(code: i32) -> str {
       if code == 3 {
         "i1"
       } else {
-        if code == 4 {
+        if code == 4 || code >= 10 {
           "i8*"
         } else {
           "void"
         }
+      }
+    }
+  }
+}
+
+fn llvm_array_elem(code: i32) -> i32 {
+  code - 10
+}
+
+fn llvm_scalar_suffix(code: i32) -> str {
+  if code == 1 {
+    "i32"
+  } else {
+    if code == 2 {
+      "i64"
+    } else {
+      if code == 3 {
+        "bool"
+      } else {
+        if code == 4 { "str" } else { "" }
       }
     }
   }
@@ -183,6 +203,9 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     ExprNode::ECall(x) => {
       if x.name == "i32" { 1 } else {
         if x.name == "i64" { 2 } else {
+          if x.name == "array" {
+            if len(x.args) == 2 { 10 + llvm_infer_expr(x.args[1], env, fns) } else { -1 }
+          } else {
           if x.name == "len" { 1 } else {
             if x.name == "concat" || x.name == "substring" || x.name == "byte_string" { 4 } else {
               if x.name == "print" { 0 } else { llvm_fn_ret(fns, x.name) }
@@ -190,13 +213,21 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
           }
         }
       }
+      }
     }
     ExprNode::EIf(x) => {
       let then_type = llvm_infer_block(x.then_body, 0, env, fns);
       if then_type == 0 { llvm_infer_block(x.else_body, 0, env, fns) } else { then_type }
     }
-    ExprNode::EArray(xs) => { -1 }
-    ExprNode::EIndex(x) => { -1 }
+    ExprNode::EArray(xs) => {
+      if len(xs) == 0 { -1 } else { 10 + llvm_infer_expr(xs[0], env, fns) }
+    }
+    ExprNode::EIndex(x) => {
+      let target_type = llvm_infer_expr(x.target, env, fns);
+      if target_type == 4 { 1 } else {
+        if target_type >= 10 { llvm_array_elem(target_type) } else { -1 }
+      }
+    }
     ExprNode::ETupleIndex(x) => { -1 }
     ExprNode::ERecord(xs) => { -1 }
     ExprNode::EField(x) => { -1 }
@@ -263,6 +294,7 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
       let mut argnext = next;
       let mut failed = false;
       let mut error = "";
+      let mut firsttyp = 0;
       let mut i = 0;
       while i < len(args) && !failed {
         let compiled = llvm_compile_expr(args[i], env, fns, argnext);
@@ -272,6 +304,8 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
         } else {
           out = concat(out, compiled.out);
           argnext = compiled.next;
+          if i == 0 { firsttyp = compiled.typ; } else {
+          };
           let piece = concat(concat(llvm_type_name(compiled.typ), " "), compiled.value);
           if i == 0 { operands = piece; } else { operands = concat(operands, concat(", ", piece)); };
         };
@@ -280,9 +314,10 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
       if failed {
         llvm_expr_error(argnext, error)
       } else {
+        let symbol = if name == "len" && firsttyp >= 10 { "@heme_array_len" } else { info.symbol };
         if info.ret == 0 {
           {
-            out: concat(concat(concat(concat(out, "  call void "), info.symbol), "("), concat(operands, ")\n")),
+            out: concat(concat(concat(concat(out, "  call void "), symbol), "("), concat(operands, ")\n")),
             next: argnext,
             value: "0",
             typ: 0,
@@ -293,7 +328,7 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
         } else {
           let temp = llvm_temp("t", argnext);
           {
-            out: concat(concat(concat(concat(concat(concat(concat(out, "  "), temp), " = call "), llvm_type_name(info.ret)), concat(" ", info.symbol)), "("), concat(operands, ")\n")),
+            out: concat(concat(concat(concat(concat(concat(concat(out, "  "), temp), " = call "), llvm_type_name(info.ret)), concat(" ", symbol)), "("), concat(operands, ")\n")),
             next: argnext + 1,
             value: temp,
             typ: info.ret,
@@ -302,6 +337,91 @@ fn llvm_compile_builtin_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns:
             terminated: false
           }
         }
+      }
+    }
+  }
+}
+
+fn llvm_array_stride(code: i32) -> i32 {
+  if code == 1 || code == 3 { 4 } else { 8 }
+}
+
+fn llvm_compile_array_new(args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  if len(args) != 2 {
+    llvm_expr_error(next, "array expects two arguments")
+  } else {
+    let length = llvm_compile_expr(args[0], env, fns, next);
+    if length.failed {
+      length
+    } else {
+      let initial = llvm_compile_expr(args[1], env, fns, length.next);
+      if initial.failed {
+        initial
+      } else {
+        let suffix = llvm_scalar_suffix(initial.typ);
+        if len(suffix) == 0 {
+          llvm_expr_error(initial.next, "self-hosted LLVM emitter does not support this array element type")
+        } else {
+          let temp = llvm_temp("t", initial.next);
+          let mut line = concat(concat(length.out, initial.out), "  ");
+          line = concat(line, temp);
+          line = concat(line, " = call i8* @heme_array_new_");
+          line = concat(line, suffix);
+          line = concat(line, "(i32 ");
+          line = concat(line, length.value);
+          line = concat(line, ", ");
+          line = concat(line, llvm_type_name(initial.typ));
+          line = concat(line, " ");
+          line = concat(line, initial.value);
+          line = concat(line, ")\n");
+          { out: line, next: initial.next + 1, value: temp, typ: 10 + initial.typ, err: "", failed: false, terminated: false }
+        }
+      }
+    }
+  }
+}
+
+fn llvm_compile_array_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  if len(xs) == 0 {
+    llvm_expr_error(next, "empty array literals need element type inference")
+  } else {
+    let mut values = array(len(xs), "");
+    let mut types = array(len(xs), 0);
+    let mut out = "";
+    let mut current_next = next;
+    let mut failed = false;
+    let mut error = "";
+    let mut i = 0;
+    while i < len(xs) && !failed {
+      let compiled = llvm_compile_expr(xs[i], env, fns, current_next);
+      if compiled.failed {
+        failed = true;
+        error = compiled.err;
+      } else {
+        out = concat(out, compiled.out);
+        values[i] = compiled.value;
+        types[i] = compiled.typ;
+        current_next = compiled.next;
+      };
+      i = i + 1;
+    }
+    if failed {
+      llvm_expr_error(current_next, error)
+    } else {
+      let elem = types[0];
+      let suffix = llvm_scalar_suffix(elem);
+      if len(suffix) == 0 {
+        llvm_expr_error(current_next, "self-hosted LLVM emitter does not support this array element type")
+      } else {
+        let arr = llvm_temp("t", current_next);
+        out = concat(out, concat(concat(concat(concat(concat("  ", arr), " = call i8* @heme_array_alloc(i32 "), int_to_string(len(xs))), ", i32 "), concat(int_to_string(llvm_array_stride(elem)), ")\n")));
+        let mut j = 0;
+        while j < len(xs) {
+          out = concat(out, concat(concat(concat(concat(concat(concat(concat(concat("  call void @heme_array_set_", suffix), "(i8* "), arr), ", i32 "), int_to_string(j)), ", "), llvm_type_name(elem)), " "));
+          out = concat(out, concat(values[j], ")\n"));
+          j = j + 1;
+        }
+        { out: out, next: current_next + 1, value: arr, typ: 10 + elem, err: "", failed: false, terminated: false }
       }
     }
   }
@@ -515,6 +635,9 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       }
     }
     ExprNode::ECall(x) => {
+      if x.name == "array" {
+        llvm_compile_array_new(x.args, env, fns, next)
+      } else {
       if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "print" {
         llvm_compile_builtin_call(x.name, x.args, env, fns, next)
       } else {
@@ -567,6 +690,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
             }
           }
         }
+      }
       }
       }
       }
@@ -638,9 +762,10 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
         }
       }
     }
-    ExprNode::EArray(xs) => { llvm_unsupported_expr(next) }
+    ExprNode::EArray(xs) => { llvm_compile_array_literal(xs, env, fns, next) }
     ExprNode::EIndex(x) => {
-      if llvm_infer_expr(x.target, env, fns) == 4 {
+      let target_type = llvm_infer_expr(x.target, env, fns);
+      if target_type == 4 {
         let target = llvm_compile_expr(x.target, env, fns, next);
         if target.failed {
           target
@@ -662,7 +787,39 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
           }
         }
       } else {
-        llvm_expr_error(next, "self-hosted LLVM emitter only supports string indexing")
+        if target_type >= 10 {
+          let elem = llvm_array_elem(target_type);
+          let suffix = llvm_scalar_suffix(elem);
+          if len(suffix) == 0 {
+            llvm_expr_error(next, "self-hosted LLVM emitter does not support this array element type")
+          } else {
+            let target = llvm_compile_expr(x.target, env, fns, next);
+            if target.failed {
+              target
+            } else {
+              let index = llvm_compile_expr(x.index, env, fns, target.next);
+              if index.failed {
+                index
+              } else {
+                let temp = llvm_temp("t", index.next);
+                let mut line = concat(concat(target.out, index.out), "  ");
+                line = concat(line, temp);
+                line = concat(line, " = call ");
+                line = concat(line, llvm_type_name(elem));
+                line = concat(line, " @heme_array_get_");
+                line = concat(line, suffix);
+                line = concat(line, "(i8* ");
+                line = concat(line, target.value);
+                line = concat(line, ", i32 ");
+                line = concat(line, index.value);
+                line = concat(line, ")\n");
+                { out: line, next: index.next + 1, value: temp, typ: elem, err: "", failed: false, terminated: false }
+              }
+            }
+          }
+        } else {
+          llvm_expr_error(next, "self-hosted LLVM emitter only supports string and array indexing")
+        }
       }
     }
     ExprNode::ETupleIndex(x) => { llvm_unsupported_expr(next) }
@@ -752,7 +909,47 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
         }
       }
     }
-    StmtNode::SIndexAssign(x) => { llvm_stmt_error(next, env, "self-hosted LLVM emitter does not support arrays yet") }
+    StmtNode::SIndexAssign(x) => {
+      let target_type = llvm_infer_expr(x.target, env, fns);
+      if target_type < 10 {
+        llvm_stmt_error(next, env, "self-hosted LLVM emitter only supports array element assignment")
+      } else {
+        let elem = llvm_array_elem(target_type);
+        let suffix = llvm_scalar_suffix(elem);
+        if len(suffix) == 0 {
+          llvm_stmt_error(next, env, "self-hosted LLVM emitter does not support this array element type")
+        } else {
+          let target = llvm_compile_expr(x.target, env, fns, next);
+          if target.failed {
+            llvm_stmt_error(target.next, env, target.err)
+          } else {
+            let index = llvm_compile_expr(x.index, env, fns, target.next);
+            if index.failed {
+              llvm_stmt_error(index.next, env, index.err)
+            } else {
+              let value = llvm_compile_expr(x.value, env, fns, index.next);
+              if value.failed {
+                llvm_stmt_error(value.next, env, value.err)
+              } else {
+                let mut line = concat(concat(target.out, index.out), value.out);
+                line = concat(line, "  call void @heme_array_set_");
+                line = concat(line, suffix);
+                line = concat(line, "(i8* ");
+                line = concat(line, target.value);
+                line = concat(line, ", i32 ");
+                line = concat(line, index.value);
+                line = concat(line, ", ");
+                line = concat(line, llvm_type_name(elem));
+                line = concat(line, " ");
+                line = concat(line, value.value);
+                line = concat(line, ")\n");
+                { out: line, next: value.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: false }
+              }
+            }
+          }
+        }
+      }
+    }
     StmtNode::SReturn(x) => {
       let compiled = llvm_compile_expr(x, env, fns, next);
       if compiled.failed {
@@ -1042,6 +1239,180 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  ret void\n");
   out = concat(out, "}\n");
   out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_alloc(i32 %len, i32 %stride) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %elemsize = mul i32 %len, %stride\n");
+  out = concat(out, "  %size32 = add i32 %elemsize, 8\n");
+  out = concat(out, "  %size = zext i32 %size32 to i64\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %size)\n");
+  out = concat(out, "  %len64 = zext i32 %len to i64\n");
+  out = concat(out, "  %lenp = bitcast i8* %out to i64*\n");
+  out = concat(out, "  store i64 %len64, i64* %lenp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i32 @heme_array_len(i8* %arr) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %lenp = bitcast i8* %arr to i64*\n");
+  out = concat(out, "  %len64 = load i64, i64* %lenp\n");
+  out = concat(out, "  %len = trunc i64 %len64 to i32\n");
+  out = concat(out, "  ret i32 %len\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_slot(i8* %arr, i32 %index, i32 %stride) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %len = call i32 @heme_array_len(i8* %arr)\n");
+  out = concat(out, "  %ok = icmp ult i32 %index, %len\n");
+  out = concat(out, "  br i1 %ok, label %in, label %trap\n");
+  out = concat(out, "in:\n");
+  out = concat(out, "  %index64 = zext i32 %index to i64\n");
+  out = concat(out, "  %stride64 = zext i32 %stride to i64\n");
+  out = concat(out, "  %bytes = mul i64 %index64, %stride64\n");
+  out = concat(out, "  %off = add i64 %bytes, 8\n");
+  out = concat(out, "  %slot = getelementptr i8, i8* %arr, i64 %off\n");
+  out = concat(out, "  ret i8* %slot\n");
+  out = concat(out, "trap:\n");
+  out = concat(out, "  call void @llvm.trap()\n");
+  out = concat(out, "  unreachable\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i32 @heme_array_get_i32(i8* %arr, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 4)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
+  out = concat(out, "  %v = load i32, i32* %p\n");
+  out = concat(out, "  ret i32 %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_array_set_i32(i8* %arr, i32 %index, i32 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 4)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i32*\n");
+  out = concat(out, "  store i32 %value, i32* %p\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i64 @heme_array_get_i64(i8* %arr, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
+  out = concat(out, "  %v = load i64, i64* %p\n");
+  out = concat(out, "  ret i64 %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_array_set_i64(i8* %arr, i32 %index, i64 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i64*\n");
+  out = concat(out, "  store i64 %value, i64* %p\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i1 @heme_array_get_bool(i8* %arr, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %v = call i32 @heme_array_get_i32(i8* %arr, i32 %index)\n");
+  out = concat(out, "  %b = trunc i32 %v to i1\n");
+  out = concat(out, "  ret i1 %b\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_array_set_bool(i8* %arr, i32 %index, i1 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %v = zext i1 %value to i32\n");
+  out = concat(out, "  call void @heme_array_set_i32(i8* %arr, i32 %index, i32 %v)\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_get_str(i8* %arr, i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
+  out = concat(out, "  %v = load i8*, i8** %p\n");
+  out = concat(out, "  ret i8* %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_array_set_str(i8* %arr, i32 %index, i8* %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %slot = call i8* @heme_array_slot(i8* %arr, i32 %index, i32 8)\n");
+  out = concat(out, "  %p = bitcast i8* %slot to i8**\n");
+  out = concat(out, "  store i8* %value, i8** %p\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_new_i32(i32 %len, i32 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 4)\n");
+  out = concat(out, "  %ip = alloca i32\n");
+  out = concat(out, "  store i32 0, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "cond:\n");
+  out = concat(out, "  %i = load i32, i32* %ip\n");
+  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
+  out = concat(out, "  br i1 %ok, label %body, label %done\n");
+  out = concat(out, "body:\n");
+  out = concat(out, "  call void @heme_array_set_i32(i8* %arr, i32 %i, i32 %value)\n");
+  out = concat(out, "  %next = add i32 %i, 1\n");
+  out = concat(out, "  store i32 %next, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "done:\n");
+  out = concat(out, "  ret i8* %arr\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_new_i64(i32 %len, i64 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 8)\n");
+  out = concat(out, "  %ip = alloca i32\n");
+  out = concat(out, "  store i32 0, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "cond:\n");
+  out = concat(out, "  %i = load i32, i32* %ip\n");
+  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
+  out = concat(out, "  br i1 %ok, label %body, label %done\n");
+  out = concat(out, "body:\n");
+  out = concat(out, "  call void @heme_array_set_i64(i8* %arr, i32 %i, i64 %value)\n");
+  out = concat(out, "  %next = add i32 %i, 1\n");
+  out = concat(out, "  store i32 %next, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "done:\n");
+  out = concat(out, "  ret i8* %arr\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_new_bool(i32 %len, i1 %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 4)\n");
+  out = concat(out, "  %ip = alloca i32\n");
+  out = concat(out, "  store i32 0, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "cond:\n");
+  out = concat(out, "  %i = load i32, i32* %ip\n");
+  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
+  out = concat(out, "  br i1 %ok, label %body, label %done\n");
+  out = concat(out, "body:\n");
+  out = concat(out, "  call void @heme_array_set_bool(i8* %arr, i32 %i, i1 %value)\n");
+  out = concat(out, "  %next = add i32 %i, 1\n");
+  out = concat(out, "  store i32 %next, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "done:\n");
+  out = concat(out, "  ret i8* %arr\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_array_new_str(i32 %len, i8* %value) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %arr = call i8* @heme_array_alloc(i32 %len, i32 8)\n");
+  out = concat(out, "  %ip = alloca i32\n");
+  out = concat(out, "  store i32 0, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "cond:\n");
+  out = concat(out, "  %i = load i32, i32* %ip\n");
+  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
+  out = concat(out, "  br i1 %ok, label %body, label %done\n");
+  out = concat(out, "body:\n");
+  out = concat(out, "  call void @heme_array_set_str(i8* %arr, i32 %i, i8* %value)\n");
+  out = concat(out, "  %next = add i32 %i, 1\n");
+  out = concat(out, "  store i32 %next, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "done:\n");
+  out = concat(out, "  ret i8* %arr\n");
+  out = concat(out, "}\n");
   out
 }
 

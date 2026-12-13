@@ -314,6 +314,8 @@ fn main() -> i32 { i32(big(20i64) - 7i64) }
 ", 60),
         ("fn main() -> i32 with console { let s = substring(\"abcdef\", 2, 3); let eq = if s == \"cde\" { 10 } else { 1 }; print(s); eq + len(s) + s[0] }
 ", 112),
+        ("fn main() -> i32 { let xs = [4, 5, 6]; let mut ys = array(3, 7); ys[1] = 20; xs[0] + xs[1] + xs[2] + ys[0] + ys[1] + ys[2] + len(xs) }
+", 52),
     ] {
         let input = temp_path("selfhost-llvm-input.heme");
         let ir = temp_path("selfhost-llvm-output.ll");
