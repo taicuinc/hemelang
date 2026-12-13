@@ -756,7 +756,7 @@ fn elab_variant(enum_name: str, variant: str, has_payload: bool, payload: ExprNo
 # One arm per tag, in tag order. The checker guarantees exhaustiveness; for a
 # repeated variant only the first source arm is reachable and is kept. The
 # result type follows infer_match: the first arm (in source order) that does
-# not diverge decides.
+# not diverge decides, including a dropped repeated arm (typed by the checker).
 fn elab_match(scrutinee: ExprNode, arms: [MatchArmNode], cx: ElabCtx, b: Builder) -> Elab {
   match elab_expr(scrutinee, cx, b) {
     Elab::ElabError(message) => { Elab::ElabError(message) }
@@ -796,6 +796,21 @@ fn elab_match(scrutinee: ExprNode, arms: [MatchArmNode], cx: ElabCtx, b: Builder
                 }
               };
             } else {
+              if ty == tir_ty_never() {
+                let mut arm_env = elab_cx_env(cx);
+                if arm_has_binding(arms[i]) {
+                  arm_env = env_push(arm_env, arm_binding(arms[i]), variant_payload(variants[tag]), false);
+                } else {
+                };
+                match infer_block(arm_body(arms[i]), arm_env, elab_cx_check(cx)) {
+                  InferResult::InferenceError(message) => { return Elab::ElabError(message); }
+                  InferResult::Inferred(arm_node) => {
+                    ty = elab_type_id(b, arm_node);
+                    node = arm_node;
+                  }
+                };
+              } else {
+              };
             };
             i = i + 1;
           }
