@@ -288,8 +288,17 @@ impl<'m> FunctionCompiler<'m> {
                             .collect::<Result<Vec<_>>>()?,
                     ));
                 }
-                if name == "arg" || name == "concat" || name == "substring" {
+                if name == "arg"
+                    || name == "concat"
+                    || name == "substring"
+                    || name == "byte_string"
+                    || name == "bytepack"
+                    || name == "read_file"
+                {
                     return Ok(Type::Str);
+                }
+                if name == "write_file" {
+                    return Ok(Type::Unit);
                 }
                 let Some((params, result)) = self.signatures.get(name) else {
                     return err(format!(
@@ -911,6 +920,64 @@ impl<'m> FunctionCompiler<'m> {
 
                         self.emit_label(&end_label);
                         return Ok((raw, Type::MutSlice(Box::new(element))));
+                    }
+                    "byte_string" => {
+                        if args.len() != 1 {
+                            return err("byte_string expects one argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        let value = self.compile_conversion(value, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_byte_string(i32 {})",
+                            value.0
+                        ));
+                        return Ok((temp, Type::Str));
+                    }
+                    "bytepack" => {
+                        if args.len() != 1 {
+                            return err("bytepack expects one argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        if array_element_type(&value.1) != Some(Type::I32) {
+                            return err("bytepack expects an i32 array or slice");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_bytepack(i8* {})",
+                            value.0
+                        ));
+                        return Ok((temp, Type::Str));
+                    }
+                    "read_file" => {
+                        if args.len() != 1 {
+                            return err("read_file expects one argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        if value.1 != Type::Str {
+                            return err("read_file expects a string path");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_read_file(i8* {})",
+                            value.0
+                        ));
+                        return Ok((temp, Type::Str));
+                    }
+                    "write_file" => {
+                        if args.len() != 2 {
+                            return err("write_file expects two arguments");
+                        }
+                        let path = self.compile_expr(&args[0])?;
+                        let data = self.compile_expr(&args[1])?;
+                        if path.1 != Type::Str || data.1 != Type::Str {
+                            return err("write_file expects string path and data");
+                        }
+                        self.emit(format!(
+                            "call void @heme_rt_write_file(i8* {}, i8* {})",
+                            path.0, data.0
+                        ));
+                        return Ok(("void".to_string(), Type::Unit));
                     }
                     "len" => {
                         if args.len() != 1 {
@@ -1714,6 +1781,10 @@ declare noalias i8* @malloc(i64)
 declare i64 @strlen(i8*)
 declare i32 @memcmp(i8*, i8*, i64)
 declare i64 @write(i32, i8*, i64)
+declare i32 @open(i8*, i32, ...)
+declare i64 @read(i32, i8*, i64)
+declare i64 @lseek(i32, i64, i32)
+declare i32 @close(i32)
 declare void @abort()
 declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)
 
@@ -1844,6 +1915,115 @@ different:
 merge:
   %same = phi i1 [ %samecontent, %compare ], [ false, %different ]
   ret i1 %same
+}
+
+define internal i8* @heme_rt_byte_string(i32 %value) {
+entry:
+  %out = call i8* @heme_rt_alloc_string(i32 1)
+  %byte = trunc i32 %value to i8
+  %dst = getelementptr i8, i8* %out, i64 4
+  store i8 %byte, i8* %dst
+  %nul = getelementptr i8, i8* %out, i64 5
+  store i8 0, i8* %nul
+  ret i8* %out
+}
+
+define internal i8* @heme_rt_bytepack(i8* %array) {
+entry:
+  %lenptr = bitcast i8* %array to i64*
+  %len64 = load i64, i64* %lenptr
+  %len32 = trunc i64 %len64 to i32
+  %out = call i8* @heme_rt_alloc_string(i32 %len32)
+  br label %loop
+
+loop:
+  %index = phi i64 [ 0, %entry ], [ %next, %body ]
+  %done = icmp uge i64 %index, %len64
+  br i1 %done, label %finish, label %body
+
+body:
+  %scaled = mul i64 %index, 4
+  %offset = add i64 %scaled, 8
+  %srcbytes = getelementptr i8, i8* %array, i64 %offset
+  %srcptr = bitcast i8* %srcbytes to i32*
+  %value = load i32, i32* %srcptr
+  %byte = trunc i32 %value to i8
+  %dstbase = getelementptr i8, i8* %out, i64 4
+  %dst = getelementptr i8, i8* %dstbase, i64 %index
+  store i8 %byte, i8* %dst
+  %next = add i64 %index, 1
+  br label %loop
+
+finish:
+  %nulbase = getelementptr i8, i8* %out, i64 4
+  %nul = getelementptr i8, i8* %nulbase, i64 %len64
+  store i8 0, i8* %nul
+  ret i8* %out
+}
+
+define internal i8* @heme_rt_cstring(i8* %text) {
+entry:
+  %lenptr = bitcast i8* %text to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %size = add i64 %len64, 1
+  %raw = call noalias i8* @malloc(i64 %size)
+  %src = getelementptr i8, i8* %text, i64 4
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %raw, i8* %src, i64 %len64, i1 false)
+  %nul = getelementptr i8, i8* %raw, i64 %len64
+  store i8 0, i8* %nul
+  ret i8* %raw
+}
+
+define internal i8* @heme_rt_read_file(i8* %path) {
+entry:
+  %cpath = call i8* @heme_rt_cstring(i8* %path)
+  %fd = call i32 (i8*, i32, ...) @open(i8* %cpath, i32 0)
+  %opened = icmp sge i32 %fd, 0
+  br i1 %opened, label %openedfile, label %failed
+
+openedfile:
+  %end = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %validend = icmp sge i64 %end, 0
+  br i1 %validend, label %readblock, label %closefailed
+
+readblock:
+  %start = call i64 @lseek(i32 %fd, i64 0, i32 0)
+  %len32 = trunc i64 %end to i32
+  %out = call i8* @heme_rt_alloc_string(i32 %len32)
+  %data = getelementptr i8, i8* %out, i64 4
+  %bytes = call i64 @read(i32 %fd, i8* %data, i64 %end)
+  %closed = call i32 @close(i32 %fd)
+  ret i8* %out
+
+closefailed:
+  %closedbad = call i32 @close(i32 %fd)
+  %emptybad = call i8* @heme_rt_alloc_string(i32 0)
+  ret i8* %emptybad
+
+failed:
+  %empty = call i8* @heme_rt_alloc_string(i32 0)
+  ret i8* %empty
+}
+
+define internal void @heme_rt_write_file(i8* %path, i8* %text) {
+entry:
+  %cpath = call i8* @heme_rt_cstring(i8* %path)
+  %fd = call i32 (i8*, i32, ...) @open(i8* %cpath, i32 577, i32 420)
+  %opened = icmp sge i32 %fd, 0
+  br i1 %opened, label %writeblock, label %failed
+
+writeblock:
+  %lenptr = bitcast i8* %text to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %data = getelementptr i8, i8* %text, i64 4
+  %written = call i64 @write(i32 %fd, i8* %data, i64 %len64)
+  %closed = call i32 @close(i32 %fd)
+  ret void
+
+failed:
+  ret void
 }
 "#;
 
