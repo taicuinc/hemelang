@@ -328,6 +328,9 @@ fn main() -> i32 { let leaf = Tree::Leaf(15); let mut trees = array(2, leaf); tr
 ", 39),
         ("fn main() -> i32 { let packed = bytepack([72, 101, 109, 101, 0]); len(packed) + packed[0] - 67 }
 ", 10),
+        ("fn say() -> unit with console { print(\"x\") }
+fn main() -> i32 with console { say(); 42 }
+", 42),
     ] {
         let input = temp_path("selfhost-llvm-input.heme");
         let ir = temp_path("selfhost-llvm-output.ll");

@@ -1249,8 +1249,8 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       if ret < 0 {
         llvm_expr_error(next, concat("unknown or unsupported function ", x.name))
       } else {
-        if ret == 0 {
-          llvm_expr_error(next, "self-hosted LLVM emitter does not support unit calls yet")
+        if false {
+          llvm_expr_error(next, "unreachable")
         } else {
           if len(x.args) != llvm_fn_params(fns, x.name) {
             llvm_expr_error(next, concat("wrong argument count for ", x.name))
@@ -1279,14 +1279,26 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
             } else {
               let temp = llvm_temp("t", argnext);
               let fname = if x.name == "main" { "@main" } else { concat("@heme_", x.name) };
-              {
-                out: concat(out, concat(concat(concat(concat(concat(concat("  ", temp), " = call "), llvm_type_name(ret)), " "), fname), concat(concat("(", operands), ")\n"))),
-                next: argnext + 1,
-                value: temp,
-                typ: ret,
-                err: "",
-                failed: false,
-                terminated: false
+              if ret == 0 {
+                {
+                  out: concat(out, concat(concat("  call void ", fname), concat(concat("(", operands), ")\n"))),
+                  next: argnext,
+                  value: "0",
+                  typ: 0,
+                  err: "",
+                  failed: false,
+                  terminated: false
+                }
+              } else {
+                {
+                  out: concat(out, concat(concat(concat(concat(concat(concat("  ", temp), " = call "), llvm_type_name(ret)), " "), fname), concat(concat("(", operands), ")\n"))),
+                  next: argnext + 1,
+                  value: temp,
+                  typ: ret,
+                  err: "",
+                  failed: false,
+                  terminated: false
+                }
               }
             }
           }
@@ -1532,7 +1544,7 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
       } else {
         if tail_result {
           {
-            out: concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))),
+            out: if compiled.typ <= 0 { concat(compiled.out, "  ret void\n") } else { concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))) },
             next: compiled.next,
             env: env,
             value: compiled.value,
@@ -1616,7 +1628,7 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
         llvm_stmt_error(compiled.next, env, compiled.err)
       } else {
         {
-          out: concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))),
+          out: if compiled.typ <= 0 { concat(compiled.out, "  ret void\n") } else { concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))) },
           next: compiled.next,
           env: env,
           value: compiled.value,
@@ -1737,26 +1749,22 @@ fn llvm_compile_function(fnode: FunctionNode, fns: LlvmFns) -> { out: str, err: 
   match fnode {
     FunctionNode::Function(f) => {
       let ret = llvm_type_code(f.return_type);
-      if ret <= 0 {
-        { out: "", err: concat("self-hosted LLVM emitter requires scalar function returns for now: ", f.name), failed: true }
+      let bound = llvm_bind_params(f.params, 0, LlvmEnv::LEmpty, 1, "");
+      let body = llvm_compile_block(f.body, 0, bound.env, fns, bound.next, true);
+      if body.failed {
+        { out: "", err: concat(concat("in function ", f.name), concat(": ", body.err)), failed: true }
       } else {
-        let bound = llvm_bind_params(f.params, 0, LlvmEnv::LEmpty, 1, "");
-        let body = llvm_compile_block(f.body, 0, bound.env, fns, bound.next, true);
-        if body.failed {
-          { out: "", err: concat(concat("in function ", f.name), concat(": ", body.err)), failed: true }
+        if !body.terminated {
+          { out: "", err: concat("missing return in function ", f.name), failed: true }
         } else {
-          if !body.terminated {
-            { out: "", err: concat("missing return in function ", f.name), failed: true }
-          } else {
-            let fname = if f.name == "main" { "@main" } else { concat("@heme_", f.name) };
-            let internal = if f.name == "main" { concat("define ", concat(llvm_type_name(ret), " ")) } else { concat("define internal ", concat(llvm_type_name(ret), " ")) };
-            let params_text = if f.name == "main" { "i32 %argc, i8** %argv" } else { llvm_param_text(f.params, 0, "") };
-            let prologue = if f.name == "main" { "  call void @heme_store_args(i32 %argc, i8** %argv)\n" } else { "" };
-            {
-              out: concat(concat(concat(concat(internal, fname), "("), params_text), concat(concat(") {\nentry:\n", prologue), concat(concat(bound.out, body.out), "}\n\n"))),
-              err: "",
-              failed: false
-            }
+          let fname = if f.name == "main" { "@main" } else { concat("@heme_", f.name) };
+          let internal = if f.name == "main" { concat("define ", concat(llvm_type_name(ret), " ")) } else { concat("define internal ", concat(llvm_type_name(ret), " ")) };
+          let params_text = if f.name == "main" { "i32 %argc, i8** %argv" } else { llvm_param_text(f.params, 0, "") };
+          let prologue = if f.name == "main" { "  call void @heme_store_args(i32 %argc, i8** %argv)\n" } else { "" };
+          {
+            out: concat(concat(concat(concat(internal, fname), "("), params_text), concat(concat(") {\nentry:\n", prologue), concat(concat(bound.out, body.out), "}\n\n"))),
+            err: "",
+            failed: false
           }
         }
       }
