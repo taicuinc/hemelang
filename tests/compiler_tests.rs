@@ -1486,6 +1486,24 @@ fn semantic_merge_combines_independent_expression_edits() {
 }
 
 #[test]
+fn semantic_merge_combines_disjoint_statement_insertions() {
+    let base = "fn combined() -> i32 { let x = 1; let y = 2; x + y }\nfn main() -> i32 { combined() }\n";
+    let ours = "fn combined() -> i32 { let x = 1; let ox = 3; let y = 2; x + y }\nfn main() -> i32 { combined() }\n";
+    let theirs = "fn combined() -> i32 { let x = 1; let y = 2; let ty = 4; x + y }\nfn main() -> i32 { combined() }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty());
+    assert!(merged.contains("let ox = 3;"));
+    assert!(merged.contains("let ty = 4;"));
+    let module = parse(&merged).unwrap();
+    typecheck(&module).unwrap();
+
+    let ours_same_gap = "fn combined() -> i32 { let x = 1; let ox = 3; let y = 2; x + y }\nfn main() -> i32 { combined() }\n";
+    let theirs_same_gap = "fn combined() -> i32 { let x = 1; let ty = 4; let y = 2; x + y }\nfn main() -> i32 { combined() }\n";
+    let (_, conflicts) = merge_sources(base, ours_same_gap, theirs_same_gap).unwrap();
+    assert_eq!(conflicts, vec!["combined".to_string()]);
+}
+
+#[test]
 fn semantic_merge_preserves_imports_and_combines_enum_additions() {
     let base = "import \"lexer\";\n\nenum Maybe { None, Some(i32) }\nfn main() -> i32 { 1 }\n";
     let ours = "import \"lexer\";\nimport \"parser\";\n\nenum Maybe { None, Some(i32), ours(i64) }\nenum OursOnly { A }\nfn main() -> i32 { 1 }\n";

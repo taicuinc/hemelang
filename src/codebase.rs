@@ -581,15 +581,76 @@ fn merge_statement(base: &Stmt, ours: &Stmt, theirs: &Stmt) -> Option<Stmt> {
     }
 }
 
-fn merge_block(base: &[Stmt], ours: &[Stmt], theirs: &[Stmt]) -> Option<Vec<Stmt>> {
-    if base.len() != ours.len() || base.len() != theirs.len() {
-        return None;
+fn statements_equal(left: &Stmt, right: &Stmt) -> bool {
+    canonical_stmt(left) == canonical_stmt(right)
+}
+
+fn pure_insertion_merge(base: &[Stmt], ours: &[Stmt], theirs: &[Stmt]) -> Option<Vec<Stmt>> {
+    fn base_positions(base: &[Stmt], branch: &[Stmt]) -> Option<Vec<usize>> {
+        let mut positions = Vec::new();
+        let mut cursor = 0usize;
+        for base_stmt in base {
+            let mut found = None;
+            while cursor < branch.len() {
+                if statements_equal(base_stmt, &branch[cursor]) {
+                    found = Some(cursor);
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            positions.push(found?);
+        }
+        Some(positions)
     }
+
+    let ours_positions = base_positions(base, ours)?;
+    let theirs_positions = base_positions(base, theirs)?;
     let mut out = Vec::new();
-    for ((b, o), t) in base.iter().zip(ours).zip(theirs) {
-        out.push(merge_statement(b, o, t)?);
+
+    for gap in 0..=base.len() {
+        let ours_start = if gap == 0 { 0 } else { ours_positions[gap - 1] + 1 };
+        let ours_end = if gap == base.len() { ours.len() } else { ours_positions[gap] };
+        let theirs_start = if gap == 0 { 0 } else { theirs_positions[gap - 1] + 1 };
+        let theirs_end = if gap == base.len() { theirs.len() } else { theirs_positions[gap] };
+        let ours_inserted = &ours[ours_start..ours_end];
+        let theirs_inserted = &theirs[theirs_start..theirs_end];
+
+        if ours_inserted.is_empty() {
+            out.extend_from_slice(theirs_inserted);
+        } else if theirs_inserted.is_empty() {
+            out.extend_from_slice(ours_inserted);
+        } else if ours_inserted.len() == theirs_inserted.len()
+            && ours_inserted.iter().zip(theirs_inserted).all(|(left, right)| statements_equal(left, right))
+        {
+            out.extend_from_slice(ours_inserted);
+        } else {
+            return None;
+        }
+
+        if gap < base.len() {
+            out.push(base[gap].clone());
+        }
     }
     Some(out)
+}
+
+fn canonical_stmt_slice(block: &[Stmt]) -> String {
+    format!("[{}]", block.iter().map(canonical_stmt).collect::<Vec<_>>().join(","))
+}
+
+fn merge_block(base: &[Stmt], ours: &[Stmt], theirs: &[Stmt]) -> Option<Vec<Stmt>> {
+    if canonical_stmt_slice(ours) == canonical_stmt_slice(theirs) { return Some(ours.to_vec()); }
+    if canonical_stmt_slice(base) == canonical_stmt_slice(ours) { return Some(theirs.to_vec()); }
+    if canonical_stmt_slice(base) == canonical_stmt_slice(theirs) { return Some(ours.to_vec()); }
+    if base.len() == ours.len() && base.len() == theirs.len() {
+        let mut out = Vec::new();
+        for ((b, o), t) in base.iter().zip(ours).zip(theirs) {
+            out.push(merge_statement(b, o, t)?);
+        }
+        return Some(out);
+    }
+    pure_insertion_merge(base, ours, theirs)
 }
 
 fn merge_function_body(base: &Function, ours: &Function, theirs: &Function) -> Option<Function> {
