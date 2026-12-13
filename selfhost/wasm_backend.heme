@@ -961,7 +961,7 @@ fn wasm_type_array_stride(typ: TypeNode) -> i32 {
   }
 }
 
-fn wasm_expr_array_stride(expr: ExprNode, env: WasmEnv) -> i32 {
+fn wasm_expr_array_stride(expr: ExprNode, env: WasmEnv, fns: WasmEnv) -> i32 {
   match expr {
     ExprNode::EInt(value) => { 0 }
     ExprNode::EI64(value) => { 0 }
@@ -970,7 +970,7 @@ fn wasm_expr_array_stride(expr: ExprNode, env: WasmEnv) -> i32 {
     ExprNode::EVar(name) => { wasm_type_array_stride(wasm_env_type(env, name)) }
     ExprNode::EUnary(x) => { 0 }
     ExprNode::EBinary(x) => { 0 }
-    ExprNode::ECall(x) => { wasm_type_array_stride(wasm_env_type(env, x.name)) }
+    ExprNode::ECall(x) => { wasm_type_array_stride(wasm_env_type(fns, x.name)) }
     ExprNode::EIf(x) => { 0 }
     ExprNode::EArray(items) => {
       if len(items) == 0 { 4 } else { if wasm_expr_width(items[0], env, WasmEnv::WEmpty) == 64 { 8 } else { 4 } }
@@ -2050,7 +2050,7 @@ fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32
       wasm_encode_array_items(out4, x, 0, child_env, next_slot, fns)
     }
     ExprNode::EIndex(x) => {
-      let stride = wasm_expr_array_stride(x.target, env);
+      let stride = wasm_expr_array_stride(x.target, env, fns);
       let child_env = wasm_composite_child_env(env);
       match wasm_encode_expr(buf, x.target, child_env, next_slot, fns) {
         WasmEmit::WError(message) => { WasmEmit::WError(message) }
@@ -2241,7 +2241,7 @@ fn wasm_encode_stmt(buf: [mut i32], stmt: StmtNode, env: WasmEnv, next_slot: i32
       }
     }
     StmtNode::SIndexAssign(x) => {
-      let stride = if wasm_expr_array_stride(x.target, env) == 0 { 4 } else { wasm_expr_array_stride(x.target, env) };
+      let stride = if wasm_expr_array_stride(x.target, env, fns) == 0 { 4 } else { wasm_expr_array_stride(x.target, env, fns) };
       if stride == 0 {
         wasm_stmt_error("wasm backend only supports array assignment")
       } else {

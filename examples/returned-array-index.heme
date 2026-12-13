@@ -1,0 +1,8 @@
+# Indexing a directly returned array uses the function's declared element stride.
+fn values() -> [i32; 2] {
+  [20, 22]
+}
+
+fn main() -> i32 {
+  values()[0] + values()[1]
+}
