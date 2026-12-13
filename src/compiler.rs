@@ -1144,6 +1144,7 @@ impl<'a> TypeChecker<'a> {
                 place.path.push(PathElem::Index);
                 Some(place)
             }
+            Expr::Borrow { target, .. } => self.extract_place(target, env),
             _ => None,
         }
     }

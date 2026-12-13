@@ -2324,6 +2324,17 @@ fn main() -> i32 {
 }
 "#).unwrap();
     assert!(typecheck(&explicit_borrow_to_slice).is_err());
+
+    let projected_inline_borrow_slice = parse(r#"
+fn main() -> i32 {
+    let mut rec = { items: [1, 2, 3] };
+    let view: [i32] = (&rec).items;
+    rec.items[0] = 9;
+    view[0]
+}
+"#).unwrap();
+    let err8 = typecheck(&projected_inline_borrow_slice).unwrap_err().to_string();
+    assert!(err8.contains("cannot mutate rec.items[_] while rec.items is borrowed"), "{err8}");
 }
 
 #[test]
