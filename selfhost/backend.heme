@@ -2020,7 +2020,7 @@ fn param_type_code(param: ParamNode) -> i32 {
   }
 }
 
-fn memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }) -> bool {
+fn memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode], span: Span }) -> bool {
   len(f.params) == 1 && len(f.effects) == 0 && !stmt_list_has_return(f.body, 0) && memo_scalar_code(type_code(f.return_type)) && memo_scalar_code(param_type_code(f.params[0]))
 }
 
