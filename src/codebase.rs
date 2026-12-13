@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
-use crate::compiler::{canonical_enum, canonical_function, canonical_stmt, parse, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
+use crate::compiler::{canonical_enum, canonical_expr, canonical_function, canonical_stmt, parse, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -462,6 +462,83 @@ fn same_signature(base: &Function, candidate: &Function) -> bool {
         && base.effects == candidate.effects
 }
 
+fn merge_expr(base: &Expr, ours: &Expr, theirs: &Expr) -> Option<Expr> {
+    let bh = canonical_expr(base);
+    let oh = canonical_expr(ours);
+    let th = canonical_expr(theirs);
+    if oh == th { return Some(ours.clone()); }
+    if bh == oh { return Some(theirs.clone()); }
+    if bh == th { return Some(ours.clone()); }
+    match (base, ours, theirs) {
+        (Expr::Unary(bop, b), Expr::Unary(oop, o), Expr::Unary(top, t)) if bop == oop && bop == top => {
+            merge_expr(b, o, t).map(|inner| Expr::Unary(oop.clone(), Box::new(inner)))
+        }
+        (Expr::Binary(bop, bl, br), Expr::Binary(oop, ol, or), Expr::Binary(top, tl, tr)) if bop == oop && bop == top => {
+            let left = merge_expr(bl, ol, tl)?;
+            let right = merge_expr(br, or, tr)?;
+            Some(Expr::Binary(oop.clone(), Box::new(left), Box::new(right)))
+        }
+        (Expr::Call(bname, bargs), Expr::Call(oname, oargs), Expr::Call(tname, targs))
+            if bname == oname && bname == tname && bargs.len() == oargs.len() && bargs.len() == targs.len() =>
+        {
+            let mut args = Vec::new();
+            for ((b, o), t) in bargs.iter().zip(oargs).zip(targs) {
+                args.push(merge_expr(b, o, t)?);
+            }
+            Some(Expr::Call(oname.clone(), args))
+        }
+        (Expr::If(bc, bt, be), Expr::If(oc, ot, oe), Expr::If(tc, tt, te)) => {
+            let cond = merge_expr(bc, oc, tc)?;
+            let then_block = merge_block(bt, ot, tt)?;
+            let else_block = merge_block(be, oe, te)?;
+            Some(Expr::If(Box::new(cond), then_block, else_block))
+        }
+        (Expr::ArrayLit(bitems), Expr::ArrayLit(oitems), Expr::ArrayLit(titems))
+            if bitems.len() == oitems.len() && bitems.len() == titems.len() =>
+        {
+            let mut items = Vec::new();
+            for ((b, o), t) in bitems.iter().zip(oitems).zip(titems) {
+                items.push(merge_expr(b, o, t)?);
+            }
+            Some(Expr::ArrayLit(items))
+        }
+        (Expr::Index(barray, bindex), Expr::Index(oarray, oindex), Expr::Index(tarray, tindex)) => {
+            let array = merge_expr(barray, oarray, tarray)?;
+            let index = merge_expr(bindex, oindex, tindex)?;
+            Some(Expr::Index(Box::new(array), Box::new(index)))
+        }
+        (Expr::TupleIndex(btuple, bfield), Expr::TupleIndex(otuple, ofield), Expr::TupleIndex(ttuple, tfield)) if bfield == ofield && bfield == tfield => {
+            merge_expr(btuple, otuple, ttuple).map(|tuple| Expr::TupleIndex(Box::new(tuple), *ofield))
+        }
+        (Expr::Field(brecord, bfield), Expr::Field(orecord, ofield), Expr::Field(trecord, tfield)) if bfield == ofield && bfield == tfield => {
+            merge_expr(brecord, orecord, trecord).map(|record| Expr::Field(Box::new(record), ofield.clone()))
+        }
+        (Expr::RecordLit(bfields), Expr::RecordLit(ofields), Expr::RecordLit(tfields))
+            if bfields.len() == ofields.len() && bfields.len() == tfields.len() =>
+        {
+            let mut fields = Vec::new();
+            for ((b, o), t) in bfields.iter().zip(ofields).zip(tfields) {
+                if b.0 != o.0 || b.0 != t.0 { return None; }
+                fields.push((o.0.clone(), merge_expr(&b.1, &o.1, &t.1)?));
+            }
+            Some(Expr::RecordLit(fields))
+        }
+        (
+            Expr::EnumConstruct { enum_name: benum, variant: bvariant, payload: bpayload },
+            Expr::EnumConstruct { enum_name: oenum, variant: ovariant, payload: opayload },
+            Expr::EnumConstruct { enum_name: tenum, variant: tvariant, payload: tpayload },
+        ) if benum == oenum && benum == tenum && bvariant == ovariant && bvariant == tvariant => {
+            let payload = match (bpayload, opayload, tpayload) {
+                (Some(b), Some(o), Some(t)) => Some(Box::new(merge_expr(b, o, t)?)),
+                (None, None, None) => None,
+                _ => return None,
+            };
+            Some(Expr::EnumConstruct { enum_name: oenum.clone(), variant: ovariant.clone(), payload })
+        }
+        _ => None,
+    }
+}
+
 fn merge_statement(base: &Stmt, ours: &Stmt, theirs: &Stmt) -> Option<Stmt> {
     let bh = canonical_stmt(base);
     let oh = canonical_stmt(ours);
@@ -471,13 +548,34 @@ fn merge_statement(base: &Stmt, ours: &Stmt, theirs: &Stmt) -> Option<Stmt> {
     if bh == th { return Some(ours.clone()); }
     match (base, ours, theirs) {
         (
+            Stmt::Let { name: bn, typ: bt, expr: be, mutable: bm },
+            Stmt::Let { name: on, typ: ot, expr: oe, mutable: om },
+            Stmt::Let { name: tn, typ: tt, expr: te, mutable: tm },
+        ) if bn == on && bn == tn && bt == ot && bt == tt && bm == om && bm == tm => {
+            merge_expr(be, oe, te).map(|expr| Stmt::Let { name: on.clone(), typ: ot.clone(), expr, mutable: *om })
+        }
+        (Stmt::Assign { name: bn, expr: be }, Stmt::Assign { name: on, expr: oe }, Stmt::Assign { name: tn, expr: te })
+            if bn == on && bn == tn =>
+        {
+            merge_expr(be, oe, te).map(|expr| Stmt::Assign { name: on.clone(), expr })
+        }
+        (Stmt::Return(be), Stmt::Return(oe), Stmt::Return(te)) => {
+            merge_expr(be, oe, te).map(Stmt::Return)
+        }
+        (Stmt::ExprStmt(be), Stmt::ExprStmt(oe), Stmt::ExprStmt(te)) => {
+            merge_expr(be, oe, te).map(Stmt::ExprStmt)
+        }
+        (Stmt::FinalExpr(be), Stmt::FinalExpr(oe), Stmt::FinalExpr(te)) => {
+            merge_expr(be, oe, te).map(Stmt::FinalExpr)
+        }
+        (
             Stmt::While { cond: bc, body: bb },
             Stmt::While { cond: oc, body: ob },
             Stmt::While { cond: tc, body: tb },
-        ) if crate::compiler::canonical_expr(bc) == crate::compiler::canonical_expr(oc)
-            && crate::compiler::canonical_expr(bc) == crate::compiler::canonical_expr(tc) =>
-        {
-            merge_block(bb, ob, tb).map(|body| Stmt::While { cond: oc.clone(), body })
+        ) => {
+            let cond = merge_expr(bc, oc, tc)?;
+            let body = merge_block(bb, ob, tb)?;
+            Some(Stmt::While { cond, body })
         }
         _ => None,
     }

@@ -1474,6 +1474,18 @@ fn semantic_merge_combines_independent_additions() {
 }
 
 #[test]
+fn semantic_merge_combines_independent_expression_edits() {
+    let base = "fn combined() -> i32 { 1 + 2 }\nfn main() -> i32 { combined() }\n";
+    let ours = "fn combined() -> i32 { 3 + 2 }\nfn main() -> i32 { combined() }\n";
+    let theirs = "fn combined() -> i32 { 1 + 4 }\nfn main() -> i32 { combined() }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty());
+    assert!(merged.contains("((3) + (4))") || merged.contains("(3 + 4)"));
+    let module = parse(&merged).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
 fn semantic_merge_preserves_imports_and_combines_enum_additions() {
     let base = "import \"lexer\";\n\nenum Maybe { None, Some(i32) }\nfn main() -> i32 { 1 }\n";
     let ours = "import \"lexer\";\nimport \"parser\";\n\nenum Maybe { None, Some(i32), ours(i64) }\nenum OursOnly { A }\nfn main() -> i32 { 1 }\n";
