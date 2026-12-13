@@ -1292,9 +1292,7 @@ impl<'a> TypeChecker<'a> {
                     } else if matches!(resolved, Type::Slice(_))
                         && matches!(expr_type, Type::Array(_, _) | Type::MutSlice(_))
                     {
-                        if !temp_borrows.is_empty() {
-                            borrows.last_mut().unwrap().extend(temp_borrows);
-                        } else if let Some(place) = self.extract_place(expr, env) {
+                        if let Some(place) = self.extract_place(expr, env) {
                             self.check_can_shared_borrow(&place, borrows, f)?;
                             borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: false });
                         }

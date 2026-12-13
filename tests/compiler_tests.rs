@@ -1698,6 +1698,16 @@ fn main() -> i32 {
 }
 "#).unwrap();
     typecheck(&module).unwrap();
+
+    let slice_copy_from_temp_borrow = parse(r#"
+fn main() -> i32 {
+    let mut xs = [10, 20];
+    let fresh: [i32] = [(&xs)[0], 2];
+    xs[0] = 30;
+    fresh[0] + xs[0]
+}
+"#).unwrap();
+    typecheck(&slice_copy_from_temp_borrow).unwrap();
 }
 
 #[test]
