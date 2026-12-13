@@ -354,7 +354,6 @@ fn canonical_function(function: FunctionNode) -> str {
   }
 }
 
-# Selfhost-only for now: the bootstrap codebase does not hash enum declarations yet.
 fn canonical_enum(decl: EnumNode) -> str {
   match decl {
     EnumNode::EnumDef(e) => {
@@ -377,13 +376,19 @@ fn canonical_enum(decl: EnumNode) -> str {
 fn canonical_module(module: ModuleNode) -> str {
   match module {
     ModuleNode::Module(m) => {
-      let mut parts = array(len(m.functions), "");
+      let mut enums = array(len(m.enums), "");
       let mut i = 0;
-      while i < len(m.functions) {
-        parts[i] = canonical_function(m.functions[i]);
+      while i < len(m.enums) {
+        enums[i] = canonical_enum(m.enums[i]);
         i = i + 1;
       }
-      canon_list(parts)
+      let mut funcs = array(len(m.functions), "");
+      i = 0;
+      while i < len(m.functions) {
+        funcs[i] = canonical_function(m.functions[i]);
+        i = i + 1;
+      }
+      concat("{\"enums\":", concat(canon_list(enums), concat(",\"functions\":", concat(canon_list(funcs), "}"))))
     }
   }
 }

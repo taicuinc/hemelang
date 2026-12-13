@@ -5,7 +5,7 @@ use std::process::{Command, ExitStatus, Output};
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
-use heme::native::write_native_executable;
+use heme::native::{compile_native_elf, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
     for attempt in 0..50 {
@@ -481,6 +481,17 @@ fn circular_imports_are_rejected() {
 }
 
 #[test]
+fn native_backend_reserves_compiler_scale_heap_virtual_memory() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let elf = compile_native_elf(&module).unwrap();
+    assert_eq!(&elf[0..4], b"\x7fELF");
+    let phdr = 64usize;
+    let memory_size = u64::from_le_bytes(elf[phdr + 40..phdr + 48].try_into().unwrap());
+    assert!(memory_size >= 1024 * 1024 * 1024);
+}
+
+#[test]
 fn native_backend_executes_static_elf() {
     let source = r#"
 fn fib(n: i32) -> i32 {
@@ -500,16 +511,16 @@ fn main() -> i32 { fib(10) }
 #[test]
 fn effect_annotations_are_enforced_across_calls() {
     let rejected = r#"
-fn io_action() -> i32 with io { 1 }
+fn io_action() -> i32 with console { 1 }
 fn main() -> i32 { io_action() }
 "#;
     let module = parse(rejected).unwrap();
     let error = typecheck(&module).unwrap_err().to_string();
-    assert!(error.contains("requires effect io"));
+    assert!(error.contains("requires effect console"));
 
     let accepted = r#"
-fn io_action() -> i32 with io { 1 }
-fn main() -> i32 with io { io_action() }
+fn io_action() -> i32 with console { 1 }
+fn main() -> i32 with console { io_action() }
 "#;
     let module = parse(accepted).unwrap();
     typecheck(&module).unwrap();
@@ -1114,7 +1125,7 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let _ = fs::remove_file(&negative_path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("EXPECTED ").count(), 7);
+    assert_eq!(stdout.matches("EXPECTED ").count(), 8);
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
 }
@@ -1460,6 +1471,37 @@ fn semantic_merge_combines_independent_additions() {
 }
 
 #[test]
+fn semantic_merge_preserves_imports_and_combines_enum_additions() {
+    let base = "import \"lexer\";\n\nenum Maybe { None, Some(i32) }\nfn main() -> i32 { 1 }\n";
+    let ours = "import \"lexer\";\nimport \"parser\";\n\nenum Maybe { None, Some(i32), ours(i64) }\nenum OursOnly { A }\nfn main() -> i32 { 1 }\n";
+    let theirs = "import \"lexer\";\n\nenum Maybe { None, Some(i32), Boxed(bool) }\nenum TheirsOnly { B }\nfn main() -> i32 { 1 }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty());
+    assert!(merged.contains("import \"lexer\";"));
+    assert!(merged.contains("import \"parser\";"));
+    assert!(merged.contains("enum Maybe { None, Some(i32), ours(i64), Boxed(bool) }"));
+    assert!(merged.contains("enum OursOnly { A }"));
+    assert!(merged.contains("enum TheirsOnly { B }"));
+    parse(&merged).unwrap();
+}
+
+#[test]
+fn sqlite_codebase_ingests_enums_as_content_addressed_definitions() {
+    let db = temp_path("enum-codebase.db");
+    let conn = connect(&db).unwrap();
+    let source_path = PathBuf::from("test.heme");
+    let source = "enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::None; 42 }\n";
+    let hashes = ingest_source(&conn, &source_path, source).unwrap();
+    let kind: String = conn.query_row("SELECT kind FROM defs WHERE hash=?1", [hashes[0].clone()], |row| row.get(0)).unwrap();
+    let name: String = conn.query_row("SELECT name FROM defs WHERE hash=?1", [hashes[0].clone()], |row| row.get(0)).unwrap();
+    let refs: i64 = conn.query_row("SELECT COUNT(*) FROM def_refs WHERE def_hash=?1 AND ref_name='Maybe'", [hashes[1].clone()], |row| row.get(0)).unwrap();
+    let _ = fs::remove_file(&db);
+    assert_eq!(kind, "enum");
+    assert_eq!(name, "Maybe");
+    assert_eq!(refs, 1);
+}
+
+#[test]
 fn semantic_merge_combines_independent_statement_edits() {
     let base = "fn combined() -> i32 { let x = 1; let y = 10; x + y }\nfn main() -> i32 { combined() }\n";
     let ours = "fn combined() -> i32 { let x = 2; let y = 10; x + y }\nfn main() -> i32 { combined() }\n";
@@ -1470,6 +1512,13 @@ fn semantic_merge_combines_independent_statement_edits() {
     assert!(merged.contains("let y = 20;"));
     let module = parse(&merged).unwrap();
     typecheck(&module).unwrap();
+}
+
+#[test]
+fn unknown_effects_are_rejected_in_both_typecheckers() {
+    let module = parse("fn main() -> i32 with network { 42 }\n").unwrap();
+    let error = typecheck(&module).unwrap_err().to_string();
+    assert!(error.contains("unknown effect"));
 }
 
 #[test]
@@ -1596,10 +1645,17 @@ fn main() -> i32 { 42 }
     let db = temp_path("canonical-parity.db");
     let conn = connect(&db).unwrap();
     let hashes = ingest_source(&conn, &fixture_path, fixture_source).unwrap();
-    let expected_helper_hash: String = conn
+    let expected_enum_hash: String = conn
         .query_row(
             "SELECT semantic_hash FROM defs WHERE hash=?1",
             [hashes[0].clone()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_helper_hash: String = conn
+        .query_row(
+            "SELECT semantic_hash FROM defs WHERE hash=?1",
+            [hashes[1].clone()],
             |row| row.get(0),
         )
         .unwrap();
@@ -1614,8 +1670,9 @@ fn main() -> i32 with args, fs, console {
       1
     }
     FrontendResult::FrontendOk(module) => {
+      let enums = module_enums(module);
       let funcs = module_functions(module);
-      print(concat(canonical_module(module), concat(\"\\n\", semantic_hash_function(funcs[0]))));
+      print(concat(canonical_module(module), concat(\"\\n\", concat(semantic_hash_enum(enums[0]), concat(\"\\n\", semantic_hash_function(funcs[0]))))));
       0
     }
   }
@@ -1637,8 +1694,10 @@ fn main() -> i32 with args, fs, console {
     let stdout = String::from_utf8(parity_out.stdout).unwrap();
     let mut lines = stdout.lines();
     let actual_json = lines.next().unwrap();
+    let actual_enum_hash = lines.next().unwrap();
     let actual_helper_hash = lines.next().unwrap();
     assert_eq!(actual_json, expected_json);
+    assert_eq!(actual_enum_hash, expected_enum_hash);
     assert_eq!(actual_helper_hash, expected_helper_hash);
 
     let _ = fs::remove_file(&bootstrap_bin);

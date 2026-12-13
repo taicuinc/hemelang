@@ -103,17 +103,17 @@ Current narrow runtime-input measurements on this VM, 9 interleaved rounds after
 
 | sum(0..20,000,000) implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme LLVM clang -O3 | 0.195 ms | 2,632 B |
-| C gcc -O3 | 3.831 ms | 15,960 B |
-| C++ g++ -O3 | 3.948 ms | 15,960 B |
-| Rust rustc -O | 0.806 ms | 4,533,744 B |
+| Heme LLVM clang -O3 | 0.214 ms | 3,744 B |
+| C gcc -O3 | 3.785 ms | 15,960 B |
+| C++ g++ -O3 | 3.748 ms | 15,960 B |
+| Rust rustc -O | 0.745 ms | 4,533,744 B |
 
 | array fill/sum(3,000,000) implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme LLVM clang -O3 | 7.971 ms | 3,368 B |
-| C gcc -O3 | 8.361 ms | 16,008 B |
-| C++ g++ -O3 | 8.235 ms | 16,008 B |
-| Rust rustc -O | 8.540 ms | 4,533,944 B |
+| Heme LLVM clang -O3 | 7.815 ms | 4,480 B |
+| C gcc -O3 | 8.135 ms | 16,008 B |
+| C++ g++ -O3 | 8.086 ms | 16,008 B |
+| Rust rustc -O | 8.093 ms | 4,533,944 B |
 
 The sum row shows LLVM's scalar-loop optimization plus Heme's low-startup no-libc runtime. The array row is mostly memory-bandwidth/allocation work and is effectively a tie with a small Heme advantage in this harness. Neither row is a universal superiority proof.
 

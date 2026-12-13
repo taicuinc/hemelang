@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
-use crate::compiler::{canonical_function, canonical_stmt, parse, CompileError, Expr, Function, ModuleAst, Stmt};
+use crate::compiler::{canonical_enum, canonical_function, canonical_stmt, parse, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -78,6 +78,18 @@ pub fn type_signature(f: &Function) -> String {
 
 fn semantic_hash(f: &Function) -> String { sha256_text(&canonical_function(f)) }
 
+fn semantic_enum_hash(declaration: &EnumDecl) -> String { sha256_text(&canonical_enum(declaration)) }
+
+fn referenced_type_names(typ: &Type, names: &mut HashSet<String>) {
+    match typ {
+        Type::Enum(name) => { names.insert(name.clone()); }
+        Type::Tuple(items) => for item in items { referenced_type_names(item, names); },
+        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => referenced_type_names(elem, names),
+        Type::Record(fields) => for (_, item) in fields { referenced_type_names(item, names); },
+        _ => {}
+    }
+}
+
 fn called_functions(f: &Function) -> HashSet<String> {
     fn walk_expr(expr: &Expr, names: &mut HashSet<String>) {
         match expr {
@@ -102,7 +114,10 @@ fn called_functions(f: &Function) -> HashSet<String> {
             }
             Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => walk_expr(tuple, names),
             Expr::RecordLit(fields) => for (_, value) in fields { walk_expr(value, names); },
-            Expr::EnumConstruct { payload, .. } => if let Some(payload) = payload { walk_expr(payload, names); },
+            Expr::EnumConstruct { enum_name, payload, .. } => {
+                names.insert(enum_name.clone());
+                if let Some(payload) = payload { walk_expr(payload, names); }
+            },
             Expr::Match(scrutinee, arms) => {
                 walk_expr(scrutinee, names);
                 for arm in arms { walk_block(&arm.body, names); }
@@ -131,6 +146,8 @@ fn called_functions(f: &Function) -> HashSet<String> {
     }
     let mut names = HashSet::new();
     walk_block(&f.body, &mut names);
+    for param in &f.params { referenced_type_names(&param.typ, &mut names); }
+    referenced_type_names(&f.return_type, &mut names);
     names.remove(&f.name);
     names
 }
@@ -138,6 +155,27 @@ fn called_functions(f: &Function) -> HashSet<String> {
 pub fn ingest_source(conn: &Connection, source_name: &Path, source: &str) -> Result<Vec<String>> {
     let module = parse(source)?;
     let mut hashes = Vec::new();
+    for declaration in &module.enums {
+        let sem = semantic_enum_hash(declaration);
+        let enum_source = &source[declaration.start..declaration.end];
+        let content_hash = sha256_text(&(enum_source.to_string() + "\n" + &sem));
+        conn.execute(
+            "INSERT OR IGNORE INTO defs(hash,name,kind,source,semantic_hash,type_signature,created_at) VALUES (?,?,?,?,?,?,?)",
+            params![content_hash, declaration.name, "enum", enum_source, sem, canonical_enum(declaration), now()],
+        ).map_err(|e| CompileError(format!("failed to ingest {}: {e}", source_name.display())))?;
+        let mut type_refs = HashSet::new();
+        for variant in &declaration.variants {
+            if let Some(payload) = &variant.payload { referenced_type_names(payload, &mut type_refs); }
+        }
+        type_refs.remove(&declaration.name);
+        for referenced in type_refs {
+            conn.execute(
+                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name) VALUES (?,?)",
+                params![content_hash, referenced],
+            ).map_err(|e| CompileError(e.to_string()))?;
+        }
+        hashes.push(content_hash);
+    }
     for f in &module.functions {
         let sem = semantic_hash(f);
         let fn_source = &source[f.start..f.end];
@@ -177,6 +215,34 @@ pub fn list_worktrees(conn: &Connection) -> Result<Vec<(String, Option<String>, 
 
 fn function_map(module: &ModuleAst) -> HashMap<String, Function> {
     module.functions.iter().cloned().map(|f| (f.name.clone(), f)).collect()
+}
+
+fn enum_map(module: &ModuleAst) -> HashMap<String, EnumDecl> {
+    module.enums.iter().cloned().map(|declaration| (declaration.name.clone(), declaration)).collect()
+}
+
+fn merge_imports(base: &ModuleAst, ours: &ModuleAst, theirs: &ModuleAst) -> Vec<String> {
+    let base_imports = base.imports.iter().cloned().collect::<HashSet<_>>();
+    let ours_imports = ours.imports.iter().cloned().collect::<HashSet<_>>();
+    let theirs_imports = theirs.imports.iter().cloned().collect::<HashSet<_>>();
+    let mut names = HashSet::new();
+    names.extend(base_imports.iter().cloned());
+    names.extend(ours_imports.iter().cloned());
+    names.extend(theirs_imports.iter().cloned());
+    let mut names = names.into_iter().collect::<Vec<_>>();
+    names.sort();
+    names.into_iter().filter(|name| {
+        let in_base = base_imports.contains(name);
+        let in_ours = ours_imports.contains(name);
+        let in_theirs = theirs_imports.contains(name);
+        if in_ours == in_theirs {
+            in_ours
+        } else if in_base == in_theirs {
+            in_ours
+        } else {
+            in_theirs
+        }
+    }).collect()
 }
 
 fn pretty_expr(expr: &Expr) -> String {
@@ -255,6 +321,43 @@ fn pretty_function(f: &Function) -> String {
     format!("fn {}({}) -> {}{} {{ {} }}", f.name, params, f.return_type.canonical_name(), effects, pretty_block(&f.body))
 }
 
+fn pretty_enum(declaration: &EnumDecl) -> String {
+    let variants = declaration.variants.iter().map(|variant| {
+        if let Some(payload) = &variant.payload {
+            format!("{}({})", variant.name, payload.canonical_name())
+        } else {
+            variant.name.clone()
+        }
+    }).collect::<Vec<_>>().join(", ");
+    format!("enum {} {{ {} }}", declaration.name, variants)
+}
+
+fn variants_match(base: &crate::compiler::VariantDecl, candidate: &crate::compiler::VariantDecl) -> bool {
+    base.name == candidate.name && base.payload == candidate.payload
+}
+
+fn merge_enum_declaration(base: &EnumDecl, ours: &EnumDecl, theirs: &EnumDecl) -> Option<EnumDecl> {
+    if ours.variants.len() < base.variants.len() || theirs.variants.len() < base.variants.len() {
+        return None;
+    }
+    for index in 0..base.variants.len() {
+        if !variants_match(&base.variants[index], &ours.variants[index]) || !variants_match(&base.variants[index], &theirs.variants[index]) {
+            return None;
+        }
+    }
+    let mut merged = base.clone();
+    for addition in ours.variants[base.variants.len()..].iter().chain(theirs.variants[base.variants.len()..].iter()) {
+        if let Some(existing) = merged.variants.iter().find(|variant| variant.name == addition.name) {
+            if !variants_match(existing, addition) {
+                return None;
+            }
+        } else {
+            merged.variants.push(addition.clone());
+        }
+    }
+    Some(merged)
+}
+
 fn same_signature(base: &Function, candidate: &Function) -> bool {
     base.name == candidate.name
         && base.params.len() == candidate.params.len()
@@ -311,6 +414,52 @@ pub fn merge_sources(base_source: &str, ours_source: &str, theirs_source: &str) 
     let base_map = function_map(&base);
     let ours_map = function_map(&ours);
     let theirs_map = function_map(&theirs);
+    let base_enums = enum_map(&base);
+    let ours_enums = enum_map(&ours);
+    let theirs_enums = enum_map(&theirs);
+
+    let mut pieces = Vec::new();
+    for import in merge_imports(&base, &ours, &theirs) {
+        pieces.push(format!("import \"{import}\";"));
+    }
+
+    let mut enum_names = HashSet::new();
+    enum_names.extend(base_enums.keys().cloned());
+    enum_names.extend(ours_enums.keys().cloned());
+    enum_names.extend(theirs_enums.keys().cloned());
+    let mut enum_names = enum_names.into_iter().collect::<Vec<_>>();
+    enum_names.sort();
+    let mut conflicts = Vec::new();
+    for name in enum_names {
+        let b = base_enums.get(&name);
+        let o = ours_enums.get(&name);
+        let t = theirs_enums.get(&name);
+        let bh = b.map(semantic_enum_hash);
+        let oh = o.map(semantic_enum_hash);
+        let th = t.map(semantic_enum_hash);
+        let winner: Option<(&EnumDecl, &str)> = if oh == th {
+            o.map(|declaration| (declaration, ours_source)).or_else(|| t.map(|declaration| (declaration, theirs_source)))
+        } else if bh == oh {
+            t.map(|declaration| (declaration, theirs_source))
+        } else if bh == th {
+            o.map(|declaration| (declaration, ours_source))
+        } else {
+            match (b, o, t) {
+                (Some(base_enum), Some(ours_enum), Some(theirs_enum)) => {
+                    if let Some(merged_enum) = merge_enum_declaration(base_enum, ours_enum, theirs_enum) {
+                        pieces.push(pretty_enum(&merged_enum));
+                    } else {
+                        conflicts.push(format!("enum {name}"));
+                    }
+                }
+                _ => conflicts.push(format!("enum {name}")),
+            }
+            None
+        };
+        if let Some((declaration, src)) = winner {
+            pieces.push(src[declaration.start..declaration.end].trim().to_string());
+        }
+    }
 
     let mut names = HashSet::new();
     names.extend(base_map.keys().cloned());
@@ -319,8 +468,6 @@ pub fn merge_sources(base_source: &str, ours_source: &str, theirs_source: &str) 
     let mut names = names.into_iter().collect::<Vec<_>>();
     names.sort();
 
-    let mut pieces = Vec::new();
-    let mut conflicts = Vec::new();
     for name in names {
         let b = base_map.get(&name);
         let o = ours_map.get(&name);

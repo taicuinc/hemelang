@@ -262,6 +262,10 @@ fn string_in(xs: [str], value: str) -> bool {
   found
 }
 
+fn effect_known(name: str) -> bool {
+  name == "args" || name == "console" || name == "fs"
+}
+
 fn effects_available(available: [str], needed: [str]) -> bool {
   let mut ok = true;
   let mut i = 0;
@@ -1213,6 +1217,15 @@ fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
   while i < len(params) {
     env = env_push(env, param_name(params[i]), param_type(params[i]), false);
     i = i + 1;
+  }
+  let effects = function_effects(function);
+  let mut e = 0;
+  while e < len(effects) {
+    if !effect_known(effects[e]) {
+      return CheckResult::CheckError("unknown effect");
+    } else {
+    };
+    e = e + 1;
   }
   let mut p = 0;
   while p < len(params) {
