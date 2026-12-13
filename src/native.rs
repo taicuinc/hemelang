@@ -746,6 +746,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
         self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
 
+        self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)
         let loop_start = self.buf.len();
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13
@@ -1548,6 +1549,38 @@ impl<'a> FunctionEmitter<'a> {
     }
 }
 
+const ELF_PAGE_SIZE: u64 = 0x1000;
+const PT_LOAD: u32 = 1;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+fn align_up(value: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
+fn push_phdr(
+    out: &mut Vec<u8>,
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) {
+    out.extend(p_type.to_le_bytes());
+    out.extend(p_flags.to_le_bytes());
+    out.extend(p_offset.to_le_bytes());
+    out.extend(p_vaddr.to_le_bytes());
+    out.extend(p_vaddr.to_le_bytes());
+    out.extend(p_filesz.to_le_bytes());
+    out.extend(p_memsz.to_le_bytes());
+    out.extend(p_align.to_le_bytes());
+}
+
 pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
     let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
     let module = &folded_module;
@@ -1606,33 +1639,52 @@ pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
         }
     }
 
-    let elf_header_size = 64usize;
-    let phdr_size = 56usize;
-    let code_offset = elf_header_size + phdr_size;
-    let base_vaddr = 0x400000u64;
-
+    let mut rodata = Vec::new();
     let mut string_offsets = HashMap::new();
     for value in collect_string_literals(module) {
-        while image.len() % 4 != 0 { image.push(0); }
-        string_offsets.insert(value.clone(), image.len());
-        image.extend((value.len() as u32).to_le_bytes());
-        image.extend(value.as_bytes());
-        image.push(0);
+        while rodata.len() % 4 != 0 { rodata.push(0); }
+        string_offsets.insert(value.clone(), rodata.len());
+        rodata.extend((value.len() as u32).to_le_bytes());
+        rodata.extend(value.as_bytes());
+        rodata.push(0);
     }
-    for (fn_name, _, fn_string_patches) in &patches {
-        let base = starts[fn_name];
-        for (patch_pos, value) in fn_string_patches {
-            let address = base_vaddr + code_offset as u64 + string_offsets[value] as u64;
-            let pos = base + patch_pos;
-            image[pos..pos + 4].copy_from_slice(&(address as u32).to_le_bytes());
+
+    let elf_header_size = 64usize;
+    let phdr_size = 56usize;
+    let has_rodata = !rodata.is_empty();
+    let phnum = if has_rodata { 4usize } else { 3usize };
+    let code_offset = elf_header_size + phnum * phdr_size;
+    let base_vaddr = 0x400000u64;
+    let text_filesz = (code_offset + image.len()) as u64;
+    let rodata_offset = align_up(text_filesz, ELF_PAGE_SIZE);
+    let rodata_vaddr = base_vaddr + rodata_offset;
+
+    if has_rodata {
+        for (fn_name, _, fn_string_patches) in &patches {
+            let base = starts[fn_name];
+            for (patch_pos, value) in fn_string_patches {
+                let address = rodata_vaddr + string_offsets[value] as u64;
+                let pos = base + patch_pos;
+                image[pos..pos + 4].copy_from_slice(&(address as u32).to_le_bytes());
+            }
         }
     }
 
     let heap_size = 1024 * 1024 * 1024u64;
     let heap_base = 0x500000u64;
-    image[entry_heap_patch_pos..entry_heap_patch_pos + 4].copy_from_slice(&((heap_base + 16 + 65536) as u32).to_le_bytes());
-    let total_size = (code_offset + image.len()) as u64;
-    let memory_size = (heap_base - base_vaddr) + heap_size + 4096;
+    let heap_memsz = align_up(heap_size + 16 + 65536 + ELF_PAGE_SIZE, ELF_PAGE_SIZE);
+    let image_end_vaddr = if has_rodata {
+        align_up(rodata_vaddr + rodata.len() as u64, ELF_PAGE_SIZE)
+    } else {
+        align_up(base_vaddr + text_filesz, ELF_PAGE_SIZE)
+    };
+    if image_end_vaddr > heap_base {
+        return err(format!(
+            "native executable image end 0x{image_end_vaddr:x} exceeds static heap base 0x{heap_base:x}"
+        ));
+    }
+    image[entry_heap_patch_pos..entry_heap_patch_pos + 4]
+        .copy_from_slice(&((heap_base + 16 + 65536) as u32).to_le_bytes());
 
     let mut ident = b"\x7fELF".to_vec();
     ident.extend([2, 1, 1, 0]);
@@ -1649,24 +1701,24 @@ pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
     ehdr.extend(0u32.to_le_bytes());
     ehdr.extend((elf_header_size as u16).to_le_bytes());
     ehdr.extend((phdr_size as u16).to_le_bytes());
-    ehdr.extend(1u16.to_le_bytes());
+    ehdr.extend((phnum as u16).to_le_bytes());
     ehdr.extend(0u16.to_le_bytes());
     ehdr.extend(0u16.to_le_bytes());
     ehdr.extend(0u16.to_le_bytes());
-
-    let mut phdr = Vec::new();
-    phdr.extend(1u32.to_le_bytes());
-    phdr.extend(7u32.to_le_bytes()); // RWX while the bootstrap uses one segment; split segments later
-    phdr.extend(0u64.to_le_bytes());
-    phdr.extend(base_vaddr.to_le_bytes());
-    phdr.extend(base_vaddr.to_le_bytes());
-    phdr.extend(total_size.to_le_bytes());
-    phdr.extend(memory_size.to_le_bytes());
-    phdr.extend(0x1000u64.to_le_bytes());
 
     let mut out = ehdr;
-    out.extend(phdr);
+    push_phdr(&mut out, PT_LOAD, PF_R | PF_X, 0, base_vaddr, text_filesz, text_filesz, ELF_PAGE_SIZE);
+    if has_rodata {
+        let rodata_len = rodata.len() as u64;
+        push_phdr(&mut out, PT_LOAD, PF_R, rodata_offset, rodata_vaddr, rodata_len, rodata_len, ELF_PAGE_SIZE);
+    }
+    push_phdr(&mut out, PT_LOAD, PF_R | PF_W, 0, heap_base, 0, heap_memsz, ELF_PAGE_SIZE);
+    push_phdr(&mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0x10);
     out.extend(image);
+    if has_rodata {
+        out.resize(rodata_offset as usize, 0);
+        out.extend(rodata);
+    }
     Ok(out)
 }
 
