@@ -2185,6 +2185,7 @@ pub fn write_llvm_executable(module: &ModuleAst, output: &Path) -> Result<()> {
         .arg("-O3")
         .arg("-nostdlib")
         .arg("-static")
+        .arg("-Wl,-z,noseparate-code")
         .arg(&ir_path)
         .arg("-o")
         .arg(output)

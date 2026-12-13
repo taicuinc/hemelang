@@ -73,21 +73,21 @@ static input:
 
 | implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme direct x86-64 ELF | 0.228 ms | 171 B |
-| Heme LLVM IR + clang -O3 | 0.236 ms | 9,424 B |
-| C gcc -O3 | 2.689 ms | 15,808 B |
-| C++ g++ -O3 | 2.649 ms | 15,816 B |
-| Rust rustc -O | 3.831 ms | 4,530,760 B |
+| Heme direct x86-64 ELF | 0.236 ms | 171 B |
+| Heme LLVM IR + clang -O3 | 0.211 ms | 1,824 B |
+| C gcc -O3 | 2.743 ms | 15,808 B |
+| C++ g++ -O3 | 2.731 ms | 15,816 B |
+| Rust rustc -O | 3.953 ms | 4,530,760 B |
 
 argv input:
 
 | implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme direct x86-64 ELF | 0.198 ms | 632 B |
-| Heme LLVM IR + clang -O3 | 0.212 ms | 9,592 B |
-| C gcc -O3 | 2.510 ms | 15,992 B |
-| C++ g++ -O3 | 2.494 ms | 16,000 B |
-| Rust rustc -O | 4.042 ms | 4,534,264 B |
+| Heme direct x86-64 ELF | 0.228 ms | 632 B |
+| Heme LLVM IR + clang -O3 | 0.229 ms | 2,832 B |
+| C gcc -O3 | 2.582 ms | 15,992 B |
+| C++ g++ -O3 | 2.540 ms | 16,000 B |
+| Rust rustc -O | 4.148 ms | 4,534,264 B |
 
 This shows the LLVM backend now wins this narrow recursive-fib benchmark against all three compared optimizing compilers because it applies direct-mapped memoization to effect-free unary recursive `i32 -> i32` functions. The LLVM backend now uses a no-libc static Linux runtime (direct syscalls, bump allocation, custom `_start`) and nearly matches the direct ELF backend while retaining LLVM optimization. This is a memory/time trade-off for qualifying scalar recursive workloads, not a general superiority proof.
 
@@ -103,17 +103,17 @@ Current narrow runtime-input measurements on this VM, 9 interleaved rounds after
 
 | sum(0..20,000,000) implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme LLVM clang -O3 | 0.228 ms | 9,488 B |
-| C gcc -O3 | 3.848 ms | 15,960 B |
-| C++ g++ -O3 | 3.789 ms | 15,960 B |
-| Rust rustc -O | 0.787 ms | 4,533,744 B |
+| Heme LLVM clang -O3 | 0.195 ms | 2,632 B |
+| C gcc -O3 | 3.831 ms | 15,960 B |
+| C++ g++ -O3 | 3.948 ms | 15,960 B |
+| Rust rustc -O | 0.806 ms | 4,533,744 B |
 
 | array fill/sum(3,000,000) implementation | median process wall time | binary size |
 |---|---:|---:|
-| Heme LLVM clang -O3 | 7.682 ms | 9,640 B |
-| C gcc -O3 | 8.187 ms | 16,008 B |
-| C++ g++ -O3 | 8.189 ms | 16,008 B |
-| Rust rustc -O | 8.561 ms | 4,533,944 B |
+| Heme LLVM clang -O3 | 7.971 ms | 3,368 B |
+| C gcc -O3 | 8.361 ms | 16,008 B |
+| C++ g++ -O3 | 8.235 ms | 16,008 B |
+| Rust rustc -O | 8.540 ms | 4,533,944 B |
 
 The sum row shows LLVM's scalar-loop optimization plus Heme's low-startup no-libc runtime. The array row is mostly memory-bandwidth/allocation work and is effectively a tie with a small Heme advantage in this harness. Neither row is a universal superiority proof.
 
