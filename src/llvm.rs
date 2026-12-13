@@ -1855,8 +1855,33 @@ entry:
 
 define i8* @memmove(i8* %dst, i8* %src, i64 %len) {
 entry:
-  %result = call i8* @memcpy(i8* %dst, i8* %src, i64 %len)
-  ret i8* %result
+  %dstint = ptrtoint i8* %dst to i64
+  %srcint = ptrtoint i8* %src to i64
+  %forward = icmp ult i64 %dstint, %srcint
+  br i1 %forward, label %copy_forward, label %copy_backward
+
+copy_forward:
+  call void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len)
+  ret i8* %dst
+
+copy_backward:
+  br label %loop
+
+loop:
+  %index = phi i64 [ %len, %copy_backward ], [ %next, %body ]
+  %done = icmp eq i64 %index, 0
+  br i1 %done, label %finish, label %body
+
+body:
+  %next = sub i64 %index, 1
+  %srcptr = getelementptr i8, i8* %src, i64 %next
+  %dstptr = getelementptr i8, i8* %dst, i64 %next
+  %byte = load i8, i8* %srcptr
+  store i8 %byte, i8* %dstptr
+  br label %loop
+
+finish:
+  ret i8* %dst
 }
 
 define internal void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len) {
