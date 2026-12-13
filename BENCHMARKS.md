@@ -91,6 +91,32 @@ argv input:
 
 This shows the LLVM backend now wins this narrow recursive-fib benchmark against all three compared optimizing compilers because it applies direct-mapped memoization to effect-free unary recursive `i32 -> i32` functions. The LLVM backend now uses a no-libc static Linux runtime (direct syscalls, bump allocation, custom `_start`) and nearly matches the direct ELF backend while retaining LLVM optimization. This is a memory/time trade-off for qualifying scalar recursive workloads, not a general superiority proof.
 
+## LLVM compute workloads
+
+Command:
+
+```sh
+python3 scripts/bench_llvm_compute.py
+```
+
+Current narrow runtime-input measurements on this VM, 9 interleaved rounds after warmup. Process creation is included. The sum workload accumulates modulo 32 bits without relying on signed-overflow undefined behavior in the C/C++/Rust baselines.
+
+| sum(0..20,000,000) implementation | median process wall time | binary size |
+|---|---:|---:|
+| Heme LLVM clang -O3 | 0.228 ms | 9,488 B |
+| C gcc -O3 | 3.848 ms | 15,960 B |
+| C++ g++ -O3 | 3.789 ms | 15,960 B |
+| Rust rustc -O | 0.787 ms | 4,533,744 B |
+
+| array fill/sum(3,000,000) implementation | median process wall time | binary size |
+|---|---:|---:|
+| Heme LLVM clang -O3 | 7.682 ms | 9,640 B |
+| C gcc -O3 | 8.187 ms | 16,008 B |
+| C++ g++ -O3 | 8.189 ms | 16,008 B |
+| Rust rustc -O | 8.561 ms | 4,533,944 B |
+
+The sum row shows LLVM's scalar-loop optimization plus Heme's low-startup no-libc runtime. The array row is mostly memory-bandwidth/allocation work and is effectively a tie with a small Heme advantage in this harness. Neither row is a universal superiority proof.
+
 ## Interpretation
 
 The static-input rows measure aggressive compile-time optimization as well as runtime code. Heme now wins those rows because the native bootstrap performs memoized partial evaluation of pure scalar calls with literal arguments and then removes unreachable functions; `fib(30)` is reduced to a constant exit in a 165-byte executable. This is a legitimate optimization for a fixed literal input, but it does not prove dynamic compute superiority.
