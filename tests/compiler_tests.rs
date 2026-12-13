@@ -2213,7 +2213,8 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
     let ir = temp_path("selfhost-tir.ll");
     let llvm_binary = temp_path("selfhost-tir-llvm-bin");
     assert_eq!(Command::new(&llvm_stage).arg("selfhost/tir_test.heme").arg(&ir).status().unwrap().code(), Some(0));
-    assert_eq!(Command::new("clang").arg("-O2").arg(&ir).arg("-o").arg(&llvm_binary).status().unwrap().code(), Some(0));
+    compile_selfhosted_llvm_nolibc(&ir, &llvm_binary);
+    assert_static_nolibc_elf(&llvm_binary);
     assert_tir_output(&run_executable_output(&llvm_binary));
     let _ = fs::remove_file(&llvm_stage);
     let _ = fs::remove_file(&ir);
