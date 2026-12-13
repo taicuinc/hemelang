@@ -2280,6 +2280,29 @@ fn main() -> i32 with args {
     }
     let _ = fs::remove_file(&llvm_bin);
     let _ = fs::remove_file(llvm_bin.with_extension("ll"));
+
+    // Affine loop with short-circuit boolean op must fall back cleanly to valid IR.
+    let sc_source = "\
+fn main() -> i32 {
+  let mut i = 0;
+  let mut x = 3;
+  let mut flag = false;
+  while i < 12 {
+    x = x * 5 + 1;
+    flag = flag || (x == 16);
+    i = i + 1;
+  }
+  if flag { 1 } else { 0 }
+}
+";
+    let sc_mod = parse(sc_source).unwrap();
+    typecheck(&sc_mod).unwrap();
+    let sc_bin = temp_path("affine-shortcircuit-llvm");
+    write_llvm_executable(&sc_mod, &sc_bin).unwrap();
+    let sc_status = Command::new(&sc_bin).status().unwrap();
+    assert_eq!(sc_status.code(), Some(1));
+    let _ = fs::remove_file(&sc_bin);
+    let _ = fs::remove_file(sc_bin.with_extension("ll"));
 }
 
 #[test]

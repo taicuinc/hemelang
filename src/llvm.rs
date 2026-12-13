@@ -1776,6 +1776,8 @@ fn expr_is_pure_scalar_no_trap(expr: &Expr) -> bool {
         Expr::Binary(op, left, right) => {
             op != "/"
                 && op != "%"
+                && op != "&&"
+                && op != "||"
                 && expr_is_pure_scalar_no_trap(left)
                 && expr_is_pure_scalar_no_trap(right)
         }
