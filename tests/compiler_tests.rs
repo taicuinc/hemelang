@@ -2355,6 +2355,26 @@ fn main() -> i32 {
 }
 "#).unwrap();
     typecheck(&inline_mut_borrow_usage).unwrap();
+
+    let inline_shared_borrow_write = parse(r#"
+fn main() -> i32 {
+    let mut rec = { items: [1, 2] };
+    (&rec).items[0] = 9;
+    rec.items[0]
+}
+"#).unwrap();
+    let err9 = typecheck(&inline_shared_borrow_write).unwrap_err().to_string();
+    assert!(err9.contains("cannot mutate elements through immutable borrow"), "{err9}");
+
+    let inline_mut_borrow_reassigned_in_value = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2];
+    (&mut xs)[0] = if true { xs = [3, 4]; 9 } else { 0 };
+    xs[0]
+}
+"#).unwrap();
+    let err10 = typecheck(&inline_mut_borrow_reassigned_in_value).unwrap_err().to_string();
+    assert!(err10.contains("cannot mutate xs while xs is borrowed"), "{err10}");
 }
 
 #[test]

@@ -1131,6 +1131,18 @@ impl<'a> TypeChecker<'a> {
         self.extract_place_inner(expr, env, true)
     }
 
+    fn expr_projects_through_shared_borrow(&self, expr: &Expr, env: &[HashMap<String, (Type, bool)>]) -> bool {
+        match expr {
+            Expr::Borrow { mutable: false, .. } => true,
+            Expr::Borrow { target, mutable: true } => self.expr_projects_through_shared_borrow(target, env),
+            Expr::Var(name) => matches!(self.lookup(env, name), Some((Type::Borrow { mutable: false, .. }, _))),
+            Expr::Field(base, _) | Expr::TupleIndex(base, _) | Expr::Index(base, _) => {
+                self.expr_projects_through_shared_borrow(base, env)
+            }
+            _ => false,
+        }
+    }
+
     fn extract_place_inner(
         &self,
         expr: &Expr,
@@ -1367,54 +1379,58 @@ impl<'a> TypeChecker<'a> {
                 }
                 Stmt::IndexAssign { array, index, expr } => {
                     borrows.push(Vec::new());
-                    let array_type_res = self.check_expr_mode(array, env, borrows, f, false);
-                    borrows.pop();
-                    let array_type = array_type_res?;
-                    let element_type = match &array_type {
-                        Type::Borrow { mutable: false, .. } => {
+                    let assign_res = (|| -> Result<()> {
+                        let array_type = self.check_expr_mode(array, env, borrows, f, false)?;
+                        if self.expr_projects_through_shared_borrow(array, env) {
+                            if let Some(place) = self.extract_place(array, env) {
+                                return err(format!("type error in {}: cannot mutate elements through immutable borrow {}", f.name, place.root));
+                            }
                             return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
                         }
-                        Type::Borrow { elem, mutable: true } => {
-                            let Some(elem_type) = array_element_type(elem).filter(|_| matches!(elem.as_ref(), Type::Array(_, _) | Type::MutSlice(_))) else {
-                                return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.canonical_name()));
-                            };
-                            elem_type
-                        }
-                        Type::Array(_, _) | Type::MutSlice(_) => {
-                            if let Some(place) = self.extract_place(array, env) {
-                                if let Some((Type::Borrow { mutable: false, .. }, _)) = self.lookup(env, &place.root) {
-                                    return err(format!("type error in {}: cannot mutate elements through immutable borrow {}", f.name, place.root));
-                                }
+                        let element_type = match &array_type {
+                            Type::Borrow { mutable: false, .. } => {
+                                return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
                             }
-                            if let Expr::Var(name) = array {
-                                if let Some((_, false)) = self.lookup(env, name) {
-                                    return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
-                                }
+                            Type::Borrow { elem, mutable: true } => {
+                                let Some(elem_type) = array_element_type(elem).filter(|_| matches!(elem.as_ref(), Type::Array(_, _) | Type::MutSlice(_))) else {
+                                    return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.canonical_name()));
+                                };
+                                elem_type
                             }
-                            array_element_type(&array_type).unwrap()
+                            Type::Array(_, _) | Type::MutSlice(_) => {
+                                if let Expr::Var(name) = array {
+                                    if let Some((_, false)) = self.lookup(env, name) {
+                                        return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
+                                    }
+                                }
+                                array_element_type(&array_type).unwrap()
+                            }
+                            _ => {
+                                return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.as_str()));
+                            }
+                        };
+                        if let Some(mut place) = self.extract_place(array, env) {
+                            place.path.push(PathElem::Index);
+                            self.check_can_mutate(&place, borrows, f)?;
                         }
-                        _ => {
-                            return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.as_str()));
+                        borrows.push(Vec::new());
+                        let index_type_res = self.check_expr(index, env, borrows, f);
+                        borrows.pop();
+                        let index_type = index_type_res?;
+                        if *peel_borrow(&index_type) != Type::I32 {
+                            return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
                         }
-                    };
-                    if let Some(mut place) = self.extract_place(array, env) {
-                        place.path.push(PathElem::Index);
-                        self.check_can_mutate(&place, borrows, f)?;
-                    }
-                    borrows.push(Vec::new());
-                    let index_type_res = self.check_expr(index, env, borrows, f);
+                        borrows.push(Vec::new());
+                        let value_type_res = self.check_expr(expr, env, borrows, f);
+                        borrows.pop();
+                        let value_type = value_type_res?;
+                        if !types_compatible(&element_type, &value_type) {
+                            return err(format!("type error in {}: array element assignment expects {}, got {}", f.name, element_type.as_str(), value_type.as_str()));
+                        }
+                        Ok(())
+                    })();
                     borrows.pop();
-                    let index_type = index_type_res?;
-                    if *peel_borrow(&index_type) != Type::I32 {
-                        return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
-                    }
-                    borrows.push(Vec::new());
-                    let value_type_res = self.check_expr(expr, env, borrows, f);
-                    borrows.pop();
-                    let value_type = value_type_res?;
-                    if !types_compatible(&element_type, &value_type) {
-                        return err(format!("type error in {}: array element assignment expects {}, got {}", f.name, element_type.as_str(), value_type.as_str()));
-                    }
+                    assign_res?;
                     result = Type::Unit;
                 }
                 Stmt::While { cond, body } => {
