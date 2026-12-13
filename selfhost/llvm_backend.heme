@@ -510,7 +510,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
 fn llvm_compile_string_literal(value: str, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let raw = llvm_temp("t", next);
   let lenptr = llvm_temp("t", next + 1);
-  let mut out = concat(concat(concat(concat("  ", raw), " = call i8* @malloc(i64 "), int_to_string(len(value) + 5)), ")\n");
+  let mut out = concat(concat(concat(concat("  ", raw), " = call i8* @heme_rt_malloc(i64 "), int_to_string(len(value) + 5)), ")\n");
   out = concat(out, concat(concat(concat(concat(concat("  ", lenptr), " = bitcast i8* "), raw), " to i32*\n"), ""));
   out = concat(out, concat(concat(concat("  store i32 ", int_to_string(len(value))), ", i32* "), concat(lenptr, "\n")));
   let mut i = 0;
@@ -1787,11 +1787,46 @@ fn llvm_compile_functions(functions: [mut FunctionNode], index: i32, fns: LlvmFn
 
 fn llvm_runtime_prelude() -> str {
   let mut out = "";
-  out = concat(out, "declare i8* @malloc(i64)\n");
+  out = concat(out, "@heme_heap_base = internal global i8* null\n");
+  out = concat(out, "@heme_heap_offset = internal global i64 0\n");
+  out = concat(out, "@heme_heap_end = internal global i64 0\n");
+  out = concat(out, "\n");
   out = concat(out, "declare i8* @memcpy(i8*, i8*, i64)\n");
   out = concat(out, "declare i32 @memcmp(i8*, i8*, i64)\n");
   out = concat(out, "declare i64 @write(i32, i8*, i64)\n");
   out = concat(out, "declare void @llvm.trap()\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %ret = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}\"(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6)\n");
+  out = concat(out, "  ret i64 %ret\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_rt_malloc(i64 %size) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %aligned0 = add i64 %size, 15\n");
+  out = concat(out, "  %aligned = and i64 %aligned0, -16\n");
+  out = concat(out, "  %offset = load i64, i64* @heme_heap_offset\n");
+  out = concat(out, "  %end = load i64, i64* @heme_heap_end\n");
+  out = concat(out, "  %remaining = sub i64 %end, %offset\n");
+  out = concat(out, "  %fits = icmp uge i64 %remaining, %aligned\n");
+  out = concat(out, "  br i1 %fits, label %current, label %grow\n");
+  out = concat(out, "current:\n");
+  out = concat(out, "  %base = load i8*, i8** @heme_heap_base\n");
+  out = concat(out, "  %ptr = getelementptr i8, i8* %base, i64 %offset\n");
+  out = concat(out, "  %newoffset = add i64 %offset, %aligned\n");
+  out = concat(out, "  store i64 %newoffset, i64* @heme_heap_offset\n");
+  out = concat(out, "  ret i8* %ptr\n");
+  out = concat(out, "grow:\n");
+  out = concat(out, "  %big = icmp ugt i64 %aligned, 1048576\n");
+  out = concat(out, "  %capacity = select i1 %big, i64 %aligned, i64 1048576\n");
+  out = concat(out, "  %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)\n");
+  out = concat(out, "  %map = inttoptr i64 %mapint to i8*\n");
+  out = concat(out, "  store i8* %map, i8** @heme_heap_base\n");
+  out = concat(out, "  store i64 %aligned, i64* @heme_heap_offset\n");
+  out = concat(out, "  store i64 %capacity, i64* @heme_heap_end\n");
+  out = concat(out, "  ret i8* %map\n");
+  out = concat(out, "}\n");
   out = concat(out, "\n");
   out = concat(out, "define internal i32 @heme_str_len(i8* %s) {\n");
   out = concat(out, "entry:\n");
@@ -1807,7 +1842,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  %sum = add i32 %la, %lb\n");
   out = concat(out, "  %sum64 = zext i32 %sum to i64\n");
   out = concat(out, "  %allocsize = add i64 %sum64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
   out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
   out = concat(out, "  store i32 %sum, i32* %outlenp\n");
   out = concat(out, "  %la64 = zext i32 %la to i64\n");
@@ -1870,7 +1905,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "copy:\n");
   out = concat(out, "  %count64 = zext i32 %count to i64\n");
   out = concat(out, "  %allocsize = add i64 %count64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
   out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
   out = concat(out, "  store i32 %count, i32* %outlenp\n");
   out = concat(out, "  %start64 = zext i32 %start to i64\n");
@@ -1889,7 +1924,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "\n");
   out = concat(out, "define internal i8* @heme_byte_string(i32 %value) {\n");
   out = concat(out, "entry:\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 6)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 6)\n");
   out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
   out = concat(out, "  store i32 1, i32* %outlenp\n");
   out = concat(out, "  %byte = trunc i32 %value to i8\n");
@@ -1914,7 +1949,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  %elemsize = mul i32 %len, %stride\n");
   out = concat(out, "  %size32 = add i32 %elemsize, 8\n");
   out = concat(out, "  %size = zext i32 %size32 to i64\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %size)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %size)\n");
   out = concat(out, "  %len64 = zext i32 %len to i64\n");
   out = concat(out, "  %lenp = bitcast i8* %out to i64*\n");
   out = concat(out, "  store i64 %len64, i64* %lenp\n");
@@ -2122,7 +2157,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  %len64 = call i64 @strlen(i8* %cstr)\n");
   out = concat(out, "  %len = trunc i64 %len64 to i32\n");
   out = concat(out, "  %allocsize = add i64 %len64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
   out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
   out = concat(out, "  store i32 %len, i32* %outlenp\n");
   out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
@@ -2148,7 +2183,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  %size64 = call i64 @ftell(i8* %fp)\n");
   out = concat(out, "  %seekstart = call i32 @fseek(i8* %fp, i64 0, i32 0)\n");
   out = concat(out, "  %allocsize = add i64 %size64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
   out = concat(out, "  %size32 = trunc i64 %size64 to i32\n");
   out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
   out = concat(out, "  store i32 %size32, i32* %outlenp\n");
@@ -2186,7 +2221,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "entry:\n");
   out = concat(out, "  %bytes32 = mul i32 %fields, 8\n");
   out = concat(out, "  %bytes = zext i32 %bytes32 to i64\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %bytes)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %bytes)\n");
   out = concat(out, "  ret i8* %out\n");
   out = concat(out, "}\n");
   out = concat(out, "\n");
@@ -2264,7 +2299,7 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  %len = call i32 @heme_array_len(i8* %arr)\n");
   out = concat(out, "  %len64 = zext i32 %len to i64\n");
   out = concat(out, "  %allocsize = add i64 %len64, 5\n");
-  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %out = call i8* @heme_rt_malloc(i64 %allocsize)\n");
   out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
   out = concat(out, "  store i32 %len, i32* %outlenp\n");
   out = concat(out, "  %ip = alloca i32\n");

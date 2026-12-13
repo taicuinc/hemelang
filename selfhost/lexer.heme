@@ -128,16 +128,6 @@ fn token(kind: TokenKind, start: i32, end: i32, text: str) -> Token {
   Token::Tok({ code: kind_code(kind), end: end, kind: kind, start: start, text: text })
 }
 
-fn push_token(xs: [mut Token], value: Token) -> [mut Token] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
-  }
-  out
-}
-
 fn token_buffer_push(backing: [mut Token], count: i32, value: Token) -> [mut Token] {
   let mut storage = backing;
   if count < len(storage) {

@@ -141,120 +141,366 @@ fn text_at(tokens: [Token], index: i32) -> str {
 fn dummy_expr() -> ExprNode { ExprNode::EBool(false) }
 fn dummy_stmt() -> StmtNode { StmtNode::SBreak }
 fn dummy_type() -> TypeNode { TypeNode::TUnit }
+fn dummy_type_field() -> TypeFieldNode { TypeFieldNode::TypeField({ name: "", typ: dummy_type() }) }
+fn dummy_record_field() -> RecordFieldNode { RecordFieldNode::RecordField({ name: "", value: dummy_expr() }) }
+fn dummy_arm() -> MatchArmNode { MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, variant: "" }) }
 fn dummy_param() -> ParamNode { ParamNode::Param({ name: "", typ: dummy_type() }) }
+fn dummy_variant() -> EnumVariantNode { EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type() }) }
 fn dummy_function() -> FunctionNode {
   FunctionNode::Function({ body: array(0, dummy_stmt()), effects: array(0, ""), name: "", params: array(0, dummy_param()), return_type: dummy_type() })
 }
-fn dummy_enum() -> EnumNode { EnumNode::EnumDef({ name: "", variants: array(0, EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type() })) }) }
+fn dummy_enum() -> EnumNode { EnumNode::EnumDef({ name: "", variants: array(0, dummy_variant()) }) }
 
-fn push_expr(xs: [mut ExprNode], value: ExprNode) -> [mut ExprNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn expr_buffer_push(backing: [mut ExprNode], count: i32, value: ExprNode) -> [mut ExprNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
   }
-  out
 }
 
-fn push_stmt(xs: [mut StmtNode], value: StmtNode) -> [mut StmtNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn expr_buffer_finish(backing: [mut ExprNode], count: i32) -> [mut ExprNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_expr());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
   }
-  out
 }
 
-fn push_type(xs: [mut TypeNode], value: TypeNode) -> [mut TypeNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn stmt_buffer_push(backing: [mut StmtNode], count: i32, value: StmtNode) -> [mut StmtNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
   }
-  out
 }
 
-fn push_type_field(xs: [mut TypeFieldNode], value: TypeFieldNode) -> [mut TypeFieldNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn stmt_buffer_finish(backing: [mut StmtNode], count: i32) -> [mut StmtNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_stmt());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
   }
-  out
 }
 
-fn push_record_field(xs: [mut RecordFieldNode], value: RecordFieldNode) -> [mut RecordFieldNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn type_buffer_push(backing: [mut TypeNode], count: i32, value: TypeNode) -> [mut TypeNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
   }
-  out
 }
 
-fn push_arm(xs: [mut MatchArmNode], value: MatchArmNode) -> [mut MatchArmNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn type_buffer_finish(backing: [mut TypeNode], count: i32) -> [mut TypeNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_type());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
   }
-  out
 }
 
-fn push_param(xs: [mut ParamNode], value: ParamNode) -> [mut ParamNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn type_field_buffer_push(backing: [mut TypeFieldNode], count: i32, value: TypeFieldNode) -> [mut TypeFieldNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
   }
-  out
 }
 
-fn push_variant(xs: [mut EnumVariantNode], value: EnumVariantNode) -> [mut EnumVariantNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn type_field_buffer_finish(backing: [mut TypeFieldNode], count: i32) -> [mut TypeFieldNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_type_field());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
   }
-  out
 }
 
-fn push_enum(xs: [mut EnumNode], value: EnumNode) -> [mut EnumNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn record_field_buffer_push(backing: [mut RecordFieldNode], count: i32, value: RecordFieldNode) -> [mut RecordFieldNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
   }
-  out
 }
 
-fn push_function(xs: [mut FunctionNode], value: FunctionNode) -> [mut FunctionNode] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn record_field_buffer_finish(backing: [mut RecordFieldNode], count: i32) -> [mut RecordFieldNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_record_field());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
   }
-  out
 }
 
-fn push_string(xs: [mut str], value: str) -> [mut str] {
-  let mut out = array(len(xs) + 1, value);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
+fn arm_buffer_push(backing: [mut MatchArmNode], count: i32, value: MatchArmNode) -> [mut MatchArmNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
   }
-  out
+}
+
+fn arm_buffer_finish(backing: [mut MatchArmNode], count: i32) -> [mut MatchArmNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_arm());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
+  }
+}
+
+fn param_buffer_push(backing: [mut ParamNode], count: i32, value: ParamNode) -> [mut ParamNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
+  }
+}
+
+fn param_buffer_finish(backing: [mut ParamNode], count: i32) -> [mut ParamNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_param());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
+  }
+}
+
+fn variant_buffer_push(backing: [mut EnumVariantNode], count: i32, value: EnumVariantNode) -> [mut EnumVariantNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
+  }
+}
+
+fn variant_buffer_finish(backing: [mut EnumVariantNode], count: i32) -> [mut EnumVariantNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_variant());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
+  }
+}
+
+fn enum_buffer_push(backing: [mut EnumNode], count: i32, value: EnumNode) -> [mut EnumNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
+  }
+}
+
+fn enum_buffer_finish(backing: [mut EnumNode], count: i32) -> [mut EnumNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_enum());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
+  }
+}
+
+fn function_buffer_push(backing: [mut FunctionNode], count: i32, value: FunctionNode) -> [mut FunctionNode] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
+  }
+}
+
+fn function_buffer_finish(backing: [mut FunctionNode], count: i32) -> [mut FunctionNode] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, dummy_function());
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
+  }
+}
+
+fn string_buffer_push(backing: [mut str], count: i32, value: str) -> [mut str] {
+  let mut storage = backing;
+  if count < len(storage) {
+    storage[count] = value;
+    storage
+  } else {
+    let next_cap = if len(storage) == 0 { 1 } else { len(storage) * 2 };
+    let mut grown = array(next_cap, value);
+    let mut i = 0;
+    while i < count {
+      grown[i] = storage[i];
+      i = i + 1;
+    }
+    grown[count] = value;
+    grown
+  }
+}
+
+fn string_buffer_finish(backing: [mut str], count: i32) -> [mut str] {
+  if count == len(backing) {
+    backing
+  } else {
+    let mut out = array(count, "");
+    let mut i = 0;
+    while i < count {
+      out[i] = backing[i];
+      i = i + 1;
+    }
+    out
+  }
 }
 
 fn str_less(a: str, b: str) -> bool {
@@ -292,20 +538,22 @@ fn canonical_strings(xs: [mut str]) -> [mut str] {
     copy[j] = value;
     i = i + 1;
   }
-  let mut out = empty_strings();
+  let mut out = array(len(copy), "");
+  let mut count = 0;
   let mut last = "";
   let mut has_last = false;
   i = 0;
   while i < len(copy) {
     if !has_last || copy[i] != last {
-      out = push_string(out, copy[i]);
+      out[count] = copy[i];
+      count = count + 1;
       last = copy[i];
       has_last = true;
     } else {
     };
     i = i + 1;
   }
-  out
+  string_buffer_finish(out, count)
 }
 
 fn empty_exprs() -> [mut ExprNode] { array(0, dummy_expr()) }
@@ -345,6 +593,7 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
   if c == 23 {
     let mut pos = index + 1;
     let mut fields = empty_type_fields();
+    let mut field_count = 0;
     if code_at(tokens, pos) == 24 {
       return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TRecord(fields) });
     } else {
@@ -362,7 +611,8 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       match parse_type(tokens, pos + 2) {
         TypeResult::Error(message) => { return TypeResult::Error(message); }
         TypeResult::TypeOk(field_type) => {
-          fields = push_type_field(fields, TypeFieldNode::TypeField({ name: field_name, typ: field_type.value }));
+          fields = type_field_buffer_push(fields, field_count, TypeFieldNode::TypeField({ name: field_name, typ: field_type.value }));
+          field_count = field_count + 1;
           pos = field_type.next;
         }
       };
@@ -376,16 +626,18 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       return TypeResult::Error("expected } after record type");
     } else {
     };
-    return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TRecord(fields) });
+    return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TRecord(type_field_buffer_finish(fields, field_count)) });
   } else {
   };
   if c == 21 {
     let mut items = empty_types();
+    let mut item_count = 0;
     let mut pos = index + 1;
     match parse_type(tokens, pos) {
       TypeResult::Error(message) => { return TypeResult::Error(message); }
       TypeResult::TypeOk(first) => {
-        items = push_type(items, first.value);
+        items = type_buffer_push(items, item_count, first.value);
+        item_count = item_count + 1;
         pos = first.next;
       }
     };
@@ -393,7 +645,8 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       match parse_type(tokens, pos + 1) {
         TypeResult::Error(message) => { return TypeResult::Error(message); }
         TypeResult::TypeOk(item) => {
-          items = push_type(items, item.value);
+          items = type_buffer_push(items, item_count, item.value);
+          item_count = item_count + 1;
           pos = item.next;
         }
       };
@@ -402,11 +655,11 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       return TypeResult::Error("expected ) after tuple type");
     } else {
     };
-    if len(items) < 2 {
+    if item_count < 2 {
       return TypeResult::Error("tuple types need at least two elements");
     } else {
     };
-    return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TTuple(items) });
+    return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TTuple(type_buffer_finish(items, item_count)) });
   } else {
   };
   if c == 25 {
@@ -711,6 +964,7 @@ fn parse_unary(tokens: [mut Token], index: i32) -> ExprResult {
 
 fn parse_args(tokens: [mut Token], index: i32) -> ExprsResult {
   let mut args = empty_exprs();
+  let mut arg_count = 0;
   let mut pos = index;
   if code_at(tokens, pos) == 22 {
     return ExprsResult::ExprsOk({ next: pos, values: args });
@@ -721,7 +975,8 @@ fn parse_args(tokens: [mut Token], index: i32) -> ExprsResult {
     match parse_expr(tokens, pos) {
       ExprResult::Error(message) => { return ExprsResult::Error(message); }
       ExprResult::ExprOk(arg) => {
-        args = push_expr(args, arg.value);
+        args = expr_buffer_push(args, arg_count, arg.value);
+        arg_count = arg_count + 1;
         pos = arg.next;
       }
     };
@@ -731,7 +986,7 @@ fn parse_args(tokens: [mut Token], index: i32) -> ExprsResult {
       done = true;
     };
   }
-  ExprsResult::ExprsOk({ next: pos, values: args })
+  ExprsResult::ExprsOk({ next: pos, values: expr_buffer_finish(args, arg_count) })
 }
 
 fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
@@ -776,6 +1031,7 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
     } else {
     };
     let mut fields = empty_record_fields();
+    let mut field_count = 0;
     while true {
       if code_at(tokens, pos) != 1 {
         return ExprResult::Error("expected record field name");
@@ -789,7 +1045,8 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
       match parse_expr(tokens, pos + 2) {
         ExprResult::Error(message) => { return ExprResult::Error(message); }
         ExprResult::ExprOk(field_value) => {
-          fields = push_record_field(fields, RecordFieldNode::RecordField({ name: field_name, value: field_value.value }));
+          fields = record_field_buffer_push(fields, field_count, RecordFieldNode::RecordField({ name: field_name, value: field_value.value }));
+          field_count = field_count + 1;
           pos = field_value.next;
         }
       };
@@ -803,7 +1060,7 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
       return ExprResult::Error("expected } after record literal");
     } else {
     };
-    return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::ERecord(fields) });
+    return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::ERecord(record_field_buffer_finish(fields, field_count)) });
   } else {
   };
   if c == 18 {
@@ -834,6 +1091,7 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
         };
         pos = pos + 1;
         let mut arms = empty_arms();
+        let mut arm_count = 0;
         while code_at(tokens, pos) != 24 {
           if code_at(tokens, pos) != 1 {
             return ExprResult::Error("expected enum name in match arm");
@@ -873,7 +1131,8 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
           match parse_block(tokens, pos + 1) {
             BlockResult::Error(message) => { return ExprResult::Error(message); }
             BlockResult::BlockOk(body) => {
-              arms = push_arm(arms, MatchArmNode::Arm({ binding: binding, body: body.body, enum_name: enum_name, has_binding: has_binding, variant: variant }));
+              arms = arm_buffer_push(arms, arm_count, MatchArmNode::Arm({ binding: binding, body: body.body, enum_name: enum_name, has_binding: has_binding, variant: variant }));
+              arm_count = arm_count + 1;
               pos = body.next;
             }
           };
@@ -882,7 +1141,7 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
           } else {
           };
         }
-        return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::EMatch({ arms: arms, scrutinee: scrutinee.value }) });
+        return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::EMatch({ arms: arm_buffer_finish(arms, arm_count), scrutinee: scrutinee.value }) });
       }
     }
   } else {
@@ -1046,6 +1305,7 @@ fn parse_block(tokens: [mut Token], index: i32) -> BlockResult {
   };
   let mut pos = index + 1;
   let mut body = empty_stmts();
+  let mut body_count = 0;
   while code_at(tokens, pos) != 24 {
     if code_at(tokens, pos) == 0 {
       return BlockResult::Error("unterminated block");
@@ -1054,12 +1314,13 @@ fn parse_block(tokens: [mut Token], index: i32) -> BlockResult {
     match parse_statement(tokens, pos) {
       StmtResult::Error(message) => { return BlockResult::Error(message); }
       StmtResult::StmtOk(stmt) => {
-        body = push_stmt(body, stmt.value);
+        body = stmt_buffer_push(body, body_count, stmt.value);
+        body_count = body_count + 1;
         pos = stmt.next;
       }
     }
   }
-  BlockResult::BlockOk({ body: body, next: pos + 1 })
+  BlockResult::BlockOk({ body: stmt_buffer_finish(body, body_count), next: pos + 1 })
 }
 
 fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
@@ -1222,6 +1483,7 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
   };
   let mut pos = index + 3;
   let mut params = empty_params();
+  let mut param_count = 0;
   while code_at(tokens, pos) != 22 {
     if code_at(tokens, pos) != 1 {
       return FunctionResult::Error("expected parameter name");
@@ -1235,7 +1497,8 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
     match parse_type(tokens, pos + 2) {
       TypeResult::Error(message) => { return FunctionResult::Error(message); }
       TypeResult::TypeOk(ptype) => {
-        params = push_param(params, ParamNode::Param({ name: pname, typ: ptype.value }));
+        params = param_buffer_push(params, param_count, ParamNode::Param({ name: pname, typ: ptype.value }));
+        param_count = param_count + 1;
         pos = ptype.next;
       }
     };
@@ -1247,6 +1510,7 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
     } else {
     }};
   }
+  let final_params = param_buffer_finish(params, param_count);
   pos = pos + 1;
   if code_at(tokens, pos) != 49 {
     return FunctionResult::Error("expected ->");
@@ -1261,10 +1525,12 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
     }
   };
   let mut effects = empty_strings();
+  let mut effect_count = 0;
   if code_at(tokens, pos) == 14 {
     pos = pos + 1;
     while code_at(tokens, pos) == 1 {
-      effects = push_string(effects, text_at(tokens, pos));
+      effects = string_buffer_push(effects, effect_count, text_at(tokens, pos));
+      effect_count = effect_count + 1;
       pos = pos + 1;
       if code_at(tokens, pos) == 27 {
         pos = pos + 1;
@@ -1273,11 +1539,11 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
     }
   } else {
   };
-  effects = canonical_strings(effects);
+  effects = canonical_strings(string_buffer_finish(effects, effect_count));
   match parse_block(tokens, pos) {
     BlockResult::Error(message) => { FunctionResult::Error(message) }
     BlockResult::BlockOk(body) => {
-      FunctionResult::FunctionOk({ next: body.next, value: FunctionNode::Function({ body: body.body, effects: effects, name: name, params: params, return_type: return_type }) })
+      FunctionResult::FunctionOk({ next: body.next, value: FunctionNode::Function({ body: body.body, effects: effects, name: name, params: final_params, return_type: return_type }) })
     }
   }
 }
@@ -1298,6 +1564,7 @@ fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
   };
   let mut pos = index + 3;
   let mut variants = empty_variants();
+  let mut variant_count = 0;
   while code_at(tokens, pos) != 24 {
     if code_at(tokens, pos) != 1 {
       return EnumResult::Error("expected enum variant name");
@@ -1322,7 +1589,8 @@ fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
       }
     } else {
     };
-    variants = push_variant(variants, EnumVariantNode::EnumVariant({ has_payload: has_payload, name: variant_name, payload: payload }));
+    variants = variant_buffer_push(variants, variant_count, EnumVariantNode::EnumVariant({ has_payload: has_payload, name: variant_name, payload: payload }));
+    variant_count = variant_count + 1;
     if code_at(tokens, pos) == 27 {
       pos = pos + 1;
     } else {
@@ -1333,21 +1601,25 @@ fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
     return EnumResult::Error("expected } after enum");
   } else {
   };
-  EnumResult::EnumOk({ next: pos + 1, value: EnumNode::EnumDef({ name: name, variants: variants }) })
+  EnumResult::EnumOk({ next: pos + 1, value: EnumNode::EnumDef({ name: name, variants: variant_buffer_finish(variants, variant_count) }) })
 }
 
 fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
   let mut pos = 0;
   let mut functions = empty_functions();
+  let mut function_count = 0;
   let mut enums = empty_enums();
+  let mut enum_count = 0;
   let mut imports = empty_strings();
+  let mut import_count = 0;
   while code_at(tokens, pos) != 0 {
     if code_at(tokens, pos) == 17 {
       if code_at(tokens, pos + 1) != 4 {
         return ModuleResult::Error("expected import path string");
       } else {
       };
-      imports = push_string(imports, text_at(tokens, pos + 1));
+      imports = string_buffer_push(imports, import_count, text_at(tokens, pos + 1));
+      import_count = import_count + 1;
       if code_at(tokens, pos + 2) != 29 {
         return ModuleResult::Error("expected ; after import");
       } else {
@@ -1358,7 +1630,8 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
       match parse_function(tokens, pos) {
         FunctionResult::Error(message) => { return ModuleResult::Error(message); }
         FunctionResult::FunctionOk(function) => {
-          functions = push_function(functions, function.value);
+          functions = function_buffer_push(functions, function_count, function.value);
+          function_count = function_count + 1;
           pos = function.next;
         }
       }
@@ -1367,7 +1640,8 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
       match parse_enum_def(tokens, pos) {
         EnumResult::Error(message) => { return ModuleResult::Error(message); }
         EnumResult::EnumOk(def) => {
-          enums = push_enum(enums, def.value);
+          enums = enum_buffer_push(enums, enum_count, def.value);
+          enum_count = enum_count + 1;
           pos = def.next;
         }
       }
@@ -1375,7 +1649,7 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
       return ModuleResult::Error("expected import, enum, or function");
     }}};
   }
-  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ enums: enums, functions: functions, imports: imports }) })
+  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count) }) })
 }
 
 fn parse_module_source(source: str) -> ModuleResult {
