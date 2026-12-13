@@ -405,6 +405,24 @@ fn test_array_aliasing_and_shared_results() -> i32 with console {
     "size limit exceeded"
   );
 
+  # 12. Nested write through module const must be rejected, not silently dropped
+  errors = errors + expect_err_contains(
+    "const_nested_write.heme",
+    "const CFG = { xs: [1, 2] };\nfn main() -> i32 {\n  comptime {\n    CFG.xs[0] = 9;\n    CFG.xs[0]\n  }\n}\n",
+    1000,
+    "const_nested_write.heme:4:",
+    "cannot index-assign to undefined or const CFG"
+  );
+
+  # 13. Array element assignment with mismatched type must be rejected
+  errors = errors + expect_err_contains(
+    "elem_type_mismatch.heme",
+    "fn main() -> i32 {\n  comptime {\n    let mut a = array(1, 0);\n    a[0] = \"bad\";\n    0\n  }\n}\n",
+    1000,
+    "elem_type_mismatch.heme:4:",
+    "array element assignment type mismatch"
+  );
+
   errors
 }
 

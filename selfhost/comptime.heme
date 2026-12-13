@@ -608,6 +608,95 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
   }
 }
 
+fn ct_root_var_name(expr: ExprNode) -> str {
+  match expr {
+    ExprNode::EVar(name) => { name }
+    ExprNode::EField(f) => { ct_root_var_name(f.target) }
+    ExprNode::EIndex(ix) => { ct_root_var_name(ix.target) }
+    ExprNode::ETupleIndex(ti) => { ct_root_var_name(ti.target) }
+    ExprNode::EInt(x) => { "" }
+    ExprNode::EI64(x) => { "" }
+    ExprNode::EBool(x) => { "" }
+    ExprNode::EString(x) => { "" }
+    ExprNode::EUnary(x) => { "" }
+    ExprNode::EBinary(x) => { "" }
+    ExprNode::ECall(x) => { "" }
+    ExprNode::EIf(x) => { "" }
+    ExprNode::EArray(x) => { "" }
+    ExprNode::ERecord(x) => { "" }
+    ExprNode::EEnumConstruct(x) => { "" }
+    ExprNode::EMatch(x) => { "" }
+    ExprNode::EComptime(x) => { "" }
+  }
+}
+
+fn ct_val_tag(v: ComptimeVal) -> i32 {
+  match v {
+    ComptimeVal::CVInt(x) => { 0 }
+    ComptimeVal::CVI64(x) => { 1 }
+    ComptimeVal::CVBool(x) => { 2 }
+    ComptimeVal::CVString(x) => { 3 }
+    ComptimeVal::CVUnit => { 4 }
+    ComptimeVal::CVArray(x) => { 5 }
+    ComptimeVal::CVTuple(x) => { 6 }
+    ComptimeVal::CVRecord(x) => { 7 }
+    ComptimeVal::CVEnum(x) => { 8 }
+  }
+}
+
+fn ct_same_val_kind(a: ComptimeVal, b: ComptimeVal) -> bool {
+  if ct_val_tag(a) != ct_val_tag(b) {
+    return false;
+  } else { };
+  match a {
+    ComptimeVal::CVEnum(ea) => {
+      match b {
+        ComptimeVal::CVEnum(eb) => { ea.enum_name == eb.enum_name }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+      }
+    }
+    ComptimeVal::CVTuple(ta) => {
+      match b {
+        ComptimeVal::CVTuple(tb) => { len(ta) == len(tb) }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    ComptimeVal::CVRecord(ra) => {
+      match b {
+        ComptimeVal::CVRecord(rb) => { len(ra) == len(rb) }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    ComptimeVal::CVInt(x) => { true }
+    ComptimeVal::CVI64(x) => { true }
+    ComptimeVal::CVBool(x) => { true }
+    ComptimeVal::CVString(x) => { true }
+    ComptimeVal::CVUnit => { true }
+    ComptimeVal::CVArray(x) => { true }
+  }
+}
+
 fn ct_seen_new() -> { data: [mut i32], len: i32 } {
   { data: array(16, 0), len: 0 }
 }
@@ -2022,7 +2111,18 @@ fn ct_eval_block(
               };
             }
           };
-        } else { };
+        } else {
+          let root = ct_root_var_name(sia.target);
+          if len(root) == 0 {
+            return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be rooted in a local variable in comptime"));
+          } else { };
+          match ct_env_get(cur_env, root) {
+            CtBindingLookup::CBindMissing => {
+              return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot index-assign to undefined or const ", root)));
+            }
+            CtBindingLookup::CBindFound(b) => { }
+          };
+        };
         match ct_eval_expr(sia.target, cur_env, ctx, sia.span, cur_fuel) {
           CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
           CtEvalResult::CtOk(tres) => {
@@ -2039,6 +2139,9 @@ fn ct_eval_block(
                             let mut xs = arr.items;
                             if idx < 0 || idx >= len(xs) {
                               return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "comptime array index out of bounds"));
+                            } else { };
+                            if !ct_same_val_kind(xs[idx], vres.value) {
+                              return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "comptime array element assignment type mismatch"));
                             } else { };
                             xs[idx] = vres.value;
                             cur_env = vres.env;
