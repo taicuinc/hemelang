@@ -3250,3 +3250,109 @@ fn main() -> i32 with args, fs, console {
     let _ = fs::remove_file(&db);
     let _ = fs::remove_file(&parity_bin);
 }
+
+fn run_command_output(path: &PathBuf, args: &[&str]) -> Output {
+    for attempt in 0..50 {
+        match Command::new(path).args(args).output() {
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn self_hosted_spans_and_origin_table_diagnostics() {
+    let span_mod = load_module(&PathBuf::from("selfhost/span_test.heme")).unwrap();
+    typecheck(&span_mod).unwrap();
+
+    // 1. Run selfhost/span_test.heme compiled by the Rust bootstrap native backend.
+    let bootstrap_bin = temp_path("span-test-bootstrap");
+    write_native_executable(&span_mod, &bootstrap_bin).unwrap();
+    let bootstrap_out = run_executable_output(&bootstrap_bin);
+    assert_eq!(
+        bootstrap_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&bootstrap_out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&bootstrap_out.stdout).contains("OK span_test"));
+
+    // 2. Compile and run selfhost/span_test.heme through the self-hosted native compiler driver.
+    let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_driver).unwrap();
+    let stage1 = temp_path("span-stage1");
+    write_native_executable(&native_driver, &stage1).unwrap();
+    let selfhost_bin = temp_path("span-test-selfhost");
+    let compile_out = run_command_output(
+        &stage1,
+        &["selfhost/span_test.heme", selfhost_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        compile_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&compile_out.stdout)
+    );
+    let selfhost_out = run_executable_output(&selfhost_bin);
+    assert_eq!(
+        selfhost_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&selfhost_out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&selfhost_out.stdout).contains("OK span_test"));
+
+    // 3. Verify the self-hosted native driver reports file:line:col on a broken input file.
+    let broken_path = temp_path("broken-diag.heme");
+    let broken_out_bin = temp_path("broken-diag-out");
+    fs::write(
+        &broken_path,
+        "fn main() -> i32 {\n  let bad: i32 = true;\n  bad\n}\n",
+    )
+    .unwrap();
+    let broken_out = run_command_output(
+        &stage1,
+        &[broken_path.to_str().unwrap(), broken_out_bin.to_str().unwrap()],
+    );
+    assert_ne!(broken_out.status.code(), Some(0));
+    let broken_stdout = String::from_utf8_lossy(&broken_out.stdout);
+    let expected_loc = format!("{}:2:3:", broken_path.display());
+    assert!(
+        broken_stdout.contains(&expected_loc),
+        "expected '{}' in diagnostic output, got: {}",
+        expected_loc,
+        broken_stdout
+    );
+    assert!(broken_stdout.contains("let initializer type mismatch"));
+
+    // 4. Validate selfhost/span_test.heme compiled through the self-hosted WASM driver.
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_driver).unwrap();
+    let wasm_stage = temp_path("span-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_out = temp_path("span-test.wasm");
+    let wasm_compile = run_command_output(
+        &wasm_stage,
+        &["selfhost/span_test.heme", wasm_out.to_str().unwrap()],
+    );
+    assert_eq!(
+        wasm_compile.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&wasm_compile.stdout)
+    );
+    wasmparser::Validator::new()
+        .validate_all(&fs::read(&wasm_out).unwrap())
+        .unwrap();
+
+    let _ = fs::remove_file(&bootstrap_bin);
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&selfhost_bin);
+    let _ = fs::remove_file(&broken_path);
+    let _ = fs::remove_file(&broken_out_bin);
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_out);
+}

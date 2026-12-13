@@ -1120,7 +1120,7 @@ fn elab_function(function: FunctionNode, index: i32, module: ModuleNode, b: Buil
   }
   let ret_node = function_return_type(function);
   let ret = elab_type_id(b, ret_node);
-  let check = CheckCtx::Context({ effects: function_effects(function), loop_depth: 0, module: module, return_type: ret_node });
+  let check = CheckCtx::Context({ effects: function_effects(function), loop_depth: 0, module: module, return_type: ret_node, span: function_span(function) });
   let cx = ElabCtx::Cx({ check: check, env: env, func: index, lenv: lenv, loop_id: 0 - 1, ret: ret });
   elab_add_func(b, TFunc::TF({ body: 0 - 1, name: function_name(function), params: param_ids, ret: ret }));
   match elab_block(function_body(function), cx, b) {

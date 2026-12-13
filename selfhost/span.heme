@@ -1,0 +1,392 @@
+# Source spans, OriginTable, and expansion-chain diagnostic formatting.
+# Phase 0 metaprogramming foundation in the self-hosted frontend.
+
+enum Span {
+  SourceSpan({ file_id: i32, start: i32, end: i32, origin_id: i32 })
+}
+
+enum LineCol {
+  Pos({ line: i32, col: i32 })
+}
+
+enum SourceFile {
+  File({ id: i32, path: str, source: str })
+}
+
+enum SourceFileLookup {
+  SourceFileFound(SourceFile),
+  SourceFileMissing
+}
+
+enum OriginKind {
+  OriginSource,
+  OriginMacroExpand,
+  OriginSpecialize,
+  OriginSynthetic
+}
+
+enum OriginEntry {
+  Origin({ id: i32, kind: OriginKind, label: str, call_site: Span, def_site: Span, parent_origin: i32 })
+}
+
+enum OriginLookup {
+  OriginFound(OriginEntry),
+  OriginMissing
+}
+
+enum OriginTable {
+  Origins({ files: [mut SourceFile], entries: [mut OriginEntry] })
+}
+
+enum AddFileResult {
+  AddedFile({ table: OriginTable, file_id: i32 })
+}
+
+enum AddOriginResult {
+  AddedOrigin({ table: OriginTable, origin_id: i32 })
+}
+
+fn span_none() -> Span {
+  Span::SourceSpan({ end: 0, file_id: 0 - 1, origin_id: 0 - 1, start: 0 })
+}
+
+fn span_make(file_id: i32, start: i32, end: i32) -> Span {
+  Span::SourceSpan({ end: end, file_id: file_id, origin_id: 0 - 1, start: start })
+}
+
+fn span_with_origin(span: Span, origin_id: i32) -> Span {
+  match span {
+    Span::SourceSpan(s) => {
+      Span::SourceSpan({ end: s.end, file_id: s.file_id, origin_id: origin_id, start: s.start })
+    }
+  }
+}
+
+fn span_file_id(span: Span) -> i32 {
+  match span {
+    Span::SourceSpan(s) => { s.file_id }
+  }
+}
+
+fn span_start(span: Span) -> i32 {
+  match span {
+    Span::SourceSpan(s) => { s.start }
+  }
+}
+
+fn span_end(span: Span) -> i32 {
+  match span {
+    Span::SourceSpan(s) => { s.end }
+  }
+}
+
+fn span_origin_id(span: Span) -> i32 {
+  match span {
+    Span::SourceSpan(s) => { s.origin_id }
+  }
+}
+
+fn span_valid(span: Span) -> bool {
+  span_file_id(span) >= 0
+}
+
+fn span_has_info(span: Span) -> bool {
+  span_file_id(span) >= 0 || span_origin_id(span) >= 0
+}
+
+fn span_merge(left: Span, right: Span) -> Span {
+  if !span_valid(left) {
+    right
+  } else {
+  if !span_valid(right) {
+    left
+  } else {
+    let s = if span_start(left) <= span_start(right) { span_start(left) } else { span_start(right) };
+    let e = if span_end(left) >= span_end(right) { span_end(left) } else { span_end(right) };
+    Span::SourceSpan({ end: e, file_id: span_file_id(left), origin_id: span_origin_id(left), start: s })
+  }}
+}
+
+fn dummy_source_file() -> SourceFile {
+  SourceFile::File({ id: 0 - 1, path: "", source: "" })
+}
+
+fn dummy_origin_entry() -> OriginEntry {
+  OriginEntry::Origin({
+    call_site: span_none(),
+    def_site: span_none(),
+    id: 0 - 1,
+    kind: OriginKind::OriginSource,
+    label: "",
+    parent_origin: 0 - 1
+  })
+}
+
+fn empty_source_files() -> [mut SourceFile] {
+  array(0, dummy_source_file())
+}
+
+fn empty_origin_entries() -> [mut OriginEntry] {
+  array(0, dummy_origin_entry())
+}
+
+fn push_source_file(xs: [mut SourceFile], value: SourceFile) -> [mut SourceFile] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn push_origin_entry(xs: [mut OriginEntry], value: OriginEntry) -> [mut OriginEntry] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn origin_table_empty() -> OriginTable {
+  OriginTable::Origins({ entries: empty_origin_entries(), files: empty_source_files() })
+}
+
+fn origin_table_files(table: OriginTable) -> [mut SourceFile] {
+  match table {
+    OriginTable::Origins(o) => { o.files }
+  }
+}
+
+fn origin_table_entries(table: OriginTable) -> [mut OriginEntry] {
+  match table {
+    OriginTable::Origins(o) => { o.entries }
+  }
+}
+
+fn origin_table_file_count(table: OriginTable) -> i32 {
+  len(origin_table_files(table))
+}
+
+fn origin_table_entry_count(table: OriginTable) -> i32 {
+  len(origin_table_entries(table))
+}
+
+fn origin_table_add_file(table: OriginTable, path: str, source: str) -> AddFileResult {
+  let files = origin_table_files(table);
+  let id = len(files);
+  let next_files = push_source_file(files, SourceFile::File({ id: id, path: path, source: source }));
+  AddFileResult::AddedFile({
+    file_id: id,
+    table: OriginTable::Origins({ entries: origin_table_entries(table), files: next_files })
+  })
+}
+
+fn origin_table_add_origin(
+  table: OriginTable,
+  kind: OriginKind,
+  label: str,
+  call_site: Span,
+  def_site: Span,
+  parent_origin: i32
+) -> AddOriginResult {
+  let entries = origin_table_entries(table);
+  let id = len(entries);
+  let entry = OriginEntry::Origin({
+    call_site: call_site,
+    def_site: def_site,
+    id: id,
+    kind: kind,
+    label: label,
+    parent_origin: parent_origin
+  });
+  let next_entries = push_origin_entry(entries, entry);
+  AddOriginResult::AddedOrigin({
+    origin_id: id,
+    table: OriginTable::Origins({ entries: next_entries, files: origin_table_files(table) })
+  })
+}
+
+fn origin_table_get_file(table: OriginTable, file_id: i32) -> SourceFileLookup {
+  let files = origin_table_files(table);
+  if file_id >= 0 && file_id < len(files) {
+    SourceFileLookup::SourceFileFound(files[file_id])
+  } else {
+    SourceFileLookup::SourceFileMissing
+  }
+}
+
+fn origin_table_get_entry(table: OriginTable, origin_id: i32) -> OriginLookup {
+  let entries = origin_table_entries(table);
+  if origin_id >= 0 && origin_id < len(entries) {
+    OriginLookup::OriginFound(entries[origin_id])
+  } else {
+    OriginLookup::OriginMissing
+  }
+}
+
+fn span_i32_pos(n: i32) -> str {
+  if n < 10 {
+    byte_string(48 + n)
+  } else {
+    concat(span_i32_pos(n / 10), byte_string(48 + (n % 10)))
+  }
+}
+
+fn span_i32_text(n: i32) -> str {
+  if n < 0 {
+    let q = 0 - (n / 10);
+    let r = 0 - (n % 10);
+    if q == 0 {
+      concat("-", byte_string(48 + r))
+    } else {
+      concat("-", concat(span_i32_pos(q), byte_string(48 + r)))
+    }
+  } else {
+    span_i32_pos(n)
+  }
+}
+
+fn line_col_at(source: str, offset: i32) -> LineCol {
+  let limit = if offset < 0 { 0 } else { if offset > len(source) { len(source) } else { offset } };
+  let mut line = 1;
+  let mut col = 1;
+  let mut i = 0;
+  while i < limit {
+    if source[i] == 10 {
+      line = line + 1;
+      col = 1;
+    } else {
+      col = col + 1;
+    };
+    i = i + 1;
+  }
+  LineCol::Pos({ col: col, line: line })
+}
+
+fn format_span_location(table: OriginTable, span: Span) -> str {
+  if !span_valid(span) {
+    "<unknown>"
+  } else {
+    match origin_table_get_file(table, span_file_id(span)) {
+      SourceFileLookup::SourceFileMissing => { "<unknown>" }
+      SourceFileLookup::SourceFileFound(file) => {
+        match file {
+          SourceFile::File(f) => {
+            match line_col_at(f.source, span_start(span)) {
+              LineCol::Pos(pos) => {
+                concat(f.path, concat(":", concat(span_i32_text(pos.line), concat(":", span_i32_text(pos.col)))))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn origin_kind_name(kind: OriginKind) -> str {
+  match kind {
+    OriginKind::OriginSource => { "source" }
+    OriginKind::OriginMacroExpand => { "macro" }
+    OriginKind::OriginSpecialize => { "specialization" }
+    OriginKind::OriginSynthetic => { "synthetic" }
+  }
+}
+
+fn origin_table_root_span(table: OriginTable, span: Span) -> Span {
+  let mut cur = span;
+  let mut depth = 0;
+  while depth < 32 {
+    let oid = span_origin_id(cur);
+    if oid < 0 {
+      return cur;
+    } else {
+    };
+    match origin_table_get_entry(table, oid) {
+      OriginLookup::OriginMissing => { return cur; }
+      OriginLookup::OriginFound(entry) => {
+        match entry {
+          OriginEntry::Origin(e) => {
+            if span_valid(e.call_site) {
+              if span_origin_id(e.call_site) >= 0 {
+                cur = e.call_site;
+              } else {
+              if e.parent_origin >= 0 {
+                cur = span_with_origin(e.call_site, e.parent_origin);
+              } else {
+                return e.call_site;
+              }}
+            } else {
+            if e.parent_origin >= 0 {
+              cur = span_with_origin(cur, e.parent_origin);
+            } else {
+              return cur;
+            }}
+          }
+        }
+      }
+    };
+    depth = depth + 1;
+  }
+  cur
+}
+
+fn format_expansion_chain(table: OriginTable, origin_id: i32) -> str {
+  let mut cur_id = origin_id;
+  let mut depth = 0;
+  let mut out = "";
+  while cur_id >= 0 && depth < 32 {
+    match origin_table_get_entry(table, cur_id) {
+      OriginLookup::OriginMissing => { cur_id = 0 - 1; }
+      OriginLookup::OriginFound(entry) => {
+        match entry {
+          OriginEntry::Origin(e) => {
+            let mut note = concat("\n  in ", concat(origin_kind_name(e.kind), concat(" expansion of ", e.label)));
+            if span_valid(e.call_site) {
+              note = concat(note, concat(" at ", format_span_location(table, e.call_site)));
+            } else {
+            };
+            if span_valid(e.def_site) {
+              note = concat(note, concat(" (defined at ", concat(format_span_location(table, e.def_site), ")")));
+            } else {
+            };
+            out = concat(out, note);
+            if e.parent_origin >= 0 {
+              cur_id = e.parent_origin;
+            } else {
+            if span_origin_id(e.call_site) >= 0 {
+              cur_id = span_origin_id(e.call_site);
+            } else {
+              cur_id = 0 - 1;
+            }}
+          }
+        }
+      }
+    };
+    depth = depth + 1;
+  }
+  out
+}
+
+fn format_diagnostic(table: OriginTable, span: Span, message: str) -> str {
+  let oid = span_origin_id(span);
+  let mut primary = "";
+  if span_valid(span) {
+    primary = format_span_location(table, span);
+  } else {
+    let root = origin_table_root_span(table, span);
+    if span_valid(root) {
+      primary = format_span_location(table, root);
+    } else {
+    }
+  };
+  let head = if len(primary) > 0 { concat(primary, concat(": ", message)) } else { message };
+  if oid >= 0 {
+    concat(head, format_expansion_chain(table, oid))
+  } else {
+    head
+  }
+}

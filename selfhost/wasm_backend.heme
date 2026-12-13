@@ -573,7 +573,7 @@ fn wasm_stmts_call_function(body: [mut StmtNode], index: i32, name: str) -> bool
   if index >= len(body) { false } else { wasm_stmt_calls_function(body[index], name) || wasm_stmts_call_function(body, index + 1, name) }
 }
 
-fn wasm_memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }) -> bool {
+fn wasm_memoizable_function(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode], span: Span }) -> bool {
   if len(f.params) == 1 && len(f.effects) == 0 && wasm_stmts_call_function(f.body, 0, f.name) && wasm_type_is_i32(f.return_type) {
     match f.params[0] {
       ParamNode::Param(p) => { wasm_type_is_i32(p.typ) }
@@ -2518,7 +2518,7 @@ fn wasm_initial_env(params: [mut ParamNode], param_count: i32, scratch_count: i3
   wasm_env_push(with_payload64, "$payload32", param_count + 11, TypeNode::TI32)
 }
 
-fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] }, fns: WasmEnv) -> WasmEmit {
+fn wasm_encode_function_body(f: { name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode], span: Span }, fns: WasmEnv) -> WasmEmit {
   let param_count = len(f.params);
   let max_depth = wasm_max_composite_depth_body(f.body, 0);
   let scratch_frames = if max_depth < 7 { 8 } else { max_depth + 1 };
