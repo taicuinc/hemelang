@@ -608,10 +608,14 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
   }
 }
 
-fn ct_int_in_list(xs: [mut i32], x: i32) -> bool {
+fn ct_seen_new() -> { data: [mut i32], len: i32 } {
+  { data: array(16, 0), len: 0 }
+}
+
+fn ct_seen_has(buf: { data: [mut i32], len: i32 }, x: i32) -> bool {
   let mut i = 0;
-  while i < len(xs) {
-    if xs[i] == x {
+  while i < buf.len {
+    if buf.data[i] == x {
       return true;
     } else { };
     i = i + 1;
@@ -619,14 +623,21 @@ fn ct_int_in_list(xs: [mut i32], x: i32) -> bool {
   false
 }
 
-fn ct_push_int(xs: [mut i32], x: i32) -> [mut i32] {
-  let mut out = array(len(xs) + 1, x);
-  let mut i = 0;
-  while i < len(xs) {
-    out[i] = xs[i];
-    i = i + 1;
-  }
-  out
+fn ct_seen_push(buf: { data: [mut i32], len: i32 }, x: i32) -> { data: [mut i32], len: i32 } {
+  let mut data = buf.data;
+  if buf.len >= len(data) {
+    let mut cap = len(data) * 2;
+    if cap < 16 { cap = 16; } else { };
+    let mut grown = array(cap, 0);
+    let mut i = 0;
+    while i < buf.len {
+      grown[i] = data[i];
+      i = i + 1;
+    }
+    data = grown;
+  } else { };
+  data[buf.len] = x;
+  { data: data, len: buf.len + 1 }
 }
 
 fn ct_clone_val(val: ComptimeVal, ctx: CtEvalCtx) -> ComptimeVal {
@@ -679,7 +690,7 @@ fn ct_clone_val(val: ComptimeVal, ctx: CtEvalCtx) -> ComptimeVal {
   }
 }
 
-fn ct_check_lowerable(val: ComptimeVal, seen: [mut i32], budget: i32) -> { budget: i32, seen: [mut i32], shared: bool } {
+fn ct_check_lowerable(val: ComptimeVal, seen: { data: [mut i32], len: i32 }, budget: i32) -> { budget: i32, seen: { data: [mut i32], len: i32 }, shared: bool } {
   if budget <= 0 {
     return { budget: 0 - 1, seen: seen, shared: false };
   } else { };
@@ -691,10 +702,10 @@ fn ct_check_lowerable(val: ComptimeVal, seen: [mut i32], budget: i32) -> { budge
     ComptimeVal::CVString(x) => { { budget: rem, seen: seen, shared: false } }
     ComptimeVal::CVUnit => { { budget: rem, seen: seen, shared: false } }
     ComptimeVal::CVArray(arr) => {
-      if ct_int_in_list(seen, arr.id) {
+      if ct_seen_has(seen, arr.id) {
         return { budget: rem, seen: seen, shared: true };
       } else { };
-      let mut cur_seen = ct_push_int(seen, arr.id);
+      let mut cur_seen = ct_seen_push(seen, arr.id);
       let xs = arr.items;
       let mut i = 0;
       while i < len(xs) {
@@ -2396,7 +2407,7 @@ fn ct_eval_const_by_name(
           match ct_eval_expr(def.value, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, id_gen: ct_ctx_id_gen(ctx), module: module, origins: added.table }), eval_span, cur_fuel) {
             CtEvalResult::CtErr(msg) => { CtConstEvalResult::CtConstErr(msg) }
             CtEvalResult::CtOk(res) => {
-              let chk = ct_check_lowerable(res.value, array(0, 0), ct_max_ast_nodes());
+              let chk = ct_check_lowerable(res.value, ct_seen_new(), ct_max_ast_nodes());
               if chk.shared {
                 return CtConstEvalResult::CtConstErr(ct_err(added.table, eval_span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"));
               } else { };
@@ -2475,13 +2486,6 @@ fn ct_lower_expr(
           CtConstLookup::CConstFound(entry) => {
             match entry {
               CtConstEntry::CConst(c) => {
-                let chk = ct_check_lowerable(c.value, array(0, 0), ct_max_ast_nodes());
-                if chk.shared {
-                  return CtLowerExprResult::CtLowerExprErr(ct_err(origins, c.span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"));
-                } else { };
-                if chk.budget < 0 {
-                  return CtLowerExprResult::CtLowerExprErr(ct_err(origins, c.span, "comptime lowered AST size limit exceeded"));
-                } else { };
                 CtLowerExprResult::CtLowerExprOk({
                   expr: ct_val_to_expr(c.value, span_with_origin(c.span, c.origin_id)),
                   fuel: fuel,
@@ -2694,7 +2698,7 @@ fn ct_lower_expr(
             CtBlockResult::CtBlockOk(bres) => {
               match bres.flow {
                 CtFlow::FlowNext => {
-                  let chk = ct_check_lowerable(bres.value, array(0, 0), ct_max_ast_nodes());
+                  let chk = ct_check_lowerable(bres.value, ct_seen_new(), ct_max_ast_nodes());
                   if chk.shared {
                     CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"))
                   } else {
@@ -2710,7 +2714,7 @@ fn ct_lower_expr(
                   }
                 }
                 CtFlow::FlowReturn(rv) => {
-                  let chk = ct_check_lowerable(rv, array(0, 0), ct_max_ast_nodes());
+                  let chk = ct_check_lowerable(rv, ct_seen_new(), ct_max_ast_nodes());
                   if chk.shared {
                     CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"))
                   } else {
