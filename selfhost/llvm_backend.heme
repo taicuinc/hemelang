@@ -208,7 +208,11 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
           } else {
           if x.name == "len" { 1 } else {
             if x.name == "concat" || x.name == "substring" || x.name == "byte_string" { 4 } else {
-              if x.name == "print" { 0 } else { llvm_fn_ret(fns, x.name) }
+              if x.name == "print" || x.name == "write_file" { 0 } else {
+                if x.name == "arg_count" { 1 } else {
+                  if x.name == "arg" || x.name == "read_file" { 4 } else { llvm_fn_ret(fns, x.name) }
+                }
+              }
             }
           }
         }
@@ -273,7 +277,23 @@ fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, ar
           if name == "print" {
             { valid: true, ret: 0, symbol: "@heme_print", argc: 1 }
           } else {
-            { valid: false, ret: 0, symbol: "", argc: 0 }
+            if name == "arg_count" {
+              { valid: true, ret: 1, symbol: "@heme_arg_count", argc: 0 }
+            } else {
+              if name == "arg" {
+                { valid: true, ret: 4, symbol: "@heme_arg", argc: 1 }
+              } else {
+                if name == "read_file" {
+                  { valid: true, ret: 4, symbol: "@heme_read_file", argc: 1 }
+                } else {
+                  if name == "write_file" {
+                    { valid: true, ret: 0, symbol: "@heme_write_file", argc: 2 }
+                  } else {
+                    { valid: false, ret: 0, symbol: "", argc: 0 }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -638,7 +658,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       if x.name == "array" {
         llvm_compile_array_new(x.args, env, fns, next)
       } else {
-      if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "print" {
+      if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "print" || x.name == "arg_count" || x.name == "arg" || x.name == "read_file" || x.name == "write_file" {
         llvm_compile_builtin_call(x.name, x.args, env, fns, next)
       } else {
       if x.name == "i32" || x.name == "i64" {
@@ -1090,8 +1110,10 @@ fn llvm_compile_function(fnode: FunctionNode, fns: LlvmFns) -> { out: str, err: 
           } else {
             let fname = if f.name == "main" { "@main" } else { concat("@heme_", f.name) };
             let internal = if f.name == "main" { concat("define ", concat(llvm_type_name(ret), " ")) } else { concat("define internal ", concat(llvm_type_name(ret), " ")) };
+            let params_text = if f.name == "main" { "i32 %argc, i8** %argv" } else { llvm_param_text(f.params, 0, "") };
+            let prologue = if f.name == "main" { "  call void @heme_store_args(i32 %argc, i8** %argv)\n" } else { "" };
             {
-              out: concat(concat(concat(concat(internal, fname), "("), llvm_param_text(f.params, 0, "")), concat(concat(") {\nentry:\n", bound.out), concat(body.out, "}\n\n"))),
+              out: concat(concat(concat(concat(internal, fname), "("), params_text), concat(concat(") {\nentry:\n", prologue), concat(concat(bound.out, body.out), "}\n\n"))),
               err: "",
               failed: false
             }
@@ -1412,6 +1434,105 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  br label %cond\n");
   out = concat(out, "done:\n");
   out = concat(out, "  ret i8* %arr\n");
+  out = concat(out, "}\n");
+  out = concat(out, "@heme_argc = global i32 0\n");
+  out = concat(out, "@heme_argv = global i8** null\n");
+  out = concat(out, "@heme_mode_rb = constant [3 x i8] c\"rb\\00\"\n");
+  out = concat(out, "@heme_mode_wb = constant [3 x i8] c\"wb\\00\"\n");
+  out = concat(out, "\n");
+  out = concat(out, "declare i64 @strlen(i8*)\n");
+  out = concat(out, "declare i8* @fopen(i8*, i8*)\n");
+  out = concat(out, "declare i32 @fclose(i8*)\n");
+  out = concat(out, "declare i32 @fseek(i8*, i64, i32)\n");
+  out = concat(out, "declare i64 @ftell(i8*)\n");
+  out = concat(out, "declare i64 @fread(i8*, i64, i64, i8*)\n");
+  out = concat(out, "declare i64 @fwrite(i8*, i64, i64, i8*)\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_store_args(i32 %argc, i8** %argv) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  store i32 %argc, i32* @heme_argc\n");
+  out = concat(out, "  store i8** %argv, i8*** @heme_argv\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i32 @heme_arg_count() {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %v = load i32, i32* @heme_argc\n");
+  out = concat(out, "  ret i32 %v\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_arg(i32 %index) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %argc = call i32 @heme_arg_count()\n");
+  out = concat(out, "  %ok = icmp ult i32 %index, %argc\n");
+  out = concat(out, "  br i1 %ok, label %valid, label %trap\n");
+  out = concat(out, "valid:\n");
+  out = concat(out, "  %argv = load i8**, i8*** @heme_argv\n");
+  out = concat(out, "  %index64 = zext i32 %index to i64\n");
+  out = concat(out, "  %slot = getelementptr i8*, i8** %argv, i64 %index64\n");
+  out = concat(out, "  %cstr = load i8*, i8** %slot\n");
+  out = concat(out, "  %len64 = call i64 @strlen(i8* %cstr)\n");
+  out = concat(out, "  %len = trunc i64 %len64 to i32\n");
+  out = concat(out, "  %allocsize = add i64 %len64, 5\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
+  out = concat(out, "  store i32 %len, i32* %outlenp\n");
+  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
+  out = concat(out, "  %copy = call i8* @memcpy(i8* %dst, i8* %cstr, i64 %len64)\n");
+  out = concat(out, "  %nulloff = add i64 %len64, 4\n");
+  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  out = concat(out, "  store i8 0, i8* %nulp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "trap:\n");
+  out = concat(out, "  call void @llvm.trap()\n");
+  out = concat(out, "  unreachable\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal i8* @heme_read_file(i8* %path) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %cpath = getelementptr i8, i8* %path, i64 4\n");
+  out = concat(out, "  %mode = getelementptr [3 x i8], [3 x i8]* @heme_mode_rb, i64 0, i64 0\n");
+  out = concat(out, "  %fp = call i8* @fopen(i8* %cpath, i8* %mode)\n");
+  out = concat(out, "  %isnull = icmp eq i8* %fp, null\n");
+  out = concat(out, "  br i1 %isnull, label %trap, label %opened\n");
+  out = concat(out, "opened:\n");
+  out = concat(out, "  %seekend = call i32 @fseek(i8* %fp, i64 0, i32 2)\n");
+  out = concat(out, "  %size64 = call i64 @ftell(i8* %fp)\n");
+  out = concat(out, "  %seekstart = call i32 @fseek(i8* %fp, i64 0, i32 0)\n");
+  out = concat(out, "  %allocsize = add i64 %size64, 5\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %size32 = trunc i64 %size64 to i32\n");
+  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
+  out = concat(out, "  store i32 %size32, i32* %outlenp\n");
+  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 4\n");
+  out = concat(out, "  %got = call i64 @fread(i8* %dst, i64 1, i64 %size64, i8* %fp)\n");
+  out = concat(out, "  %closed = call i32 @fclose(i8* %fp)\n");
+  out = concat(out, "  %nulloff = add i64 %size64, 4\n");
+  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  out = concat(out, "  store i8 0, i8* %nulp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "trap:\n");
+  out = concat(out, "  call void @llvm.trap()\n");
+  out = concat(out, "  unreachable\n");
+  out = concat(out, "}\n");
+  out = concat(out, "\n");
+  out = concat(out, "define internal void @heme_write_file(i8* %path, i8* %bytes) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %cpath = getelementptr i8, i8* %path, i64 4\n");
+  out = concat(out, "  %mode = getelementptr [3 x i8], [3 x i8]* @heme_mode_wb, i64 0, i64 0\n");
+  out = concat(out, "  %fp = call i8* @fopen(i8* %cpath, i8* %mode)\n");
+  out = concat(out, "  %isnull = icmp eq i8* %fp, null\n");
+  out = concat(out, "  br i1 %isnull, label %trap, label %opened\n");
+  out = concat(out, "opened:\n");
+  out = concat(out, "  %len = call i32 @heme_str_len(i8* %bytes)\n");
+  out = concat(out, "  %len64 = zext i32 %len to i64\n");
+  out = concat(out, "  %data = getelementptr i8, i8* %bytes, i64 4\n");
+  out = concat(out, "  %written = call i64 @fwrite(i8* %data, i64 1, i64 %len64, i8* %fp)\n");
+  out = concat(out, "  %closed = call i32 @fclose(i8* %fp)\n");
+  out = concat(out, "  ret void\n");
+  out = concat(out, "trap:\n");
+  out = concat(out, "  call void @llvm.trap()\n");
+  out = concat(out, "  unreachable\n");
   out = concat(out, "}\n");
   out
 }

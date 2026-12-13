@@ -333,6 +333,26 @@ fn main() -> i32 { i32(big(20i64) - 7i64) }
         let _ = fs::remove_file(&binary);
     }
 
+    let io_input = temp_path("selfhost-llvm-io-input");
+    let io_copy = temp_path("selfhost-llvm-io-copy");
+    fs::write(&io_input, "abc\n").unwrap();
+    let io_source = format!("fn main() -> i32 with args, fs, console {{ let text = read_file(arg(1)); print(text); write_file(\"{}\", text); len(text) }}\n", io_copy.display());
+    let input = temp_path("selfhost-llvm-io.heme");
+    let ir = temp_path("selfhost-llvm-io.ll");
+    let binary = temp_path("selfhost-llvm-io-bin");
+    fs::write(&input, io_source).unwrap();
+    assert_eq!(Command::new(&stage).arg(&input).arg(&ir).status().unwrap().code(), Some(0));
+    assert_eq!(Command::new("clang").arg("-O3").arg(&ir).arg("-o").arg(&binary).status().unwrap().code(), Some(0));
+    let output = Command::new(&binary).arg(&io_input).output().unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stdout, b"abc\n");
+    assert_eq!(fs::read(&io_copy).unwrap(), b"abc\n");
+    let _ = fs::remove_file(&io_input);
+    let _ = fs::remove_file(&io_copy);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&ir);
+    let _ = fs::remove_file(&binary);
+
     let _ = fs::remove_file(&stage);
     let _ = fs::remove_file(stage.with_extension("ll"));
 }
