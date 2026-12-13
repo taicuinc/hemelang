@@ -1947,112 +1947,191 @@ fn ct_find_const_def_idx(defs: [mut ConstNode], name: str) -> i32 {
   0 - 1
 }
 
-fn ct_collect_expr_const_deps(expr: ExprNode, defs: [mut ConstNode], module: ModuleNode, visited_fns: [mut str], acc: [mut str]) -> [mut str] {
+fn ct_collect_expr_const_deps(
+  expr: ExprNode,
+  defs: [mut ConstNode],
+  module: ModuleNode,
+  locals: [mut str],
+  visited_fns: [mut str],
+  acc: [mut str]
+) -> { deps: [mut str], visited: [mut str] } {
   match expr {
-    ExprNode::EInt(x) => { acc }
-    ExprNode::EI64(x) => { acc }
-    ExprNode::EBool(x) => { acc }
-    ExprNode::EString(x) => { acc }
+    ExprNode::EInt(x) => { { deps: acc, visited: visited_fns } }
+    ExprNode::EI64(x) => { { deps: acc, visited: visited_fns } }
+    ExprNode::EBool(x) => { { deps: acc, visited: visited_fns } }
+    ExprNode::EString(x) => { { deps: acc, visited: visited_fns } }
     ExprNode::EVar(name) => {
-      if ct_find_const_def_idx(defs, name) >= 0 && !ct_str_in_list(acc, name) {
-        ct_push_str(acc, name)
+      if !ct_str_in_list(locals, name) && ct_find_const_def_idx(defs, name) >= 0 && !ct_str_in_list(acc, name) {
+        { deps: ct_push_str(acc, name), visited: visited_fns }
       } else {
-        acc
+        { deps: acc, visited: visited_fns }
       }
     }
-    ExprNode::EUnary(x) => { ct_collect_expr_const_deps(x.expr, defs, module, visited_fns, acc) }
-    ExprNode::EBinary(x) => { ct_collect_expr_const_deps(x.right, defs, module, visited_fns, ct_collect_expr_const_deps(x.left, defs, module, visited_fns, acc)) }
+    ExprNode::EUnary(x) => { ct_collect_expr_const_deps(x.expr, defs, module, locals, visited_fns, acc) }
+    ExprNode::EBinary(x) => {
+      let r1 = ct_collect_expr_const_deps(x.left, defs, module, locals, visited_fns, acc);
+      ct_collect_expr_const_deps(x.right, defs, module, locals, r1.visited, r1.deps)
+    }
     ExprNode::ECall(x) => {
       let mut out = acc;
+      let mut vis = visited_fns;
       let mut i = 0;
       while i < len(x.args) {
-        out = ct_collect_expr_const_deps(x.args[i], defs, module, visited_fns, out);
+        let r = ct_collect_expr_const_deps(x.args[i], defs, module, locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
         i = i + 1;
       }
-      if !ct_str_in_list(visited_fns, x.name) {
+      if !ct_str_in_list(vis, x.name) {
         match lookup_function(module_functions(module), x.name) {
-          FunctionLookup::FunctionMissing => { out }
+          FunctionLookup::FunctionMissing => { { deps: out, visited: vis } }
           FunctionLookup::FunctionFound(fn_node) => {
             match fn_node {
               FunctionNode::Function(f) => {
-                ct_collect_stmts_const_deps(f.body, defs, module, ct_push_str(visited_fns, x.name), out)
+                let mut fn_locals = empty_strings();
+                let mut p = 0;
+                while p < len(f.params) {
+                  match f.params[p] {
+                    ParamNode::Param(pm) => { fn_locals = ct_push_str(fn_locals, pm.name); }
+                  };
+                  p = p + 1;
+                }
+                ct_collect_stmts_const_deps(f.body, defs, module, fn_locals, ct_push_str(vis, x.name), out)
               }
             }
           }
         }
       } else {
-        out
+        { deps: out, visited: vis }
       }
     }
     ExprNode::EIf(x) => {
-      let a1 = ct_collect_expr_const_deps(x.cond, defs, module, visited_fns, acc);
-      let a2 = ct_collect_stmts_const_deps(x.then_body, defs, module, visited_fns, a1);
-      ct_collect_stmts_const_deps(x.else_body, defs, module, visited_fns, a2)
+      let r1 = ct_collect_expr_const_deps(x.cond, defs, module, locals, visited_fns, acc);
+      let r2 = ct_collect_stmts_const_deps(x.then_body, defs, module, locals, r1.visited, r1.deps);
+      ct_collect_stmts_const_deps(x.else_body, defs, module, locals, r2.visited, r2.deps)
     }
     ExprNode::EArray(xs) => {
       let mut out = acc;
+      let mut vis = visited_fns;
       let mut i = 0;
       while i < len(xs) {
-        out = ct_collect_expr_const_deps(xs[i], defs, module, visited_fns, out);
+        let r = ct_collect_expr_const_deps(xs[i], defs, module, locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
         i = i + 1;
       }
-      out
+      { deps: out, visited: vis }
     }
-    ExprNode::EIndex(x) => { ct_collect_expr_const_deps(x.index, defs, module, visited_fns, ct_collect_expr_const_deps(x.target, defs, module, visited_fns, acc)) }
-    ExprNode::ETupleIndex(x) => { ct_collect_expr_const_deps(x.target, defs, module, visited_fns, acc) }
+    ExprNode::EIndex(x) => {
+      let r1 = ct_collect_expr_const_deps(x.target, defs, module, locals, visited_fns, acc);
+      ct_collect_expr_const_deps(x.index, defs, module, locals, r1.visited, r1.deps)
+    }
+    ExprNode::ETupleIndex(x) => { ct_collect_expr_const_deps(x.target, defs, module, locals, visited_fns, acc) }
     ExprNode::ERecord(fs) => {
       let mut out = acc;
+      let mut vis = visited_fns;
       let mut i = 0;
       while i < len(fs) {
         match fs[i] {
-          RecordFieldNode::RecordField(f) => { out = ct_collect_expr_const_deps(f.value, defs, module, visited_fns, out); }
+          RecordFieldNode::RecordField(f) => {
+            let r = ct_collect_expr_const_deps(f.value, defs, module, locals, vis, out);
+            out = r.deps;
+            vis = r.visited;
+          }
         };
         i = i + 1;
       }
-      out
+      { deps: out, visited: vis }
     }
-    ExprNode::EField(x) => { ct_collect_expr_const_deps(x.target, defs, module, visited_fns, acc) }
-    ExprNode::EEnumConstruct(x) => { if x.has_payload { ct_collect_expr_const_deps(x.payload, defs, module, visited_fns, acc) } else { acc } }
+    ExprNode::EField(x) => { ct_collect_expr_const_deps(x.target, defs, module, locals, visited_fns, acc) }
+    ExprNode::EEnumConstruct(x) => {
+      if x.has_payload {
+        ct_collect_expr_const_deps(x.payload, defs, module, locals, visited_fns, acc)
+      } else {
+        { deps: acc, visited: visited_fns }
+      }
+    }
     ExprNode::EMatch(x) => {
-      let mut out = ct_collect_expr_const_deps(x.scrutinee, defs, module, visited_fns, acc);
+      let r0 = ct_collect_expr_const_deps(x.scrutinee, defs, module, locals, visited_fns, acc);
+      let mut out = r0.deps;
+      let mut vis = r0.visited;
       let mut i = 0;
       while i < len(x.arms) {
         match x.arms[i] {
-          MatchArmNode::Arm(a) => { out = ct_collect_stmts_const_deps(a.body, defs, module, visited_fns, out); }
+          MatchArmNode::Arm(a) => {
+            let arm_locals = if a.has_binding { ct_push_str(locals, a.binding) } else { locals };
+            let r = ct_collect_stmts_const_deps(a.body, defs, module, arm_locals, vis, out);
+            out = r.deps;
+            vis = r.visited;
+          }
         };
         i = i + 1;
       }
-      out
+      { deps: out, visited: vis }
     }
-    ExprNode::EComptime(x) => { ct_collect_stmts_const_deps(x.body, defs, module, visited_fns, acc) }
+    ExprNode::EComptime(x) => { ct_collect_stmts_const_deps(x.body, defs, module, locals, visited_fns, acc) }
   }
 }
 
-fn ct_collect_stmts_const_deps(stmts: [mut StmtNode], defs: [mut ConstNode], module: ModuleNode, visited_fns: [mut str], acc: [mut str]) -> [mut str] {
+fn ct_collect_stmts_const_deps(
+  stmts: [mut StmtNode],
+  defs: [mut ConstNode],
+  module: ModuleNode,
+  locals: [mut str],
+  visited_fns: [mut str],
+  acc: [mut str]
+) -> { deps: [mut str], visited: [mut str] } {
   let mut out = acc;
+  let mut vis = visited_fns;
+  let mut cur_locals = locals;
   let mut i = 0;
   while i < len(stmts) {
     match stmts[i] {
-      StmtNode::SLet(x) => { out = ct_collect_expr_const_deps(x.value, defs, module, visited_fns, out); }
-      StmtNode::SExpr(x) => { out = ct_collect_expr_const_deps(x, defs, module, visited_fns, out); }
-      StmtNode::SFinal(x) => { out = ct_collect_expr_const_deps(x, defs, module, visited_fns, out); }
-      StmtNode::SAssign(x) => { out = ct_collect_expr_const_deps(x.value, defs, module, visited_fns, out); }
-      StmtNode::SIndexAssign(x) => {
-        out = ct_collect_expr_const_deps(x.target, defs, module, visited_fns, out);
-        out = ct_collect_expr_const_deps(x.index, defs, module, visited_fns, out);
-        out = ct_collect_expr_const_deps(x.value, defs, module, visited_fns, out);
+      StmtNode::SLet(x) => {
+        let r = ct_collect_expr_const_deps(x.value, defs, module, cur_locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
+        cur_locals = ct_push_str(cur_locals, x.name);
       }
-      StmtNode::SReturn(x) => { out = ct_collect_expr_const_deps(x, defs, module, visited_fns, out); }
+      StmtNode::SExpr(x) => {
+        let r = ct_collect_expr_const_deps(x, defs, module, cur_locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
+      }
+      StmtNode::SFinal(x) => {
+        let r = ct_collect_expr_const_deps(x, defs, module, cur_locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
+      }
+      StmtNode::SAssign(x) => {
+        let r = ct_collect_expr_const_deps(x.value, defs, module, cur_locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
+      }
+      StmtNode::SIndexAssign(x) => {
+        let r1 = ct_collect_expr_const_deps(x.target, defs, module, cur_locals, vis, out);
+        let r2 = ct_collect_expr_const_deps(x.index, defs, module, cur_locals, r1.visited, r1.deps);
+        let r3 = ct_collect_expr_const_deps(x.value, defs, module, cur_locals, r2.visited, r2.deps);
+        out = r3.deps;
+        vis = r3.visited;
+      }
+      StmtNode::SReturn(x) => {
+        let r = ct_collect_expr_const_deps(x, defs, module, cur_locals, vis, out);
+        out = r.deps;
+        vis = r.visited;
+      }
       StmtNode::SWhile(x) => {
-        out = ct_collect_expr_const_deps(x.cond, defs, module, visited_fns, out);
-        out = ct_collect_stmts_const_deps(x.body, defs, module, visited_fns, out);
+        let r1 = ct_collect_expr_const_deps(x.cond, defs, module, cur_locals, vis, out);
+        let r2 = ct_collect_stmts_const_deps(x.body, defs, module, cur_locals, r1.visited, r1.deps);
+        out = r2.deps;
+        vis = r2.visited;
       }
       StmtNode::SBreak => { }
       StmtNode::SContinue => { }
     };
     i = i + 1;
   }
-  out
+  { deps: out, visited: vis }
 }
 
 fn ct_eval_const_by_name(
@@ -2085,7 +2164,8 @@ fn ct_eval_const_by_name(
         return CtConstEvalResult::CtConstErr(ct_err(origins, def.span, concat("circular const dependency involving ", def.name)));
       } else { };
       let next_visiting = ct_push_str(visiting, def.name);
-      let deps = ct_collect_expr_const_deps(def.value, defs, module, empty_strings(), empty_strings());
+      let dep_res = ct_collect_expr_const_deps(def.value, defs, module, empty_strings(), empty_strings(), empty_strings());
+      let deps = dep_res.deps;
       let mut cur_consts = consts;
       let mut cur_origins = origins;
       let mut cur_fuel = fuel;
