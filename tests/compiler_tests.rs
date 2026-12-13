@@ -11,18 +11,6 @@ fn run_executable(path: &PathBuf) -> ExitStatus {
     run_executable_with_args(path, &[])
 }
 
-fn run_executable_with_args(path: &PathBuf, args: &[&str]) -> ExitStatus {
-    for attempt in 0..50 {
-        match Command::new(path).args(args).status() {
-            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            result => return result.unwrap(),
-        }
-    }
-    unreachable!()
-}
-
 fn run_executable_output(path: &PathBuf) -> Output {
     for attempt in 0..50 {
         match Command::new(path).output() {
@@ -3233,7 +3221,10 @@ fn main() -> i32 with args {
     for (start, limit) in cases {
         let start_arg = start.to_string();
         let limit_arg = limit.to_string();
-        let status = run_executable_with_args(&llvm_bin, &[&start_arg, &limit_arg]);
+        let status = run_executable_with_args(
+            &llvm_bin,
+            &[std::ffi::OsStr::new(&start_arg), std::ffi::OsStr::new(&limit_arg)],
+        );
         assert_eq!(
             status.code(),
             Some(reference(start, limit)),
@@ -3350,7 +3341,10 @@ fn main() -> i32 with args {
     for (start, limit) in cases {
         let start_arg = start.to_string();
         let limit_arg = limit.to_string();
-        let status = run_executable_with_args(&native_bin, &[&start_arg, &limit_arg]);
+        let status = run_executable_with_args(
+            &native_bin,
+            &[std::ffi::OsStr::new(&start_arg), std::ffi::OsStr::new(&limit_arg)],
+        );
         assert_eq!(
             status.code(),
             Some(reference(start, limit)),
