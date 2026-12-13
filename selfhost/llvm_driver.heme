@@ -1,0 +1,33 @@
+import "typecheck";
+import "llvm_backend";
+
+fn compile_file(path: str) -> LlvmResult with fs {
+  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
+    ModuleLoadResult::ModuleLoadError(message) => { LlvmResult::LlvmError(message) }
+    ModuleLoadResult::ModuleLoadOk(loaded) => {
+      match check_module(loaded.module) {
+        CheckResult::CheckError(message) => { LlvmResult::LlvmError(message) }
+        CheckResult::CheckOk => { compile_scalar_llvm(loaded.module) }
+      }
+    }
+  }
+}
+
+fn main() -> i32 with args, fs, console {
+  if arg_count() < 3 {
+    print("usage: heme-llvm-stage1 <input.heme> <output.ll>\n");
+    1
+  } else {
+    match compile_file(arg(1)) {
+      LlvmResult::LlvmError(message) => {
+        print(concat(concat("error: ", message), "\n"));
+        1
+      }
+      LlvmResult::LlvmOk(ir) => {
+        write_file(arg(2), ir);
+        print(concat(concat("wrote ", arg(2)), "\n"));
+        0
+      }
+    }
+  }
+}

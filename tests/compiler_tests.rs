@@ -289,6 +289,47 @@ fn llvm_backend_compiles_selfhosted_wasm_driver() {
     let _ = fs::remove_file(stage.with_extension("ll"));
 }
 
+
+#[test]
+fn self_hosted_llvm_backend_emits_scalar_control_flow() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let stage = temp_path("selfhost-llvm-driver");
+    write_llvm_executable(&module, &stage).unwrap();
+
+    for (source, expected) in [
+        ("fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn main() -> i32 { fib(10) }
+", 55),
+        ("fn main() -> i32 { let mut i = 0; while i < 5 { i = i + 1; if i == 3 { break; } else { 0 }; } i }
+", 3),
+        ("fn alpha(c: i32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+fn main() -> i32 { if alpha(102) { 42 } else { 1 } }
+", 42),
+    ] {
+        let input = temp_path("selfhost-llvm-input.heme");
+        let ir = temp_path("selfhost-llvm-output.ll");
+        let binary = temp_path("selfhost-llvm-output-bin");
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&stage).arg(&input).arg(&ir).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let ir_text = fs::read_to_string(&ir).unwrap();
+        assert!(ir_text.contains("target triple"));
+        let status = Command::new("clang").arg("-O3").arg(&ir).arg("-o").arg(&binary).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(run_executable(&binary).code(), Some(expected));
+        let _ = fs::remove_file(&input);
+        let _ = fs::remove_file(&ir);
+        let _ = fs::remove_file(&binary);
+    }
+
+    let _ = fs::remove_file(&stage);
+    let _ = fs::remove_file(stage.with_extension("ll"));
+}
+
 #[test]
 fn wasm_backend_emits_valid_module_header() {
     let source = r#"

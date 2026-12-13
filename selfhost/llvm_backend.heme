@@ -1,0 +1,715 @@
+import "parser";
+
+enum LlvmResult {
+  LlvmOk(str),
+  LlvmError(str)
+}
+
+enum LlvmEnv {
+  LEmpty,
+  LCons({ name: str, ptr: str, typ: i32, parent: LlvmEnv })
+}
+
+enum LlvmFns {
+  FEmpty,
+  FCons({ name: str, ret: i32, param_count: i32, parent: LlvmFns })
+}
+
+fn int_to_string(n: i32) -> str {
+  if n < 0 {
+    concat("-", int_to_string(0 - n))
+  } else {
+    if n < 10 {
+      byte_string(48 + n)
+    } else {
+      concat(int_to_string(n / 10), byte_string(48 + (n % 10)))
+    }
+  }
+}
+
+fn llvm_type_code(typ: TypeNode) -> i32 {
+  match typ {
+    TypeNode::TI32 => { 1 }
+    TypeNode::TI64 => { -1 }
+    TypeNode::TBool => { 3 }
+    TypeNode::TStr => { -1 }
+    TypeNode::TUnit => { 0 }
+    TypeNode::TNever => { 0 }
+    TypeNode::TArray(x) => { -1 }
+    TypeNode::TSlice(x) => { -1 }
+    TypeNode::TMutSlice(x) => { -1 }
+    TypeNode::TTuple(x) => { -1 }
+    TypeNode::TRecord(x) => { -1 }
+    TypeNode::TEnum(x) => { -1 }
+  }
+}
+
+fn llvm_type_name(code: i32) -> str {
+  if code == 1 {
+    "i32"
+  } else {
+    if code == 3 {
+      "i1"
+    } else {
+      "void"
+    }
+  }
+}
+
+fn llvm_scan_fns(functions: [mut FunctionNode], index: i32, out: LlvmFns) -> LlvmFns {
+  if index < len(functions) {
+    match functions[index] {
+      FunctionNode::Function(f) => {
+        llvm_scan_fns(functions, index + 1, LlvmFns::FCons({ name: f.name, ret: llvm_type_code(f.return_type), param_count: len(f.params), parent: out }))
+      }
+    }
+  } else {
+    out
+  }
+}
+
+fn llvm_fn_ret(fns: LlvmFns, name: str) -> i32 {
+  match fns {
+    LlvmFns::FEmpty => { -2 }
+    LlvmFns::FCons(f) => {
+      if f.name == name { f.ret } else { llvm_fn_ret(f.parent, name) }
+    }
+  }
+}
+
+fn llvm_fn_params(fns: LlvmFns, name: str) -> i32 {
+  match fns {
+    LlvmFns::FEmpty => { -1 }
+    LlvmFns::FCons(f) => {
+      if f.name == name { f.param_count } else { llvm_fn_params(f.parent, name) }
+    }
+  }
+}
+
+fn llvm_lookup(env: LlvmEnv, name: str) -> { found: bool, ptr: str, typ: i32 } {
+  match env {
+    LlvmEnv::LEmpty => { { found: false, ptr: "", typ: 0 } }
+    LlvmEnv::LCons(x) => {
+      if x.name == name {
+        { found: true, ptr: x.ptr, typ: x.typ }
+      } else {
+        llvm_lookup(x.parent, name)
+      }
+    }
+  }
+}
+
+fn llvm_temp(prefix: str, id: i32) -> str {
+  concat(concat("%", prefix), int_to_string(id))
+}
+
+fn llvm_label(id: i32) -> str {
+  concat("bb", int_to_string(id))
+}
+
+fn llvm_expr_error(next: i32, err: str) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  { out: "", next: next, value: "0", typ: 0, err: err, failed: true, terminated: false }
+}
+
+fn llvm_stmt_error(next: i32, env: LlvmEnv, err: str) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  { out: "", next: next, env: env, value: "0", typ: 0, err: err, failed: true, terminated: false }
+}
+
+fn llvm_unsupported_expr(next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  llvm_expr_error(next, "self-hosted LLVM emitter only supports scalar i32/bool expressions")
+}
+
+fn llvm_infer_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: LlvmFns) -> i32 {
+  if index < len(stmts) {
+    match stmts[index] {
+      StmtNode::SLet(x) => {
+        let inferred = if x.has_type { llvm_type_code(x.typ) } else { llvm_infer_expr(x.value, env, fns) };
+        llvm_infer_block(stmts, index + 1, LlvmEnv::LCons({ name: x.name, ptr: "", typ: inferred, parent: env }), fns)
+      }
+      StmtNode::SExpr(x) => { llvm_infer_block(stmts, index + 1, env, fns) }
+      StmtNode::SFinal(x) => { llvm_infer_expr(x, env, fns) }
+      StmtNode::SAssign(x) => { llvm_infer_block(stmts, index + 1, env, fns) }
+      StmtNode::SIndexAssign(x) => { llvm_infer_block(stmts, index + 1, env, fns) }
+      StmtNode::SReturn(x) => { llvm_infer_expr(x, env, fns) }
+      StmtNode::SWhile(x) => { llvm_infer_block(stmts, index + 1, env, fns) }
+      StmtNode::SBreak => { llvm_infer_block(stmts, index + 1, env, fns) }
+      StmtNode::SContinue => { llvm_infer_block(stmts, index + 1, env, fns) }
+    }
+  } else {
+    0
+  }
+}
+
+fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
+  match expr {
+    ExprNode::EInt(x) => { 1 }
+    ExprNode::EI64(x) => { -1 }
+    ExprNode::EBool(x) => { 3 }
+    ExprNode::EString(x) => { -1 }
+    ExprNode::EVar(name) => {
+      let found = llvm_lookup(env, name);
+      if found.found { found.typ } else { -1 }
+    }
+    ExprNode::EUnary(x) => {
+      if x.op == "!" { 3 } else { llvm_infer_expr(x.expr, env, fns) }
+    }
+    ExprNode::EBinary(x) => {
+      if x.op == "==" || x.op == "!=" || x.op == "<" || x.op == "<=" || x.op == ">" || x.op == ">=" || x.op == "&&" || x.op == "||" {
+        3
+      } else {
+        llvm_infer_expr(x.left, env, fns)
+      }
+    }
+    ExprNode::ECall(x) => { llvm_fn_ret(fns, x.name) }
+    ExprNode::EIf(x) => {
+      let then_type = llvm_infer_block(x.then_body, 0, env, fns);
+      if then_type == 0 { llvm_infer_block(x.else_body, 0, env, fns) } else { then_type }
+    }
+    ExprNode::EArray(xs) => { -1 }
+    ExprNode::EIndex(x) => { -1 }
+    ExprNode::ETupleIndex(x) => { -1 }
+    ExprNode::ERecord(xs) => { -1 }
+    ExprNode::EField(x) => { -1 }
+    ExprNode::EEnumConstruct(x) => { -1 }
+    ExprNode::EMatch(x) => { -1 }
+  }
+}
+
+fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  match expr {
+    ExprNode::EInt(value) => {
+      { out: "", next: next, value: int_to_string(value), typ: 1, err: "", failed: false, terminated: false }
+    }
+    ExprNode::EI64(value) => { llvm_expr_error(next, "self-hosted LLVM emitter does not support i64 yet") }
+    ExprNode::EBool(value) => {
+      if value {
+        { out: "", next: next, value: "true", typ: 3, err: "", failed: false, terminated: false }
+      } else {
+        { out: "", next: next, value: "false", typ: 3, err: "", failed: false, terminated: false }
+      }
+    }
+    ExprNode::EString(value) => { llvm_expr_error(next, "self-hosted LLVM emitter does not support strings yet") }
+    ExprNode::EVar(name) => {
+      let found = llvm_lookup(env, name);
+      if found.found {
+        let temp = llvm_temp("t", next);
+        let ty = llvm_type_name(found.typ);
+        {
+          out: concat(concat(concat(concat(concat(concat(concat("  ", temp), " = load "), ty), ", "), ty), "* "), concat(found.ptr, "\n")),
+          next: next + 1,
+          value: temp,
+          typ: found.typ,
+          err: "",
+          failed: false,
+          terminated: false
+        }
+      } else {
+        llvm_expr_error(next, concat("unknown variable ", name))
+      }
+    }
+    ExprNode::EUnary(x) => {
+      let inner = llvm_compile_expr(x.expr, env, fns, next);
+      if inner.failed {
+        inner
+      } else {
+        let temp = llvm_temp("t", inner.next);
+        if x.op == "!" {
+          {
+            out: concat(inner.out, concat(concat(concat("  ", temp), " = xor i1 "), concat(inner.value, ", true\n"))),
+            next: inner.next + 1,
+            value: temp,
+            typ: 3,
+            err: "",
+            failed: false,
+            terminated: false
+          }
+        } else {
+          if x.op == "-" {
+            {
+              out: concat(inner.out, concat(concat(concat("  ", temp), " = sub i32 0, "), concat(inner.value, "\n"))),
+              next: inner.next + 1,
+              value: temp,
+              typ: 1,
+              err: "",
+              failed: false,
+              terminated: false
+            }
+          } else {
+            llvm_expr_error(inner.next, concat("unsupported unary operator ", x.op))
+          }
+        }
+      }
+    }
+    ExprNode::EBinary(x) => {
+      if x.op == "&&" {
+        let then_body = array(1, StmtNode::SFinal(x.right));
+        let else_body = array(1, StmtNode::SFinal(ExprNode::EBool(false)));
+        llvm_compile_expr(ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
+      } else {
+      if x.op == "||" {
+        let then_body = array(1, StmtNode::SFinal(ExprNode::EBool(true)));
+        let else_body = array(1, StmtNode::SFinal(x.right));
+        llvm_compile_expr(ExprNode::EIf({ cond: x.left, then_body: then_body, else_body: else_body }), env, fns, next)
+      } else {
+        let left = llvm_compile_expr(x.left, env, fns, next);
+        if left.failed {
+          left
+        } else {
+          let right = llvm_compile_expr(x.right, env, fns, left.next);
+          if right.failed {
+            right
+          } else {
+            let temp = llvm_temp("t", right.next);
+            let ty = llvm_type_name(left.typ);
+            let opname = if x.op == "+" { "add" } else {
+              if x.op == "-" { "sub" } else {
+                if x.op == "*" { "mul" } else {
+                  if x.op == "/" { "sdiv" } else {
+                    if x.op == "%" { "srem" } else {
+                      if x.op == "&" { "and" } else {
+                        if x.op == "|" { "or" } else {
+                          if x.op == "^" { "xor" } else {
+                            if x.op == "<<" { "shl" } else {
+                              if x.op == ">>" { "ashr" } else { "" }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            };
+            if len(opname) != 0 {
+              {
+                out: concat(concat(left.out, right.out), concat(concat(concat(concat(concat(concat("  ", temp), " = "), opname), " "), concat(ty, " ")), concat(concat(left.value, ", "), concat(right.value, "\n")))),
+                next: right.next + 1,
+                value: temp,
+                typ: left.typ,
+                err: "",
+                failed: false,
+                terminated: false
+              }
+            } else {
+              let predicate = if x.op == "==" { "eq" } else {
+                if x.op == "!=" { "ne" } else {
+                  if x.op == "<" { "slt" } else {
+                    if x.op == "<=" { "sle" } else {
+                      if x.op == ">" { "sgt" } else {
+                        if x.op == ">=" { "sge" } else { "" }
+                      }
+                    }
+                  }
+                }
+              };
+              if len(predicate) == 0 {
+                llvm_expr_error(right.next, concat("unsupported binary operator ", x.op))
+              } else {
+                {
+                  out: concat(concat(left.out, right.out), concat(concat(concat(concat(concat("  ", temp), " = icmp "), predicate), " "), concat(concat(concat(ty, " "), concat(left.value, ", ")), concat(right.value, "\n")))),
+                  next: right.next + 1,
+                  value: temp,
+                  typ: 3,
+                  err: "",
+                  failed: false,
+                  terminated: false
+                }
+              }
+            }
+          }
+        }
+      }
+      }
+    }
+    ExprNode::ECall(x) => {
+      let ret = llvm_fn_ret(fns, x.name);
+      if ret < 0 {
+        llvm_expr_error(next, concat("unknown or unsupported function ", x.name))
+      } else {
+        if ret == 0 {
+          llvm_expr_error(next, "self-hosted LLVM emitter does not support unit calls yet")
+        } else {
+          if len(x.args) != llvm_fn_params(fns, x.name) {
+            llvm_expr_error(next, concat("wrong argument count for ", x.name))
+          } else {
+            let mut out = "";
+            let mut operands = "";
+            let mut argnext = next;
+            let mut failed = false;
+            let mut error = "";
+            let mut i = 0;
+            while i < len(x.args) && !failed {
+              let compiled = llvm_compile_expr(x.args[i], env, fns, argnext);
+              if compiled.failed {
+                failed = true;
+                error = compiled.err;
+              } else {
+                out = concat(out, compiled.out);
+                argnext = compiled.next;
+                let piece = concat(concat(llvm_type_name(compiled.typ), " "), compiled.value);
+                if i == 0 { operands = piece; } else { operands = concat(operands, concat(", ", piece)); };
+              };
+              i = i + 1;
+            }
+            if failed {
+              llvm_expr_error(argnext, error)
+            } else {
+              let temp = llvm_temp("t", argnext);
+              let fname = if x.name == "main" { "@main" } else { concat("@heme_", x.name) };
+              {
+                out: concat(out, concat(concat(concat(concat(concat(concat("  ", temp), " = call "), llvm_type_name(ret)), " "), fname), concat(concat("(", operands), ")\n"))),
+                next: argnext + 1,
+                value: temp,
+                typ: ret,
+                err: "",
+                failed: false,
+                terminated: false
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EIf(x) => {
+      let result_type = llvm_infer_expr(expr, env, fns);
+      if result_type < 0 {
+        llvm_expr_error(next, "unsupported typed if expression")
+      } else {
+        let cond = llvm_compile_expr(x.cond, env, fns, next + 3);
+        if cond.failed {
+          cond
+        } else {
+          let then_label = llvm_label(next);
+          let else_label = llvm_label(next + 1);
+          let merge_label = llvm_label(next + 2);
+          let result_ptr = if result_type == 0 { "" } else { llvm_temp("s", cond.next) };
+          let alloca_next = if result_type == 0 { cond.next } else { cond.next + 1 };
+          let alloca_out = if result_type == 0 { "" } else {
+            concat(concat(concat(concat("  ", result_ptr), " = alloca "), llvm_type_name(result_type)), "\n")
+          };
+          let then_part = llvm_compile_block(x.then_body, 0, env, fns, alloca_next, false);
+          if then_part.failed {
+            llvm_expr_error(then_part.next, then_part.err)
+          } else {
+            let else_part = llvm_compile_block(x.else_body, 0, env, fns, then_part.next, false);
+            if else_part.failed {
+              llvm_expr_error(else_part.next, else_part.err)
+            } else {
+              let mut out = concat(alloca_out, cond.out);
+              out = concat(out, concat(concat(concat(concat("  br i1 ", cond.value), ", label %"), then_label), concat(", label %", concat(else_label, "\n"))));
+              out = concat(out, concat(then_label, ":\n"));
+              out = concat(out, then_part.out);
+              if !then_part.terminated {
+                if result_type != 0 {
+                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(then_part.value, ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                } else {
+                };
+                out = concat(out, concat("  br label %", concat(merge_label, "\n")));
+              } else {
+              };
+              out = concat(out, concat(else_label, ":\n"));
+              out = concat(out, else_part.out);
+              if !else_part.terminated {
+                if result_type != 0 {
+                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(else_part.value, ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                } else {
+                };
+                out = concat(out, concat("  br label %", concat(merge_label, "\n")));
+              } else {
+              };
+              out = concat(out, concat(merge_label, ":\n"));
+              if result_type == 0 {
+                { out: out, next: else_part.next, value: "0", typ: 0, err: "", failed: false, terminated: then_part.terminated && else_part.terminated }
+              } else {
+                let temp = llvm_temp("t", else_part.next);
+                {
+                  out: concat(out, concat(concat(concat(concat("  ", temp), " = load "), llvm_type_name(result_type)), concat(concat(", ", concat(llvm_type_name(result_type), "* ")), concat(result_ptr, "\n")))),
+                  next: else_part.next + 1,
+                  value: temp,
+                  typ: result_type,
+                  err: "",
+                  failed: false,
+                  terminated: false
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EArray(xs) => { llvm_unsupported_expr(next) }
+    ExprNode::EIndex(x) => { llvm_unsupported_expr(next) }
+    ExprNode::ETupleIndex(x) => { llvm_unsupported_expr(next) }
+    ExprNode::ERecord(xs) => { llvm_unsupported_expr(next) }
+    ExprNode::EField(x) => { llvm_unsupported_expr(next) }
+    ExprNode::EEnumConstruct(x) => { llvm_unsupported_expr(next) }
+    ExprNode::EMatch(x) => { llvm_unsupported_expr(next) }
+  }
+}
+
+fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  match stmt {
+    StmtNode::SLet(x) => {
+      let value_type = if x.has_type { llvm_type_code(x.typ) } else { llvm_infer_expr(x.value, env, fns) };
+      if value_type <= 0 {
+        llvm_stmt_error(next, env, "self-hosted LLVM emitter only supports scalar local variables")
+      } else {
+        let ptr = llvm_temp("s", next);
+        let ty = llvm_type_name(value_type);
+        let alloca_out = concat(concat(concat(concat("  ", ptr), " = alloca "), ty), "\n");
+        let value = llvm_compile_expr(x.value, env, fns, next + 1);
+        if value.failed {
+          llvm_stmt_error(value.next, env, value.err)
+        } else {
+          {
+            out: concat(concat(alloca_out, value.out), concat(concat(concat(concat("  store ", ty), " "), concat(value.value, ", ")), concat(concat(ty, "* "), concat(ptr, "\n")))),
+            next: value.next,
+            env: LlvmEnv::LCons({ name: x.name, ptr: ptr, typ: value_type, parent: env }),
+            value: "0",
+            typ: 0,
+            err: "",
+            failed: false,
+            terminated: false
+          }
+        }
+      }
+    }
+    StmtNode::SExpr(x) => {
+      let compiled = llvm_compile_expr(x, env, fns, next);
+      if compiled.failed {
+        llvm_stmt_error(compiled.next, env, compiled.err)
+      } else {
+        { out: compiled.out, next: compiled.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: compiled.terminated }
+      }
+    }
+    StmtNode::SFinal(x) => {
+      let compiled = llvm_compile_expr(x, env, fns, next);
+      if compiled.failed {
+        llvm_stmt_error(compiled.next, env, compiled.err)
+      } else {
+        if tail_result {
+          {
+            out: concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))),
+            next: compiled.next,
+            env: env,
+            value: compiled.value,
+            typ: compiled.typ,
+            err: "",
+            failed: false,
+            terminated: true
+          }
+        } else {
+          { out: compiled.out, next: compiled.next, env: env, value: compiled.value, typ: compiled.typ, err: "", failed: false, terminated: compiled.terminated }
+        }
+      }
+    }
+    StmtNode::SAssign(x) => {
+      let found = llvm_lookup(env, x.name);
+      if !found.found {
+        llvm_stmt_error(next, env, concat("unknown mutable variable ", x.name))
+      } else {
+        let value = llvm_compile_expr(x.value, env, fns, next);
+        if value.failed {
+          llvm_stmt_error(value.next, env, value.err)
+        } else {
+          let ty = llvm_type_name(found.typ);
+          {
+            out: concat(value.out, concat(concat(concat(concat("  store ", ty), " "), concat(value.value, ", ")), concat(concat(ty, "* "), concat(found.ptr, "\n")))),
+            next: value.next,
+            env: env,
+            value: "0",
+            typ: 0,
+            err: "",
+            failed: false,
+            terminated: false
+          }
+        }
+      }
+    }
+    StmtNode::SIndexAssign(x) => { llvm_stmt_error(next, env, "self-hosted LLVM emitter does not support arrays yet") }
+    StmtNode::SReturn(x) => {
+      let compiled = llvm_compile_expr(x, env, fns, next);
+      if compiled.failed {
+        llvm_stmt_error(compiled.next, env, compiled.err)
+      } else {
+        {
+          out: concat(compiled.out, concat(concat(concat("  ret ", llvm_type_name(compiled.typ)), " "), concat(compiled.value, "\n"))),
+          next: compiled.next,
+          env: env,
+          value: compiled.value,
+          typ: compiled.typ,
+          err: "",
+          failed: false,
+          terminated: true
+        }
+      }
+    }
+    StmtNode::SWhile(x) => {
+      let cond_label = llvm_label(next);
+      let body_label = llvm_label(next + 1);
+      let end_label = llvm_label(next + 2);
+      let cond = llvm_compile_expr(x.cond, env, fns, next + 3);
+      if cond.failed {
+        llvm_stmt_error(cond.next, env, cond.err)
+      } else {
+        let loop_env = LlvmEnv::LCons({ name: "$break", ptr: end_label, typ: 0, parent: LlvmEnv::LCons({ name: "$continue", ptr: cond_label, typ: 0, parent: env }) });
+        let body = llvm_compile_block(x.body, 0, loop_env, fns, cond.next, false);
+        if body.failed {
+          llvm_stmt_error(body.next, env, body.err)
+        } else {
+          let mut out = concat("  br label %", concat(cond_label, "\n"));
+          out = concat(out, concat(cond_label, ":\n"));
+          out = concat(out, cond.out);
+          out = concat(out, concat(concat(concat(concat("  br i1 ", cond.value), ", label %"), body_label), concat(", label %", concat(end_label, "\n"))));
+          out = concat(out, concat(body_label, ":\n"));
+          out = concat(out, body.out);
+          if !body.terminated {
+            out = concat(out, concat("  br label %", concat(cond_label, "\n")));
+          } else {
+          };
+          out = concat(out, concat(end_label, ":\n"));
+          { out: out, next: body.next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: false }
+        }
+      }
+    }
+    StmtNode::SBreak => {
+      let found = llvm_lookup(env, "$break");
+      if !found.found {
+        llvm_stmt_error(next, env, "break outside loop")
+      } else {
+        { out: concat("  br label %", concat(found.ptr, "\n")), next: next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: true }
+      }
+    }
+    StmtNode::SContinue => {
+      let found = llvm_lookup(env, "$continue");
+      if !found.found {
+        llvm_stmt_error(next, env, "continue outside loop")
+      } else {
+        { out: concat("  br label %", concat(found.ptr, "\n")), next: next, env: env, value: "0", typ: 0, err: "", failed: false, terminated: true }
+      }
+    }
+  }
+}
+
+fn llvm_compile_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { out: str, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let mut out = "";
+  let mut current_env = env;
+  let mut current_next = next;
+  let mut value = "0";
+  let mut typ = 0;
+  let mut failed = false;
+  let mut error = "";
+  let mut terminated = false;
+  let mut i = index;
+  while i < len(stmts) && !failed && !terminated {
+    let compiled = llvm_compile_stmt(stmts[i], current_env, fns, current_next, tail_result);
+    if compiled.failed {
+      failed = true;
+      error = compiled.err;
+    } else {
+      out = concat(out, compiled.out);
+      current_next = compiled.next;
+      current_env = compiled.env;
+      value = compiled.value;
+      typ = compiled.typ;
+      terminated = compiled.terminated;
+    };
+    i = i + 1;
+  }
+  { out: out, next: current_next, env: current_env, value: value, typ: typ, err: error, failed: failed, terminated: terminated }
+}
+
+fn llvm_param_text(params: [mut ParamNode], index: i32, out: str) -> str {
+  if index < len(params) {
+    match params[index] {
+      ParamNode::Param(p) => {
+        let piece = concat(concat(llvm_type_name(llvm_type_code(p.typ)), " %arg_"), p.name);
+        let joined = if index == 0 { piece } else { concat(out, concat(", ", piece)) };
+        llvm_param_text(params, index + 1, joined)
+      }
+    }
+  } else {
+    out
+  }
+}
+
+fn llvm_bind_params(params: [mut ParamNode], index: i32, env: LlvmEnv, next: i32, out: str) -> { out: str, next: i32, env: LlvmEnv } {
+  if index < len(params) {
+    match params[index] {
+      ParamNode::Param(p) => {
+        let ptr = llvm_temp("s", next);
+        let tycode = llvm_type_code(p.typ);
+        let ty = llvm_type_name(tycode);
+        let alloca = concat(concat(concat(concat("  ", ptr), " = alloca "), ty), "\n");
+        let store = concat(concat(concat(concat(concat(concat("  store ", ty), " %arg_"), p.name), ", "), concat(ty, "* ")), concat(ptr, "\n"));
+        llvm_bind_params(params, index + 1, LlvmEnv::LCons({ name: p.name, ptr: ptr, typ: tycode, parent: env }), next + 1, concat(out, concat(alloca, store)))
+      }
+    }
+  } else {
+    { out: out, next: next, env: env }
+  }
+}
+
+fn llvm_compile_function(fnode: FunctionNode, fns: LlvmFns) -> { out: str, err: str, failed: bool } {
+  match fnode {
+    FunctionNode::Function(f) => {
+      let ret = llvm_type_code(f.return_type);
+      if ret <= 0 {
+        { out: "", err: concat("self-hosted LLVM emitter requires scalar function returns for now: ", f.name), failed: true }
+      } else {
+        let bound = llvm_bind_params(f.params, 0, LlvmEnv::LEmpty, 1, "");
+        let body = llvm_compile_block(f.body, 0, bound.env, fns, bound.next, true);
+        if body.failed {
+          { out: "", err: concat(concat("in function ", f.name), concat(": ", body.err)), failed: true }
+        } else {
+          if !body.terminated {
+            { out: "", err: concat("missing return in function ", f.name), failed: true }
+          } else {
+            let fname = if f.name == "main" { "@main" } else { concat("@heme_", f.name) };
+            let internal = if f.name == "main" { concat("define ", concat(llvm_type_name(ret), " ")) } else { concat("define internal ", concat(llvm_type_name(ret), " ")) };
+            {
+              out: concat(concat(concat(concat(internal, fname), "("), llvm_param_text(f.params, 0, "")), concat(concat(") {\nentry:\n", bound.out), concat(body.out, "}\n\n"))),
+              err: "",
+              failed: false
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn llvm_compile_functions(functions: [mut FunctionNode], index: i32, fns: LlvmFns, out: str) -> { out: str, err: str, failed: bool } {
+  if index < len(functions) {
+    let compiled = llvm_compile_function(functions[index], fns);
+    if compiled.failed {
+      compiled
+    } else {
+      llvm_compile_functions(functions, index + 1, fns, concat(out, compiled.out))
+    }
+  } else {
+    { out: out, err: "", failed: false }
+  }
+}
+
+fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
+  match module {
+    ModuleNode::Module(m) => {
+      if len(m.enums) != 0 {
+        LlvmResult::LlvmError("self-hosted LLVM emitter does not support enums yet")
+      } else {
+        if len(m.functions) == 0 {
+          LlvmResult::LlvmError("missing main function")
+        } else {
+          let fns = llvm_scan_fns(m.functions, 0, LlvmFns::FEmpty);
+          let compiled = llvm_compile_functions(m.functions, 0, fns, "");
+          if compiled.failed {
+            LlvmResult::LlvmError(compiled.err)
+          } else {
+            LlvmResult::LlvmOk(concat("target triple = \"x86_64-pc-linux-gnu\"\n\n", compiled.out))
+          }
+        }
+      }
+    }
+  }
+}
