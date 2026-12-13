@@ -140,6 +140,7 @@ fn expr_as_int(expr: ExprNode) -> IntExprResult {
     ExprNode::EField(x) => { IntExprResult::NotIntExpr }
     ExprNode::EEnumConstruct(x) => { IntExprResult::NotIntExpr }
     ExprNode::EMatch(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EComptime(x) => { IntExprResult::NotIntExpr }
   }
 }
 
@@ -756,6 +757,7 @@ fn expr_exact_type(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> ExactTyp
         }
       }
     }
+    ExprNode::EComptime(x) => { block_exact_type(x.body, env, fns) }
   }
 }
 
@@ -840,6 +842,7 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
       let exact = exact_type_code(expr_exact_type(expr, env, fns));
       if exact >= 0 { exact } else { 0 }
     }
+    ExprNode::EComptime(x) => { block_type_code(x.body, env, fns) }
   }
 }
 
@@ -1507,6 +1510,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
         }
       }
     }
+    ExprNode::EComptime(x) => { EmitResult::EmitError("unexpanded comptime block reached native backend") }
   }
 }
 
@@ -1578,17 +1582,18 @@ fn emit_store_slot(buf: { data: [mut i32], len: i32 }, slot: i32) -> { data: [mu
 }
 
 fn patch_control_markers(buf: { data: [mut i32], len: i32 }, pos: i32, end: i32, magic: i32, target: i32) -> { data: [mut i32], len: i32 } {
-  if pos + 5 > end {
-    buf
-  } else {
-    if buf.data[pos] == 233 && buf.data[pos + 1] == (magic & 255) && buf.data[pos + 2] == ((magic >> 8) & 255) && buf.data[pos + 3] == ((magic >> 16) & 255) && buf.data[pos + 4] == ((magic >> 24) & 255) {
-      let patch_pos = pos + 1;
-      let patched = buf_patch32(buf, patch_pos, target - (patch_pos + 4));
-      patch_control_markers(patched, pos + 5, end, magic, target)
+  let mut out = buf;
+  let mut p = pos;
+  while p + 5 <= end {
+    if out.data[p] == 233 && out.data[p + 1] == (magic & 255) && out.data[p + 2] == ((magic >> 8) & 255) && out.data[p + 3] == ((magic >> 16) & 255) && out.data[p + 4] == ((magic >> 24) & 255) {
+      let patch_pos = p + 1;
+      out = buf_patch32(out, patch_pos, target - (patch_pos + 4));
+      p = p + 5;
     } else {
-      patch_control_markers(buf, pos + 1, end, magic, target)
-    }
+      p = p + 1;
+    };
   }
+  out
 }
 
 fn emit_stmt(buf: { data: [mut i32], len: i32 }, stmt: StmtNode, env: BackendEnv, next_slot: i32, fns: BackendEnv) -> StmtEmitResult {
@@ -1931,6 +1936,7 @@ fn expr_has_return(expr: ExprNode) -> bool {
     ExprNode::EMatch(x) => {
       if expr_has_return(x.scrutinee) { true } else { match_arms_have_return(x.arms, 0) }
     }
+    ExprNode::EComptime(x) => { stmt_list_has_return(x.body, 0) }
   }
 }
 

@@ -62,6 +62,7 @@ fn expr_size(expr: ExprNode) -> i32 {
     ExprNode::EField(x) => { 1 + expr_size(x.target) }
     ExprNode::EEnumConstruct(x) => { 1 + expr_size(x.payload) }
     ExprNode::EMatch(x) => { 1 + expr_size(x.scrutinee) + arms_size(x.arms) }
+    ExprNode::EComptime(x) => { 1 + stmts_size(x.body) }
   }
 }
 

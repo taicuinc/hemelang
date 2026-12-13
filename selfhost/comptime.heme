@@ -1,0 +1,2655 @@
+import "typecheck";
+
+# Phase 1 metaprogramming: pure, deterministic, fuel-bounded compile-time evaluator
+# for module-level `const` declarations and `comptime { ... }` expressions.
+
+enum ComptimeField {
+  CField({ name: str, value: ComptimeVal })
+}
+
+enum ComptimeVal {
+  CVInt(i32),
+  CVI64(i64),
+  CVBool(bool),
+  CVString(str),
+  CVUnit,
+  CVArray([mut ComptimeVal]),
+  CVTuple([mut ComptimeVal]),
+  CVRecord([mut ComptimeField]),
+  CVEnum({ enum_name: str, variant: str, has_payload: bool, payload: ComptimeVal })
+}
+
+enum CtBinding {
+  CBind({ name: str, mutable: bool, value: ComptimeVal })
+}
+
+enum CtConstEntry {
+  CConst({ name: str, value: ComptimeVal, span: Span, origin_id: i32 })
+}
+
+enum CtEvalCtx {
+  EvalCtx({ consts: [mut CtConstEntry], depth: i32, module: ModuleNode, origins: OriginTable })
+}
+
+enum CtState {
+  EvalState({ env: [mut CtBinding], fuel: i32 })
+}
+
+fn ct_ctx_consts(ctx: CtEvalCtx) -> [mut CtConstEntry] {
+  match ctx { CtEvalCtx::EvalCtx(c) => { c.consts } }
+}
+
+fn ct_ctx_depth(ctx: CtEvalCtx) -> i32 {
+  match ctx { CtEvalCtx::EvalCtx(c) => { c.depth } }
+}
+
+fn ct_ctx_module(ctx: CtEvalCtx) -> ModuleNode {
+  match ctx { CtEvalCtx::EvalCtx(c) => { c.module } }
+}
+
+fn ct_ctx_origins(ctx: CtEvalCtx) -> OriginTable {
+  match ctx { CtEvalCtx::EvalCtx(c) => { c.origins } }
+}
+
+fn ct_ctx_with_depth(ctx: CtEvalCtx, depth: i32) -> CtEvalCtx {
+  match ctx {
+    CtEvalCtx::EvalCtx(c) => {
+      CtEvalCtx::EvalCtx({ consts: c.consts, depth: depth, module: c.module, origins: c.origins })
+    }
+  }
+}
+
+fn ct_state_env(state: CtState) -> [mut CtBinding] {
+  match state { CtState::EvalState(s) => { s.env } }
+}
+
+fn ct_state_fuel(state: CtState) -> i32 {
+  match state { CtState::EvalState(s) => { s.fuel } }
+}
+
+enum CtConstLookup {
+  CConstFound(CtConstEntry),
+  CConstMissing
+}
+
+enum CtBindingLookup {
+  CBindFound(CtBinding),
+  CBindMissing
+}
+
+enum CtFlow {
+  FlowNext,
+  FlowBreak,
+  FlowContinue,
+  FlowReturn(ComptimeVal)
+}
+
+enum CtEvalResult {
+  CtOk({ value: ComptimeVal, env: [mut CtBinding], fuel: i32 }),
+  CtErr(str)
+}
+
+enum CtBlockResult {
+  CtBlockOk({ value: ComptimeVal, flow: CtFlow, env: [mut CtBinding], fuel: i32 }),
+  CtBlockErr(str)
+}
+
+enum CtConstEvalResult {
+  CtConstOk({ value: ComptimeVal, consts: [mut CtConstEntry], origins: OriginTable, fuel: i32 }),
+  CtConstErr(str)
+}
+
+enum CtLowerExprResult {
+  CtLowerExprOk({ expr: ExprNode, origins: OriginTable, fuel: i32 }),
+  CtLowerExprErr(str)
+}
+
+enum CtLowerExprsResult {
+  CtLowerExprsOk({ exprs: [mut ExprNode], origins: OriginTable, fuel: i32 }),
+  CtLowerExprsErr(str)
+}
+
+enum CtLowerStmtsResult {
+  CtLowerStmtsOk({ stmts: [mut StmtNode], origins: OriginTable, fuel: i32 }),
+  CtLowerStmtsErr(str)
+}
+
+enum ComptimeModuleResult {
+  ComptimeOk(ModuleNode),
+  ComptimeErr(str)
+}
+
+fn ct_default_fuel() -> i32 { 10000 }
+fn ct_max_call_depth() -> i32 { 64 }
+fn ct_max_array_len() -> i32 { 4096 }
+
+fn ct_i32_min() -> i32 { 0 - 2147483647 - 1 }
+fn ct_i64_min() -> i64 { 0i64 - 9223372036854775807i64 - 1i64 }
+
+fn ct_err(origins: OriginTable, span: Span, message: str) -> str {
+  format_diagnostic(origins, span, message)
+}
+
+fn ct_dummy_val() -> ComptimeVal { ComptimeVal::CVUnit }
+fn ct_dummy_field() -> ComptimeField { ComptimeField::CField({ name: "", value: ComptimeVal::CVUnit }) }
+fn ct_dummy_binding() -> CtBinding { CtBinding::CBind({ mutable: false, name: "", value: ComptimeVal::CVUnit }) }
+fn ct_dummy_const() -> CtConstEntry { CtConstEntry::CConst({ name: "", origin_id: 0 - 1, span: span_none(), value: ComptimeVal::CVUnit }) }
+
+fn ct_empty_vals() -> [mut ComptimeVal] { array(0, ct_dummy_val()) }
+fn ct_empty_fields() -> [mut ComptimeField] { array(0, ct_dummy_field()) }
+fn ct_empty_env() -> [mut CtBinding] { array(0, ct_dummy_binding()) }
+fn ct_empty_consts() -> [mut CtConstEntry] { array(0, ct_dummy_const()) }
+
+fn ct_push_val(xs: [mut ComptimeVal], v: ComptimeVal) -> [mut ComptimeVal] {
+  let mut out = array(len(xs) + 1, v);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_push_field(xs: [mut ComptimeField], f: ComptimeField) -> [mut ComptimeField] {
+  let mut out = array(len(xs) + 1, f);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_push_binding(xs: [mut CtBinding], b: CtBinding) -> [mut CtBinding] {
+  let mut out = array(len(xs) + 1, b);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_push_const(xs: [mut CtConstEntry], c: CtConstEntry) -> [mut CtConstEntry] {
+  let mut out = array(len(xs) + 1, c);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_push_str(xs: [mut str], s: str) -> [mut str] {
+  let mut out = array(len(xs) + 1, s);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_env_get(env: [mut CtBinding], name: str) -> CtBindingLookup {
+  let mut i = len(env) - 1;
+  while i >= 0 {
+    match env[i] {
+      CtBinding::CBind(b) => {
+        if b.name == name {
+          return CtBindingLookup::CBindFound(env[i]);
+        } else { };
+      }
+    };
+    i = i - 1;
+  }
+  CtBindingLookup::CBindMissing
+}
+
+fn ct_env_update(env: [mut CtBinding], name: str, value: ComptimeVal) -> [mut CtBinding] {
+  let mut out = array(len(env), ct_dummy_binding());
+  let mut i = 0;
+  while i < len(env) {
+    out[i] = env[i];
+    i = i + 1;
+  }
+  let mut j = len(out) - 1;
+  while j >= 0 {
+    match out[j] {
+      CtBinding::CBind(b) => {
+        if b.name == name {
+          out[j] = CtBinding::CBind({ mutable: b.mutable, name: b.name, value: value });
+          return out;
+        } else { };
+      }
+    };
+    j = j - 1;
+  }
+  out
+}
+
+fn ct_const_get(consts: [mut CtConstEntry], name: str) -> CtConstLookup {
+  let mut i = 0;
+  while i < len(consts) {
+    match consts[i] {
+      CtConstEntry::CConst(c) => {
+        if c.name == name {
+          return CtConstLookup::CConstFound(consts[i]);
+        } else { };
+      }
+    };
+    i = i + 1;
+  }
+  CtConstLookup::CConstMissing
+}
+
+fn ct_str_in_list(xs: [mut str], name: str) -> bool {
+  let mut i = 0;
+  while i < len(xs) {
+    if xs[i] == name {
+      return true;
+    } else { };
+    i = i + 1;
+  }
+  false
+}
+
+fn ct_is_effectful_builtin(name: str) -> bool {
+  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count"
+}
+
+fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
+  match a {
+    ComptimeVal::CVInt(x) => {
+      match b {
+        ComptimeVal::CVInt(y) => { x == y }
+        ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVBool(y) => { false }
+        ComptimeVal::CVString(y) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVI64(x) => {
+      match b {
+        ComptimeVal::CVInt(y) => { false }
+        ComptimeVal::CVI64(y) => { x == y }
+        ComptimeVal::CVBool(y) => { false }
+        ComptimeVal::CVString(y) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVBool(x) => {
+      match b {
+        ComptimeVal::CVInt(y) => { false }
+        ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVBool(y) => { x == y }
+        ComptimeVal::CVString(y) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVString(x) => {
+      match b {
+        ComptimeVal::CVInt(y) => { false }
+        ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVBool(y) => { false }
+        ComptimeVal::CVString(y) => { x == y }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVUnit => {
+      match b {
+        ComptimeVal::CVInt(y) => { false }
+        ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVBool(y) => { false }
+        ComptimeVal::CVString(y) => { false }
+        ComptimeVal::CVUnit => { true }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVArray(xs) => { false }
+    ComptimeVal::CVTuple(xs) => { false }
+    ComptimeVal::CVRecord(xs) => { false }
+    ComptimeVal::CVEnum(x) => { false }
+  }
+}
+
+fn ct_find_record_field(fields: [mut ComptimeField], name: str) -> i32 {
+  let mut i = 0;
+  while i < len(fields) {
+    match fields[i] {
+      ComptimeField::CField(f) => {
+        if f.name == name {
+          return i;
+        } else { };
+      }
+    };
+    i = i + 1;
+  }
+  0 - 1
+}
+
+fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> bool {
+  match typ {
+    TypeNode::TI32 => {
+      match val {
+        ComptimeVal::CVInt(x) => { true }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TI64 => {
+      match val {
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { true }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TBool => {
+      match val {
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { true }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TStr => {
+      match val {
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { true }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TUnit => {
+      match val {
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { true }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TNever => { false }
+    TypeNode::TArray(arr_t) => {
+      match val {
+        ComptimeVal::CVArray(xs) => {
+          if len(xs) != arr_t.len {
+            false
+          } else {
+            let mut i = 0;
+            while i < len(xs) {
+              if !ct_val_matches_type(xs[i], arr_t.elem, module) {
+                return false;
+              } else { };
+              i = i + 1;
+            }
+            true
+          }
+        }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TSlice(sl_t) => {
+      match val {
+        ComptimeVal::CVArray(xs) => {
+          let mut i = 0;
+          while i < len(xs) {
+            if !ct_val_matches_type(xs[i], sl_t.elem, module) {
+              return false;
+            } else { };
+            i = i + 1;
+          }
+          true
+        }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TMutSlice(sl_t) => {
+      match val {
+        ComptimeVal::CVArray(xs) => {
+          let mut i = 0;
+          while i < len(xs) {
+            if !ct_val_matches_type(xs[i], sl_t.elem, module) {
+              return false;
+            } else { };
+            i = i + 1;
+          }
+          true
+        }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TTuple(elem_types) => {
+      match val {
+        ComptimeVal::CVTuple(xs) => {
+          if len(xs) != len(elem_types) {
+            false
+          } else {
+            let mut i = 0;
+            while i < len(xs) {
+              if !ct_val_matches_type(xs[i], elem_types[i], module) {
+                return false;
+              } else { };
+              i = i + 1;
+            }
+            true
+          }
+        }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TRecord(tfields) => {
+      match val {
+        ComptimeVal::CVRecord(vfields) => {
+          if len(tfields) != len(vfields) {
+            false
+          } else {
+            let mut i = 0;
+            while i < len(tfields) {
+              match tfields[i] {
+                TypeFieldNode::TypeField(tf) => {
+                  let idx = ct_find_record_field(vfields, tf.name);
+                  if idx < 0 {
+                    return false;
+                  } else {
+                    match vfields[idx] {
+                      ComptimeField::CField(vf) => {
+                        if !ct_val_matches_type(vf.value, tf.typ, module) {
+                          return false;
+                        } else { };
+                      }
+                    };
+                  };
+                }
+              };
+              i = i + 1;
+            }
+            true
+          }
+        }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVEnum(x) => { false }
+      }
+    }
+    TypeNode::TEnum(ename) => {
+      match val {
+        ComptimeVal::CVEnum(ev) => {
+          if ev.enum_name != ename {
+            false
+          } else {
+            match lookup_enum(module_enums(module), ename) {
+              EnumLookup::EnumMissing => { false }
+              EnumLookup::EnumFound(edef) => {
+                match lookup_variant(enum_variants(edef), ev.variant) {
+                  VariantLookup::VariantMissing => { false }
+                  VariantLookup::VariantFound(vdef) => {
+                    match vdef {
+                      EnumVariantNode::EnumVariant(v) => {
+                        if v.has_payload != ev.has_payload {
+                          false
+                        } else {
+                          if v.has_payload {
+                            ct_val_matches_type(ev.payload, v.payload, module)
+                          } else {
+                            true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        ComptimeVal::CVInt(x) => { false }
+        ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVBool(x) => { false }
+        ComptimeVal::CVString(x) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(x) => { false }
+        ComptimeVal::CVTuple(x) => { false }
+        ComptimeVal::CVRecord(x) => { false }
+      }
+    }
+  }
+}
+
+fn ct_val_to_expr(val: ComptimeVal, span: Span) -> ExprNode {
+  match val {
+    ComptimeVal::CVInt(x) => { ExprNode::EInt(x) }
+    ComptimeVal::CVI64(x) => { ExprNode::EI64(x) }
+    ComptimeVal::CVBool(x) => { ExprNode::EBool(x) }
+    ComptimeVal::CVString(x) => { ExprNode::EString(x) }
+    ComptimeVal::CVUnit => {
+      ExprNode::EIf({ cond: ExprNode::EBool(true), else_body: empty_stmts(), span: span, then_body: empty_stmts() })
+    }
+    ComptimeVal::CVArray(xs) => {
+      let mut out = array(len(xs), dummy_expr());
+      let mut i = 0;
+      while i < len(xs) {
+        out[i] = ct_val_to_expr(xs[i], span);
+        i = i + 1;
+      }
+      ExprNode::EArray(out)
+    }
+    ComptimeVal::CVTuple(xs) => {
+      let mut out = array(len(xs), dummy_expr());
+      let mut i = 0;
+      while i < len(xs) {
+        out[i] = ct_val_to_expr(xs[i], span);
+        i = i + 1;
+      }
+      ExprNode::ECall({ args: out, name: "tuple", span: span })
+    }
+    ComptimeVal::CVRecord(fs) => {
+      let mut out = array(len(fs), RecordFieldNode::RecordField({ name: "", value: dummy_expr() }));
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          ComptimeField::CField(f) => {
+            out[i] = RecordFieldNode::RecordField({ name: f.name, value: ct_val_to_expr(f.value, span) });
+          }
+        };
+        i = i + 1;
+      }
+      ExprNode::ERecord(out)
+    }
+    ComptimeVal::CVEnum(ev) => {
+      ExprNode::EEnumConstruct({
+        enum_name: ev.enum_name,
+        has_payload: ev.has_payload,
+        payload: if ev.has_payload { ct_val_to_expr(ev.payload, span) } else { dummy_expr() },
+        span: span,
+        variant: ev.variant
+      })
+    }
+  }
+}
+
+fn ct_eval_binary_i32(op: str, a: i32, b: i32, origins: OriginTable, span: Span, state: CtState) -> CtEvalResult {
+  let env = ct_state_env(state);
+  let fuel = ct_state_fuel(state);
+  if op == "+" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a + b) }); } else { };
+  if op == "-" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a - b) }); } else { };
+  if op == "*" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a * b) }); } else { };
+  if op == "/" {
+    if b == 0 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "comptime division by zero"));
+    } else { };
+    if a == ct_i32_min() && b == (0 - 1) {
+      return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(ct_i32_min()) });
+    } else { };
+    return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a / b) });
+  } else { };
+  if op == "%" {
+    if b == 0 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "comptime modulo by zero"));
+    } else { };
+    if a == ct_i32_min() && b == (0 - 1) {
+      return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(0) });
+    } else { };
+    return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a % b) });
+  } else { };
+  if op == "&" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a & b) }); } else { };
+  if op == "|" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a | b) }); } else { };
+  if op == "^" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a ^ b) }); } else { };
+  if op == "<<" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a << (b & 31)) }); } else { };
+  if op == ">>" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(a >> (b & 31)) }); } else { };
+  if op == "==" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a == b) }); } else { };
+  if op == "!=" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a != b) }); } else { };
+  if op == "<" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a < b) }); } else { };
+  if op == "<=" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a <= b) }); } else { };
+  if op == ">" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a > b) }); } else { };
+  if op == ">=" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a >= b) }); } else { };
+  CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported i32 comptime operator ", op)))
+}
+
+fn ct_eval_binary_i64(op: str, a: i64, b: i64, origins: OriginTable, span: Span, state: CtState) -> CtEvalResult {
+  let env = ct_state_env(state);
+  let fuel = ct_state_fuel(state);
+  if op == "+" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a + b) }); } else { };
+  if op == "-" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a - b) }); } else { };
+  if op == "*" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a * b) }); } else { };
+  if op == "/" {
+    if b == 0i64 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "comptime division by zero"));
+    } else { };
+    if a == ct_i64_min() && b == (0i64 - 1i64) {
+      return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(ct_i64_min()) });
+    } else { };
+    return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a / b) });
+  } else { };
+  if op == "%" {
+    if b == 0i64 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "comptime modulo by zero"));
+    } else { };
+    if a == ct_i64_min() && b == (0i64 - 1i64) {
+      return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(0i64) });
+    } else { };
+    return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a % b) });
+  } else { };
+  if op == "&" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a & b) }); } else { };
+  if op == "|" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a | b) }); } else { };
+  if op == "^" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a ^ b) }); } else { };
+  if op == "<<" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a << (b & 63i64)) }); } else { };
+  if op == ">>" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(a >> (b & 63i64)) }); } else { };
+  if op == "==" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a == b) }); } else { };
+  if op == "!=" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a != b) }); } else { };
+  if op == "<" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a < b) }); } else { };
+  if op == "<=" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a <= b) }); } else { };
+  if op == ">" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a > b) }); } else { };
+  if op == ">=" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVBool(a >= b) }); } else { };
+  CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported i64 comptime operator ", op)))
+}
+
+fn ct_eval_builtin(
+  name: str,
+  args: [mut ComptimeVal],
+  origins: OriginTable,
+  span: Span,
+  env: [mut CtBinding],
+  fuel: i32
+) -> CtEvalResult {
+  if ct_is_effectful_builtin(name) {
+    return CtEvalResult::CtErr(ct_err(origins, span, concat("comptime cannot call effectful builtin ", name)));
+  } else { };
+  if name == "i32" {
+    if len(args) != 1 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects 1 argument"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVInt(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(x) }); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(i32(x)) }); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+      ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+      ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
+    };
+  } else { };
+  if name == "i64" {
+    if len(args) != 1 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects 1 argument"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVInt(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(i64(x)) }); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(x) }); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+      ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+      ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
+    };
+  } else { };
+  if name == "len" {
+    if len(args) != 1 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "len expects 1 argument"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVString(s) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(len(s)) }); }
+      ComptimeVal::CVArray(xs) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(len(xs)) }); }
+      ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+    };
+  } else { };
+  if name == "concat" {
+    if len(args) != 2 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "concat expects 2 arguments"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVString(a) => {
+        match args[1] {
+          ComptimeVal::CVString(b) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(concat(a, b)) }); }
+          ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+        }
+      }
+      ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+    };
+  } else { };
+  if name == "byte_string" {
+    if len(args) != 1 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects 1 argument"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVInt(b) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(byte_string(b)) }); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+    };
+  } else { };
+  if name == "substring" {
+    if len(args) != 3 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "substring expects 3 arguments"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVString(s) => {
+        match args[1] {
+          ComptimeVal::CVInt(start) => {
+            match args[2] {
+              ComptimeVal::CVInt(count) => {
+                if start < 0 || count < 0 || start + count > len(s) {
+                  return CtEvalResult::CtErr(ct_err(origins, span, "comptime substring bounds out of range"));
+                } else { };
+                return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(substring(s, start, count)) });
+              }
+              ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+            }
+          }
+          ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+        }
+      }
+      ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+    };
+  } else { };
+  if name == "array" {
+    if len(args) != 2 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "array expects 2 arguments"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVInt(n) => {
+        if n < 0 || n > ct_max_array_len() {
+          return CtEvalResult::CtErr(ct_err(origins, span, "comptime array length out of bounds"));
+        } else { };
+        return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVArray(array(n, args[1])) });
+      }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+    };
+  } else { };
+  if name == "tuple" {
+    if len(args) < 1 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "tuple expects at least 1 argument"));
+    } else { };
+    return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVTuple(args) });
+  } else { };
+  if name == "bytepack" {
+    if len(args) != 1 {
+      return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects 1 argument"));
+    } else { };
+    match args[0] {
+      ComptimeVal::CVArray(xs) => {
+        let mut bytes = array(len(xs), 0);
+        let mut i = 0;
+        while i < len(xs) {
+          match xs[i] {
+            ComptimeVal::CVInt(b) => { bytes[i] = b; }
+            ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+          };
+          i = i + 1;
+        }
+        return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(bytepack(bytes)) });
+      }
+      ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVRecord(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVEnum(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+    };
+  } else { };
+  CtEvalResult::CtErr(ct_err(origins, span, concat("unknown function in comptime: ", name)))
+}
+
+fn ct_is_builtin_name(name: str) -> bool {
+  ct_is_effectful_builtin(name)
+    || name == "i32"
+    || name == "i64"
+    || name == "len"
+    || name == "concat"
+    || name == "byte_string"
+    || name == "substring"
+    || name == "array"
+    || name == "tuple"
+    || name == "bytepack"
+}
+
+fn ct_eval_expr(
+  expr: ExprNode,
+  env: [mut CtBinding],
+  ctx: CtEvalCtx,
+  fallback_span: Span,
+  fuel: i32
+) -> CtEvalResult {
+  let consts = ct_ctx_consts(ctx);
+  let module = ct_ctx_module(ctx);
+  let origins = ct_ctx_origins(ctx);
+  let depth = ct_ctx_depth(ctx);
+  let span = if span_has_info(expr_span(expr)) { expr_span(expr) } else { fallback_span };
+  if fuel <= 0 {
+    return CtEvalResult::CtErr(ct_err(origins, span, "comptime evaluation exceeded fuel limit"));
+  } else { };
+  let rem_fuel = fuel - 1;
+
+  match expr {
+    ExprNode::EInt(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVInt(x) }) }
+    ExprNode::EI64(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVI64(x) }) }
+    ExprNode::EBool(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVBool(x) }) }
+    ExprNode::EString(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVString(x) }) }
+    ExprNode::EVar(name) => {
+      match ct_env_get(env, name) {
+        CtBindingLookup::CBindFound(b) => {
+          match b {
+            CtBinding::CBind(item) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: item.value }) }
+          }
+        }
+        CtBindingLookup::CBindMissing => {
+          match ct_const_get(consts, name) {
+            CtConstLookup::CConstFound(c) => {
+              match c {
+                CtConstEntry::CConst(item) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: item.value }) }
+              }
+            }
+            CtConstLookup::CConstMissing => {
+              CtEvalResult::CtErr(ct_err(origins, span, concat("undefined identifier in comptime: ", name)))
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EUnary(u) => {
+      match ct_eval_expr(u.expr, env, ctx, span, rem_fuel) {
+        CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtEvalResult::CtOk(res) => {
+          if u.op == "-" {
+            match res.value {
+              ComptimeVal::CVInt(n) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVInt(0 - n) }) }
+              ComptimeVal::CVI64(n) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVI64(0i64 - n) }) }
+              ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+              ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+              ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+              ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+              ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+              ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+              ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
+            }
+          } else {
+          if u.op == "!" {
+            match res.value {
+              ComptimeVal::CVBool(b) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVBool(!b) }) }
+              ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+            }
+          } else {
+            CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported unary operator in comptime: ", u.op)))
+          }}
+        }
+      }
+    }
+    ExprNode::EBinary(b) => {
+      # Short-circuiting && and ||
+      if b.op == "&&" {
+        match ct_eval_expr(b.left, env, ctx, span, rem_fuel) {
+          CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+          CtEvalResult::CtOk(lres) => {
+            match lres.value {
+              ComptimeVal::CVBool(lv) => {
+                if !lv {
+                  CtEvalResult::CtOk({ env: lres.env, fuel: lres.fuel, value: ComptimeVal::CVBool(false) })
+                } else {
+                  match ct_eval_expr(b.right, lres.env, ctx, span, lres.fuel) {
+                    CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+                    CtEvalResult::CtOk(rres) => {
+                      match rres.value {
+                        ComptimeVal::CVBool(rv) => { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(rv) }) }
+                        ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                      }
+                    }
+                  }
+                }
+              }
+              ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+            }
+          }
+        }
+      } else {
+      if b.op == "||" {
+        match ct_eval_expr(b.left, env, ctx, span, rem_fuel) {
+          CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+          CtEvalResult::CtOk(lres) => {
+            match lres.value {
+              ComptimeVal::CVBool(lv) => {
+                if lv {
+                  CtEvalResult::CtOk({ env: lres.env, fuel: lres.fuel, value: ComptimeVal::CVBool(true) })
+                } else {
+                  match ct_eval_expr(b.right, lres.env, ctx, span, lres.fuel) {
+                    CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+                    CtEvalResult::CtOk(rres) => {
+                      match rres.value {
+                        ComptimeVal::CVBool(rv) => { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(rv) }) }
+                        ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                      }
+                    }
+                  }
+                }
+              }
+              ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+            }
+          }
+        }
+      } else {
+        match ct_eval_expr(b.left, env, ctx, span, rem_fuel) {
+          CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+          CtEvalResult::CtOk(lres) => {
+            match ct_eval_expr(b.right, lres.env, ctx, span, lres.fuel) {
+              CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+              CtEvalResult::CtOk(rres) => {
+                match lres.value {
+                  ComptimeVal::CVInt(la) => {
+                    match rres.value {
+                      ComptimeVal::CVInt(rb) => { ct_eval_binary_i32(b.op, la, rb, origins, span, CtState::EvalState({ env: rres.env, fuel: rres.fuel })) }
+                      ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                    }
+                  }
+                  ComptimeVal::CVI64(la) => {
+                    match rres.value {
+                      ComptimeVal::CVI64(rb) => { ct_eval_binary_i64(b.op, la, rb, origins, span, CtState::EvalState({ env: rres.env, fuel: rres.fuel })) }
+                      ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                    }
+                  }
+                  ComptimeVal::CVBool(la) => {
+                    match rres.value {
+                      ComptimeVal::CVBool(rb) => {
+                        if b.op == "==" { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(la == rb) }) } else {
+                        if b.op == "!=" { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(la != rb) }) } else {
+                          CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported bool operator in comptime: ", b.op)))
+                        }}
+                      }
+                      ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                    }
+                  }
+                  ComptimeVal::CVString(la) => {
+                    match rres.value {
+                      ComptimeVal::CVString(rb) => {
+                        if b.op == "==" { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(la == rb) }) } else {
+                        if b.op == "!=" { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(la != rb) }) } else {
+                          CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported string operator in comptime: ", b.op)))
+                        }}
+                      }
+                      ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                    }
+                  }
+                  ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "unsupported binary operand in comptime")) }
+                  ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unsupported binary operand in comptime")) }
+                  ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unsupported binary operand in comptime")) }
+                  ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unsupported binary operand in comptime")) }
+                  ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unsupported binary operand in comptime")) }
+                }
+              }
+            }
+          }
+        }
+      }}
+    }
+    ExprNode::ECall(call) => {
+      if ct_is_effectful_builtin(call.name) {
+        return CtEvalResult::CtErr(ct_err(origins, span, concat("comptime cannot call effectful builtin ", call.name)));
+      } else { };
+      let mut cur_env = env;
+      let mut cur_fuel = rem_fuel;
+      let mut arg_vals = ct_empty_vals();
+      let mut i = 0;
+      while i < len(call.args) {
+        match ct_eval_expr(call.args[i], cur_env, ctx, span, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtEvalResult::CtErr(msg); }
+          CtEvalResult::CtOk(ares) => {
+            arg_vals = ct_push_val(arg_vals, ares.value);
+            cur_env = ares.env;
+            cur_fuel = ares.fuel;
+          }
+        };
+        i = i + 1;
+      }
+      if ct_is_builtin_name(call.name) {
+        ct_eval_builtin(call.name, arg_vals, origins, span, cur_env, cur_fuel)
+      } else {
+        match lookup_function(module_functions(module), call.name) {
+          FunctionLookup::FunctionMissing => {
+            CtEvalResult::CtErr(ct_err(origins, span, concat("unknown function in comptime: ", call.name)))
+          }
+          FunctionLookup::FunctionFound(fn_node) => {
+            match fn_node {
+              FunctionNode::Function(f) => {
+                if len(f.effects) > 0 {
+                  return CtEvalResult::CtErr(ct_err(origins, span, concat("comptime cannot call effectful function ", f.name)));
+                } else { };
+                if depth >= ct_max_call_depth() {
+                  return CtEvalResult::CtErr(ct_err(origins, span, "comptime call depth limit exceeded"));
+                } else { };
+                if len(f.params) != len(arg_vals) {
+                  return CtEvalResult::CtErr(ct_err(origins, span, concat("wrong argument count calling ", f.name)));
+                } else { };
+                let mut fn_env = ct_empty_env();
+                let mut p = 0;
+                while p < len(f.params) {
+                  match f.params[p] {
+                    ParamNode::Param(pm) => {
+                      fn_env = ct_push_binding(fn_env, CtBinding::CBind({ mutable: false, name: pm.name, value: arg_vals[p] }));
+                    }
+                  };
+                  p = p + 1;
+                }
+                match ct_eval_block(f.body, fn_env, ct_ctx_with_depth(ctx, depth + 1), f.span, cur_fuel) {
+                  CtBlockResult::CtBlockErr(msg) => { CtEvalResult::CtErr(msg) }
+                  CtBlockResult::CtBlockOk(bres) => {
+                    match bres.flow {
+                      CtFlow::FlowReturn(rv) => { CtEvalResult::CtOk({ env: cur_env, fuel: bres.fuel, value: rv }) }
+                      CtFlow::FlowNext => { CtEvalResult::CtOk({ env: cur_env, fuel: bres.fuel, value: bres.value }) }
+                      CtFlow::FlowBreak => { CtEvalResult::CtErr(ct_err(origins, span, "unexpected break outside loop in comptime")) }
+                      CtFlow::FlowContinue => { CtEvalResult::CtErr(ct_err(origins, span, "unexpected continue outside loop in comptime")) }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EIf(if_node) => {
+      match ct_eval_expr(if_node.cond, env, ctx, span, rem_fuel) {
+        CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtEvalResult::CtOk(cres) => {
+          match cres.value {
+            ComptimeVal::CVBool(cond_val) => {
+              let branch = if cond_val { if_node.then_body } else { if_node.else_body };
+              match ct_eval_block(branch, cres.env, ctx, span, cres.fuel) {
+                CtBlockResult::CtBlockErr(msg) => { CtEvalResult::CtErr(msg) }
+                CtBlockResult::CtBlockOk(bres) => {
+                  # Preserve mutations to outer variables while dropping inner branch bindings
+                  let mut trimmed = array(len(cres.env), ct_dummy_binding());
+                  let mut i = 0;
+                  while i < len(cres.env) {
+                    trimmed[i] = bres.env[i];
+                    i = i + 1;
+                  }
+                  match bres.flow {
+                    CtFlow::FlowNext => { CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: bres.value }) }
+                    CtFlow::FlowReturn(rv) => { CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: rv }) }
+                    CtFlow::FlowBreak => { CtEvalResult::CtErr(ct_err(origins, span, "break inside expression-position if is not supported in comptime")) }
+                    CtFlow::FlowContinue => { CtEvalResult::CtErr(ct_err(origins, span, "continue inside expression-position if is not supported in comptime")) }
+                  }
+                }
+              }
+            }
+            ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+          }
+        }
+      }
+    }
+    ExprNode::EArray(xs) => {
+      let mut cur_env = env;
+      let mut cur_fuel = rem_fuel;
+      let mut vals = ct_empty_vals();
+      let mut i = 0;
+      while i < len(xs) {
+        match ct_eval_expr(xs[i], cur_env, ctx, span, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtEvalResult::CtErr(msg); }
+          CtEvalResult::CtOk(ires) => {
+            vals = ct_push_val(vals, ires.value);
+            cur_env = ires.env;
+            cur_fuel = ires.fuel;
+          }
+        };
+        i = i + 1;
+      }
+      CtEvalResult::CtOk({ env: cur_env, fuel: cur_fuel, value: ComptimeVal::CVArray(vals) })
+    }
+    ExprNode::EIndex(ix) => {
+      match ct_eval_expr(ix.target, env, ctx, span, rem_fuel) {
+        CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtEvalResult::CtOk(tres) => {
+          match ct_eval_expr(ix.index, tres.env, ctx, span, tres.fuel) {
+            CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+            CtEvalResult::CtOk(ires) => {
+              match ires.value {
+                ComptimeVal::CVInt(idx) => {
+                  match tres.value {
+                    ComptimeVal::CVArray(xs) => {
+                      if idx < 0 || idx >= len(xs) {
+                        CtEvalResult::CtErr(ct_err(origins, span, "comptime array index out of bounds"))
+                      } else {
+                        CtEvalResult::CtOk({ env: ires.env, fuel: ires.fuel, value: xs[idx] })
+                      }
+                    }
+                    ComptimeVal::CVString(s) => {
+                      if idx < 0 || idx >= len(s) {
+                        CtEvalResult::CtErr(ct_err(origins, span, "comptime string index out of bounds"))
+                      } else {
+                        CtEvalResult::CtOk({ env: ires.env, fuel: ires.fuel, value: ComptimeVal::CVInt(s[idx]) })
+                      }
+                    }
+                    ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                  }
+                }
+                ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::ETupleIndex(ti) => {
+      match ct_eval_expr(ti.target, env, ctx, span, rem_fuel) {
+        CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtEvalResult::CtOk(tres) => {
+          match tres.value {
+            ComptimeVal::CVTuple(xs) => {
+              if ti.index < 0 || ti.index >= len(xs) {
+                CtEvalResult::CtErr(ct_err(origins, span, "comptime tuple index out of bounds"))
+              } else {
+                CtEvalResult::CtOk({ env: tres.env, fuel: tres.fuel, value: xs[ti.index] })
+              }
+            }
+            ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+          }
+        }
+      }
+    }
+    ExprNode::ERecord(rfs) => {
+      let mut cur_env = env;
+      let mut cur_fuel = rem_fuel;
+      let mut out = ct_empty_fields();
+      let mut i = 0;
+      while i < len(rfs) {
+        match rfs[i] {
+          RecordFieldNode::RecordField(f) => {
+            match ct_eval_expr(f.value, cur_env, ctx, span, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtEvalResult::CtErr(msg); }
+              CtEvalResult::CtOk(fres) => {
+                out = ct_push_field(out, ComptimeField::CField({ name: f.name, value: fres.value }));
+                cur_env = fres.env;
+                cur_fuel = fres.fuel;
+              }
+            };
+          }
+        };
+        i = i + 1;
+      }
+      CtEvalResult::CtOk({ env: cur_env, fuel: cur_fuel, value: ComptimeVal::CVRecord(out) })
+    }
+    ExprNode::EField(ef) => {
+      match ct_eval_expr(ef.target, env, ctx, span, rem_fuel) {
+        CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtEvalResult::CtOk(tres) => {
+          match tres.value {
+            ComptimeVal::CVRecord(fs) => {
+              let idx = ct_find_record_field(fs, ef.name);
+              if idx < 0 {
+                CtEvalResult::CtErr(ct_err(origins, span, concat("unknown record field in comptime: ", ef.name)))
+              } else {
+                match fs[idx] {
+                  ComptimeField::CField(f) => { CtEvalResult::CtOk({ env: tres.env, fuel: tres.fuel, value: f.value }) }
+                }
+              }
+            }
+            ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+          }
+        }
+      }
+    }
+    ExprNode::EEnumConstruct(ec) => {
+      if ec.has_payload {
+        match ct_eval_expr(ec.payload, env, ctx, span, rem_fuel) {
+          CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+          CtEvalResult::CtOk(pres) => {
+            CtEvalResult::CtOk({
+              env: pres.env,
+              fuel: pres.fuel,
+              value: ComptimeVal::CVEnum({ enum_name: ec.enum_name, has_payload: true, payload: pres.value, variant: ec.variant })
+            })
+          }
+        }
+      } else {
+        CtEvalResult::CtOk({
+          env: env,
+          fuel: rem_fuel,
+          value: ComptimeVal::CVEnum({ enum_name: ec.enum_name, has_payload: false, payload: ComptimeVal::CVUnit, variant: ec.variant })
+        })
+      }
+    }
+    ExprNode::EMatch(em) => {
+      match ct_eval_expr(em.scrutinee, env, ctx, span, rem_fuel) {
+        CtEvalResult::CtErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtEvalResult::CtOk(sres) => {
+          match sres.value {
+            ComptimeVal::CVEnum(ev) => {
+              let mut i = 0;
+              while i < len(em.arms) {
+                match em.arms[i] {
+                  MatchArmNode::Arm(arm) => {
+                    if arm.enum_name == ev.enum_name && arm.variant == ev.variant {
+                      let arm_env = if arm.has_binding {
+                        ct_push_binding(sres.env, CtBinding::CBind({ mutable: false, name: arm.binding, value: ev.payload }))
+                      } else {
+                        sres.env
+                      };
+                      match ct_eval_block(arm.body, arm_env, ctx, arm.span, sres.fuel) {
+                        CtBlockResult::CtBlockErr(msg) => { return CtEvalResult::CtErr(msg); }
+                        CtBlockResult::CtBlockOk(bres) => {
+                          let mut trimmed = array(len(sres.env), ct_dummy_binding());
+                          let mut k = 0;
+                          while k < len(sres.env) {
+                            trimmed[k] = bres.env[k];
+                            k = k + 1;
+                          }
+                          match bres.flow {
+                            CtFlow::FlowNext => { return CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: bres.value }); }
+                            CtFlow::FlowReturn(rv) => { return CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: rv }); }
+                            CtFlow::FlowBreak => { return CtEvalResult::CtErr(ct_err(origins, span, "break inside match expression is not supported in comptime")); }
+                            CtFlow::FlowContinue => { return CtEvalResult::CtErr(ct_err(origins, span, "continue inside match expression is not supported in comptime")); }
+                          }
+                        }
+                      }
+                    } else { };
+                  }
+                };
+                i = i + 1;
+              }
+              CtEvalResult::CtErr(ct_err(origins, span, "no matching arm in comptime match"))
+            }
+            ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+          }
+        }
+      }
+    }
+    ExprNode::EComptime(ct) => {
+      match ct_eval_block(ct.body, env, ctx, ct.span, rem_fuel) {
+        CtBlockResult::CtBlockErr(msg) => { CtEvalResult::CtErr(msg) }
+        CtBlockResult::CtBlockOk(bres) => {
+          let mut trimmed = array(len(env), ct_dummy_binding());
+          let mut k = 0;
+          while k < len(env) {
+            trimmed[k] = bres.env[k];
+            k = k + 1;
+          }
+          match bres.flow {
+            CtFlow::FlowNext => { CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: bres.value }) }
+            CtFlow::FlowReturn(rv) => { CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: rv }) }
+            CtFlow::FlowBreak => { CtEvalResult::CtErr(ct_err(origins, ct.span, "unexpected break in comptime block")) }
+            CtFlow::FlowContinue => { CtEvalResult::CtErr(ct_err(origins, ct.span, "unexpected continue in comptime block")) }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn ct_eval_block(
+  stmts: [mut StmtNode],
+  env: [mut CtBinding],
+  ctx: CtEvalCtx,
+  fallback_span: Span,
+  fuel: i32
+) -> CtBlockResult {
+  let consts = ct_ctx_consts(ctx);
+  let module = ct_ctx_module(ctx);
+  let origins = ct_ctx_origins(ctx);
+  let depth = ct_ctx_depth(ctx);
+  let mut cur_env = env;
+  let mut cur_fuel = fuel;
+  let mut last_val = ComptimeVal::CVUnit;
+  let mut i = 0;
+  while i < len(stmts) {
+    let sspan = if span_has_info(stmt_span(stmts[i])) { stmt_span(stmts[i]) } else { fallback_span };
+    if cur_fuel <= 0 {
+      return CtBlockResult::CtBlockErr(ct_err(origins, sspan, "comptime evaluation exceeded fuel limit"));
+    } else { };
+    cur_fuel = cur_fuel - 1;
+
+    match stmts[i] {
+      StmtNode::SLet(sl) => {
+        match ct_eval_expr(sl.value, cur_env, ctx, sl.span, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtEvalResult::CtOk(res) => {
+            if sl.has_type {
+              if !ct_val_matches_type(res.value, sl.typ, module) {
+                return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "let initializer type mismatch in comptime"));
+              } else { };
+            } else { };
+            cur_env = ct_push_binding(res.env, CtBinding::CBind({ mutable: sl.mutable, name: sl.name, value: res.value }));
+            cur_fuel = res.fuel;
+            last_val = ComptimeVal::CVUnit;
+          }
+        };
+      }
+      StmtNode::SExpr(ex) => {
+        # Special-case statement-position `if` so `break`/`continue`/`return` propagate cleanly!
+        match ex {
+          ExprNode::EIf(if_node) => {
+            match ct_eval_expr(if_node.cond, cur_env, ctx, if_node.span, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(cres) => {
+                match cres.value {
+                  ComptimeVal::CVBool(cv) => {
+                    let branch = if cv { if_node.then_body } else { if_node.else_body };
+                    match ct_eval_block(branch, cres.env, ctx, if_node.span, cres.fuel) {
+                      CtBlockResult::CtBlockErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+                      CtBlockResult::CtBlockOk(bres) => {
+                        let mut trimmed = array(len(cres.env), ct_dummy_binding());
+                        let mut k = 0;
+                        while k < len(cres.env) {
+                          trimmed[k] = bres.env[k];
+                          k = k + 1;
+                        }
+                        cur_env = trimmed;
+                        cur_fuel = bres.fuel;
+                        match bres.flow {
+                          CtFlow::FlowNext => { last_val = ComptimeVal::CVUnit; }
+                          CtFlow::FlowBreak => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowBreak, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
+                          CtFlow::FlowContinue => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowContinue, fuel: cur_fuel, value: ComptimeVal::CVUnit }); }
+                          CtFlow::FlowReturn(rv) => { return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowReturn(rv), fuel: cur_fuel, value: rv }); }
+                        }
+                      }
+                    }
+                  }
+                  ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                  ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")); }
+                }
+              }
+            }
+          }
+          ExprNode::EInt(x) => { last_val = ComptimeVal::CVUnit; }
+          ExprNode::EI64(x) => { last_val = ComptimeVal::CVUnit; }
+          ExprNode::EBool(x) => { last_val = ComptimeVal::CVUnit; }
+          ExprNode::EString(x) => { last_val = ComptimeVal::CVUnit; }
+          ExprNode::EVar(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EUnary(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EBinary(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::ECall(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EArray(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EIndex(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::ETupleIndex(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::ERecord(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EField(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EEnumConstruct(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EMatch(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+          ExprNode::EComptime(x) => {
+            match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(res) => { cur_env = res.env; cur_fuel = res.fuel; last_val = ComptimeVal::CVUnit; }
+            }
+          }
+        };
+      }
+      StmtNode::SFinal(ex) => {
+        match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtEvalResult::CtOk(res) => {
+            cur_env = res.env;
+            cur_fuel = res.fuel;
+            last_val = res.value;
+          }
+        };
+      }
+      StmtNode::SAssign(sa) => {
+        match ct_eval_expr(sa.value, cur_env, ctx, sa.span, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtEvalResult::CtOk(res) => {
+            match ct_env_get(res.env, sa.name) {
+              CtBindingLookup::CBindMissing => {
+                return CtBlockResult::CtBlockErr(ct_err(origins, sa.span, concat("cannot assign to undefined or const identifier ", sa.name)));
+              }
+              CtBindingLookup::CBindFound(b) => {
+                match b {
+                  CtBinding::CBind(item) => {
+                    if !item.mutable {
+                      return CtBlockResult::CtBlockErr(ct_err(origins, sa.span, concat("cannot assign to immutable variable ", sa.name)));
+                    } else { };
+                  }
+                };
+                cur_env = ct_env_update(res.env, sa.name, res.value);
+                cur_fuel = res.fuel;
+                last_val = ComptimeVal::CVUnit;
+              }
+            }
+          }
+        };
+      }
+      StmtNode::SIndexAssign(sia) => {
+        match sia.target {
+          ExprNode::EVar(tname) => {
+            match ct_eval_expr(sia.index, cur_env, ctx, sia.span, cur_fuel) {
+              CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+              CtEvalResult::CtOk(ires) => {
+                match ct_eval_expr(sia.value, ires.env, ctx, sia.span, ires.fuel) {
+                  CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+                  CtEvalResult::CtOk(vres) => {
+                    match ires.value {
+                      ComptimeVal::CVInt(idx) => {
+                        match ct_env_get(vres.env, tname) {
+                          CtBindingLookup::CBindMissing => {
+                            return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot index-assign to undefined or const ", tname)));
+                          }
+                          CtBindingLookup::CBindFound(b) => {
+                            match b {
+                              CtBinding::CBind(item) => {
+                                if !item.mutable {
+                                  return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot mutate immutable array ", tname)));
+                                } else { };
+                                match item.value {
+                                  ComptimeVal::CVArray(xs) => {
+                                    if idx < 0 || idx >= len(xs) {
+                                      return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "comptime array index out of bounds"));
+                                    } else { };
+                                    let mut copied = array(len(xs), ct_dummy_val());
+                                    let mut k = 0;
+                                    while k < len(xs) {
+                                      copied[k] = xs[k];
+                                      k = k + 1;
+                                    }
+                                    copied[idx] = vres.value;
+                                    cur_env = ct_env_update(vres.env, tname, ComptimeVal::CVArray(copied));
+                                    cur_fuel = vres.fuel;
+                                    last_val = ComptimeVal::CVUnit;
+                                  }
+                                  ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                  ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          ExprNode::EInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EUnary(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EBinary(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::ECall(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EIf(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EIndex(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::ETupleIndex(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::ERecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EField(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EEnumConstruct(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EMatch(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+          ExprNode::EComptime(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
+        };
+      }
+      StmtNode::SReturn(ex) => {
+        match ct_eval_expr(ex, cur_env, ctx, sspan, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtEvalResult::CtOk(res) => {
+            return CtBlockResult::CtBlockOk({ env: res.env, flow: CtFlow::FlowReturn(res.value), fuel: res.fuel, value: res.value });
+          }
+        };
+      }
+      StmtNode::SWhile(sw) => {
+        let mut looping = true;
+        while looping {
+          if cur_fuel <= 0 {
+            return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "comptime evaluation exceeded fuel limit"));
+          } else { };
+          cur_fuel = cur_fuel - 1;
+          match ct_eval_expr(sw.cond, cur_env, ctx, sw.span, cur_fuel) {
+            CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+            CtEvalResult::CtOk(cres) => {
+              cur_env = cres.env;
+              cur_fuel = cres.fuel;
+              match cres.value {
+                ComptimeVal::CVBool(cv) => {
+                  if !cv {
+                    looping = false;
+                  } else {
+                    match ct_eval_block(sw.body, cur_env, ctx, sw.span, cur_fuel) {
+                      CtBlockResult::CtBlockErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+                      CtBlockResult::CtBlockOk(bres) => {
+                        let mut trimmed = array(len(cur_env), ct_dummy_binding());
+                        let mut k = 0;
+                        while k < len(cur_env) {
+                          trimmed[k] = bres.env[k];
+                          k = k + 1;
+                        }
+                        cur_env = trimmed;
+                        cur_fuel = bres.fuel;
+                        match bres.flow {
+                          CtFlow::FlowNext => { }
+                          CtFlow::FlowContinue => { }
+                          CtFlow::FlowBreak => { looping = false; }
+                          CtFlow::FlowReturn(rv) => {
+                            return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowReturn(rv), fuel: cur_fuel, value: rv });
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+              }
+            }
+          };
+        }
+        last_val = ComptimeVal::CVUnit;
+      }
+      StmtNode::SBreak => {
+        return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowBreak, fuel: cur_fuel, value: ComptimeVal::CVUnit });
+      }
+      StmtNode::SContinue => {
+        return CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowContinue, fuel: cur_fuel, value: ComptimeVal::CVUnit });
+      }
+    };
+    i = i + 1;
+  }
+  CtBlockResult::CtBlockOk({ env: cur_env, flow: CtFlow::FlowNext, fuel: cur_fuel, value: last_val })
+}
+
+fn ct_find_const_def_idx(defs: [mut ConstNode], name: str) -> i32 {
+  let mut i = 0;
+  while i < len(defs) {
+    match defs[i] {
+      ConstNode::ConstDef(c) => {
+        if c.name == name {
+          return i;
+        } else { };
+      }
+    };
+    i = i + 1;
+  }
+  0 - 1
+}
+
+fn ct_collect_expr_const_deps(expr: ExprNode, defs: [mut ConstNode], acc: [mut str]) -> [mut str] {
+  match expr {
+    ExprNode::EInt(x) => { acc }
+    ExprNode::EI64(x) => { acc }
+    ExprNode::EBool(x) => { acc }
+    ExprNode::EString(x) => { acc }
+    ExprNode::EVar(name) => {
+      if ct_find_const_def_idx(defs, name) >= 0 && !ct_str_in_list(acc, name) {
+        ct_push_str(acc, name)
+      } else {
+        acc
+      }
+    }
+    ExprNode::EUnary(x) => { ct_collect_expr_const_deps(x.expr, defs, acc) }
+    ExprNode::EBinary(x) => { ct_collect_expr_const_deps(x.right, defs, ct_collect_expr_const_deps(x.left, defs, acc)) }
+    ExprNode::ECall(x) => {
+      let mut out = acc;
+      let mut i = 0;
+      while i < len(x.args) {
+        out = ct_collect_expr_const_deps(x.args[i], defs, out);
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EIf(x) => {
+      let a1 = ct_collect_expr_const_deps(x.cond, defs, acc);
+      let a2 = ct_collect_stmts_const_deps(x.then_body, defs, a1);
+      ct_collect_stmts_const_deps(x.else_body, defs, a2)
+    }
+    ExprNode::EArray(xs) => {
+      let mut out = acc;
+      let mut i = 0;
+      while i < len(xs) {
+        out = ct_collect_expr_const_deps(xs[i], defs, out);
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EIndex(x) => { ct_collect_expr_const_deps(x.index, defs, ct_collect_expr_const_deps(x.target, defs, acc)) }
+    ExprNode::ETupleIndex(x) => { ct_collect_expr_const_deps(x.target, defs, acc) }
+    ExprNode::ERecord(fs) => {
+      let mut out = acc;
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          RecordFieldNode::RecordField(f) => { out = ct_collect_expr_const_deps(f.value, defs, out); }
+        };
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EField(x) => { ct_collect_expr_const_deps(x.target, defs, acc) }
+    ExprNode::EEnumConstruct(x) => { if x.has_payload { ct_collect_expr_const_deps(x.payload, defs, acc) } else { acc } }
+    ExprNode::EMatch(x) => {
+      let mut out = ct_collect_expr_const_deps(x.scrutinee, defs, acc);
+      let mut i = 0;
+      while i < len(x.arms) {
+        match x.arms[i] {
+          MatchArmNode::Arm(a) => { out = ct_collect_stmts_const_deps(a.body, defs, out); }
+        };
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EComptime(x) => { ct_collect_stmts_const_deps(x.body, defs, acc) }
+  }
+}
+
+fn ct_collect_stmts_const_deps(stmts: [mut StmtNode], defs: [mut ConstNode], acc: [mut str]) -> [mut str] {
+  let mut out = acc;
+  let mut i = 0;
+  while i < len(stmts) {
+    match stmts[i] {
+      StmtNode::SLet(x) => { out = ct_collect_expr_const_deps(x.value, defs, out); }
+      StmtNode::SExpr(x) => { out = ct_collect_expr_const_deps(x, defs, out); }
+      StmtNode::SFinal(x) => { out = ct_collect_expr_const_deps(x, defs, out); }
+      StmtNode::SAssign(x) => { out = ct_collect_expr_const_deps(x.value, defs, out); }
+      StmtNode::SIndexAssign(x) => {
+        out = ct_collect_expr_const_deps(x.target, defs, out);
+        out = ct_collect_expr_const_deps(x.index, defs, out);
+        out = ct_collect_expr_const_deps(x.value, defs, out);
+      }
+      StmtNode::SReturn(x) => { out = ct_collect_expr_const_deps(x, defs, out); }
+      StmtNode::SWhile(x) => {
+        out = ct_collect_expr_const_deps(x.cond, defs, out);
+        out = ct_collect_stmts_const_deps(x.body, defs, out);
+      }
+      StmtNode::SBreak => { }
+      StmtNode::SContinue => { }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_eval_const_by_name(
+  name: str,
+  defs: [mut ConstNode],
+  visiting: [mut str],
+  ctx: CtEvalCtx,
+  fuel: i32
+) -> CtConstEvalResult {
+  let consts = ct_ctx_consts(ctx);
+  let module = ct_ctx_module(ctx);
+  let origins = ct_ctx_origins(ctx);
+  match ct_const_get(consts, name) {
+    CtConstLookup::CConstFound(entry) => {
+      match entry {
+        CtConstEntry::CConst(c) => {
+          return CtConstEvalResult::CtConstOk({ consts: consts, fuel: fuel, origins: origins, value: c.value });
+        }
+      }
+    }
+    CtConstLookup::CConstMissing => { }
+  };
+  let idx = ct_find_const_def_idx(defs, name);
+  if idx < 0 {
+    return CtConstEvalResult::CtConstErr(ct_err(origins, span_none(), concat("unknown const ", name)));
+  } else { };
+  match defs[idx] {
+    ConstNode::ConstDef(def) => {
+      if ct_str_in_list(visiting, def.name) {
+        return CtConstEvalResult::CtConstErr(ct_err(origins, def.span, concat("circular const dependency involving ", def.name)));
+      } else { };
+      let next_visiting = ct_push_str(visiting, def.name);
+      let deps = ct_collect_expr_const_deps(def.value, defs, empty_strings());
+      let mut cur_consts = consts;
+      let mut cur_origins = origins;
+      let mut cur_fuel = fuel;
+      let mut d = 0;
+      while d < len(deps) {
+        match ct_eval_const_by_name(deps[d], defs, next_visiting, CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, module: module, origins: cur_origins }), cur_fuel) {
+          CtConstEvalResult::CtConstErr(msg) => { return CtConstEvalResult::CtConstErr(msg); }
+          CtConstEvalResult::CtConstOk(dres) => {
+            cur_consts = dres.consts;
+            cur_origins = dres.origins;
+            cur_fuel = dres.fuel;
+          }
+        };
+        d = d + 1;
+      }
+      match origin_table_add_origin(
+        cur_origins,
+        OriginKind::OriginComptime,
+        concat("const ", def.name),
+        def.span,
+        def.span,
+        0 - 1
+      ) {
+        AddOriginResult::AddedOrigin(added) => {
+          let eval_span = span_with_origin(def.span, added.origin_id);
+          match ct_eval_expr(def.value, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, module: module, origins: added.table }), eval_span, cur_fuel) {
+            CtEvalResult::CtErr(msg) => { CtConstEvalResult::CtConstErr(msg) }
+            CtEvalResult::CtOk(res) => {
+              if def.has_type {
+                match validate_type_node_at(def.typ, module_with_origins(module, added.table), eval_span) {
+                  CheckResult::CheckError(msg) => { return CtConstEvalResult::CtConstErr(msg); }
+                  CheckResult::CheckOk => { }
+                };
+                if !ct_val_matches_type(res.value, def.typ, module) {
+                  return CtConstEvalResult::CtConstErr(ct_err(added.table, eval_span, concat("const ", concat(def.name, " initializer type mismatch"))));
+                } else { };
+              } else { };
+              let next_consts = ct_push_const(
+                cur_consts,
+                CtConstEntry::CConst({ name: def.name, origin_id: added.origin_id, span: def.span, value: res.value })
+              );
+              CtConstEvalResult::CtConstOk({ consts: next_consts, fuel: res.fuel, origins: added.table, value: res.value })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn ct_lower_exprs(
+  xs: [mut ExprNode],
+  locals: [mut str],
+  consts: [mut CtConstEntry],
+  module: ModuleNode,
+  origins: OriginTable,
+  fuel: i32
+) -> CtLowerExprsResult {
+  let mut out = array(len(xs), dummy_expr());
+  let mut cur_origins = origins;
+  let mut cur_fuel = fuel;
+  let mut i = 0;
+  while i < len(xs) {
+    match ct_lower_expr(xs[i], locals, consts, module, cur_origins, cur_fuel) {
+      CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerExprsResult::CtLowerExprsErr(msg); }
+      CtLowerExprResult::CtLowerExprOk(res) => {
+        out[i] = res.expr;
+        cur_origins = res.origins;
+        cur_fuel = res.fuel;
+      }
+    };
+    i = i + 1;
+  }
+  CtLowerExprsResult::CtLowerExprsOk({ exprs: out, fuel: cur_fuel, origins: cur_origins })
+}
+
+fn ct_lower_expr(
+  expr: ExprNode,
+  locals: [mut str],
+  consts: [mut CtConstEntry],
+  module: ModuleNode,
+  origins: OriginTable,
+  fuel: i32
+) -> CtLowerExprResult {
+  match expr {
+    ExprNode::EInt(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EInt(x), fuel: fuel, origins: origins }) }
+    ExprNode::EI64(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EI64(x), fuel: fuel, origins: origins }) }
+    ExprNode::EBool(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EBool(x), fuel: fuel, origins: origins }) }
+    ExprNode::EString(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EString(x), fuel: fuel, origins: origins }) }
+    ExprNode::EVar(name) => {
+      if ct_str_in_list(locals, name) {
+        CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EVar(name), fuel: fuel, origins: origins })
+      } else {
+        match ct_const_get(consts, name) {
+          CtConstLookup::CConstMissing => {
+            CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EVar(name), fuel: fuel, origins: origins })
+          }
+          CtConstLookup::CConstFound(entry) => {
+            match entry {
+              CtConstEntry::CConst(c) => {
+                CtLowerExprResult::CtLowerExprOk({
+                  expr: ct_val_to_expr(c.value, span_with_origin(c.span, c.origin_id)),
+                  fuel: fuel,
+                  origins: origins
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EUnary(u) => {
+      match ct_lower_expr(u.expr, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(res) => {
+          CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EUnary({ expr: res.expr, op: u.op, span: u.span }), fuel: res.fuel, origins: res.origins })
+        }
+      }
+    }
+    ExprNode::EBinary(b) => {
+      match ct_lower_expr(b.left, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(lres) => {
+          match ct_lower_expr(b.right, locals, consts, module, lres.origins, lres.fuel) {
+            CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+            CtLowerExprResult::CtLowerExprOk(rres) => {
+              CtLowerExprResult::CtLowerExprOk({
+                expr: ExprNode::EBinary({ left: lres.expr, op: b.op, right: rres.expr, span: b.span }),
+                fuel: rres.fuel,
+                origins: rres.origins
+              })
+            }
+          }
+        }
+      }
+    }
+    ExprNode::ECall(call) => {
+      match ct_lower_exprs(call.args, locals, consts, module, origins, fuel) {
+        CtLowerExprsResult::CtLowerExprsErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprsResult::CtLowerExprsOk(ares) => {
+          CtLowerExprResult::CtLowerExprOk({
+            expr: ExprNode::ECall({ args: ares.exprs, name: call.name, span: call.span }),
+            fuel: ares.fuel,
+            origins: ares.origins
+          })
+        }
+      }
+    }
+    ExprNode::EIf(if_node) => {
+      match ct_lower_expr(if_node.cond, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(cres) => {
+          match ct_lower_stmts(if_node.then_body, locals, consts, module, cres.origins, cres.fuel) {
+            CtLowerStmtsResult::CtLowerStmtsErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+            CtLowerStmtsResult::CtLowerStmtsOk(tres) => {
+              match ct_lower_stmts(if_node.else_body, locals, consts, module, tres.origins, tres.fuel) {
+                CtLowerStmtsResult::CtLowerStmtsErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+                CtLowerStmtsResult::CtLowerStmtsOk(eres) => {
+                  CtLowerExprResult::CtLowerExprOk({
+                    expr: ExprNode::EIf({ cond: cres.expr, else_body: eres.stmts, span: if_node.span, then_body: tres.stmts }),
+                    fuel: eres.fuel,
+                    origins: eres.origins
+                  })
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    ExprNode::EArray(xs) => {
+      match ct_lower_exprs(xs, locals, consts, module, origins, fuel) {
+        CtLowerExprsResult::CtLowerExprsErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprsResult::CtLowerExprsOk(ares) => {
+          CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EArray(ares.exprs), fuel: ares.fuel, origins: ares.origins })
+        }
+      }
+    }
+    ExprNode::EIndex(ix) => {
+      match ct_lower_expr(ix.target, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(tres) => {
+          match ct_lower_expr(ix.index, locals, consts, module, tres.origins, tres.fuel) {
+            CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+            CtLowerExprResult::CtLowerExprOk(ires) => {
+              CtLowerExprResult::CtLowerExprOk({
+                expr: ExprNode::EIndex({ index: ires.expr, span: ix.span, target: tres.expr }),
+                fuel: ires.fuel,
+                origins: ires.origins
+              })
+            }
+          }
+        }
+      }
+    }
+    ExprNode::ETupleIndex(ti) => {
+      match ct_lower_expr(ti.target, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(tres) => {
+          CtLowerExprResult::CtLowerExprOk({
+            expr: ExprNode::ETupleIndex({ index: ti.index, span: ti.span, target: tres.expr }),
+            fuel: tres.fuel,
+            origins: tres.origins
+          })
+        }
+      }
+    }
+    ExprNode::ERecord(fs) => {
+      let mut out = array(len(fs), RecordFieldNode::RecordField({ name: "", value: dummy_expr() }));
+      let mut cur_origins = origins;
+      let mut cur_fuel = fuel;
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          RecordFieldNode::RecordField(f) => {
+            match ct_lower_expr(f.value, locals, consts, module, cur_origins, cur_fuel) {
+              CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerExprResult::CtLowerExprErr(msg); }
+              CtLowerExprResult::CtLowerExprOk(fres) => {
+                out[i] = RecordFieldNode::RecordField({ name: f.name, value: fres.expr });
+                cur_origins = fres.origins;
+                cur_fuel = fres.fuel;
+              }
+            };
+          }
+        };
+        i = i + 1;
+      }
+      CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::ERecord(out), fuel: cur_fuel, origins: cur_origins })
+    }
+    ExprNode::EField(ef) => {
+      match ct_lower_expr(ef.target, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(tres) => {
+          CtLowerExprResult::CtLowerExprOk({
+            expr: ExprNode::EField({ name: ef.name, span: ef.span, target: tres.expr }),
+            fuel: tres.fuel,
+            origins: tres.origins
+          })
+        }
+      }
+    }
+    ExprNode::EEnumConstruct(ec) => {
+      if ec.has_payload {
+        match ct_lower_expr(ec.payload, locals, consts, module, origins, fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+          CtLowerExprResult::CtLowerExprOk(pres) => {
+            CtLowerExprResult::CtLowerExprOk({
+              expr: ExprNode::EEnumConstruct({ enum_name: ec.enum_name, has_payload: true, payload: pres.expr, span: ec.span, variant: ec.variant }),
+              fuel: pres.fuel,
+              origins: pres.origins
+            })
+          }
+        }
+      } else {
+        CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EEnumConstruct(ec), fuel: fuel, origins: origins })
+      }
+    }
+    ExprNode::EMatch(em) => {
+      match ct_lower_expr(em.scrutinee, locals, consts, module, origins, fuel) {
+        CtLowerExprResult::CtLowerExprErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+        CtLowerExprResult::CtLowerExprOk(sres) => {
+          let mut out_arms = array(len(em.arms), MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, span: span_none(), variant: "" }));
+          let mut cur_origins = sres.origins;
+          let mut cur_fuel = sres.fuel;
+          let mut i = 0;
+          while i < len(em.arms) {
+            match em.arms[i] {
+              MatchArmNode::Arm(arm) => {
+                let arm_locals = if arm.has_binding { ct_push_str(locals, arm.binding) } else { locals };
+                match ct_lower_stmts(arm.body, arm_locals, consts, module, cur_origins, cur_fuel) {
+                  CtLowerStmtsResult::CtLowerStmtsErr(msg) => { return CtLowerExprResult::CtLowerExprErr(msg); }
+                  CtLowerStmtsResult::CtLowerStmtsOk(ares) => {
+                    out_arms[i] = MatchArmNode::Arm({
+                      binding: arm.binding,
+                      body: ares.stmts,
+                      enum_name: arm.enum_name,
+                      has_binding: arm.has_binding,
+                      span: arm.span,
+                      variant: arm.variant
+                    });
+                    cur_origins = ares.origins;
+                    cur_fuel = ares.fuel;
+                  }
+                };
+              }
+            };
+            i = i + 1;
+          }
+          CtLowerExprResult::CtLowerExprOk({
+            expr: ExprNode::EMatch({ arms: out_arms, scrutinee: sres.expr, span: em.span }),
+            fuel: cur_fuel,
+            origins: cur_origins
+          })
+        }
+      }
+    }
+    ExprNode::EComptime(ct) => {
+      match origin_table_add_origin(
+        origins,
+        OriginKind::OriginComptime,
+        "comptime",
+        ct.span,
+        span_none(),
+        span_origin_id(ct.span)
+      ) {
+        AddOriginResult::AddedOrigin(added) => {
+          let eval_span = span_with_origin(ct.span, added.origin_id);
+          match ct_eval_block(ct.body, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: consts, depth: 0, module: module, origins: added.table }), eval_span, fuel) {
+            CtBlockResult::CtBlockErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
+            CtBlockResult::CtBlockOk(bres) => {
+              match bres.flow {
+                CtFlow::FlowNext => {
+                  CtLowerExprResult::CtLowerExprOk({
+                    expr: ct_val_to_expr(bres.value, eval_span),
+                    fuel: bres.fuel,
+                    origins: added.table
+                  })
+                }
+                CtFlow::FlowReturn(rv) => {
+                  CtLowerExprResult::CtLowerExprOk({
+                    expr: ct_val_to_expr(rv, eval_span),
+                    fuel: bres.fuel,
+                    origins: added.table
+                  })
+                }
+                CtFlow::FlowBreak => { CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "unexpected break in comptime block")) }
+                CtFlow::FlowContinue => { CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "unexpected continue in comptime block")) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn ct_lower_stmts(
+  stmts: [mut StmtNode],
+  locals: [mut str],
+  consts: [mut CtConstEntry],
+  module: ModuleNode,
+  origins: OriginTable,
+  fuel: i32
+) -> CtLowerStmtsResult {
+  let mut out = array(len(stmts), dummy_stmt());
+  let mut cur_locals = locals;
+  let mut cur_origins = origins;
+  let mut cur_fuel = fuel;
+  let mut i = 0;
+  while i < len(stmts) {
+    match stmts[i] {
+      StmtNode::SLet(sl) => {
+        match ct_lower_expr(sl.value, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(res) => {
+            out[i] = StmtNode::SLet({ has_type: sl.has_type, mutable: sl.mutable, name: sl.name, span: sl.span, typ: sl.typ, value: res.expr });
+            cur_locals = ct_push_str(cur_locals, sl.name);
+            cur_origins = res.origins;
+            cur_fuel = res.fuel;
+          }
+        };
+      }
+      StmtNode::SExpr(ex) => {
+        match ct_lower_expr(ex, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(res) => {
+            out[i] = StmtNode::SExpr(res.expr);
+            cur_origins = res.origins;
+            cur_fuel = res.fuel;
+          }
+        };
+      }
+      StmtNode::SFinal(ex) => {
+        match ct_lower_expr(ex, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(res) => {
+            out[i] = StmtNode::SFinal(res.expr);
+            cur_origins = res.origins;
+            cur_fuel = res.fuel;
+          }
+        };
+      }
+      StmtNode::SAssign(sa) => {
+        if !ct_str_in_list(cur_locals, sa.name) {
+          match ct_const_get(consts, sa.name) {
+            CtConstLookup::CConstFound(c) => {
+              return CtLowerStmtsResult::CtLowerStmtsErr(ct_err(cur_origins, sa.span, concat("cannot assign to const ", sa.name)));
+            }
+            CtConstLookup::CConstMissing => { }
+          };
+        } else { };
+        match ct_lower_expr(sa.value, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(res) => {
+            out[i] = StmtNode::SAssign({ name: sa.name, span: sa.span, value: res.expr });
+            cur_origins = res.origins;
+            cur_fuel = res.fuel;
+          }
+        };
+      }
+      StmtNode::SIndexAssign(sia) => {
+        match ct_lower_expr(sia.target, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(tres) => {
+            match ct_lower_expr(sia.index, cur_locals, consts, module, tres.origins, tres.fuel) {
+              CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+              CtLowerExprResult::CtLowerExprOk(ires) => {
+                match ct_lower_expr(sia.value, cur_locals, consts, module, ires.origins, ires.fuel) {
+                  CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+                  CtLowerExprResult::CtLowerExprOk(vres) => {
+                    out[i] = StmtNode::SIndexAssign({ index: ires.expr, span: sia.span, target: tres.expr, value: vres.expr });
+                    cur_origins = vres.origins;
+                    cur_fuel = vres.fuel;
+                  }
+                }
+              }
+            }
+          }
+        };
+      }
+      StmtNode::SReturn(ex) => {
+        match ct_lower_expr(ex, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(res) => {
+            out[i] = StmtNode::SReturn(res.expr);
+            cur_origins = res.origins;
+            cur_fuel = res.fuel;
+          }
+        };
+      }
+      StmtNode::SWhile(sw) => {
+        match ct_lower_expr(sw.cond, cur_locals, consts, module, cur_origins, cur_fuel) {
+          CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+          CtLowerExprResult::CtLowerExprOk(cres) => {
+            match ct_lower_stmts(sw.body, cur_locals, consts, module, cres.origins, cres.fuel) {
+              CtLowerStmtsResult::CtLowerStmtsErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
+              CtLowerStmtsResult::CtLowerStmtsOk(bres) => {
+                out[i] = StmtNode::SWhile({ body: bres.stmts, cond: cres.expr, span: sw.span });
+                cur_origins = bres.origins;
+                cur_fuel = bres.fuel;
+              }
+            }
+          }
+        };
+      }
+      StmtNode::SBreak => { out[i] = StmtNode::SBreak; }
+      StmtNode::SContinue => { out[i] = StmtNode::SContinue; }
+    };
+    i = i + 1;
+  }
+  CtLowerStmtsResult::CtLowerStmtsOk({ fuel: cur_fuel, origins: cur_origins, stmts: out })
+}
+
+fn ct_expr_has_comptime(expr: ExprNode) -> bool {
+  match expr {
+    ExprNode::EInt(x) => { false }
+    ExprNode::EI64(x) => { false }
+    ExprNode::EBool(x) => { false }
+    ExprNode::EString(x) => { false }
+    ExprNode::EVar(x) => { false }
+    ExprNode::EUnary(u) => { ct_expr_has_comptime(u.expr) }
+    ExprNode::EBinary(b) => { ct_expr_has_comptime(b.left) || ct_expr_has_comptime(b.right) }
+    ExprNode::ECall(call) => {
+      let mut i = 0;
+      while i < len(call.args) {
+        if ct_expr_has_comptime(call.args[i]) { return true; } else { };
+        i = i + 1;
+      }
+      false
+    }
+    ExprNode::EIf(if_node) => {
+      ct_expr_has_comptime(if_node.cond) || ct_stmts_has_comptime(if_node.then_body) || ct_stmts_has_comptime(if_node.else_body)
+    }
+    ExprNode::EArray(xs) => {
+      let mut i = 0;
+      while i < len(xs) {
+        if ct_expr_has_comptime(xs[i]) { return true; } else { };
+        i = i + 1;
+      }
+      false
+    }
+    ExprNode::EIndex(ix) => { ct_expr_has_comptime(ix.target) || ct_expr_has_comptime(ix.index) }
+    ExprNode::ETupleIndex(ti) => { ct_expr_has_comptime(ti.target) }
+    ExprNode::ERecord(fs) => {
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          RecordFieldNode::RecordField(f) => {
+            if ct_expr_has_comptime(f.value) { return true; } else { };
+          }
+        };
+        i = i + 1;
+      }
+      false
+    }
+    ExprNode::EField(ef) => { ct_expr_has_comptime(ef.target) }
+    ExprNode::EEnumConstruct(ec) => { if ec.has_payload { ct_expr_has_comptime(ec.payload) } else { false } }
+    ExprNode::EMatch(em) => {
+      if ct_expr_has_comptime(em.scrutinee) { return true; } else { };
+      let mut i = 0;
+      while i < len(em.arms) {
+        match em.arms[i] {
+          MatchArmNode::Arm(a) => {
+            if ct_stmts_has_comptime(a.body) { return true; } else { };
+          }
+        };
+        i = i + 1;
+      }
+      false
+    }
+    ExprNode::EComptime(ct) => { true }
+  }
+}
+
+fn ct_stmts_has_comptime(stmts: [mut StmtNode]) -> bool {
+  let mut i = 0;
+  while i < len(stmts) {
+    match stmts[i] {
+      StmtNode::SLet(sl) => { if ct_expr_has_comptime(sl.value) { return true; } else { }; }
+      StmtNode::SExpr(ex) => { if ct_expr_has_comptime(ex) { return true; } else { }; }
+      StmtNode::SFinal(ex) => { if ct_expr_has_comptime(ex) { return true; } else { }; }
+      StmtNode::SAssign(sa) => { if ct_expr_has_comptime(sa.value) { return true; } else { }; }
+      StmtNode::SIndexAssign(sia) => {
+        if ct_expr_has_comptime(sia.target) || ct_expr_has_comptime(sia.index) || ct_expr_has_comptime(sia.value) {
+          return true;
+        } else { };
+      }
+      StmtNode::SReturn(ex) => { if ct_expr_has_comptime(ex) { return true; } else { }; }
+      StmtNode::SWhile(sw) => {
+        if ct_expr_has_comptime(sw.cond) || ct_stmts_has_comptime(sw.body) { return true; } else { };
+      }
+      StmtNode::SBreak => { }
+      StmtNode::SContinue => { }
+    };
+    i = i + 1;
+  }
+  false
+}
+
+fn ct_functions_have_comptime(fns: [mut FunctionNode]) -> bool {
+  let mut i = 0;
+  while i < len(fns) {
+    match fns[i] {
+      FunctionNode::Function(f) => {
+        if ct_stmts_has_comptime(f.body) { return true; } else { };
+      }
+    };
+    i = i + 1;
+  }
+  false
+}
+
+fn eval_comptime_module_with_fuel(module: ModuleNode, fuel: i32) -> ComptimeModuleResult {
+  match module {
+    ModuleNode::Module(md) => {
+      if len(md.consts) == 0 && !ct_functions_have_comptime(md.functions) {
+        return ComptimeModuleResult::ComptimeOk(module);
+      } else { };
+      # 1. Check duplicate const declarations
+      let mut seen = empty_strings();
+      let mut c = 0;
+      while c < len(md.consts) {
+        match md.consts[c] {
+          ConstNode::ConstDef(cd) => {
+            if ct_str_in_list(seen, cd.name) {
+              return ComptimeModuleResult::ComptimeErr(ct_err(md.origins, cd.span, concat("duplicate const declaration ", cd.name)));
+            } else { };
+            seen = ct_push_str(seen, cd.name);
+          }
+        };
+        c = c + 1;
+      }
+
+      # 2. Evaluate all module-level const declarations (with cycle detection)
+      let mut eval_consts = ct_empty_consts();
+      let mut cur_origins = md.origins;
+      let mut cur_fuel = fuel;
+      let mut k = 0;
+      while k < len(md.consts) {
+        match md.consts[k] {
+          ConstNode::ConstDef(cd) => {
+            match ct_eval_const_by_name(cd.name, md.consts, empty_strings(), CtEvalCtx::EvalCtx({ consts: eval_consts, depth: 0, module: module, origins: cur_origins }), cur_fuel) {
+              CtConstEvalResult::CtConstErr(msg) => { return ComptimeModuleResult::ComptimeErr(msg); }
+              CtConstEvalResult::CtConstOk(res) => {
+                eval_consts = res.consts;
+                cur_origins = res.origins;
+                cur_fuel = res.fuel;
+              }
+            };
+          }
+        };
+        k = k + 1;
+      }
+
+      # 3. Lower all `comptime { ... }` blocks and `const` references in function bodies
+      let mut out_fns = array(len(md.functions), dummy_function());
+      let mut fi = 0;
+      while fi < len(md.functions) {
+        match md.functions[fi] {
+          FunctionNode::Function(f) => {
+            let mut param_names = empty_strings();
+            let mut pi = 0;
+            while pi < len(f.params) {
+              match f.params[pi] {
+                ParamNode::Param(pm) => { param_names = ct_push_str(param_names, pm.name); }
+              };
+              pi = pi + 1;
+            }
+            match ct_lower_stmts(f.body, param_names, eval_consts, module, cur_origins, cur_fuel) {
+              CtLowerStmtsResult::CtLowerStmtsErr(msg) => { return ComptimeModuleResult::ComptimeErr(msg); }
+              CtLowerStmtsResult::CtLowerStmtsOk(fres) => {
+                out_fns[fi] = FunctionNode::Function({
+                  body: fres.stmts,
+                  effects: f.effects,
+                  name: f.name,
+                  params: f.params,
+                  return_type: f.return_type,
+                  span: f.span
+                });
+                cur_origins = fres.origins;
+                cur_fuel = fres.fuel;
+              }
+            };
+          }
+        };
+        fi = fi + 1;
+      }
+
+      ComptimeModuleResult::ComptimeOk(ModuleNode::Module({
+        consts: empty_consts(),
+        enums: md.enums,
+        functions: out_fns,
+        imports: md.imports,
+        origins: cur_origins,
+        span: md.span
+      }))
+    }
+  }
+}
+
+fn eval_comptime_module(module: ModuleNode) -> ComptimeModuleResult {
+  eval_comptime_module_with_fuel(module, ct_default_fuel())
+}

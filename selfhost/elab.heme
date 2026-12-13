@@ -971,6 +971,7 @@ fn elab_expr(expr: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
     ExprNode::EField(x) => { elab_field(x.target, x.name, cx, b) }
     ExprNode::EEnumConstruct(x) => { elab_variant(x.enum_name, x.variant, x.has_payload, x.payload, cx, b) }
     ExprNode::EMatch(x) => { elab_match(x.scrutinee, x.arms, cx, b) }
+    ExprNode::EComptime(x) => { Elab::ElabError("unexpanded comptime block reached TIR elaborator") }
   }
 }
 
