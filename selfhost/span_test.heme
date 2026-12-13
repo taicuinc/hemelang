@@ -1,0 +1,241 @@
+import "pipeline";
+
+fn str_contains(haystack: str, needle: str) -> bool {
+  let hlen = len(haystack);
+  let nlen = len(needle);
+  if nlen == 0 {
+    true
+  } else {
+    if nlen > hlen {
+      false
+    } else {
+      let mut i = 0;
+      let mut found = false;
+      while i <= hlen - nlen && !found {
+        if substring(haystack, i, nlen) == needle {
+          found = true;
+        } else { };
+        i = i + 1;
+      }
+      found
+    }
+  }
+}
+
+fn fail(label: str, detail: str) -> i32 with console {
+  print(concat("FAIL ", concat(label, concat(": ", concat(detail, "\n")))));
+  1
+}
+
+fn check_bool(label: str, cond: bool, detail: str) -> i32 with console {
+  if cond {
+    0
+  } else {
+    fail(label, detail)
+  }
+}
+
+fn test_parser_spans_and_identity_preservation() -> i32 with console {
+  let src = "fn add(a: i32, b: i32) -> i32 {\n  let sum = a + b;\n  sum\n}\nfn main() -> i32 {\n  add(20, 22)\n}\n";
+  match parse_module_source_with_path("demo/app.heme", src) {
+    ModuleResult::Error(msg) => { fail("parse_demo", msg) }
+    ModuleResult::ModuleOk(parsed) => {
+      let m = parsed.value;
+      let origins = module_origins(m);
+      let mut errs = 0;
+      errs = errs + check_bool("origin_file_count", origin_table_file_count(origins) == 1, "expected 1 file");
+      match m {
+        ModuleNode::Module(md) => {
+          match md.functions[0] {
+            FunctionNode::Function(f) => {
+              let fn_loc = format_span_location(origins, f.span);
+              errs = errs + check_bool("fn_add_loc", fn_loc == "demo/app.heme:1:1", fn_loc);
+              let s0_loc = format_span_location(origins, stmt_span(f.body[0]));
+              errs = errs + check_bool("let_stmt_loc", s0_loc == "demo/app.heme:2:3", s0_loc);
+              match f.body[0] {
+                StmtNode::SLet(let_node) => {
+                  let bin_loc = format_span_location(origins, expr_span(let_node.value));
+                  errs = errs + check_bool("bin_expr_loc", bin_loc == "demo/app.heme:2:13", bin_loc);
+                }
+                StmtNode::SExpr(x) => { errs = errs + fail("let_stmt_shape", "unexpected SExpr"); }
+                StmtNode::SFinal(x) => { errs = errs + fail("let_stmt_shape", "unexpected SFinal"); }
+                StmtNode::SAssign(x) => { errs = errs + fail("let_stmt_shape", "unexpected SAssign"); }
+                StmtNode::SIndexAssign(x) => { errs = errs + fail("let_stmt_shape", "unexpected SIndexAssign"); }
+                StmtNode::SReturn(x) => { errs = errs + fail("let_stmt_shape", "unexpected SReturn"); }
+                StmtNode::SWhile(x) => { errs = errs + fail("let_stmt_shape", "unexpected SWhile"); }
+                StmtNode::SBreak => { errs = errs + fail("let_stmt_shape", "unexpected SBreak"); }
+                StmtNode::SContinue => { errs = errs + fail("let_stmt_shape", "unexpected SContinue"); }
+              };
+            }
+          };
+          match md.functions[1] {
+            FunctionNode::Function(f) => {
+              let main_loc = format_span_location(origins, f.span);
+              errs = errs + check_bool("fn_main_loc", main_loc == "demo/app.heme:5:1", main_loc);
+              let call_loc = format_span_location(origins, stmt_span(f.body[0]));
+              errs = errs + check_bool("call_loc", call_loc == "demo/app.heme:6:3", call_loc);
+            }
+          };
+        }
+      };
+
+      # Verify Phase 0 identity expand_module -> check_module -> specialize_module preserves spans and OriginTable.
+      match run_frontend_passes(m) {
+        FrontendResult::FrontendError(msg) => { errs + fail("identity_pipeline", msg) }
+        FrontendResult::FrontendOk(after) => {
+          let after_origins = module_origins(after);
+          errs = errs + check_bool("after_file_count", origin_table_file_count(after_origins) == 1, "origin table lost files");
+          match after {
+            ModuleNode::Module(md) => {
+              match md.functions[1] {
+                FunctionNode::Function(f) => {
+                  let loc = format_span_location(after_origins, stmt_span(f.body[0]));
+                  errs = errs + check_bool("preserved_call_loc", loc == "demo/app.heme:6:3", loc);
+                }
+              };
+            }
+          };
+          errs
+        }
+      }
+    }
+  }
+}
+
+fn test_parse_and_type_error_locations() -> i32 with console {
+  let mut errs = 0;
+
+  let bad_syntax = "fn main() -> i32 {\n  let x = ;\n  0\n}\n";
+  match compile_frontend_source_with_path("bad/syntax.heme", bad_syntax) {
+    FrontendResult::FrontendOk(m) => { errs = errs + fail("bad_syntax", "expected parse error"); }
+    FrontendResult::FrontendError(msg) => {
+      errs = errs + check_bool("bad_syntax_loc", str_contains(msg, "bad/syntax.heme:2:"), msg);
+    }
+  };
+
+  let bad_type = "fn main() -> i32 {\n  let x: i32 = true;\n  x\n}\n";
+  match compile_frontend_source_with_path("app/type_err.heme", bad_type) {
+    FrontendResult::FrontendOk(m) => { errs = errs + fail("bad_type", "expected type error"); }
+    FrontendResult::FrontendError(msg) => {
+      errs = errs + check_bool("bad_type_loc", str_contains(msg, "app/type_err.heme:2:"), msg);
+      errs = errs + check_bool("bad_type_msg", str_contains(msg, "let initializer type mismatch"), msg);
+    }
+  };
+
+  let bad_effect = "fn main() -> i32 {\n  print(\"hi\");\n  0\n}\n";
+  match compile_frontend_source_with_path("app/eff_err.heme", bad_effect) {
+    FrontendResult::FrontendOk(m) => { errs = errs + fail("bad_effect", "expected effect error"); }
+    FrontendResult::FrontendError(msg) => {
+      errs = errs + check_bool("bad_effect_loc", str_contains(msg, "app/eff_err.heme:2:3:"), msg);
+      errs = errs + check_bool("bad_effect_msg", str_contains(msg, "print requires effect console"), msg);
+    }
+  };
+
+  let bad_match = "enum E { A, B }\nfn main() -> i32 {\n  match E::A {\n    E::A => { 1 }\n  }\n}\n";
+  match compile_frontend_source_with_path("app/match_err.heme", bad_match) {
+    FrontendResult::FrontendOk(m) => { errs = errs + fail("bad_match", "expected match error"); }
+    FrontendResult::FrontendError(msg) => {
+      errs = errs + check_bool("bad_match_loc", str_contains(msg, "app/match_err.heme:3:3:"), msg);
+      errs = errs + check_bool("bad_match_msg", str_contains(msg, "non-exhaustive match"), msg);
+    }
+  };
+
+  errs
+}
+
+fn test_origin_table_expansion_chain_diagnostics() -> i32 with console {
+  let user_src = "# user call site\n# @derive_eq(Point)\nfn main() -> i32 { 0 }\n";
+  let macro_src = "# macro def\n# specialize eq<i32>\nfn generated() -> i32 {\n  let bad: i32 = true;\n  bad\n}\n";
+
+  match origin_table_add_file(origin_table_empty(), "app/user.heme", user_src) {
+    AddFileResult::AddedFile(f0) => {
+      match origin_table_add_file(f0.table, "lib/macros.heme", macro_src) {
+        AddFileResult::AddedFile(f1) => {
+          # User call site at line 2 col 3 of app/user.heme (byte offset 19..28)
+          let user_call_span = span_make(f0.file_id, 19, 28);
+          # Macro def site at line 1 col 1 of lib/macros.heme
+          let macro_def_span = span_make(f1.file_id, 0, 11);
+          match origin_table_add_origin(
+            f1.table,
+            OriginKind::OriginMacroExpand,
+            "derive_eq",
+            user_call_span,
+            macro_def_span,
+            -1
+          ) {
+            AddOriginResult::AddedOrigin(o1) => {
+              # Specialization site at line 2 col 3 of lib/macros.heme (byte offset 14..32)
+              let spec_call_span = span_with_origin(span_make(f1.file_id, 14, 32), o1.origin_id);
+              let spec_def_span = span_make(f1.file_id, 33, 55);
+              match origin_table_add_origin(
+                o1.table,
+                OriginKind::OriginSpecialize,
+                "eq<i32>",
+                spec_call_span,
+                spec_def_span,
+                o1.origin_id
+              ) {
+                AddOriginResult::AddedOrigin(o2) => {
+                  let mut errs = 0;
+                  match parse_module_source_in_file(macro_src, f1.file_id, o2.table) {
+                    ModuleResult::Error(msg) => { errs + fail("parse_macro_src", msg) }
+                    ModuleResult::ModuleOk(parsed) => {
+                      let stamped = stamp_module_functions_origin(parsed.value, o2.origin_id);
+                      let root = origin_table_root_span(o2.table, span_with_origin(span_make(f1.file_id, 59, 79), o2.origin_id));
+                      let root_loc = format_span_location(o2.table, root);
+                      errs = errs + check_bool("root_span_loc", root_loc == "app/user.heme:2:3", root_loc);
+
+                      match run_frontend_passes(stamped) {
+                        FrontendResult::FrontendOk(m) => { errs + fail("expansion_diag", "expected type error") }
+                        FrontendResult::FrontendError(msg) => {
+                          errs = errs + check_bool("diag_gen_loc", str_contains(msg, "lib/macros.heme:4:3:"), msg);
+                          errs = errs + check_bool("diag_spec_chain", str_contains(msg, "in specialization expansion of eq<i32> at lib/macros.heme:2:3 (defined at lib/macros.heme:3:1)"), msg);
+                          errs = errs + check_bool("diag_macro_chain", str_contains(msg, "in macro expansion of derive_eq at app/user.heme:2:3 (defined at lib/macros.heme:1:1)"), msg);
+                          errs
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn test_file_frontend_preserves_spans() -> i32 with fs, console {
+  match compile_frontend_file("examples/fib.heme") {
+    FrontendResult::FrontendError(msg) => { fail("file_fib", msg) }
+    FrontendResult::FrontendOk(m) => {
+      let origins = module_origins(m);
+      let mut errs = 0;
+      errs = errs + check_bool("fib_files", origin_table_file_count(origins) >= 1, "missing file in OriginTable");
+      match m {
+        ModuleNode::Module(md) => {
+          match md.functions[0] {
+            FunctionNode::Function(f) => {
+              let loc = format_span_location(origins, f.span);
+              errs = errs + check_bool("fib_fn_loc", loc == "examples/fib.heme:2:1", loc);
+            }
+          };
+        }
+      };
+      errs
+    }
+  }
+}
+
+fn main() -> i32 with fs, console {
+  let mut errs = 0;
+  errs = errs + test_parser_spans_and_identity_preservation();
+  errs = errs + test_parse_and_type_error_locations();
+  errs = errs + test_origin_table_expansion_chain_diagnostics();
+  errs = errs + test_file_frontend_preserves_spans();
+  if errs == 0 {
+    print("OK span_test\n");
+  } else { };
+  errs
+}

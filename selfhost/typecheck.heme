@@ -16,7 +16,7 @@ enum Env {
 }
 
 enum CheckCtx {
-  Context({ module: ModuleNode, effects: [mut str], return_type: TypeNode, loop_depth: i32 })
+  Context({ module: ModuleNode, effects: [mut str], return_type: TypeNode, loop_depth: i32, span: Span })
 }
 
 enum BindingResult {
@@ -456,8 +456,30 @@ fn ctx_loop_depth(ctx: CheckCtx) -> i32 {
   }
 }
 
+fn ctx_span(ctx: CheckCtx) -> Span {
+  match ctx {
+    CheckCtx::Context(x) => { x.span }
+  }
+}
+
+fn ctx_with_span(ctx: CheckCtx, span: Span) -> CheckCtx {
+  if span_has_info(span) {
+    CheckCtx::Context({ effects: ctx_effects(ctx), loop_depth: ctx_loop_depth(ctx), module: ctx_module(ctx), return_type: ctx_return_type(ctx), span: span })
+  } else {
+    ctx
+  }
+}
+
 fn ctx_deeper(ctx: CheckCtx) -> CheckCtx {
-  CheckCtx::Context({ effects: ctx_effects(ctx), loop_depth: ctx_loop_depth(ctx) + 1, module: ctx_module(ctx), return_type: ctx_return_type(ctx) })
+  CheckCtx::Context({ effects: ctx_effects(ctx), loop_depth: ctx_loop_depth(ctx) + 1, module: ctx_module(ctx), return_type: ctx_return_type(ctx), span: ctx_span(ctx) })
+}
+
+fn ctx_err(ctx: CheckCtx, message: str) -> InferResult {
+  InferResult::InferenceError(format_diagnostic(module_origins(ctx_module(ctx)), ctx_span(ctx), message))
+}
+
+fn check_err(module: ModuleNode, span: Span, message: str) -> CheckResult {
+  CheckResult::CheckError(format_diagnostic(module_origins(module), span, message))
 }
 
 fn infer_arg_types(args: [ExprNode], env: Env, ctx: CheckCtx) -> TypeListResult {
@@ -478,26 +500,26 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
     TypeListResult::TypeListError(message) => { InferResult::InferenceError(message) }
     TypeListResult::TypeListOk(types) => {
       if name == "len" {
-        if len(types) != 1 { return InferResult::InferenceError("len expects one argument"); } else {
+        if len(types) != 1 { return ctx_err(ctx, "len expects one argument"); } else {
         };
         let k = type_kind(types[0]);
         if k == 3 || k == 6 || k == 7 || k == 8 {
           return InferResult::Inferred(TypeNode::TI32);
         } else {
-          return InferResult::InferenceError("len expects array, slice, or string");
+          return ctx_err(ctx, "len expects array, slice, or string");
         };
       } else {
       };
       if name == "array" {
-        if len(types) != 2 { return InferResult::InferenceError("array expects length and initial value"); } else {
+        if len(types) != 2 { return ctx_err(ctx, "array expects length and initial value"); } else {
         };
-        if type_kind(types[0]) != 0 { return InferResult::InferenceError("array length must be i32"); } else {
+        if type_kind(types[0]) != 0 { return ctx_err(ctx, "array length must be i32"); } else {
         };
         return InferResult::Inferred(TypeNode::TMutSlice({ elem: types[1] }));
       } else {
       };
       if name == "tuple" {
-        if len(types) < 2 { return InferResult::InferenceError("tuple needs at least two elements"); } else {
+        if len(types) < 2 { return ctx_err(ctx, "tuple needs at least two elements"); } else {
         };
         return InferResult::Inferred(TypeNode::TTuple(types));
       } else {
@@ -506,7 +528,7 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         if len(types) == 1 && (type_kind(types[0]) == 0 || type_kind(types[0]) == 1) {
           return InferResult::Inferred(TypeNode::TI32);
         } else {
-          return InferResult::InferenceError("i32 conversion expects one integer");
+          return ctx_err(ctx, "i32 conversion expects one integer");
         };
       } else {
       };
@@ -514,29 +536,29 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         if len(types) == 1 && (type_kind(types[0]) == 0 || type_kind(types[0]) == 1) {
           return InferResult::Inferred(TypeNode::TI64);
         } else {
-          return InferResult::InferenceError("i64 conversion expects one integer");
+          return ctx_err(ctx, "i64 conversion expects one integer");
         };
       } else {
       };
       if name == "concat" || name == "substring" {
         let expected = if name == "concat" { 2 } else { 3 };
-        if len(types) != expected { return InferResult::InferenceError("invalid string operation arity"); } else {
+        if len(types) != expected { return ctx_err(ctx, "invalid string operation arity"); } else {
         };
-        if type_kind(types[0]) != 3 { return InferResult::InferenceError("string operation expects string input"); } else {
+        if type_kind(types[0]) != 3 { return ctx_err(ctx, "string operation expects string input"); } else {
         };
         return InferResult::Inferred(TypeNode::TStr);
       } else {
       };
       if name == "bytepack" {
         if len(types) != 1 {
-          return InferResult::InferenceError("bytepack expects one i32 slice");
+          return ctx_err(ctx, "bytepack expects one i32 slice");
         } else {
         };
         let k = type_kind(types[0]);
         if (k == 6 || k == 7 || k == 8) && type_kind(type_elem(types[0])) == 0 {
           return InferResult::Inferred(TypeNode::TStr);
         } else {
-          return InferResult::InferenceError("bytepack expects i32 array or slice memory");
+          return ctx_err(ctx, "bytepack expects i32 array or slice memory");
         };
       } else {
       };
@@ -544,7 +566,7 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         if len(types) == 1 && type_kind(types[0]) == 0 {
           return InferResult::Inferred(TypeNode::TStr);
         } else {
-          return InferResult::InferenceError("byte_string expects one i32");
+          return ctx_err(ctx, "byte_string expects one i32");
         };
       } else {
       };
@@ -553,10 +575,10 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           if string_in(ctx_effects(ctx), "console") {
             return InferResult::Inferred(TypeNode::TUnit);
           } else {
-            return InferResult::InferenceError("print requires effect console");
+            return ctx_err(ctx, "print requires effect console");
           };
         } else {
-          return InferResult::InferenceError("print expects one string");
+          return ctx_err(ctx, "print expects one string");
         };
       } else {
       };
@@ -565,10 +587,10 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           if string_in(ctx_effects(ctx), "fs") {
             return InferResult::Inferred(TypeNode::TStr);
           } else {
-            return InferResult::InferenceError("read_file requires effect fs");
+            return ctx_err(ctx, "read_file requires effect fs");
           };
         } else {
-          return InferResult::InferenceError("read_file expects one path string");
+          return ctx_err(ctx, "read_file expects one path string");
         };
       } else {
       };
@@ -577,10 +599,10 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           if string_in(ctx_effects(ctx), "fs") {
             return InferResult::Inferred(TypeNode::TUnit);
           } else {
-            return InferResult::InferenceError("write_file requires effect fs");
+            return ctx_err(ctx, "write_file requires effect fs");
           };
         } else {
-          return InferResult::InferenceError("write_file expects path and contents strings");
+          return ctx_err(ctx, "write_file expects path and contents strings");
         };
       } else {
       };
@@ -589,10 +611,10 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           if string_in(ctx_effects(ctx), "args") {
             return InferResult::Inferred(TypeNode::TI32);
           } else {
-            return InferResult::InferenceError("arg_count requires effect args");
+            return ctx_err(ctx, "arg_count requires effect args");
           };
         } else {
-          return InferResult::InferenceError("arg_count expects no arguments");
+          return ctx_err(ctx, "arg_count expects no arguments");
         };
       } else {
       };
@@ -601,31 +623,31 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           if string_in(ctx_effects(ctx), "args") {
             return InferResult::Inferred(TypeNode::TStr);
           } else {
-            return InferResult::InferenceError("arg requires effect args");
+            return ctx_err(ctx, "arg requires effect args");
           };
         } else {
-          return InferResult::InferenceError("arg expects one i32 index");
+          return ctx_err(ctx, "arg expects one i32 index");
         };
       } else {
       };
       match lookup_function(module_functions(ctx_module(ctx)), name) {
-        FunctionLookup::FunctionMissing => { InferResult::InferenceError("unknown function") }
+        FunctionLookup::FunctionMissing => { ctx_err(ctx, "unknown function") }
         FunctionLookup::FunctionFound(function) => {
           let params = function_params(function);
           if len(params) != len(types) {
-            return InferResult::InferenceError("wrong function argument count");
+            return ctx_err(ctx, "wrong function argument count");
           } else {
           };
           let mut i = 0;
           while i < len(types) {
             if !types_compatible(param_type(params[i]), types[i]) {
-              return InferResult::InferenceError("function argument type mismatch");
+              return ctx_err(ctx, "function argument type mismatch");
             } else {
             };
             i = i + 1;
           }
           if !effects_available(ctx_effects(ctx), function_effects(function)) {
-            InferResult::InferenceError("function requires missing effect")
+            ctx_err(ctx, "function requires missing effect")
           } else {
             InferResult::Inferred(function_return_type(function))
           }
@@ -635,39 +657,39 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
   }
 }
 
-fn infer_binary(op: str, left: TypeNode, right: TypeNode) -> InferResult {
+fn infer_binary(op: str, left: TypeNode, right: TypeNode, ctx: CheckCtx) -> InferResult {
   if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
     if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1) {
       InferResult::Inferred(left)
     } else {
-      InferResult::InferenceError("numeric operator type mismatch")
+      ctx_err(ctx, "numeric operator type mismatch")
     }
   } else {
   if op == "<" || op == "<=" || op == ">" || op == ">=" {
     if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1) {
       InferResult::Inferred(TypeNode::TBool)
     } else {
-      InferResult::InferenceError("comparison operand type mismatch")
+      ctx_err(ctx, "comparison operand type mismatch")
     }
   } else {
   if op == "==" || op == "!=" {
     if !type_eq(left, right) {
-      InferResult::InferenceError("equality operand type mismatch")
+      ctx_err(ctx, "equality operand type mismatch")
     } else {
     if type_kind(left) <= 3 {
       InferResult::Inferred(TypeNode::TBool)
     } else {
-      InferResult::InferenceError("equality is not implemented for this type")
+      ctx_err(ctx, "equality is not implemented for this type")
     }}
   } else {
   if op == "&&" || op == "||" {
     if type_kind(left) == 2 && type_kind(right) == 2 {
       InferResult::Inferred(TypeNode::TBool)
     } else {
-      InferResult::InferenceError("logical operands must be bool")
+      ctx_err(ctx, "logical operands must be bool")
     }
   } else {
-    InferResult::InferenceError("unknown binary operator")
+    ctx_err(ctx, "unknown binary operator")
   }}}}
 }
 
@@ -701,6 +723,12 @@ fn arm_body(arm: MatchArmNode) -> [mut StmtNode] {
   }
 }
 
+fn arm_span(arm: MatchArmNode) -> Span {
+  match arm {
+    MatchArmNode::Arm(x) => { x.span }
+  }
+}
+
 fn variant_is_covered(arms: [MatchArmNode], enum_name: str, variant: str) -> bool {
   let mut covered = false;
   let mut i = 0;
@@ -719,28 +747,29 @@ fn infer_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: Env, ctx: Che
     InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
     InferResult::Inferred(scrutinee_type) => {
       if type_kind(scrutinee_type) != 11 {
-        return InferResult::InferenceError("match scrutinee must be an enum");
+        return ctx_err(ctx, "match scrutinee must be an enum");
       } else {
       };
       let enum_type_name = type_enum_name(scrutinee_type);
       match lookup_enum(module_enums(ctx_module(ctx)), enum_type_name) {
-        EnumLookup::EnumMissing => { InferResult::InferenceError("unknown enum in match") }
+        EnumLookup::EnumMissing => { ctx_err(ctx, "unknown enum in match") }
         EnumLookup::EnumFound(def) => {
           let variants = enum_variants(def);
           if len(arms) == 0 {
-            return InferResult::InferenceError("match needs at least one arm");
+            return ctx_err(ctx, "match needs at least one arm");
           } else {
           };
           let mut result_type = dummy_type();
           let mut have_result = false;
           let mut i = 0;
           while i < len(arms) {
+            let arm_ctx = ctx_with_span(ctx, arm_span(arms[i]));
             if arm_enum_name(arms[i]) != enum_type_name {
-              return InferResult::InferenceError("match arm enum mismatch");
+              return ctx_err(arm_ctx, "match arm enum mismatch");
             } else {
             };
             match lookup_variant(variants, arm_variant_name(arms[i])) {
-              VariantLookup::VariantMissing => { return InferResult::InferenceError("unknown match variant"); }
+              VariantLookup::VariantMissing => { return ctx_err(arm_ctx, "unknown match variant"); }
               VariantLookup::VariantFound(variant) => {
                 let mut arm_env = env;
                 if variant_has_payload(variant) {
@@ -750,11 +779,11 @@ fn infer_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: Env, ctx: Che
                   };
                 } else {
                   if arm_has_binding(arms[i]) {
-                    return InferResult::InferenceError("unit variant cannot bind a payload");
+                    return ctx_err(arm_ctx, "unit variant cannot bind a payload");
                   } else {
                   };
                 };
-                match infer_block(arm_body(arms[i]), arm_env, ctx) {
+                match infer_block(arm_body(arms[i]), arm_env, arm_ctx) {
                   InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
                   InferResult::Inferred(arm_type) => {
                     if have_result {
@@ -764,7 +793,7 @@ fn infer_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: Env, ctx: Che
                         result_type = arm_type;
                       } else {
                       if type_kind(arm_type) != 5 {
-                        return InferResult::InferenceError("match arm type mismatch");
+                        return ctx_err(arm_ctx, "match arm type mismatch");
                       } else {
                       }}};
                     } else {
@@ -780,7 +809,7 @@ fn infer_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: Env, ctx: Che
           let mut v = 0;
           while v < len(variants) {
             if !variant_is_covered(arms, enum_type_name, variant_name(variants[v])) {
-              return InferResult::InferenceError("non-exhaustive match");
+              return ctx_err(ctx, "non-exhaustive match");
             } else {
             };
             v = v + 1;
@@ -800,46 +829,49 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
     ExprNode::EString(x) => { InferResult::Inferred(TypeNode::TStr) }
     ExprNode::EVar(name) => {
       match env_lookup(env, name) {
-        BindingResult::BindingMissing => { InferResult::InferenceError("unknown variable") }
+        BindingResult::BindingMissing => { ctx_err(ctx, "unknown variable") }
         BindingResult::BindingFound(binding) => { InferResult::Inferred(binding.typ) }
       }
     }
     ExprNode::EUnary(x) => {
-      match infer_expr(x.expr, env, ctx) {
+      let ectx = ctx_with_span(ctx, x.span);
+      match infer_expr(x.expr, env, ectx) {
         InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
         InferResult::Inferred(inner) => {
           if x.op == "!" {
-            if type_kind(inner) == 2 { InferResult::Inferred(TypeNode::TBool) } else { InferResult::InferenceError("not operand must be bool") }
+            if type_kind(inner) == 2 { InferResult::Inferred(TypeNode::TBool) } else { ctx_err(ectx, "not operand must be bool") }
           } else {
-            if type_kind(inner) == 0 || type_kind(inner) == 1 { InferResult::Inferred(inner) } else { InferResult::InferenceError("unary numeric operand mismatch") }
+            if type_kind(inner) == 0 || type_kind(inner) == 1 { InferResult::Inferred(inner) } else { ctx_err(ectx, "unary numeric operand mismatch") }
           }
         }
       }
     }
     ExprNode::EBinary(x) => {
-      match infer_expr(x.left, env, ctx) {
+      let ectx = ctx_with_span(ctx, x.span);
+      match infer_expr(x.left, env, ectx) {
         InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
         InferResult::Inferred(left) => {
-          match infer_expr(x.right, env, ctx) {
+          match infer_expr(x.right, env, ectx) {
             InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
-            InferResult::Inferred(right) => { infer_binary(x.op, left, right) }
+            InferResult::Inferred(right) => { infer_binary(x.op, left, right, ectx) }
           }
         }
       }
     }
-    ExprNode::ECall(x) => { infer_call(x.name, x.args, env, ctx) }
+    ExprNode::ECall(x) => { infer_call(x.name, x.args, env, ctx_with_span(ctx, x.span)) }
     ExprNode::EIf(x) => {
-      match infer_expr(x.cond, env, ctx) {
+      let ectx = ctx_with_span(ctx, x.span);
+      match infer_expr(x.cond, env, ectx) {
         InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
         InferResult::Inferred(cond) => {
           if type_kind(cond) != 2 {
-            return InferResult::InferenceError("if condition must be bool");
+            return ctx_err(ectx, "if condition must be bool");
           } else {
           };
-          match infer_block(x.then_body, env, ctx) {
+          match infer_block(x.then_body, env, ectx) {
             InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
             InferResult::Inferred(then_type) => {
-              match infer_block(x.else_body, env, ctx) {
+              match infer_block(x.else_body, env, ectx) {
                 InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
                 InferResult::Inferred(else_type) => {
                   if type_eq(then_type, else_type) {
@@ -851,7 +883,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
                   if type_kind(else_type) == 5 {
                     InferResult::Inferred(then_type)
                   } else {
-                    InferResult::InferenceError("if branch type mismatch")
+                    ctx_err(ectx, "if branch type mismatch")
                   }}}
                 }
               }
@@ -862,7 +894,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
     }
     ExprNode::EArray(items) => {
       if len(items) == 0 {
-        InferResult::InferenceError("empty array literals need an element type")
+        ctx_err(ctx, "empty array literals need an element type")
       } else {
         match infer_expr(items[0], env, ctx) {
           InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
@@ -873,7 +905,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
                 InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
                 InferResult::Inferred(item_type) => {
                   if !type_eq(first, item_type) {
-                    return InferResult::InferenceError("array elements must have the same type");
+                    return ctx_err(ctx, "array elements must have the same type");
                   } else {
                   };
                 }
@@ -886,14 +918,15 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
       }
     }
     ExprNode::EIndex(x) => {
-      match infer_expr(x.target, env, ctx) {
+      let ectx = ctx_with_span(ctx, x.span);
+      match infer_expr(x.target, env, ectx) {
         InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
         InferResult::Inferred(target) => {
-          match infer_expr(x.index, env, ctx) {
+          match infer_expr(x.index, env, ectx) {
             InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
             InferResult::Inferred(index_type) => {
               if type_kind(index_type) != 0 {
-                InferResult::InferenceError("index must be i32")
+                ctx_err(ectx, "index must be i32")
               } else {
               if type_kind(target) == 3 {
                 InferResult::Inferred(TypeNode::TI32)
@@ -902,7 +935,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
                 if k == 6 || k == 7 || k == 8 {
                   InferResult::Inferred(type_elem(target))
                 } else {
-                  InferResult::InferenceError("index target must be array, slice, or string")
+                  ctx_err(ectx, "index target must be array, slice, or string")
                 }
               }}
             }
@@ -911,15 +944,16 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
       }
     }
     ExprNode::ETupleIndex(x) => {
-      match infer_expr(x.target, env, ctx) {
+      let ectx = ctx_with_span(ctx, x.span);
+      match infer_expr(x.target, env, ectx) {
         InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
         InferResult::Inferred(target) => {
           if type_kind(target) != 9 {
-            InferResult::InferenceError("tuple index target must be a tuple")
+            ctx_err(ectx, "tuple index target must be a tuple")
           } else {
             let items = type_tuple_items(target);
             if x.index < 0 || x.index >= len(items) {
-              InferResult::InferenceError("tuple index out of range")
+              ctx_err(ectx, "tuple index out of range")
             } else {
               InferResult::Inferred(items[x.index])
             }
@@ -942,14 +976,15 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
       InferResult::Inferred(TypeNode::TRecord(out))
     }
     ExprNode::EField(x) => {
-      match infer_expr(x.target, env, ctx) {
+      let ectx = ctx_with_span(ctx, x.span);
+      match infer_expr(x.target, env, ectx) {
         InferResult::InferenceError(message) => { InferResult::InferenceError(message) }
         InferResult::Inferred(target) => {
           if type_kind(target) != 10 {
-            InferResult::InferenceError("field access requires a record")
+            ctx_err(ectx, "field access requires a record")
           } else {
             match lookup_record_type(type_record_fields(target), x.name, 0) {
-              TypeFieldResult::TypeFieldMissing => { InferResult::InferenceError("unknown record field") }
+              TypeFieldResult::TypeFieldMissing => { ctx_err(ectx, "unknown record field") }
               TypeFieldResult::TypeFieldFound(typ) => { InferResult::Inferred(typ) }
             }
           }
@@ -957,30 +992,31 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
       }
     }
     ExprNode::EEnumConstruct(x) => {
-      match lookup_enum(module_enums(ctx_module(ctx)), x.enum_name) {
-        EnumLookup::EnumMissing => { InferResult::InferenceError("unknown enum") }
+      let ectx = ctx_with_span(ctx, x.span);
+      match lookup_enum(module_enums(ctx_module(ectx)), x.enum_name) {
+        EnumLookup::EnumMissing => { ctx_err(ectx, "unknown enum") }
         EnumLookup::EnumFound(def) => {
           match lookup_variant(enum_variants(def), x.variant) {
-            VariantLookup::VariantMissing => { InferResult::InferenceError("unknown enum variant") }
+            VariantLookup::VariantMissing => { ctx_err(ectx, "unknown enum variant") }
             VariantLookup::VariantFound(variant) => {
               if variant_has_payload(variant) {
                 if !x.has_payload {
-                  return InferResult::InferenceError("enum variant requires a payload");
+                  return ctx_err(ectx, "enum variant requires a payload");
                 } else {
                 };
-                match infer_expr(x.payload, env, ctx) {
+                match infer_expr(x.payload, env, ectx) {
                   InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
                   InferResult::Inferred(payload_type) => {
                     if types_compatible(variant_payload(variant), payload_type) {
                       InferResult::Inferred(scrutinee_type_from_enum_name(x.enum_name))
                     } else {
-                      InferResult::InferenceError("enum payload type mismatch")
+                      ctx_err(ectx, "enum payload type mismatch")
                     }
                   }
                 }
               } else {
                 if x.has_payload {
-                  InferResult::InferenceError("unit enum variant cannot have a payload")
+                  ctx_err(ectx, "unit enum variant cannot have a payload")
                 } else {
                   InferResult::Inferred(scrutinee_type_from_enum_name(x.enum_name))
                 }
@@ -990,7 +1026,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
         }
       }
     }
-    ExprNode::EMatch(x) => { infer_match(x.scrutinee, x.arms, env, ctx) }
+    ExprNode::EMatch(x) => { infer_match(x.scrutinee, x.arms, env, ctx_with_span(ctx, x.span)) }
   }
 }
 
@@ -1005,12 +1041,13 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
   while i < len(body) {
     match body[i] {
       StmtNode::SLet(x) => {
-        match infer_expr(x.value, scope_env, ctx) {
+        let sctx = ctx_with_span(ctx, x.span);
+        match infer_expr(x.value, scope_env, sctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(value_type) => {
             let resolved = if x.has_type { x.typ } else { value_type };
             if !types_compatible(resolved, value_type) {
-              return InferResult::InferenceError("let initializer type mismatch");
+              return ctx_err(sctx, "let initializer type mismatch");
             } else {
             };
             scope_env = env_push(scope_env, x.name, resolved, x.mutable);
@@ -1019,30 +1056,33 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
         }
       }
       StmtNode::SExpr(x) => {
-        match infer_expr(x, scope_env, ctx) {
+        let sctx = ctx_with_span(ctx, expr_span(x));
+        match infer_expr(x, scope_env, sctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(t) => { result = TypeNode::TUnit; }
         }
       }
       StmtNode::SFinal(x) => {
-        match infer_expr(x, scope_env, ctx) {
+        let sctx = ctx_with_span(ctx, expr_span(x));
+        match infer_expr(x, scope_env, sctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(t) => { result = t; }
         }
       }
       StmtNode::SAssign(x) => {
+        let sctx = ctx_with_span(ctx, x.span);
         match env_lookup(scope_env, x.name) {
-          BindingResult::BindingMissing => { return InferResult::InferenceError("unknown assigned variable"); }
+          BindingResult::BindingMissing => { return ctx_err(sctx, "unknown assigned variable"); }
           BindingResult::BindingFound(binding) => {
             if !binding.mutable {
-              return InferResult::InferenceError("cannot assign immutable variable");
+              return ctx_err(sctx, "cannot assign immutable variable");
             } else {
             };
-            match infer_expr(x.value, scope_env, ctx) {
+            match infer_expr(x.value, scope_env, sctx) {
               InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
               InferResult::Inferred(value_type) => {
                 if !types_compatible(binding.typ, value_type) {
-                  return InferResult::InferenceError("assignment type mismatch");
+                  return ctx_err(sctx, "assignment type mismatch");
                 } else {
                 };
                 result = TypeNode::TUnit;
@@ -1052,39 +1092,40 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
         }
       }
       StmtNode::SIndexAssign(x) => {
+        let sctx = ctx_with_span(ctx, x.span);
         let target_name = expr_var_name(x.target);
         if len(target_name) > 0 {
           match env_lookup(scope_env, target_name) {
-            BindingResult::BindingMissing => { return InferResult::InferenceError("unknown array variable"); }
+            BindingResult::BindingMissing => { return ctx_err(sctx, "unknown array variable"); }
             BindingResult::BindingFound(binding) => {
               if !binding.mutable {
-                return InferResult::InferenceError("cannot mutate immutable array");
+                return ctx_err(sctx, "cannot mutate immutable array");
               } else {
               };
             }
           };
         } else {
         };
-        match infer_expr(x.target, scope_env, ctx) {
+        match infer_expr(x.target, scope_env, sctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(target_type) => {
-            match infer_expr(x.index, scope_env, ctx) {
+            match infer_expr(x.index, scope_env, sctx) {
               InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
               InferResult::Inferred(index_type) => {
-                match infer_expr(x.value, scope_env, ctx) {
+                match infer_expr(x.value, scope_env, sctx) {
                   InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
                   InferResult::Inferred(value_type) => {
                     if type_kind(index_type) != 0 {
-                      return InferResult::InferenceError("array index must be i32");
+                      return ctx_err(sctx, "array index must be i32");
                     } else {
                     };
                     let k = type_kind(target_type);
                     if k != 6 && k != 8 {
-                      return InferResult::InferenceError("index assignment target must be mutable array memory");
+                      return ctx_err(sctx, "index assignment target must be mutable array memory");
                     } else {
                     };
                     if !types_compatible(type_elem(target_type), value_type) {
-                      return InferResult::InferenceError("array element assignment type mismatch");
+                      return ctx_err(sctx, "array element assignment type mismatch");
                     } else {
                     };
                     result = TypeNode::TUnit;
@@ -1096,11 +1137,12 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
         }
       }
       StmtNode::SReturn(x) => {
-        match infer_expr(x, scope_env, ctx) {
+        let sctx = ctx_with_span(ctx, expr_span(x));
+        match infer_expr(x, scope_env, sctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(value_type) => {
-            if type_kind(value_type) != 5 && !types_compatible(ctx_return_type(ctx), value_type) {
-              return InferResult::InferenceError("return type mismatch");
+            if type_kind(value_type) != 5 && !types_compatible(ctx_return_type(sctx), value_type) {
+              return ctx_err(sctx, "return type mismatch");
             } else {
             };
             result = TypeNode::TNever;
@@ -1108,14 +1150,15 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
         }
       }
       StmtNode::SWhile(x) => {
-        match infer_expr(x.cond, scope_env, ctx) {
+        let sctx = ctx_with_span(ctx, x.span);
+        match infer_expr(x.cond, scope_env, sctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(cond_type) => {
             if type_kind(cond_type) != 2 {
-              return InferResult::InferenceError("while condition must be bool");
+              return ctx_err(sctx, "while condition must be bool");
             } else {
             };
-            match infer_block(x.body, scope_env, ctx_deeper(ctx)) {
+            match infer_block(x.body, scope_env, ctx_deeper(sctx)) {
               InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
               InferResult::Inferred(t) => { result = TypeNode::TUnit; }
             }
@@ -1124,14 +1167,14 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
       }
       StmtNode::SBreak => {
         if ctx_loop_depth(ctx) == 0 {
-          return InferResult::InferenceError("break outside a loop");
+          return ctx_err(ctx, "break outside a loop");
         } else {
         };
         result = TypeNode::TNever;
       }
       StmtNode::SContinue => {
         if ctx_loop_depth(ctx) == 0 {
-          return InferResult::InferenceError("continue outside a loop");
+          return ctx_err(ctx, "continue outside a loop");
         } else {
         };
         result = TypeNode::TNever;
@@ -1143,17 +1186,17 @@ fn infer_block(body: [StmtNode], env: Env, ctx: CheckCtx) -> InferResult {
 }
 
 
-fn validate_type_node(typ: TypeNode, module: ModuleNode) -> CheckResult {
+fn validate_type_node_at(typ: TypeNode, module: ModuleNode, span: Span) -> CheckResult {
   let k = type_kind(typ);
   if k == 6 || k == 7 || k == 8 {
-    return validate_type_node(type_elem(typ), module);
+    return validate_type_node_at(type_elem(typ), module, span);
   } else {
   };
   if k == 9 {
     let items = type_tuple_items(typ);
     let mut i = 0;
     while i < len(items) {
-      match validate_type_node(items[i], module) {
+      match validate_type_node_at(items[i], module, span) {
         CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
         CheckResult::CheckOk => {
         }
@@ -1167,7 +1210,7 @@ fn validate_type_node(typ: TypeNode, module: ModuleNode) -> CheckResult {
     let fields = type_record_fields(typ);
     let mut i = 0;
     while i < len(fields) {
-      match validate_type_node(type_field_type(fields[i]), module) {
+      match validate_type_node_at(type_field_type(fields[i]), module, span) {
         CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
         CheckResult::CheckOk => {
         }
@@ -1179,13 +1222,29 @@ fn validate_type_node(typ: TypeNode, module: ModuleNode) -> CheckResult {
   };
   if k == 11 {
     match lookup_enum(module_enums(module), type_enum_name(typ)) {
-      EnumLookup::EnumMissing => { return CheckResult::CheckError("unknown enum type"); }
+      EnumLookup::EnumMissing => { return check_err(module, span, "unknown enum type"); }
       EnumLookup::EnumFound(def) => {
       }
     };
   } else {
   };
   CheckResult::CheckOk
+}
+
+fn validate_type_node(typ: TypeNode, module: ModuleNode) -> CheckResult {
+  validate_type_node_at(typ, module, span_none())
+}
+
+fn param_span(param: ParamNode) -> Span {
+  match param {
+    ParamNode::Param(x) => { x.span }
+  }
+}
+
+fn variant_span(variant: EnumVariantNode) -> Span {
+  match variant {
+    EnumVariantNode::EnumVariant(x) => { x.span }
+  }
 }
 
 fn validate_enum_declarations(module: ModuleNode) -> CheckResult {
@@ -1196,7 +1255,8 @@ fn validate_enum_declarations(module: ModuleNode) -> CheckResult {
     let mut v = 0;
     while v < len(variants) {
       if variant_has_payload(variants[v]) {
-        match validate_type_node(variant_payload(variants[v]), module) {
+        let vspan = if span_has_info(variant_span(variants[v])) { variant_span(variants[v]) } else { enum_span(enums[i]) };
+        match validate_type_node_at(variant_payload(variants[v]), module, vspan) {
           CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
           CheckResult::CheckOk => {
           }
@@ -1211,6 +1271,7 @@ fn validate_enum_declarations(module: ModuleNode) -> CheckResult {
 }
 
 fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
+  let fspan = function_span(function);
   let mut env = Env::Empty;
   let params = function_params(function);
   let mut i = 0;
@@ -1222,33 +1283,34 @@ fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
   let mut e = 0;
   while e < len(effects) {
     if !effect_known(effects[e]) {
-      return CheckResult::CheckError(concat("unknown effect ", effects[e]));
+      return check_err(module, fspan, concat("unknown effect ", effects[e]));
     } else {
     };
     e = e + 1;
   }
   let mut p = 0;
   while p < len(params) {
-    match validate_type_node(param_type(params[p]), module) {
+    let pspan = if span_has_info(param_span(params[p])) { param_span(params[p]) } else { fspan };
+    match validate_type_node_at(param_type(params[p]), module, pspan) {
       CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
       CheckResult::CheckOk => {
       }
     };
     p = p + 1;
   }
-  match validate_type_node(function_return_type(function), module) {
+  match validate_type_node_at(function_return_type(function), module, fspan) {
     CheckResult::CheckError(message) => { return CheckResult::CheckError(message); }
     CheckResult::CheckOk => {
     }
   };
-  let ctx = CheckCtx::Context({ effects: function_effects(function), loop_depth: 0, module: module, return_type: function_return_type(function) });
+  let ctx = CheckCtx::Context({ effects: function_effects(function), loop_depth: 0, module: module, return_type: function_return_type(function), span: fspan });
   match infer_block(function_body(function), env, ctx) {
     InferResult::InferenceError(message) => { CheckResult::CheckError(message) }
     InferResult::Inferred(body_type) => {
       if type_kind(body_type) == 5 || types_compatible(function_return_type(function), body_type) {
         CheckResult::CheckOk
       } else {
-        CheckResult::CheckError("function body type mismatch")
+        check_err(module, fspan, "function body type mismatch")
       }
     }
   }
@@ -1303,7 +1365,7 @@ enum ModuleCacheLookup {
 }
 
 enum ModuleLoadResult {
-  ModuleLoadOk({ module: ModuleNode, cache: ModuleCache }),
+  ModuleLoadOk({ module: ModuleNode, cache: ModuleCache, origins: OriginTable }),
   ModuleLoadError(str)
 }
 
@@ -1437,43 +1499,54 @@ fn resolve_import_path(current_path: str, import_path: str) -> str {
   concat(path_dir(current_path), file)
 }
 
-fn load_module_path(path: str, depth: i32, visiting: PathSet, cache: ModuleCache) -> ModuleLoadResult with fs {
+fn load_module_path_with_origins(path: str, depth: i32, visiting: PathSet, cache: ModuleCache, origins: OriginTable) -> ModuleLoadResult with fs {
   if pathset_contains(visiting, path) {
-    return ModuleLoadResult::ModuleLoadError("circular import");
+    return ModuleLoadResult::ModuleLoadError(concat(path, ": circular import"));
   } else {
   };
   if depth > 16 {
-    return ModuleLoadResult::ModuleLoadError("import depth limit reached");
+    return ModuleLoadResult::ModuleLoadError(concat(path, ": import depth limit reached"));
   } else {
   };
   match module_cache_lookup(cache, path) {
-    ModuleCacheLookup::ModuleCacheFound(module) => { ModuleLoadResult::ModuleLoadOk({ cache: cache, module: module }) }
+    ModuleCacheLookup::ModuleCacheFound(module) => { ModuleLoadResult::ModuleLoadOk({ cache: cache, module: module, origins: origins }) }
     ModuleCacheLookup::ModuleCacheMissing => {
-      match parse_module_source(read_file(path)) {
-        ModuleResult::Error(message) => { ModuleLoadResult::ModuleLoadError(message) }
-        ModuleResult::ModuleOk(parsed) => {
-          let mut functions = module_functions(parsed.value);
-          let mut enums = module_enums(parsed.value);
-          let imports = module_imports(parsed.value);
-          let mut cache_now = cache;
-          let mut i = 0;
-          while i < len(imports) {
-            match load_module_path(resolve_import_path(path, imports[i]), depth + 1, pathset_push(visiting, path), cache_now) {
-              ModuleLoadResult::ModuleLoadError(message) => { return ModuleLoadResult::ModuleLoadError(message); }
-              ModuleLoadResult::ModuleLoadOk(loaded) => {
-                functions = append_functions(functions, module_functions(loaded.module));
-                enums = append_enums(enums, module_enums(loaded.module));
-                cache_now = loaded.cache;
+      let source = read_file(path);
+      match origin_table_add_file(origins, path, source) {
+        AddFileResult::AddedFile(added) => {
+          match parse_module_source_in_file(source, added.file_id, added.table) {
+            ModuleResult::Error(message) => { ModuleLoadResult::ModuleLoadError(message) }
+            ModuleResult::ModuleOk(parsed) => {
+              let mut functions = module_functions(parsed.value);
+              let mut enums = module_enums(parsed.value);
+              let imports = module_imports(parsed.value);
+              let mut cache_now = cache;
+              let mut origins_now = added.table;
+              let mut i = 0;
+              while i < len(imports) {
+                match load_module_path_with_origins(resolve_import_path(path, imports[i]), depth + 1, pathset_push(visiting, path), cache_now, origins_now) {
+                  ModuleLoadResult::ModuleLoadError(message) => { return ModuleLoadResult::ModuleLoadError(message); }
+                  ModuleLoadResult::ModuleLoadOk(loaded) => {
+                    functions = append_functions(functions, module_functions(loaded.module));
+                    enums = append_enums(enums, module_enums(loaded.module));
+                    cache_now = loaded.cache;
+                    origins_now = loaded.origins;
+                  }
+                };
+                i = i + 1;
               }
-            };
-            i = i + 1;
+              let module = ModuleNode::Module({ enums: enums, functions: functions, imports: imports, origins: origins_now, span: module_span(parsed.value) });
+              ModuleLoadResult::ModuleLoadOk({ cache: module_cache_push(cache_now, path, module), module: module, origins: origins_now })
+            }
           }
-          let module = ModuleNode::Module({ enums: enums, functions: functions, imports: imports });
-          ModuleLoadResult::ModuleLoadOk({ cache: module_cache_push(cache_now, path, module), module: module })
         }
       }
     }
   }
+}
+
+fn load_module_path(path: str, depth: i32, visiting: PathSet, cache: ModuleCache) -> ModuleLoadResult with fs {
+  load_module_path_with_origins(path, depth, visiting, cache, origin_table_empty())
 }
 
 fn check_file_module(path: str) -> CheckResult with fs {

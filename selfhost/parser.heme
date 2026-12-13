@@ -1,4 +1,5 @@
 import "lexer";
+import "span";
 
 enum TypeNode {
   TI32,
@@ -25,17 +26,17 @@ enum ExprNode {
   EBool(bool),
   EString(str),
   EVar(str),
-  EUnary({ op: str, expr: ExprNode }),
-  EBinary({ left: ExprNode, op: str, right: ExprNode }),
-  ECall({ name: str, args: [mut ExprNode] }),
-  EIf({ cond: ExprNode, then_body: [mut StmtNode], else_body: [mut StmtNode] }),
+  EUnary({ op: str, expr: ExprNode, span: Span }),
+  EBinary({ left: ExprNode, op: str, right: ExprNode, span: Span }),
+  ECall({ name: str, args: [mut ExprNode], span: Span }),
+  EIf({ cond: ExprNode, then_body: [mut StmtNode], else_body: [mut StmtNode], span: Span }),
   EArray([mut ExprNode]),
-  EIndex({ target: ExprNode, index: ExprNode }),
-  ETupleIndex({ target: ExprNode, index: i32 }),
+  EIndex({ target: ExprNode, index: ExprNode, span: Span }),
+  ETupleIndex({ target: ExprNode, index: i32, span: Span }),
   ERecord([mut RecordFieldNode]),
-  EField({ target: ExprNode, name: str }),
-  EEnumConstruct({ enum_name: str, variant: str, has_payload: bool, payload: ExprNode }),
-  EMatch({ scrutinee: ExprNode, arms: [mut MatchArmNode] })
+  EField({ target: ExprNode, name: str, span: Span }),
+  EEnumConstruct({ enum_name: str, variant: str, has_payload: bool, payload: ExprNode, span: Span }),
+  EMatch({ scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span })
 }
 
 enum RecordFieldNode {
@@ -43,39 +44,39 @@ enum RecordFieldNode {
 }
 
 enum MatchArmNode {
-  Arm({ enum_name: str, variant: str, binding: str, has_binding: bool, body: [mut StmtNode] })
+  Arm({ enum_name: str, variant: str, binding: str, has_binding: bool, body: [mut StmtNode], span: Span })
 }
 
 enum StmtNode {
-  SLet({ name: str, mutable: bool, has_type: bool, typ: TypeNode, value: ExprNode }),
+  SLet({ name: str, mutable: bool, has_type: bool, typ: TypeNode, value: ExprNode, span: Span }),
   SExpr(ExprNode),
   SFinal(ExprNode),
-  SAssign({ name: str, value: ExprNode }),
-  SIndexAssign({ target: ExprNode, index: ExprNode, value: ExprNode }),
+  SAssign({ name: str, value: ExprNode, span: Span }),
+  SIndexAssign({ target: ExprNode, index: ExprNode, value: ExprNode, span: Span }),
   SReturn(ExprNode),
-  SWhile({ cond: ExprNode, body: [mut StmtNode] }),
+  SWhile({ cond: ExprNode, body: [mut StmtNode], span: Span }),
   SBreak,
   SContinue
 }
 
 enum ParamNode {
-  Param({ name: str, typ: TypeNode })
+  Param({ name: str, typ: TypeNode, span: Span })
 }
 
 enum FunctionNode {
-  Function({ name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode] })
+  Function({ name: str, params: [mut ParamNode], return_type: TypeNode, effects: [mut str], body: [mut StmtNode], span: Span })
 }
 
 enum EnumVariantNode {
-  EnumVariant({ name: str, has_payload: bool, payload: TypeNode })
+  EnumVariant({ name: str, has_payload: bool, payload: TypeNode, span: Span })
 }
 
 enum EnumNode {
-  EnumDef({ name: str, variants: [mut EnumVariantNode] })
+  EnumDef({ name: str, variants: [mut EnumVariantNode], span: Span })
 }
 
 enum ModuleNode {
-  Module({ functions: [mut FunctionNode], enums: [mut EnumNode], imports: [mut str] })
+  Module({ functions: [mut FunctionNode], enums: [mut EnumNode], imports: [mut str], span: Span, origins: OriginTable })
 }
 
 enum ExprResult {
@@ -130,6 +131,18 @@ fn token_text(value: Token) -> str {
   }
 }
 
+fn token_start(value: Token) -> i32 {
+  match value {
+    Token::Tok(t) => { t.start }
+  }
+}
+
+fn token_end(value: Token) -> i32 {
+  match value {
+    Token::Tok(t) => { t.end }
+  }
+}
+
 fn code_at(tokens: [Token], index: i32) -> i32 {
   if index < len(tokens) { token_code(tokens[index]) } else { 0 }
 }
@@ -138,18 +151,126 @@ fn text_at(tokens: [Token], index: i32) -> str {
   token_text(tokens[index])
 }
 
+fn start_at(tokens: [Token], index: i32) -> i32 {
+  if index < len(tokens) {
+    token_start(tokens[index])
+  } else {
+    if len(tokens) > 0 { token_end(tokens[len(tokens) - 1]) } else { 0 }
+  }
+}
+
+fn end_at(tokens: [Token], index: i32) -> i32 {
+  if index < len(tokens) {
+    token_end(tokens[index])
+  } else {
+    if len(tokens) > 0 { token_end(tokens[len(tokens) - 1]) } else { 0 }
+  }
+}
+
+fn span_token(file_id: i32, tokens: [Token], index: i32) -> Span {
+  if file_id < 0 {
+    span_none()
+  } else {
+    let s = start_at(tokens, index);
+    let e = end_at(tokens, index);
+    span_make(file_id, s, if e >= s { e } else { s })
+  }
+}
+
+fn span_tokens(file_id: i32, tokens: [Token], start_idx: i32, end_idx_exclusive: i32) -> Span {
+  if file_id < 0 {
+    span_none()
+  } else {
+    let s = start_at(tokens, start_idx);
+    let last = if end_idx_exclusive > start_idx { end_idx_exclusive - 1 } else { start_idx };
+    let e = end_at(tokens, last);
+    span_make(file_id, s, if e >= s { e } else { s })
+  }
+}
+
+fn parse_err(origins: OriginTable, file_id: i32, tokens: [Token], index: i32, message: str) -> str {
+  format_diagnostic(origins, span_token(file_id, tokens, index), message)
+}
+
+fn expr_span(expr: ExprNode) -> Span {
+  match expr {
+    ExprNode::EInt(x) => { span_none() }
+    ExprNode::EI64(x) => { span_none() }
+    ExprNode::EBool(x) => { span_none() }
+    ExprNode::EString(x) => { span_none() }
+    ExprNode::EVar(x) => { span_none() }
+    ExprNode::EUnary(x) => { x.span }
+    ExprNode::EBinary(x) => { x.span }
+    ExprNode::ECall(x) => { x.span }
+    ExprNode::EIf(x) => { x.span }
+    ExprNode::EArray(x) => { span_none() }
+    ExprNode::EIndex(x) => { x.span }
+    ExprNode::ETupleIndex(x) => { x.span }
+    ExprNode::ERecord(x) => { span_none() }
+    ExprNode::EField(x) => { x.span }
+    ExprNode::EEnumConstruct(x) => { x.span }
+    ExprNode::EMatch(x) => { x.span }
+  }
+}
+
+fn stmt_span(stmt: StmtNode) -> Span {
+  match stmt {
+    StmtNode::SLet(x) => { x.span }
+    StmtNode::SExpr(x) => { expr_span(x) }
+    StmtNode::SFinal(x) => { expr_span(x) }
+    StmtNode::SAssign(x) => { x.span }
+    StmtNode::SIndexAssign(x) => { x.span }
+    StmtNode::SReturn(x) => { expr_span(x) }
+    StmtNode::SWhile(x) => { x.span }
+    StmtNode::SBreak => { span_none() }
+    StmtNode::SContinue => { span_none() }
+  }
+}
+
+fn function_span(f: FunctionNode) -> Span {
+  match f {
+    FunctionNode::Function(x) => { x.span }
+  }
+}
+
+fn enum_span(e: EnumNode) -> Span {
+  match e {
+    EnumNode::EnumDef(x) => { x.span }
+  }
+}
+
+fn module_span(m: ModuleNode) -> Span {
+  match m {
+    ModuleNode::Module(x) => { x.span }
+  }
+}
+
+fn module_origins(m: ModuleNode) -> OriginTable {
+  match m {
+    ModuleNode::Module(x) => { x.origins }
+  }
+}
+
+fn module_with_origins(m: ModuleNode, origins: OriginTable) -> ModuleNode {
+  match m {
+    ModuleNode::Module(x) => {
+      ModuleNode::Module({ enums: x.enums, functions: x.functions, imports: x.imports, origins: origins, span: x.span })
+    }
+  }
+}
+
 fn dummy_expr() -> ExprNode { ExprNode::EBool(false) }
 fn dummy_stmt() -> StmtNode { StmtNode::SBreak }
 fn dummy_type() -> TypeNode { TypeNode::TUnit }
 fn dummy_type_field() -> TypeFieldNode { TypeFieldNode::TypeField({ name: "", typ: dummy_type() }) }
 fn dummy_record_field() -> RecordFieldNode { RecordFieldNode::RecordField({ name: "", value: dummy_expr() }) }
-fn dummy_arm() -> MatchArmNode { MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, variant: "" }) }
-fn dummy_param() -> ParamNode { ParamNode::Param({ name: "", typ: dummy_type() }) }
-fn dummy_variant() -> EnumVariantNode { EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type() }) }
+fn dummy_arm() -> MatchArmNode { MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, span: span_none(), variant: "" }) }
+fn dummy_param() -> ParamNode { ParamNode::Param({ name: "", span: span_none(), typ: dummy_type() }) }
+fn dummy_variant() -> EnumVariantNode { EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type(), span: span_none() }) }
 fn dummy_function() -> FunctionNode {
-  FunctionNode::Function({ body: array(0, dummy_stmt()), effects: array(0, ""), name: "", params: array(0, dummy_param()), return_type: dummy_type() })
+  FunctionNode::Function({ body: array(0, dummy_stmt()), effects: array(0, ""), name: "", params: array(0, dummy_param()), return_type: dummy_type(), span: span_none() })
 }
-fn dummy_enum() -> EnumNode { EnumNode::EnumDef({ name: "", variants: array(0, dummy_variant()) }) }
+fn dummy_enum() -> EnumNode { EnumNode::EnumDef({ name: "", span: span_none(), variants: array(0, dummy_variant()) }) }
 
 fn expr_buffer_push(backing: [mut ExprNode], count: i32, value: ExprNode) -> [mut ExprNode] {
   let mut storage = backing;
@@ -562,11 +683,11 @@ fn empty_params() -> [mut ParamNode] { array(0, dummy_param()) }
 fn empty_types() -> [mut TypeNode] { array(0, dummy_type()) }
 fn empty_type_fields() -> [mut TypeFieldNode] { array(0, TypeFieldNode::TypeField({ name: "", typ: dummy_type() })) }
 fn empty_record_fields() -> [mut RecordFieldNode] { array(0, RecordFieldNode::RecordField({ name: "", value: dummy_expr() })) }
-fn empty_arms() -> [mut MatchArmNode] { array(0, MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, variant: "" })) }
+fn empty_arms() -> [mut MatchArmNode] { array(0, MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, span: span_none(), variant: "" })) }
 fn empty_functions() -> [mut FunctionNode] { array(0, dummy_function()) }
 fn empty_strings() -> [mut str] { array(0, "") }
 fn empty_enums() -> [mut EnumNode] { array(0, dummy_enum()) }
-fn empty_variants() -> [mut EnumVariantNode] { array(0, EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type() })) }
+fn empty_variants() -> [mut EnumVariantNode] { array(0, EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type(), span: span_none() })) }
 
 fn parse_i32_text(text: str) -> i32 {
   let mut out = 0;
@@ -588,7 +709,7 @@ fn parse_i64_text(text: str) -> i64 {
   out
 }
 
-fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
+fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> TypeResult {
   let c = code_at(tokens, index);
   if c == 23 {
     let mut pos = index + 1;
@@ -600,15 +721,15 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
     };
     while true {
       if code_at(tokens, pos) != 1 {
-        return TypeResult::Error("expected record field name");
+        return TypeResult::Error(parse_err(origins, file_id, tokens, pos, "expected record field name"));
       } else {
       };
       let field_name = text_at(tokens, pos);
       if code_at(tokens, pos + 1) != 28 {
-        return TypeResult::Error("expected record field type");
+        return TypeResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected record field type"));
       } else {
       };
-      match parse_type(tokens, pos + 2) {
+      match parse_type(tokens, pos + 2, file_id, origins) {
         TypeResult::Error(message) => { return TypeResult::Error(message); }
         TypeResult::TypeOk(field_type) => {
           fields = type_field_buffer_push(fields, field_count, TypeFieldNode::TypeField({ name: field_name, typ: field_type.value }));
@@ -623,7 +744,7 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       };
     }
     if code_at(tokens, pos) != 24 {
-      return TypeResult::Error("expected } after record type");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, pos, "expected } after record type"));
     } else {
     };
     return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TRecord(type_field_buffer_finish(fields, field_count)) });
@@ -633,7 +754,7 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
     let mut items = empty_types();
     let mut item_count = 0;
     let mut pos = index + 1;
-    match parse_type(tokens, pos) {
+    match parse_type(tokens, pos, file_id, origins) {
       TypeResult::Error(message) => { return TypeResult::Error(message); }
       TypeResult::TypeOk(first) => {
         items = type_buffer_push(items, item_count, first.value);
@@ -642,7 +763,7 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       }
     };
     while code_at(tokens, pos) == 27 {
-      match parse_type(tokens, pos + 1) {
+      match parse_type(tokens, pos + 1, file_id, origins) {
         TypeResult::Error(message) => { return TypeResult::Error(message); }
         TypeResult::TypeOk(item) => {
           items = type_buffer_push(items, item_count, item.value);
@@ -652,11 +773,11 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
       };
     }
     if code_at(tokens, pos) != 22 {
-      return TypeResult::Error("expected ) after tuple type");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, pos, "expected ) after tuple type"));
     } else {
     };
     if item_count < 2 {
-      return TypeResult::Error("tuple types need at least two elements");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, index, "tuple types need at least two elements"));
     } else {
     };
     return TypeResult::TypeOk({ next: pos + 1, value: TypeNode::TTuple(type_buffer_finish(items, item_count)) });
@@ -667,7 +788,7 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
     let elem_pos = if mutable_slice { index + 2 } else { index + 1 };
     let mut elem = dummy_type();
     let mut pos = index;
-    match parse_type(tokens, elem_pos) {
+    match parse_type(tokens, elem_pos, file_id, origins) {
       TypeResult::Error(message) => { return TypeResult::Error(message); }
       TypeResult::TypeOk(parsed) => {
         elem = parsed.value;
@@ -680,27 +801,27 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
     } else {
     };
     if mutable_slice {
-      return TypeResult::Error("use [mut T] for allocated slices or [T; N] for fixed arrays");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, pos, "use [mut T] for allocated slices or [T; N] for fixed arrays"));
     } else {
     };
     if code_at(tokens, pos) != 29 {
-      return TypeResult::Error("expected array length");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, pos, "expected array length"));
     } else {
     };
     if code_at(tokens, pos + 1) != 2 {
-      return TypeResult::Error("expected integer array length");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected integer array length"));
     } else {
     };
     let length = parse_i32_text(text_at(tokens, pos + 1));
     if code_at(tokens, pos + 2) != 26 {
-      return TypeResult::Error("expected ] after array type");
+      return TypeResult::Error(parse_err(origins, file_id, tokens, pos + 2, "expected ] after array type"));
     } else {
     };
     return TypeResult::TypeOk({ next: pos + 3, value: TypeNode::TArray({ elem: elem, len: length }) });
   } else {
   };
   if c != 1 {
-    return TypeResult::Error("expected type");
+    return TypeResult::Error(parse_err(origins, file_id, tokens, index, "expected type"));
   } else {
   };
   let name = text_at(tokens, index);
@@ -714,12 +835,12 @@ fn parse_type(tokens: [mut Token], index: i32) -> TypeResult {
   TypeResult::TypeOk({ next: index + 1, value: value })
 }
 
-fn parse_expr(tokens: [mut Token], index: i32) -> ExprResult {
-  parse_or(tokens, index)
+fn parse_expr(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  parse_or(tokens, index, file_id, origins)
 }
 
-fn parse_or(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_and(tokens, index) {
+fn parse_or(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_and(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -727,10 +848,10 @@ fn parse_or(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 48 {
         let op = token_text(tokens[pos]);
-        match parse_and(tokens, pos + 1) {
+        match parse_and(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -741,8 +862,8 @@ fn parse_or(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_and(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_bit_or(tokens, index) {
+fn parse_and(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_bit_or(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -750,10 +871,10 @@ fn parse_and(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 47 {
         let op = token_text(tokens[pos]);
-        match parse_bit_or(tokens, pos + 1) {
+        match parse_bit_or(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -764,8 +885,8 @@ fn parse_and(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_bit_or(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_bit_xor(tokens, index) {
+fn parse_bit_or(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_bit_xor(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -773,10 +894,10 @@ fn parse_bit_or(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 44 {
         let op = token_text(tokens[pos]);
-        match parse_bit_xor(tokens, pos + 1) {
+        match parse_bit_xor(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -787,8 +908,8 @@ fn parse_bit_or(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_bit_xor(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_bit_and(tokens, index) {
+fn parse_bit_xor(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_bit_and(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -796,10 +917,10 @@ fn parse_bit_xor(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 45 {
         let op = token_text(tokens[pos]);
-        match parse_bit_and(tokens, pos + 1) {
+        match parse_bit_and(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -810,8 +931,8 @@ fn parse_bit_xor(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_bit_and(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_equality(tokens, index) {
+fn parse_bit_and(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_equality(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -819,10 +940,10 @@ fn parse_bit_and(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 43 {
         let op = token_text(tokens[pos]);
-        match parse_equality(tokens, pos + 1) {
+        match parse_equality(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -833,8 +954,8 @@ fn parse_bit_and(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_equality(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_comparison(tokens, index) {
+fn parse_equality(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_comparison(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -842,10 +963,10 @@ fn parse_equality(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 40 || c == 41 {
         let op = token_text(tokens[pos]);
-        match parse_comparison(tokens, pos + 1) {
+        match parse_comparison(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -856,8 +977,8 @@ fn parse_equality(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_comparison(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_shift(tokens, index) {
+fn parse_comparison(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_shift(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -865,10 +986,10 @@ fn parse_comparison(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 35 || c == 36 || c == 37 || c == 38 {
         let op = token_text(tokens[pos]);
-        match parse_shift(tokens, pos + 1) {
+        match parse_shift(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -879,8 +1000,8 @@ fn parse_comparison(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_shift(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_additive(tokens, index) {
+fn parse_shift(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_additive(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -888,10 +1009,10 @@ fn parse_shift(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 50 || c == 51 {
         let op = token_text(tokens[pos]);
-        match parse_additive(tokens, pos + 1) {
+        match parse_additive(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -902,8 +1023,8 @@ fn parse_shift(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_additive(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_multiplicative(tokens, index) {
+fn parse_additive(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_multiplicative(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -911,10 +1032,10 @@ fn parse_additive(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 30 || c == 31 {
         let op = token_text(tokens[pos]);
-        match parse_multiplicative(tokens, pos + 1) {
+        match parse_multiplicative(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -925,8 +1046,8 @@ fn parse_additive(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_multiplicative(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_unary(tokens, index) {
+fn parse_multiplicative(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_unary(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -934,10 +1055,10 @@ fn parse_multiplicative(tokens: [mut Token], index: i32) -> ExprResult {
       let mut c = code_at(tokens, pos);
       while c == 32 || c == 33 || c == 34 {
         let op = token_text(tokens[pos]);
-        match parse_unary(tokens, pos + 1) {
+        match parse_unary(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(right) => {
-            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value });
+            expr = ExprNode::EBinary({ left: expr, op: op, right: right.value, span: span_tokens(file_id, tokens, index, right.next) });
             pos = right.next;
           }
         };
@@ -948,21 +1069,21 @@ fn parse_multiplicative(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_unary(tokens: [mut Token], index: i32) -> ExprResult {
+fn parse_unary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
   let c = code_at(tokens, index);
   if c == 31 || c == 42 {
-    match parse_unary(tokens, index + 1) {
+    match parse_unary(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { ExprResult::Error(message) }
       ExprResult::ExprOk(inner) => {
-        ExprResult::ExprOk({ next: inner.next, value: ExprNode::EUnary({ expr: inner.value, op: token_text(tokens[index]) }) })
+        ExprResult::ExprOk({ next: inner.next, value: ExprNode::EUnary({ expr: inner.value, op: token_text(tokens[index]), span: span_tokens(file_id, tokens, index, inner.next) }) })
       }
     }
   } else {
-    parse_postfix(tokens, index)
+    parse_postfix(tokens, index, file_id, origins)
   }
 }
 
-fn parse_args(tokens: [mut Token], index: i32) -> ExprsResult {
+fn parse_args(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprsResult {
   let mut args = empty_exprs();
   let mut arg_count = 0;
   let mut pos = index;
@@ -972,7 +1093,7 @@ fn parse_args(tokens: [mut Token], index: i32) -> ExprsResult {
   };
   let mut done = false;
   while !done {
-    match parse_expr(tokens, pos) {
+    match parse_expr(tokens, pos, file_id, origins) {
       ExprResult::Error(message) => { return ExprsResult::Error(message); }
       ExprResult::ExprOk(arg) => {
         args = expr_buffer_push(args, arg_count, arg.value);
@@ -989,7 +1110,7 @@ fn parse_args(tokens: [mut Token], index: i32) -> ExprsResult {
   ExprsResult::ExprsOk({ next: pos, values: expr_buffer_finish(args, arg_count) })
 }
 
-fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
+fn parse_primary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
   let c = code_at(tokens, index);
   if c == 2 {
     return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EInt(parse_i32_text(text_at(tokens, index))) });
@@ -1012,11 +1133,11 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
   } else {
   };
   if c == 25 {
-    match parse_args(tokens, index + 1) {
+    match parse_args(tokens, index + 1, file_id, origins) {
       ExprsResult::Error(message) => { return ExprResult::Error(message); }
       ExprsResult::ExprsOk(items) => {
         if code_at(tokens, items.next) != 26 {
-          return ExprResult::Error("expected ] after array literal");
+          return ExprResult::Error(parse_err(origins, file_id, tokens, items.next, "expected ] after array literal"));
         } else {
         };
         return ExprResult::ExprOk({ next: items.next + 1, value: ExprNode::EArray(items.values) });
@@ -1027,22 +1148,22 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
   if c == 23 {
     let mut pos = index + 1;
     if code_at(tokens, pos) == 24 {
-      return ExprResult::Error("records need at least one field");
+      return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "records need at least one field"));
     } else {
     };
     let mut fields = empty_record_fields();
     let mut field_count = 0;
     while true {
       if code_at(tokens, pos) != 1 {
-        return ExprResult::Error("expected record field name");
+        return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "expected record field name"));
       } else {
       };
       let field_name = text_at(tokens, pos);
       if code_at(tokens, pos + 1) != 28 {
-        return ExprResult::Error("expected : after record field");
+        return ExprResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected : after record field"));
       } else {
       };
-      match parse_expr(tokens, pos + 2) {
+      match parse_expr(tokens, pos + 2, file_id, origins) {
         ExprResult::Error(message) => { return ExprResult::Error(message); }
         ExprResult::ExprOk(field_value) => {
           fields = record_field_buffer_push(fields, field_count, RecordFieldNode::RecordField({ name: field_name, value: field_value.value }));
@@ -1057,7 +1178,7 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
       };
     }
     if code_at(tokens, pos) != 24 {
-      return ExprResult::Error("expected } after record literal");
+      return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "expected } after record literal"));
     } else {
     };
     return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::ERecord(record_field_buffer_finish(fields, field_count)) });
@@ -1065,45 +1186,46 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
   };
   if c == 18 {
     if code_at(tokens, index + 1) != 21 {
-      return ExprResult::Error("expected tuple constructor arguments");
+      return ExprResult::Error(parse_err(origins, file_id, tokens, index + 1, "expected tuple constructor arguments"));
     } else {
     };
-    match parse_args(tokens, index + 2) {
+    match parse_args(tokens, index + 2, file_id, origins) {
       ExprsResult::Error(message) => { return ExprResult::Error(message); }
       ExprsResult::ExprsOk(args) => {
         if code_at(tokens, args.next) != 22 {
-          return ExprResult::Error("expected ) after tuple constructor");
+          return ExprResult::Error(parse_err(origins, file_id, tokens, args.next, "expected ) after tuple constructor"));
         } else {
         };
-        return ExprResult::ExprOk({ next: args.next + 1, value: ExprNode::ECall({ args: args.values, name: "tuple" }) });
+        return ExprResult::ExprOk({ next: args.next + 1, value: ExprNode::ECall({ args: args.values, name: "tuple", span: span_tokens(file_id, tokens, index, args.next + 1) }) });
       }
     }
   } else {
   };
   if c == 20 {
-    match parse_expr(tokens, index + 1) {
+    match parse_expr(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { return ExprResult::Error(message); }
       ExprResult::ExprOk(scrutinee) => {
         let mut pos = scrutinee.next;
         if code_at(tokens, pos) != 23 {
-          return ExprResult::Error("expected match body");
+          return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "expected match body"));
         } else {
         };
         pos = pos + 1;
         let mut arms = empty_arms();
         let mut arm_count = 0;
         while code_at(tokens, pos) != 24 {
+          let arm_start = pos;
           if code_at(tokens, pos) != 1 {
-            return ExprResult::Error("expected enum name in match arm");
+            return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "expected enum name in match arm"));
           } else {
           };
           let enum_name = text_at(tokens, pos);
           if code_at(tokens, pos + 1) != 52 {
-            return ExprResult::Error("expected :: in match arm");
+            return ExprResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected :: in match arm"));
           } else {
           };
           if code_at(tokens, pos + 2) != 1 {
-            return ExprResult::Error("expected variant in match arm");
+            return ExprResult::Error(parse_err(origins, file_id, tokens, pos + 2, "expected variant in match arm"));
           } else {
           };
           let variant = text_at(tokens, pos + 2);
@@ -1112,26 +1234,26 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
           let mut has_binding = false;
           if code_at(tokens, pos) == 21 {
             if code_at(tokens, pos + 1) != 1 {
-              return ExprResult::Error("expected match binding");
+              return ExprResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected match binding"));
             } else {
             };
             binding = text_at(tokens, pos + 1);
             has_binding = true;
             if code_at(tokens, pos + 2) != 22 {
-              return ExprResult::Error("expected ) after match binding");
+              return ExprResult::Error(parse_err(origins, file_id, tokens, pos + 2, "expected ) after match binding"));
             } else {
             };
             pos = pos + 3;
           } else {
           };
           if code_at(tokens, pos) != 53 {
-            return ExprResult::Error("expected => in match arm");
+            return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "expected => in match arm"));
           } else {
           };
-          match parse_block(tokens, pos + 1) {
+          match parse_block(tokens, pos + 1, file_id, origins) {
             BlockResult::Error(message) => { return ExprResult::Error(message); }
             BlockResult::BlockOk(body) => {
-              arms = arm_buffer_push(arms, arm_count, MatchArmNode::Arm({ binding: binding, body: body.body, enum_name: enum_name, has_binding: has_binding, variant: variant }));
+              arms = arm_buffer_push(arms, arm_count, MatchArmNode::Arm({ binding: binding, body: body.body, enum_name: enum_name, has_binding: has_binding, span: span_tokens(file_id, tokens, arm_start, body.next), variant: variant }));
               arm_count = arm_count + 1;
               pos = body.next;
             }
@@ -1141,17 +1263,17 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
           } else {
           };
         }
-        return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::EMatch({ arms: arm_buffer_finish(arms, arm_count), scrutinee: scrutinee.value }) });
+        return ExprResult::ExprOk({ next: pos + 1, value: ExprNode::EMatch({ arms: arm_buffer_finish(arms, arm_count), scrutinee: scrutinee.value, span: span_tokens(file_id, tokens, index, pos + 1) }) });
       }
     }
   } else {
   };
   if c == 21 {
-    match parse_expr(tokens, index + 1) {
+    match parse_expr(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { return ExprResult::Error(message); }
       ExprResult::ExprOk(inner) => {
         if code_at(tokens, inner.next) != 22 {
-          return ExprResult::Error("expected )");
+          return ExprResult::Error(parse_err(origins, file_id, tokens, inner.next, "expected )"));
         } else {
         };
         return ExprResult::ExprOk({ next: inner.next + 1, value: inner.value });
@@ -1160,20 +1282,20 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
   } else {
   };
   if c == 9 {
-    match parse_expr(tokens, index + 1) {
+    match parse_expr(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { return ExprResult::Error(message); }
       ExprResult::ExprOk(cond) => {
-        match parse_block(tokens, cond.next) {
+        match parse_block(tokens, cond.next, file_id, origins) {
           BlockResult::Error(message) => { return ExprResult::Error(message); }
           BlockResult::BlockOk(then_part) => {
             if code_at(tokens, then_part.next) != 10 {
-              return ExprResult::Error("expected else");
+              return ExprResult::Error(parse_err(origins, file_id, tokens, then_part.next, "expected else"));
             } else {
             };
-            match parse_block(tokens, then_part.next + 1) {
+            match parse_block(tokens, then_part.next + 1, file_id, origins) {
               BlockResult::Error(message) => { return ExprResult::Error(message); }
               BlockResult::BlockOk(else_part) => {
-                return ExprResult::ExprOk({ next: else_part.next, value: ExprNode::EIf({ cond: cond.value, else_body: else_part.body, then_body: then_part.body }) });
+                return ExprResult::ExprOk({ next: else_part.next, value: ExprNode::EIf({ cond: cond.value, else_body: else_part.body, span: span_tokens(file_id, tokens, index, else_part.next), then_body: then_part.body }) });
               }
             }
           }
@@ -1186,7 +1308,7 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
     let name = text_at(tokens, index);
     if code_at(tokens, index + 1) == 52 {
       if code_at(tokens, index + 2) != 1 {
-        return ExprResult::Error("expected enum variant");
+        return ExprResult::Error(parse_err(origins, file_id, tokens, index + 2, "expected enum variant"));
       } else {
       };
       let variant = text_at(tokens, index + 2);
@@ -1194,11 +1316,11 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
       let mut payload = dummy_expr();
       let mut has_payload = false;
       if code_at(tokens, pos) == 21 {
-        match parse_expr(tokens, pos + 1) {
+        match parse_expr(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }
           ExprResult::ExprOk(value) => {
             if code_at(tokens, value.next) != 22 {
-              return ExprResult::Error("expected ) after enum payload");
+              return ExprResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ) after enum payload"));
             } else {
             };
             payload = value.value;
@@ -1208,13 +1330,13 @@ fn parse_primary(tokens: [mut Token], index: i32) -> ExprResult {
         }
       } else {
       };
-      return ExprResult::ExprOk({ next: pos, value: ExprNode::EEnumConstruct({ enum_name: name, has_payload: has_payload, payload: payload, variant: variant }) });
+      return ExprResult::ExprOk({ next: pos, value: ExprNode::EEnumConstruct({ enum_name: name, has_payload: has_payload, payload: payload, span: span_tokens(file_id, tokens, index, pos), variant: variant }) });
     } else {
     };
     return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EVar(name) });
   } else {
   };
-  ExprResult::Error("expected expression")
+  ExprResult::Error(parse_err(origins, file_id, tokens, index, "expected expression"))
 }
 
 fn expr_var_name(expr: ExprNode) -> str {
@@ -1238,8 +1360,8 @@ fn expr_var_name(expr: ExprNode) -> str {
   }
 }
 
-fn parse_postfix(tokens: [mut Token], index: i32) -> ExprResult {
-  match parse_primary(tokens, index) {
+fn parse_postfix(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+  match parse_primary(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
       let mut expr = first.value;
@@ -1250,42 +1372,42 @@ fn parse_postfix(tokens: [mut Token], index: i32) -> ExprResult {
         if c == 21 {
           let name = expr_var_name(expr);
           if len(name) == 0 {
-            return ExprResult::Error("only direct function calls are supported");
+            return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "only direct function calls are supported"));
           } else {
           };
-          match parse_args(tokens, pos + 1) {
+          match parse_args(tokens, pos + 1, file_id, origins) {
             ExprsResult::Error(message) => { return ExprResult::Error(message); }
             ExprsResult::ExprsOk(args) => {
               if code_at(tokens, args.next) != 22 {
-                return ExprResult::Error("expected ) after arguments");
+                return ExprResult::Error(parse_err(origins, file_id, tokens, args.next, "expected ) after arguments"));
               } else {
               };
-              expr = ExprNode::ECall({ args: args.values, name: name });
+              expr = ExprNode::ECall({ args: args.values, name: name, span: span_tokens(file_id, tokens, index, args.next + 1) });
               pos = args.next + 1;
             }
           }
         } else {
         if c == 46 {
           if code_at(tokens, pos + 1) == 2 {
-            expr = ExprNode::ETupleIndex({ index: parse_i32_text(text_at(tokens, pos + 1)), target: expr });
+            expr = ExprNode::ETupleIndex({ index: parse_i32_text(text_at(tokens, pos + 1)), span: span_tokens(file_id, tokens, index, pos + 2), target: expr });
             pos = pos + 2;
           } else {
           if code_at(tokens, pos + 1) == 1 {
-            expr = ExprNode::EField({ name: text_at(tokens, pos + 1), target: expr });
+            expr = ExprNode::EField({ name: text_at(tokens, pos + 1), span: span_tokens(file_id, tokens, index, pos + 2), target: expr });
             pos = pos + 2;
           } else {
-            return ExprResult::Error("expected field name or tuple index");
+            return ExprResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected field name or tuple index"));
           }}
         } else {
         if c == 25 {
-          match parse_expr(tokens, pos + 1) {
+          match parse_expr(tokens, pos + 1, file_id, origins) {
             ExprResult::Error(message) => { return ExprResult::Error(message); }
             ExprResult::ExprOk(index_expr) => {
               if code_at(tokens, index_expr.next) != 26 {
-                return ExprResult::Error("expected ] after index");
+                return ExprResult::Error(parse_err(origins, file_id, tokens, index_expr.next, "expected ] after index"));
               } else {
               };
-              expr = ExprNode::EIndex({ index: index_expr.value, target: expr });
+              expr = ExprNode::EIndex({ index: index_expr.value, span: span_tokens(file_id, tokens, index, index_expr.next + 1), target: expr });
               pos = index_expr.next + 1;
             }
           }
@@ -1298,9 +1420,9 @@ fn parse_postfix(tokens: [mut Token], index: i32) -> ExprResult {
   }
 }
 
-fn parse_block(tokens: [mut Token], index: i32) -> BlockResult {
+fn parse_block(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> BlockResult {
   if code_at(tokens, index) != 23 {
-    return BlockResult::Error("expected block");
+    return BlockResult::Error(parse_err(origins, file_id, tokens, index, "expected block"));
   } else {
   };
   let mut pos = index + 1;
@@ -1308,10 +1430,10 @@ fn parse_block(tokens: [mut Token], index: i32) -> BlockResult {
   let mut body_count = 0;
   while code_at(tokens, pos) != 24 {
     if code_at(tokens, pos) == 0 {
-      return BlockResult::Error("unterminated block");
+      return BlockResult::Error(parse_err(origins, file_id, tokens, pos, "unterminated block"));
     } else {
     };
-    match parse_statement(tokens, pos) {
+    match parse_statement(tokens, pos, file_id, origins) {
       StmtResult::Error(message) => { return BlockResult::Error(message); }
       StmtResult::StmtOk(stmt) => {
         body = stmt_buffer_push(body, body_count, stmt.value);
@@ -1323,13 +1445,13 @@ fn parse_block(tokens: [mut Token], index: i32) -> BlockResult {
   BlockResult::BlockOk({ body: stmt_buffer_finish(body, body_count), next: pos + 1 })
 }
 
-fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
+fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> StmtResult {
   let c = code_at(tokens, index);
   if c == 6 {
     let mutable = code_at(tokens, index + 1) == 7;
     let name_pos = if mutable { index + 2 } else { index + 1 };
     if code_at(tokens, name_pos) != 1 {
-      return StmtResult::Error("expected variable name");
+      return StmtResult::Error(parse_err(origins, file_id, tokens, name_pos, "expected variable name"));
     } else {
     };
     let name = text_at(tokens, name_pos);
@@ -1337,7 +1459,7 @@ fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
     let mut typ = dummy_type();
     let mut has_type = false;
     if code_at(tokens, pos) == 28 {
-      match parse_type(tokens, pos + 1) {
+      match parse_type(tokens, pos + 1, file_id, origins) {
         TypeResult::Error(message) => { return StmtResult::Error(message); }
         TypeResult::TypeOk(parsed) => {
           typ = parsed.value;
@@ -1348,27 +1470,27 @@ fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
     } else {
     };
     if code_at(tokens, pos) != 39 {
-      return StmtResult::Error("expected = in let");
+      return StmtResult::Error(parse_err(origins, file_id, tokens, pos, "expected = in let"));
     } else {
     };
-    match parse_expr(tokens, pos + 1) {
+    match parse_expr(tokens, pos + 1, file_id, origins) {
       ExprResult::Error(message) => { return StmtResult::Error(message); }
       ExprResult::ExprOk(value) => {
         if code_at(tokens, value.next) != 29 {
-          return StmtResult::Error("expected ; after let");
+          return StmtResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ; after let"));
         } else {
         };
-        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SLet({ has_type: has_type, mutable: mutable, name: name, typ: typ, value: value.value }) });
+        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SLet({ has_type: has_type, mutable: mutable, name: name, span: span_tokens(file_id, tokens, index, value.next + 1), typ: typ, value: value.value }) });
       }
     }
   } else {
   };
   if c == 8 {
-    match parse_expr(tokens, index + 1) {
+    match parse_expr(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { return StmtResult::Error(message); }
       ExprResult::ExprOk(value) => {
         if code_at(tokens, value.next) != 29 {
-          return StmtResult::Error("expected ; after return");
+          return StmtResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ; after return"));
         } else {
         };
         return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SReturn(value.value) });
@@ -1377,14 +1499,14 @@ fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
   } else {
   };
   if c == 11 {
-    match parse_expr(tokens, index + 1) {
+    match parse_expr(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { return StmtResult::Error(message); }
       ExprResult::ExprOk(cond) => {
-        match parse_block(tokens, cond.next) {
+        match parse_block(tokens, cond.next, file_id, origins) {
           BlockResult::Error(message) => { return StmtResult::Error(message); }
           BlockResult::BlockOk(body) => {
             let next = if code_at(tokens, body.next) == 29 { body.next + 1 } else { body.next };
-            return StmtResult::StmtOk({ next: next, value: StmtNode::SWhile({ body: body.body, cond: cond.value }) });
+            return StmtResult::StmtOk({ next: next, value: StmtNode::SWhile({ body: body.body, cond: cond.value, span: span_tokens(file_id, tokens, index, next) }) });
           }
         }
       }
@@ -1393,7 +1515,7 @@ fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
   };
   if c == 15 {
     if code_at(tokens, index + 1) != 29 {
-      return StmtResult::Error("expected ; after break");
+      return StmtResult::Error(parse_err(origins, file_id, tokens, index + 1, "expected ; after break"));
     } else {
     };
     return StmtResult::StmtOk({ next: index + 2, value: StmtNode::SBreak });
@@ -1401,55 +1523,55 @@ fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
   };
   if c == 16 {
     if code_at(tokens, index + 1) != 29 {
-      return StmtResult::Error("expected ; after continue");
+      return StmtResult::Error(parse_err(origins, file_id, tokens, index + 1, "expected ; after continue"));
     } else {
     };
     return StmtResult::StmtOk({ next: index + 2, value: StmtNode::SContinue });
   } else {
   };
   if c == 1 && code_at(tokens, index + 1) == 39 {
-    match parse_expr(tokens, index + 2) {
+    match parse_expr(tokens, index + 2, file_id, origins) {
       ExprResult::Error(message) => { return StmtResult::Error(message); }
       ExprResult::ExprOk(value) => {
         if code_at(tokens, value.next) != 29 {
-          return StmtResult::Error("expected ; after assignment");
+          return StmtResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ; after assignment"));
         } else {
         };
-        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SAssign({ name: text_at(tokens, index), value: value.value }) });
+        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SAssign({ name: text_at(tokens, index), span: span_tokens(file_id, tokens, index, value.next + 1), value: value.value }) });
       }
     }
   } else {
   };
-  match parse_expr(tokens, index) {
+  match parse_expr(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { StmtResult::Error(message) }
     ExprResult::ExprOk(expr) => {
       if code_at(tokens, expr.next) == 39 {
-        match parse_expr(tokens, expr.next + 1) {
+        match parse_expr(tokens, expr.next + 1, file_id, origins) {
           ExprResult::Error(message) => { return StmtResult::Error(message); }
           ExprResult::ExprOk(value) => {
             if code_at(tokens, value.next) != 29 {
-              return StmtResult::Error("expected ; after assignment");
+              return StmtResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ; after assignment"));
             } else {
             };
             match expr.value {
               ExprNode::EIndex(target) => {
-                return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SIndexAssign({ index: target.index, target: target.target, value: value.value }) });
+                return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SIndexAssign({ index: target.index, span: span_tokens(file_id, tokens, index, value.next + 1), target: target.target, value: value.value }) });
               }
-              ExprNode::EInt(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EI64(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EBool(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EString(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EVar(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EUnary(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EBinary(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::ECall(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EIf(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EArray(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::ETupleIndex(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::ERecord(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EField(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EEnumConstruct(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
-              ExprNode::EMatch(x) => { return StmtResult::Error("assignment target must be a variable or array index"); }
+              ExprNode::EInt(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EI64(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EBool(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EString(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EVar(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EUnary(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EBinary(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::ECall(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EIf(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EArray(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::ETupleIndex(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::ERecord(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EField(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EEnumConstruct(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EMatch(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
             }
           }
         }
@@ -1461,43 +1583,44 @@ fn parse_statement(tokens: [mut Token], index: i32) -> StmtResult {
       if code_at(tokens, expr.next) == 24 {
         StmtResult::StmtOk({ next: expr.next, value: StmtNode::SFinal(expr.value) })
       } else {
-        StmtResult::Error("expected ; or end of block")
+        StmtResult::Error(parse_err(origins, file_id, tokens, expr.next, "expected ; or end of block"))
       }}
     }
   }
 }
 
-fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
+fn parse_function(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> FunctionResult {
   if code_at(tokens, index) != 5 {
-    return FunctionResult::Error("expected fn");
+    return FunctionResult::Error(parse_err(origins, file_id, tokens, index, "expected fn"));
   } else {
   };
   if code_at(tokens, index + 1) != 1 {
-    return FunctionResult::Error("expected function name");
+    return FunctionResult::Error(parse_err(origins, file_id, tokens, index + 1, "expected function name"));
   } else {
   };
   let name = text_at(tokens, index + 1);
   if code_at(tokens, index + 2) != 21 {
-    return FunctionResult::Error("expected parameter list");
+    return FunctionResult::Error(parse_err(origins, file_id, tokens, index + 2, "expected parameter list"));
   } else {
   };
   let mut pos = index + 3;
   let mut params = empty_params();
   let mut param_count = 0;
   while code_at(tokens, pos) != 22 {
+    let param_start = pos;
     if code_at(tokens, pos) != 1 {
-      return FunctionResult::Error("expected parameter name");
+      return FunctionResult::Error(parse_err(origins, file_id, tokens, pos, "expected parameter name"));
     } else {
     };
     let pname = text_at(tokens, pos);
     if code_at(tokens, pos + 1) != 28 {
-      return FunctionResult::Error("expected parameter type");
+      return FunctionResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected parameter type"));
     } else {
     };
-    match parse_type(tokens, pos + 2) {
+    match parse_type(tokens, pos + 2, file_id, origins) {
       TypeResult::Error(message) => { return FunctionResult::Error(message); }
       TypeResult::TypeOk(ptype) => {
-        params = param_buffer_push(params, param_count, ParamNode::Param({ name: pname, typ: ptype.value }));
+        params = param_buffer_push(params, param_count, ParamNode::Param({ name: pname, span: span_tokens(file_id, tokens, param_start, ptype.next), typ: ptype.value }));
         param_count = param_count + 1;
         pos = ptype.next;
       }
@@ -1506,18 +1629,18 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
       pos = pos + 1;
     } else {
     if code_at(tokens, pos) != 22 {
-      return FunctionResult::Error("expected , or ) in parameters");
+      return FunctionResult::Error(parse_err(origins, file_id, tokens, pos, "expected , or ) in parameters"));
     } else {
     }};
   }
   let final_params = param_buffer_finish(params, param_count);
   pos = pos + 1;
   if code_at(tokens, pos) != 49 {
-    return FunctionResult::Error("expected ->");
+    return FunctionResult::Error(parse_err(origins, file_id, tokens, pos, "expected ->"));
   } else {
   };
   let mut return_type = dummy_type();
-  match parse_type(tokens, pos + 1) {
+  match parse_type(tokens, pos + 1, file_id, origins) {
     TypeResult::Error(message) => { return FunctionResult::Error(message); }
     TypeResult::TypeOk(parsed) => {
       return_type = parsed.value;
@@ -1540,34 +1663,35 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
   } else {
   };
   effects = canonical_strings(string_buffer_finish(effects, effect_count));
-  match parse_block(tokens, pos) {
+  match parse_block(tokens, pos, file_id, origins) {
     BlockResult::Error(message) => { FunctionResult::Error(message) }
     BlockResult::BlockOk(body) => {
-      FunctionResult::FunctionOk({ next: body.next, value: FunctionNode::Function({ body: body.body, effects: effects, name: name, params: final_params, return_type: return_type }) })
+      FunctionResult::FunctionOk({ next: body.next, value: FunctionNode::Function({ body: body.body, effects: effects, name: name, params: final_params, return_type: return_type, span: span_tokens(file_id, tokens, index, body.next) }) })
     }
   }
 }
 
-fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
+fn parse_enum_def(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> EnumResult {
   if code_at(tokens, index) != 19 {
-    return EnumResult::Error("expected enum");
+    return EnumResult::Error(parse_err(origins, file_id, tokens, index, "expected enum"));
   } else {
   };
   if code_at(tokens, index + 1) != 1 {
-    return EnumResult::Error("expected enum name");
+    return EnumResult::Error(parse_err(origins, file_id, tokens, index + 1, "expected enum name"));
   } else {
   };
   let name = text_at(tokens, index + 1);
   if code_at(tokens, index + 2) != 23 {
-    return EnumResult::Error("expected enum body");
+    return EnumResult::Error(parse_err(origins, file_id, tokens, index + 2, "expected enum body"));
   } else {
   };
   let mut pos = index + 3;
   let mut variants = empty_variants();
   let mut variant_count = 0;
   while code_at(tokens, pos) != 24 {
+    let variant_start = pos;
     if code_at(tokens, pos) != 1 {
-      return EnumResult::Error("expected enum variant name");
+      return EnumResult::Error(parse_err(origins, file_id, tokens, pos, "expected enum variant name"));
     } else {
     };
     let variant_name = text_at(tokens, pos);
@@ -1575,11 +1699,11 @@ fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
     let mut payload = dummy_type();
     let mut has_payload = false;
     if code_at(tokens, pos) == 21 {
-      match parse_type(tokens, pos + 1) {
+      match parse_type(tokens, pos + 1, file_id, origins) {
         TypeResult::Error(message) => { return EnumResult::Error(message); }
         TypeResult::TypeOk(parsed) => {
           if code_at(tokens, parsed.next) != 22 {
-            return EnumResult::Error("expected ) after enum payload");
+            return EnumResult::Error(parse_err(origins, file_id, tokens, parsed.next, "expected ) after enum payload"));
           } else {
           };
           payload = parsed.value;
@@ -1589,7 +1713,7 @@ fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
       }
     } else {
     };
-    variants = variant_buffer_push(variants, variant_count, EnumVariantNode::EnumVariant({ has_payload: has_payload, name: variant_name, payload: payload }));
+    variants = variant_buffer_push(variants, variant_count, EnumVariantNode::EnumVariant({ has_payload: has_payload, name: variant_name, payload: payload, span: span_tokens(file_id, tokens, variant_start, pos) }));
     variant_count = variant_count + 1;
     if code_at(tokens, pos) == 27 {
       pos = pos + 1;
@@ -1598,13 +1722,13 @@ fn parse_enum_def(tokens: [mut Token], index: i32) -> EnumResult {
     };
   }
   if code_at(tokens, pos) != 24 {
-    return EnumResult::Error("expected } after enum");
+    return EnumResult::Error(parse_err(origins, file_id, tokens, pos, "expected } after enum"));
   } else {
   };
-  EnumResult::EnumOk({ next: pos + 1, value: EnumNode::EnumDef({ name: name, variants: variant_buffer_finish(variants, variant_count) }) })
+  EnumResult::EnumOk({ next: pos + 1, value: EnumNode::EnumDef({ name: name, span: span_tokens(file_id, tokens, index, pos + 1), variants: variant_buffer_finish(variants, variant_count) }) })
 }
 
-fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
+fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: OriginTable) -> ModuleResult {
   let mut pos = 0;
   let mut functions = empty_functions();
   let mut function_count = 0;
@@ -1615,19 +1739,19 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
   while code_at(tokens, pos) != 0 {
     if code_at(tokens, pos) == 17 {
       if code_at(tokens, pos + 1) != 4 {
-        return ModuleResult::Error("expected import path string");
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected import path string"));
       } else {
       };
       imports = string_buffer_push(imports, import_count, text_at(tokens, pos + 1));
       import_count = import_count + 1;
       if code_at(tokens, pos + 2) != 29 {
-        return ModuleResult::Error("expected ; after import");
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos + 2, "expected ; after import"));
       } else {
       };
       pos = pos + 3;
     } else {
     if code_at(tokens, pos) == 5 {
-      match parse_function(tokens, pos) {
+      match parse_function(tokens, pos, file_id, origins) {
         FunctionResult::Error(message) => { return ModuleResult::Error(message); }
         FunctionResult::FunctionOk(function) => {
           functions = function_buffer_push(functions, function_count, function.value);
@@ -1637,7 +1761,7 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
       }
     } else {
     if code_at(tokens, pos) == 19 {
-      match parse_enum_def(tokens, pos) {
+      match parse_enum_def(tokens, pos, file_id, origins) {
         EnumResult::Error(message) => { return ModuleResult::Error(message); }
         EnumResult::EnumOk(def) => {
           enums = enum_buffer_push(enums, enum_count, def.value);
@@ -1646,15 +1770,32 @@ fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
         }
       }
     } else {
-      return ModuleResult::Error("expected import, enum, or function");
+      return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "expected import, enum, or function"));
     }}};
   }
-  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count) }) })
+  let mod_span = if pos > 0 { span_tokens(file_id, tokens, 0, pos) } else { span_token(file_id, tokens, 0) };
+  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count), origins: origins, span: mod_span }) })
+}
+
+fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {
+  parse_module_tokens_in_file(tokens, 0 - 1, origin_table_empty())
+}
+
+fn parse_module_source_in_file(source: str, file_id: i32, origins: OriginTable) -> ModuleResult {
+  match lex_source(source) {
+    LexResult::Error(message) => { ModuleResult::Error(format_diagnostic(origins, span_make(file_id, 0, 0), message)) }
+    LexResult::Tokens(tokens) => { parse_module_tokens_in_file(tokens.data, file_id, origins) }
+  }
+}
+
+fn parse_module_source_with_path(path: str, source: str) -> ModuleResult {
+  match origin_table_add_file(origin_table_empty(), path, source) {
+    AddFileResult::AddedFile(added) => {
+      parse_module_source_in_file(source, added.file_id, added.table)
+    }
+  }
 }
 
 fn parse_module_source(source: str) -> ModuleResult {
-  match lex_source(source) {
-    LexResult::Error(message) => { ModuleResult::Error(message) }
-    LexResult::Tokens(tokens) => { parse_module_tokens(tokens.data) }
-  }
+  parse_module_source_with_path("<source>", source)
 }
