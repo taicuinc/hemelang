@@ -1,0 +1,50 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn build_text() -> str {
+  let mut s = "heme-lang-012345";
+  let mut k = 0;
+  while k < 6 {
+    s = concat(s, s);
+    k = k + 1;
+  }
+  s
+}
+
+fn scan_passes(n: i32) -> i32 {
+  let s = build_text();
+  let m = len(s);
+  let mut acc = 0;
+  let mut p = 0;
+  while p < n {
+    let mut i = 0;
+    while i < m {
+      acc = acc * 31 + s[i];
+      i = i + 1;
+    }
+    if (p & 15) == 0 {
+      if substring(s, 0, 4) == "heme" {
+        acc = acc + 1;
+      } else {
+      };
+    } else {
+    };
+    p = p + 1;
+  }
+  acc
+}
+
+fn run(n: i32) -> i32 {
+  scan_passes(n) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}
