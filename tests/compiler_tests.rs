@@ -267,6 +267,9 @@ fn main() -> i32 {
 
 #[test]
 fn llvm_file_errors_trap_instead_of_silent_empty_results() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
     let module = parse("fn main() -> i32 with fs { len(read_file(\"/definitely/missing/heme-file\")) }\n").unwrap();
     typecheck(&module).unwrap();
     let path = temp_path("llvm-missing-file");
