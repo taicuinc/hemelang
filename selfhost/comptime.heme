@@ -2498,6 +2498,39 @@ fn ct_lower_stmts(
         };
       }
       StmtNode::SIndexAssign(sia) => {
+        let mut root_target = sia.target;
+        let mut keep_peeling = true;
+        while keep_peeling {
+          match root_target {
+            ExprNode::EIndex(inner) => { root_target = inner.target; }
+            ExprNode::EField(inner) => { root_target = inner.target; }
+            ExprNode::ETupleIndex(inner) => { root_target = inner.target; }
+            ExprNode::EVar(tname) => {
+              if !ct_str_in_list(cur_locals, tname) {
+                match ct_const_get(consts, tname) {
+                  CtConstLookup::CConstFound(c) => {
+                    return CtLowerStmtsResult::CtLowerStmtsErr(ct_err(cur_origins, sia.span, concat("cannot assign to index of const ", tname)));
+                  }
+                  CtConstLookup::CConstMissing => { }
+                };
+              } else { };
+              keep_peeling = false;
+            }
+            ExprNode::EInt(x) => { keep_peeling = false; }
+            ExprNode::EI64(x) => { keep_peeling = false; }
+            ExprNode::EBool(x) => { keep_peeling = false; }
+            ExprNode::EString(x) => { keep_peeling = false; }
+            ExprNode::EUnary(x) => { keep_peeling = false; }
+            ExprNode::EBinary(x) => { keep_peeling = false; }
+            ExprNode::ECall(x) => { keep_peeling = false; }
+            ExprNode::EIf(x) => { keep_peeling = false; }
+            ExprNode::EArray(x) => { keep_peeling = false; }
+            ExprNode::ERecord(x) => { keep_peeling = false; }
+            ExprNode::EEnumConstruct(x) => { keep_peeling = false; }
+            ExprNode::EMatch(x) => { keep_peeling = false; }
+            ExprNode::EComptime(x) => { keep_peeling = false; }
+          };
+        }
         match ct_lower_expr(sia.target, cur_locals, consts, module, cur_origins, cur_fuel) {
           CtLowerExprResult::CtLowerExprErr(msg) => { return CtLowerStmtsResult::CtLowerStmtsErr(msg); }
           CtLowerExprResult::CtLowerExprOk(tres) => {
