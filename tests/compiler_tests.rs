@@ -4,7 +4,7 @@ use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
-use heme::compiler::{compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
+use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
 use heme::native::write_native_executable;
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
@@ -1502,4 +1502,153 @@ fn sqlite_codebase_ingests_content_addressed_definitions() {
     ).unwrap();
     let _ = fs::remove_file(&db);
     assert_eq!(name, "main");
+}
+
+#[test]
+fn self_hosted_pipeline_and_canonical_parity() {
+    let canonical_mod = load_module(&PathBuf::from("selfhost/canonical_test.heme")).unwrap();
+    typecheck(&canonical_mod).unwrap();
+
+    // 1. Run selfhost/canonical_test.heme compiled by the Rust bootstrap native backend.
+    let bootstrap_bin = temp_path("canonical-test-bootstrap");
+    write_native_executable(&canonical_mod, &bootstrap_bin).unwrap();
+    let bootstrap_out = run_executable_output(&bootstrap_bin);
+    assert_eq!(bootstrap_out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&bootstrap_out.stdout));
+    assert!(String::from_utf8_lossy(&bootstrap_out.stdout).contains("OK canonical_test"));
+
+    // 2. Compile and run selfhost/canonical_test.heme through the unified self-hosted native driver.
+    let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_driver).unwrap();
+    let stage1 = temp_path("canonical-stage1");
+    write_native_executable(&native_driver, &stage1).unwrap();
+    let selfhost_bin = temp_path("canonical-test-selfhost");
+    let status = Command::new(&stage1)
+        .arg("selfhost/canonical_test.heme")
+        .arg(&selfhost_bin)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let selfhost_out = run_executable_output(&selfhost_bin);
+    assert_eq!(selfhost_out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&selfhost_out.stdout));
+    assert!(String::from_utf8_lossy(&selfhost_out.stdout).contains("OK canonical_test"));
+
+    // 3. Compile selfhost/canonical_test.heme through the unified self-hosted WASM driver.
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_driver).unwrap();
+    let wasm_stage = temp_path("canonical-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let wasm_out = temp_path("canonical-test.wasm");
+    let status = Command::new(&wasm_stage)
+        .arg("selfhost/canonical_test.heme")
+        .arg(&wasm_out)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    wasmparser::Validator::new().validate_all(&fs::read(&wasm_out).unwrap()).unwrap();
+
+    // 4. Compile examples/fib.heme through the unified self-hosted LLVM driver.
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&llvm_driver).unwrap();
+    let llvm_stage = temp_path("canonical-llvm-stage");
+    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    let llvm_out = temp_path("canonical-fib.ll");
+    let status = Command::new(&llvm_stage)
+        .arg("examples/fib.heme")
+        .arg(&llvm_out)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let llvm_ir = fs::read_to_string(&llvm_out).unwrap();
+    assert!(llvm_ir.contains("target triple"));
+    assert!(llvm_ir.contains("define i32 @main("));
+
+    // 5. Assert byte-for-byte parity between selfhost/canonical.heme and Rust's canonical_module + codebase semantic_hash.
+    let fixture_source = "\
+enum Maybe { None, Some(i32) }
+fn helper(xs: [mut i32], r: { b: str, a: i64 }, p: (i32, bool)) -> i32 with fs, console, fs {
+  let mut buf = array(4, 0);
+  let mut i: i32 = 0;
+  let mut acc = 0;
+  while i < len(xs) && i < len(buf) {
+    if i == 1 { continue; } else { };
+    if i == 3 { break; } else { };
+    buf[i] = xs[i] + 1;
+    acc = acc + buf[i];
+    i = i + 1;
+  }
+  let rec = { z: \"hi\\n\\\"there\\\"\", a: r.a + 1i64 };
+  let picked = match Maybe::Some(acc) {
+    Maybe::Some(v) => { v + p.0 }
+    Maybe::None => { -1 }
+  };
+  if !p.1 { return 0; } else { };
+  picked + len(rec.z)
+}
+fn main() -> i32 { 42 }
+";
+    let fixture_path = temp_path("canonical-parity-fixture.heme");
+    fs::write(&fixture_path, fixture_source).unwrap();
+
+    let rust_module = parse(fixture_source).unwrap();
+    typecheck(&rust_module).unwrap();
+    let expected_json = canonical_module(&rust_module);
+
+    let db = temp_path("canonical-parity.db");
+    let conn = connect(&db).unwrap();
+    let hashes = ingest_source(&conn, &fixture_path, fixture_source).unwrap();
+    let expected_helper_hash: String = conn
+        .query_row(
+            "SELECT semantic_hash FROM defs WHERE hash=?1",
+            [hashes[0].clone()],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let parity_driver_src = "\
+import \"pipeline\";
+import \"canonical\";
+fn main() -> i32 with args, fs, console {
+  match compile_frontend_file(arg(1)) {
+    FrontendResult::FrontendError(message) => {
+      print(concat(\"ERR:\", message));
+      1
+    }
+    FrontendResult::FrontendOk(module) => {
+      let funcs = module_functions(module);
+      print(concat(canonical_module(module), concat(\"\\n\", semantic_hash_function(funcs[0]))));
+      0
+    }
+  }
+}
+";
+    let parity_driver_path = PathBuf::from("selfhost").join(format!(
+        "_canonical_parity_driver_{}.heme",
+        std::process::id()
+    ));
+    fs::write(&parity_driver_path, parity_driver_src).unwrap();
+    let parity_bin = temp_path("canonical-parity-bin");
+    let parity_mod = load_module(&parity_driver_path).unwrap();
+    let _ = fs::remove_file(&parity_driver_path);
+    typecheck(&parity_mod).unwrap();
+    write_native_executable(&parity_mod, &parity_bin).unwrap();
+
+    let parity_out = Command::new(&parity_bin).arg(&fixture_path).output().unwrap();
+    assert_eq!(parity_out.status.code(), Some(0));
+    let stdout = String::from_utf8(parity_out.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let actual_json = lines.next().unwrap();
+    let actual_helper_hash = lines.next().unwrap();
+    assert_eq!(actual_json, expected_json);
+    assert_eq!(actual_helper_hash, expected_helper_hash);
+
+    let _ = fs::remove_file(&bootstrap_bin);
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&selfhost_bin);
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&wasm_out);
+    let _ = fs::remove_file(&llvm_stage);
+    let _ = fs::remove_file(&llvm_out);
+    let _ = fs::remove_file(&fixture_path);
+    let _ = fs::remove_file(&db);
+    let _ = fs::remove_file(&parity_bin);
 }

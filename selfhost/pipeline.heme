@@ -1,0 +1,42 @@
+import "typecheck";
+
+enum FrontendResult {
+  FrontendOk(ModuleNode),
+  FrontendError(str)
+}
+
+# Phase 0 identity hook for Phase 3 macro expansion (selfhost/expand.heme).
+fn expand_module(module: ModuleNode) -> FrontendResult {
+  FrontendResult::FrontendOk(module)
+}
+
+# Phase 0 identity hook for Phase 2 template specialization (selfhost/specialize.heme).
+fn specialize_module(module: ModuleNode) -> FrontendResult {
+  FrontendResult::FrontendOk(module)
+}
+
+fn run_frontend_passes(module: ModuleNode) -> FrontendResult {
+  match expand_module(module) {
+    FrontendResult::FrontendError(message) => { FrontendResult::FrontendError(message) }
+    FrontendResult::FrontendOk(expanded) => {
+      match check_module(expanded) {
+        CheckResult::CheckError(message) => { FrontendResult::FrontendError(message) }
+        CheckResult::CheckOk => { specialize_module(expanded) }
+      }
+    }
+  }
+}
+
+fn compile_frontend_source(source: str) -> FrontendResult {
+  match parse_module_source(source) {
+    ModuleResult::Error(message) => { FrontendResult::FrontendError(message) }
+    ModuleResult::ModuleOk(parsed) => { run_frontend_passes(parsed.value) }
+  }
+}
+
+fn compile_frontend_file(path: str) -> FrontendResult with fs {
+  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
+    ModuleLoadResult::ModuleLoadError(message) => { FrontendResult::FrontendError(message) }
+    ModuleLoadResult::ModuleLoadOk(loaded) => { run_frontend_passes(loaded.module) }
+  }
+}
