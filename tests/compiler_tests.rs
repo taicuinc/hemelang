@@ -1841,6 +1841,19 @@ fn main() -> i32 {
 "#).unwrap();
     let err3 = typecheck(&upgrade_shared_borrow).unwrap_err().to_string();
     assert!(err3.contains("cannot mutably borrow through immutable borrow r"), "{err3}");
+
+    let write_projected_shared = parse(r#"
+fn bad(r: &{ items: [i32; 3] }) -> i32 {
+    r.items[0] = 9;
+    r.items[0]
+}
+fn main() -> i32 {
+    let rec = { items: [1, 2, 3] };
+    bad(&rec)
+}
+"#).unwrap();
+    let err4 = typecheck(&write_projected_shared).unwrap_err().to_string();
+    assert!(err4.contains("immutable borrow r"), "{err4}");
 }
 
 #[test]

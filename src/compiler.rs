@@ -1363,6 +1363,11 @@ impl<'a> TypeChecker<'a> {
                             elem_type
                         }
                         Type::Array(_, _) | Type::MutSlice(_) => {
+                            if let Some(place) = self.extract_place(array, env) {
+                                if let Some((Type::Borrow { mutable: false, .. }, _)) = self.lookup(env, &place.root) {
+                                    return err(format!("type error in {}: cannot mutate elements through immutable borrow {}", f.name, place.root));
+                                }
+                            }
                             if let Expr::Var(name) = array {
                                 if let Some((_, false)) = self.lookup(env, name) {
                                     return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
