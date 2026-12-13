@@ -307,9 +307,10 @@ fn tw_func_code(b: Builder, func: i32) -> TwEmit {
   }
 }
 
-# Linear memory is the allocation boundary: W1 code never allocates, so this
-# only declares one page for the host ABI. W2 replaces it with the shared
-# memory.grow bump-allocation substrate (PR #15) without touching the rest.
+# Linear memory is the allocation boundary. W1 code never allocates, so this
+# declares the same growable one-page memory (no maximum) that the existing
+# backend emits for a program without static data. W2 adds the heap-pointer
+# data entry and the memory.grow bump allocator here without touching the rest.
 fn tw_memory_section() -> [mut i32] {
   wasm_section(5, wasm_vec_of(wbuf_bytes(wbuf_new(4), [0, 1], 0)))
 }

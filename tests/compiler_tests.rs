@@ -2499,6 +2499,16 @@ fn wasm_import_count(wasm: &[u8]) -> u32 {
     count
 }
 
+fn wasm_memories(wasm: &[u8]) -> Vec<wasmparser::MemoryType> {
+    let mut memories = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::MemorySection(reader) = payload.unwrap() {
+            memories.extend(reader.into_iter().map(Result::unwrap));
+        }
+    }
+    memories
+}
+
 #[test]
 fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
@@ -2545,6 +2555,7 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
             let old = fs::read(&old_out).unwrap();
             wasmparser::Validator::new().validate_all(&old).unwrap();
             assert_eq!(run_wasm_main(&old), expected, "{name}: self-hosted WASM vs bootstrap WASM");
+            assert_eq!(wasm_memories(&tir), wasm_memories(&old), "{name}: linear memory limits");
         } else {
             assert!(String::from_utf8_lossy(&output.stdout).contains("no final value"), "{name}");
             old_rejected.push(program.file_name().unwrap().to_string_lossy().into_owned());
