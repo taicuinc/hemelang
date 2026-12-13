@@ -1269,7 +1269,7 @@ fn ct_eval_expr(
                   }
                   match bres.flow {
                     CtFlow::FlowNext => { CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: bres.value }) }
-                    CtFlow::FlowReturn(rv) => { CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: rv }) }
+                    CtFlow::FlowReturn(rv) => { CtEvalResult::CtErr(ct_err(origins, span, "return inside expression-position if is not supported in comptime")) }
                     CtFlow::FlowBreak => { CtEvalResult::CtErr(ct_err(origins, span, "break inside expression-position if is not supported in comptime")) }
                     CtFlow::FlowContinue => { CtEvalResult::CtErr(ct_err(origins, span, "continue inside expression-position if is not supported in comptime")) }
                   }
@@ -1473,7 +1473,7 @@ fn ct_eval_expr(
                           }
                           match bres.flow {
                             CtFlow::FlowNext => { return CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: bres.value }); }
-                            CtFlow::FlowReturn(rv) => { return CtEvalResult::CtOk({ env: trimmed, fuel: bres.fuel, value: rv }); }
+                            CtFlow::FlowReturn(rv) => { return CtEvalResult::CtErr(ct_err(origins, span, "return inside match expression is not supported in comptime")); }
                             CtFlow::FlowBreak => { return CtEvalResult::CtErr(ct_err(origins, span, "break inside match expression is not supported in comptime")); }
                             CtFlow::FlowContinue => { return CtEvalResult::CtErr(ct_err(origins, span, "continue inside match expression is not supported in comptime")); }
                           }
