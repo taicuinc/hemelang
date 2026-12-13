@@ -496,9 +496,10 @@ def main() -> None:
                 driver_targets.append(
                     ("Heme LLVM (`heme llvm`)", [str(heme_bin), "llvm", str(driver_src), "-o", str(tmp / "wasm-driver-llvm")], tmp / "wasm-driver-llvm")
                 )
-            driver_targets.append(
-                ("Heme WASM (`heme compile`)", [str(heme_bin), "compile", str(driver_src), "-o", str(tmp / "wasm-driver.wasm")], tmp / "wasm-driver.wasm")
-            )
+            if not args.no_wasm:
+                driver_targets.append(
+                    ("Heme WASM (`heme compile`)", [str(heme_bin), "compile", str(driver_src), "-o", str(tmp / "wasm-driver.wasm")], tmp / "wasm-driver.wasm")
+                )
             for label, cmd, out_path in driver_targets:
                 c_ms = measure_compile(cmd, args.compile_rounds)
                 sz = out_path.stat().st_size
