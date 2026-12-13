@@ -366,6 +366,70 @@ fn llvm_backend_compiles_selfhosted_wasm_driver() {
 }
 
 
+fn run_executable_with_args(path: &std::path::Path, args: &[&std::ffi::OsStr]) -> ExitStatus {
+    for attempt in 0..50 {
+        match Command::new(path).args(args).status() {
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    unreachable!()
+}
+
+fn compile_selfhosted_llvm_nolibc(ir: &std::path::Path, binary: &std::path::Path) {
+    let status = Command::new("clang")
+        .arg("-O3")
+        .arg("-nostdlib")
+        .arg("-static")
+        .arg("-Wl,-z,noseparate-code")
+        .arg(ir)
+        .arg("-o")
+        .arg(binary)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+fn assert_static_nolibc_elf(binary: &std::path::Path) {
+    let Ok(phdrs) = Command::new("readelf").arg("-lW").arg(binary).output() else {
+        return;
+    };
+    assert!(phdrs.status.success(), "readelf -lW failed");
+    let phdr_text = String::from_utf8_lossy(&phdrs.stdout);
+    assert!(
+        !phdr_text.contains("INTERP"),
+        "expected static ELF without PT_INTERP:\n{phdr_text}"
+    );
+    assert!(
+        !phdr_text.contains("DYNAMIC"),
+        "expected static ELF without PT_DYNAMIC:\n{phdr_text}"
+    );
+
+    let dyn_out = Command::new("readelf").arg("-dW").arg(binary).output().unwrap();
+    assert!(dyn_out.status.success(), "readelf -dW failed");
+    let dyn_text = String::from_utf8_lossy(&dyn_out.stdout);
+    assert!(
+        !dyn_text.contains("(NEEDED)"),
+        "expected no shared library dependencies:\n{dyn_text}"
+    );
+    assert!(
+        !dyn_text.contains("libc.so"),
+        "expected no libc dependency:\n{dyn_text}"
+    );
+
+    let syms_out = Command::new("readelf").arg("-sW").arg(binary).output().unwrap();
+    assert!(syms_out.status.success(), "readelf -sW failed");
+    let syms_text = String::from_utf8_lossy(&syms_out.stdout);
+    for line in syms_text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 8 && cols[6] == "UND" {
+            panic!("unexpected undefined symbol in static no-libc binary: {line}");
+        }
+    }
+}
+
 #[test]
 fn self_hosted_llvm_backend_emits_scalar_control_flow() {
     if Command::new("clang").arg("--version").output().is_err() {
@@ -416,8 +480,8 @@ fn main() -> i32 with console { say(); 42 }
         assert_eq!(status.code(), Some(0));
         let ir_text = fs::read_to_string(&ir).unwrap();
         assert!(ir_text.contains("target triple"));
-        let status = Command::new("clang").arg("-O3").arg(&ir).arg("-o").arg(&binary).status().unwrap();
-        assert_eq!(status.code(), Some(0));
+        compile_selfhosted_llvm_nolibc(&ir, &binary);
+        assert_static_nolibc_elf(&binary);
         assert_eq!(run_executable(&binary).code(), Some(expected));
         let _ = fs::remove_file(&input);
         let _ = fs::remove_file(&ir);
@@ -433,7 +497,8 @@ fn main() -> i32 with console { say(); 42 }
     let binary = temp_path("selfhost-llvm-io-bin");
     fs::write(&input, io_source).unwrap();
     assert_eq!(Command::new(&stage).arg(&input).arg(&ir).status().unwrap().code(), Some(0));
-    assert_eq!(Command::new("clang").arg("-O3").arg(&ir).arg("-o").arg(&binary).status().unwrap().code(), Some(0));
+    compile_selfhosted_llvm_nolibc(&ir, &binary);
+    assert_static_nolibc_elf(&binary);
     let output = Command::new(&binary).arg(&io_input).output().unwrap();
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(output.stdout, b"abc\n");
@@ -452,7 +517,8 @@ fn main() -> i32 with console { say(); 42 }
         let ir = temp_path("selfhost-llvm-compiler-scale.ll");
         let binary = temp_path("selfhost-llvm-compiler-scale-bin");
         assert_eq!(Command::new(&stage).arg(input).arg(&ir).status().unwrap().code(), Some(0));
-        assert_eq!(Command::new("clang").arg("-O3").arg(&ir).arg("-o").arg(&binary).status().unwrap().code(), Some(0));
+        compile_selfhosted_llvm_nolibc(&ir, &binary);
+        assert_static_nolibc_elf(&binary);
         assert_eq!(run_executable(&binary).code(), Some(expected));
         let _ = fs::remove_file(&ir);
         let _ = fs::remove_file(&binary);
@@ -465,7 +531,8 @@ fn main() -> i32 with console { say(); 42 }
     let wasm_stage = temp_path("selfhost-llvm-wasm-driver-bin");
     let wasm_output = temp_path("selfhost-llvm-simple.wasm");
     assert_eq!(Command::new(&stage).arg("selfhost/wasm_driver.heme").arg(&wasm_ir).status().unwrap().code(), Some(0));
-    assert_eq!(Command::new("clang").arg("-O3").arg(&wasm_ir).arg("-o").arg(&wasm_stage).status().unwrap().code(), Some(0));
+    compile_selfhosted_llvm_nolibc(&wasm_ir, &wasm_stage);
+    assert_static_nolibc_elf(&wasm_stage);
     assert_eq!(Command::new(&wasm_stage).arg(&simple_input).arg(&wasm_output).status().unwrap().code(), Some(0));
     let wasm = fs::read(&wasm_output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
@@ -475,7 +542,8 @@ fn main() -> i32 with console { say(); 42 }
     let native_stage = temp_path("selfhost-llvm-native-driver-bin");
     let native_output = temp_path("selfhost-llvm-simple-native");
     assert_eq!(Command::new(&stage).arg("selfhost/compiler_driver.heme").arg(&native_ir).status().unwrap().code(), Some(0));
-    assert_eq!(Command::new("clang").arg("-O3").arg(&native_ir).arg("-o").arg(&native_stage).status().unwrap().code(), Some(0));
+    compile_selfhosted_llvm_nolibc(&native_ir, &native_stage);
+    assert_static_nolibc_elf(&native_stage);
     assert_eq!(Command::new(&native_stage).arg(&simple_input).arg(&native_output).status().unwrap().code(), Some(0));
     #[cfg(unix)]
     {
@@ -517,6 +585,190 @@ fn self_hosted_llvm_backend_uses_nolibc_mmap_allocator() {
 
     let _ = fs::remove_file(&ir);
     let _ = fs::remove_file(&stage);
+}
+
+#[test]
+fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_point() {
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&llvm_driver).unwrap();
+    let stage1 = temp_path("selfhost-llvm-nolibc-stage1");
+    write_native_executable(&llvm_driver, &stage1).unwrap();
+    assert_static_nolibc_elf(&stage1);
+
+    let compiler_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&compiler_driver).unwrap();
+    let native_driver = temp_path("selfhost-native-driver-for-llvm");
+    write_native_executable(&compiler_driver, &native_driver).unwrap();
+    let stage2 = temp_path("selfhost-llvm-nolibc-stage2");
+    let status = run_executable_with_args(
+        &native_driver,
+        &[
+            std::ffi::OsStr::new("selfhost/llvm_driver.heme"),
+            stage2.as_os_str(),
+        ],
+    );
+    assert_eq!(status.code(), Some(0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&stage2).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&stage2, permissions).unwrap();
+    }
+    assert_static_nolibc_elf(&stage2);
+
+    let ir1 = temp_path("selfhost-llvm-nolibc-stage1.ll");
+    let ir2 = temp_path("selfhost-llvm-nolibc-stage2.ll");
+    assert_eq!(
+        run_executable_with_args(
+            &stage1,
+            &[
+                std::ffi::OsStr::new("examples/variants.heme"),
+                ir1.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_executable_with_args(
+            &stage2,
+            &[
+                std::ffi::OsStr::new("examples/variants.heme"),
+                ir2.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+
+    let ir1_text = fs::read_to_string(&ir1).unwrap();
+    let ir2_text = fs::read_to_string(&ir2).unwrap();
+    assert_eq!(ir1_text, ir2_text, "stage-1 and stage-2 emitted IR must match byte-for-byte");
+
+    for line in ir1_text.lines() {
+        assert!(
+            !line.starts_with("declare "),
+            "unexpected external declaration in no-libc IR: {line}"
+        );
+    }
+    for forbidden in [
+        "@malloc(",
+        "call i32 @memcmp(",
+        "call i64 @strlen(",
+        "@write(",
+        "@fopen(",
+        "@fclose(",
+        "@fseek(",
+        "@ftell(",
+        "@fread(",
+        "@fwrite(",
+        "@llvm.trap(",
+        "define i32 @main(",
+    ] {
+        assert!(
+            !ir1_text.contains(forbidden),
+            "emitted IR must not reference libc/CRT symbol `{forbidden}`"
+        );
+    }
+    for required in [
+        "module asm \".globl _start\\0A_start:",
+        "define void @heme_start(i64 %argc64, i8** %argv)",
+        "define internal i32 @heme_user_main()",
+        "define internal i64 @heme_rt_syscall(",
+        "define internal void @heme_rt_abort()",
+        "define internal i8* @heme_rt_malloc(",
+        "attributes #0 = { noinline nobuiltin }",
+        "define i8* @memcpy(",
+        "define i8* @memset(",
+        "define i8* @memmove(",
+        "define i64 @strlen(",
+        "define i32 @memcmp(",
+        "define internal void @heme_rt_memcpy(",
+        "define internal i64 @heme_rt_strlen(",
+        "define internal i32 @heme_rt_memcmp(",
+        "call i64 @heme_rt_syscall(i64 231,",
+        "call i64 @heme_rt_syscall(i64 9,",
+        "call i64 @heme_rt_syscall(i64 257,",
+        "call i64 @heme_rt_syscall(i64 8,",
+        "call i64 @heme_rt_syscall(i64 0,",
+        "call i64 @heme_rt_syscall(i64 1,",
+        "call i64 @heme_rt_syscall(i64 3,",
+    ] {
+        assert!(
+            ir1_text.contains(required),
+            "expected no-libc runtime symbol/syscall `{required}` in emitted IR"
+        );
+    }
+
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("selfhost-llvm-nolibc-variants-bin");
+        compile_selfhosted_llvm_nolibc(&ir1, &bin);
+        assert_static_nolibc_elf(&bin);
+        assert_eq!(run_executable(&bin).code(), Some(30));
+        let _ = fs::remove_file(&bin);
+    }
+
+    // User functions whose names match runtime helpers must not collide with runtime symbols.
+    let collide_src = temp_path("selfhost-llvm-collide.heme");
+    let collide_ir = temp_path("selfhost-llvm-collide.ll");
+    fs::write(
+        &collide_src,
+        "fn user_main() -> i32 { 10 }\nfn start() -> i32 { 20 }\nfn rt_abort() -> i32 { 3 }\nfn rt_strlen() -> i32 { 4 }\nfn main() -> i32 { user_main() + start() + rt_abort() + rt_strlen() }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_executable_with_args(&stage1, &[collide_src.as_os_str(), collide_ir.as_os_str()]).code(),
+        Some(0)
+    );
+    let collide_text = fs::read_to_string(&collide_ir).unwrap();
+    for expected_fn in [
+        "define internal i32 @heme_fn_user_main()",
+        "define internal i32 @heme_fn_start()",
+        "define internal i32 @heme_fn_rt_abort()",
+        "define internal i32 @heme_fn_rt_strlen()",
+        "define internal i32 @heme_user_main()",
+        "define void @heme_start(",
+    ] {
+        assert!(
+            collide_text.contains(expected_fn),
+            "expected `{expected_fn}` in emitted IR"
+        );
+    }
+
+    // Non-empty module without main must fail rather than emit IR without _start.
+    let no_main_src = temp_path("selfhost-llvm-no-main.heme");
+    let no_main_ir = temp_path("selfhost-llvm-no-main.ll");
+    fs::write(&no_main_src, "fn helper() -> i32 { 1 }\n").unwrap();
+    assert_ne!(
+        run_executable_with_args(&stage1, &[no_main_src.as_os_str(), no_main_ir.as_os_str()]).code(),
+        Some(0)
+    );
+
+    // Non-i32/non-unit main must fail rather than emit a mismatched call from @heme_start.
+    let str_main_src = temp_path("selfhost-llvm-str-main.heme");
+    let str_main_ir = temp_path("selfhost-llvm-str-main.ll");
+    fs::write(&str_main_src, "fn main() -> str { \"hi\" }\n").unwrap();
+    assert_ne!(
+        run_executable_with_args(&stage1, &[str_main_src.as_os_str(), str_main_ir.as_os_str()]).code(),
+        Some(0)
+    );
+
+    for path in [
+        stage1,
+        native_driver,
+        stage2,
+        ir1,
+        ir2,
+        collide_src,
+        collide_ir,
+        no_main_src,
+        no_main_ir,
+        str_main_src,
+        str_main_ir,
+    ] {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[test]
@@ -1961,7 +2213,8 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
     let ir = temp_path("selfhost-tir.ll");
     let llvm_binary = temp_path("selfhost-tir-llvm-bin");
     assert_eq!(Command::new(&llvm_stage).arg("selfhost/tir_test.heme").arg(&ir).status().unwrap().code(), Some(0));
-    assert_eq!(Command::new("clang").arg("-O2").arg(&ir).arg("-o").arg(&llvm_binary).status().unwrap().code(), Some(0));
+    compile_selfhosted_llvm_nolibc(&ir, &llvm_binary);
+    assert_static_nolibc_elf(&llvm_binary);
     assert_tir_output(&run_executable_output(&llvm_binary));
     let _ = fs::remove_file(&llvm_stage);
     let _ = fs::remove_file(&ir);
@@ -2716,7 +2969,8 @@ fn self_hosted_pipeline_and_canonical_parity() {
     assert_eq!(status.code(), Some(0));
     let llvm_ir = fs::read_to_string(&llvm_out).unwrap();
     assert!(llvm_ir.contains("target triple"));
-    assert!(llvm_ir.contains("define i32 @main("));
+    assert!(llvm_ir.contains("define void @heme_start("));
+    assert!(llvm_ir.contains("define internal i32 @heme_user_main()"));
 
     // 5. Assert byte-for-byte parity between selfhost/canonical.heme and Rust's canonical_module + codebase semantic_hash.
     let fixture_source = "\
