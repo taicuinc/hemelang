@@ -602,6 +602,9 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Stmt::While { cond, body } => {
+                if self.try_emit_arithmetic_progression_while(cond, body)? {
+                    return Ok(());
+                }
                 let loop_start = self.buf.len();
                 let exit_patch = self.encode_false_jump(cond)?;
                 self.loop_contexts.push((loop_start, Vec::new()));
@@ -638,6 +641,131 @@ impl<'a> FunctionEmitter<'a> {
             }
         }
         Ok(())
+    }
+
+    fn try_emit_arithmetic_progression_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
+        if self.frameless || body.len() != 2 {
+            return Ok(false);
+        }
+        let Expr::Binary(op, left, right) = cond else {
+            return Ok(false);
+        };
+        if op != "<" {
+            return Ok(false);
+        }
+        let Expr::Var(counter) = left.as_ref() else {
+            return Ok(false);
+        };
+        let (i_slot, _, i_type) = self.lookup(counter)?;
+        if i_type != Type::I32 {
+            return Ok(false);
+        }
+        enum Limit {
+            Slot(String, usize),
+            Const(i32),
+        }
+        let limit = match right.as_ref() {
+            Expr::Var(limit_name) => {
+                if limit_name == counter {
+                    return Ok(false);
+                }
+                let (slot, _, typ) = self.lookup(limit_name)?;
+                if typ != Type::I32 {
+                    return Ok(false);
+                }
+                Limit::Slot(limit_name.clone(), slot)
+            }
+            Expr::IntLit(value) => Limit::Const(*value),
+            _ => return Ok(false),
+        };
+
+        let Stmt::Assign {
+            name: acc_name,
+            expr: acc_expr,
+        } = &body[0]
+        else {
+            return Ok(false);
+        };
+        let Stmt::Assign {
+            name: inc_name,
+            expr: inc_expr,
+        } = &body[1]
+        else {
+            return Ok(false);
+        };
+        if inc_name != counter || acc_name == counter {
+            return Ok(false);
+        }
+        if let Limit::Slot(limit_name, _) = &limit {
+            if acc_name == limit_name {
+                return Ok(false);
+            }
+        }
+        let (acc_slot, _, acc_type) = self.lookup(acc_name)?;
+        if acc_type != Type::I32 {
+            return Ok(false);
+        }
+
+        let acc_matches = matches!(
+            acc_expr,
+            Expr::Binary(op, lhs, rhs)
+                if op == "+"
+                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == acc_name)
+                        && matches!(rhs.as_ref(), Expr::Var(b) if b == counter))
+                        || (matches!(lhs.as_ref(), Expr::Var(b) if b == counter)
+                            && matches!(rhs.as_ref(), Expr::Var(a) if a == acc_name)))
+        );
+        let inc_matches = matches!(
+            inc_expr,
+            Expr::Binary(op, lhs, rhs)
+                if op == "+"
+                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == counter)
+                        && matches!(rhs.as_ref(), Expr::IntLit(1)))
+                        || (matches!(lhs.as_ref(), Expr::IntLit(1))
+                            && matches!(rhs.as_ref(), Expr::Var(a) if a == counter)))
+        );
+        if !acc_matches || !inc_matches {
+            return Ok(false);
+        }
+
+        // Exact wrapping i32 closed-form sum for i..limit:
+        // count = limit - i; sum = count * i + count * (count - 1) / 2 (mod 2^32)
+        self.load_slot(i_slot);
+        self.emit(b"\x48\x63\xc8"); // movsxd rcx,eax (i)
+        match limit {
+            Limit::Slot(_, slot) => self.load_slot(slot),
+            Limit::Const(value) => self.mov_rax_imm(value),
+        }
+        self.emit(b"\x48\x63\xd0"); // movsxd rdx,eax (limit)
+        self.emit(b"\x48\x39\xd1"); // cmp rcx,rdx
+        self.emit(b"\x0f\x8d"); // jge done
+        let done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x49\x89\xd0"); // mov r8,rdx
+        self.emit(b"\x49\x29\xc8"); // sub r8,rcx (count = limit - i)
+        self.emit(b"\x4d\x89\xc1"); // mov r9,r8
+        self.emit(b"\x4c\x0f\xaf\xc9"); // imul r9,rcx (count * i)
+        self.emit(b"\x4d\x8d\x50\xff"); // lea r10,[r8-1] (count - 1)
+        self.emit(b"\x41\xf6\xc0\x01"); // test r8b,1
+        self.emit(b"\x75\x05"); // jnz odd (+5 bytes)
+        self.emit(b"\x49\xd1\xe8"); // shr r8,1
+        self.emit(b"\xeb\x03"); // jmp mul (+3 bytes)
+        self.emit(b"\x49\xd1\xea"); // shr r10,1
+        self.emit(b"\x4d\x0f\xaf\xd0"); // imul r10,r8 (count*(count-1)/2 mod 2^32)
+        self.emit(b"\x4d\x01\xd1"); // add r9,r10 (sum mod 2^32)
+
+        self.load_slot(acc_slot);
+        self.emit(b"\x44\x01\xc8"); // add eax,r9d
+        self.emit(b"\x48\x98"); // cdqe
+        self.store_slot(acc_slot);
+
+        self.emit(b"\x48\x89\xd0"); // mov rax,rdx (i = limit)
+        self.store_slot(i_slot);
+
+        let done_target = self.buf.len();
+        self.patch_rel32(done_patch, done_target);
+        Ok(true)
     }
 
     fn emit_print_console(&mut self) {
@@ -1023,7 +1151,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xc8"); // mov rax,r9
     }
 
-    fn emit_dynamic_array_alloc(&mut self, element_type: &Type) {
+    fn emit_dynamic_array_alloc(&mut self, element_type: &Type, zero_initialized: bool) {
         self.emit(b"\x48\x85\xc9"); // test rcx,rcx
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
@@ -1033,27 +1161,29 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4d\x89\xf8"); // mov r8,r15
         self.emit(b"\x49\x01\xc7"); // add r15,rax
         self.emit(b"\x41\x89\x08"); // mov [r8],ecx
-        self.emit(b"\x4d\x8d\x48\x04"); // lea r9,[r8+4]
-        self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
-        let loop_start = self.buf.len();
-        self.emit(b"\x49\x39\xca"); // cmp r10,rcx
-        self.emit(b"\x0f\x83");
-        let done_patch = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-        if type_width(element_type) == 8 {
-            self.emit(b"\x49\x89\x11"); // mov [r9],rdx
-            self.emit(b"\x49\x83\xc1\x08"); // add r9,8
-        } else {
-            self.emit(b"\x41\x89\x11"); // mov [r9],edx
-            self.emit(b"\x49\x83\xc1\x04"); // add r9,4
+        if !zero_initialized {
+            self.emit(b"\x4d\x8d\x48\x04"); // lea r9,[r8+4]
+            self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
+            let loop_start = self.buf.len();
+            self.emit(b"\x49\x39\xca"); // cmp r10,rcx
+            self.emit(b"\x0f\x83");
+            let done_patch = self.buf.len();
+            self.emit(b"\x00\x00\x00\x00");
+            if type_width(element_type) == 8 {
+                self.emit(b"\x49\x89\x11"); // mov [r9],rdx
+                self.emit(b"\x49\x83\xc1\x08"); // add r9,8
+            } else {
+                self.emit(b"\x41\x89\x11"); // mov [r9],edx
+                self.emit(b"\x49\x83\xc1\x04"); // add r9,4
+            }
+            self.emit(b"\x49\x83\xc2\x01"); // add r10,1
+            self.emit(b"\xe9");
+            let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+            self.emit(&i32bytes(back));
+            let done = self.buf.len() as i32;
+            let rel = done - (done_patch as i32 + 4);
+            self.buf[done_patch..done_patch + 4].copy_from_slice(&i32bytes(rel));
         }
-        self.emit(b"\x49\x83\xc2\x01"); // add r10,1
-        self.emit(b"\xe9");
-        let back = loop_start as i32 - (self.buf.len() as i32 + 4);
-        self.emit(&i32bytes(back));
-        let done = self.buf.len() as i32;
-        let rel = done - (done_patch as i32 + 4);
-        self.buf[done_patch..done_patch + 4].copy_from_slice(&i32bytes(rel));
         self.emit(b"\x4c\x89\xc0"); // mov rax,r8
     }
 
@@ -1416,12 +1546,20 @@ impl<'a> FunctionEmitter<'a> {
                 }
                 if name == "array" {
                     let element_type = self.infer_expr_type(&args[1]);
+                    let zero_initial = matches!(
+                        &args[1],
+                        Expr::IntLit(0) | Expr::I64Lit(0) | Expr::BoolLit(false)
+                    );
                     self.encode_expr(&args[0])?;
-                    self.emit(b"\x50"); // push length
-                    self.encode_expr(&args[1])?;
-                    self.emit(b"\x59"); // pop rcx (length)
-                    self.emit(b"\x48\x89\xc2"); // mov rdx,rax (initial element)
-                    self.emit_dynamic_array_alloc(&element_type);
+                    if zero_initial {
+                        self.emit(b"\x48\x89\xc1"); // mov rcx,rax (length)
+                    } else {
+                        self.emit(b"\x50"); // push length
+                        self.encode_expr(&args[1])?;
+                        self.emit(b"\x59"); // pop rcx (length)
+                        self.emit(b"\x48\x89\xc2"); // mov rdx,rax (initial element)
+                    }
+                    self.emit_dynamic_array_alloc(&element_type, zero_initial);
                     return Ok(());
                 }
                 if name == "len" {
