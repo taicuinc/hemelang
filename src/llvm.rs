@@ -16,7 +16,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
         Type::I32 => Ok("i32"),
         Type::I64 => Ok("i64"),
         Type::Bool => Ok("i1"),
-        Type::Str => Ok("i8*"),
+        Type::Str | Type::Array(_, _) | Type::Slice(_) | Type::MutSlice(_) => Ok("i8*"),
         Type::Unit => Ok("void"),
         other => err(format!(
             "llvm backend does not yet support {} values",
@@ -29,7 +29,7 @@ fn zero_value(typ: &Type) -> Result<&'static str> {
     match typ {
         Type::I32 | Type::I64 => Ok("0"),
         Type::Bool => Ok("false"),
-        Type::Str => Ok("null"),
+        Type::Str | Type::Array(_, _) | Type::Slice(_) | Type::MutSlice(_) => Ok("null"),
         other => err(format!(
             "llvm backend cannot zero-initialize {}",
             other.as_str()
@@ -42,6 +42,41 @@ fn signedness(typ: &Type) -> Result<()> {
         Type::I32 | Type::I64 => Ok(()),
         other => err(format!(
             "llvm arithmetic requires integers, got {}",
+            other.as_str()
+        )),
+    }
+}
+
+fn array_element_type(typ: &Type) -> Option<Type> {
+    match typ {
+        Type::Array(element, _) | Type::Slice(element) | Type::MutSlice(element) => {
+            Some((**element).clone())
+        }
+        _ => None,
+    }
+}
+
+fn array_conversion_compatible(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (Type::Array(left, _), Type::Slice(right)) => left == right,
+        (Type::MutSlice(left), Type::Slice(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn element_stride(typ: &Type) -> Result<u64> {
+    match typ {
+        Type::I32 | Type::Bool => Ok(4),
+        Type::I64
+        | Type::Str
+        | Type::Array(_, _)
+        | Type::Slice(_)
+        | Type::MutSlice(_)
+        | Type::Tuple(_)
+        | Type::Record(_)
+        | Type::Enum(_) => Ok(8),
+        other => err(format!(
+            "llvm arrays cannot store {}",
             other.as_str()
         )),
     }
@@ -177,8 +212,11 @@ impl<'m> FunctionCompiler<'m> {
                     self.infer_block(body)?;
                     Type::Unit
                 }
-                Stmt::IndexAssign { .. } => {
-                    return err("llvm backend does not yet support array assignment");
+                Stmt::IndexAssign { array, index, expr } => {
+                    self.infer_expr(array)?;
+                    self.infer_expr(index)?;
+                    self.infer_expr(expr)?;
+                    Type::Unit
                 }
                 Stmt::Break | Stmt::Continue => Type::Never,
             };
@@ -218,6 +256,12 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "len" || name == "arg_count" {
                     return Ok(Type::I32);
                 }
+                if name == "array" {
+                    if args.len() != 2 {
+                        return err("array expects two arguments");
+                    }
+                    return Ok(Type::MutSlice(Box::new(self.infer_expr(&args[1])?)));
+                }
                 if name == "arg" || name == "concat" || name == "substring" {
                     return Ok(Type::Str);
                 }
@@ -240,14 +284,22 @@ impl<'m> FunctionCompiler<'m> {
                 }
             }
             Expr::Index(target, _) => {
-                if self.infer_expr(target)? == Type::Str {
+                let target_type = self.infer_expr(target)?;
+                if target_type == Type::Str {
                     Ok(Type::I32)
+                } else if let Some(element) = array_element_type(&target_type) {
+                    Ok(element)
                 } else {
-                    err("llvm backend indexing currently supports only strings")
+                    err("llvm backend indexing requires a string or array")
                 }
             }
-            Expr::ArrayLit(_)
-            | Expr::TupleIndex(_, _)
+            Expr::ArrayLit(items) => {
+                let Some(first) = items.first() else {
+                    return err("llvm backend cannot infer empty array literals");
+                };
+                Ok(Type::Array(Box::new(self.infer_expr(first)?), items.len()))
+            }
+            Expr::TupleIndex(_, _)
             | Expr::RecordLit(_)
             | Expr::Field(_, _)
             | Expr::EnumConstruct { .. }
@@ -262,6 +314,9 @@ impl<'m> FunctionCompiler<'m> {
     ) -> Result<(String, Type)> {
         if value.1 == *target {
             return Ok(value);
+        }
+        if array_conversion_compatible(&value.1, target) {
+            return Ok((value.0, target.clone()));
         }
         let from_bits = match value.1 {
             Type::I32 => 32,
@@ -292,6 +347,158 @@ impl<'m> FunctionCompiler<'m> {
         let to = llvm_type(target)?;
         self.emit(format!("{temp} = {op} {from} {} to {to}", value.0));
         Ok((temp, target.clone()))
+    }
+
+    fn pointer_storage(typ: &Type) -> bool {
+        matches!(
+            typ,
+            Type::Str
+                | Type::Array(_, _)
+                | Type::Slice(_)
+                | Type::MutSlice(_)
+                | Type::Tuple(_)
+                | Type::Record(_)
+                | Type::Enum(_)
+        )
+    }
+
+    fn compile_array_bounds_check(
+        &mut self,
+        array: &str,
+        index: &str,
+    ) -> Result<String> {
+        let lenptr = self.fresh_temp();
+        let len = self.fresh_temp();
+        let wide = self.fresh_temp();
+        let nonnegative = self.fresh_temp();
+        let widelen = self.fresh_temp();
+        let validindex = self.fresh_temp();
+        let valid_label = self.fresh_label("array.index.valid");
+        let invalid_label = self.fresh_label("array.index.invalid");
+        self.emit(format!("{lenptr} = bitcast i8* {array} to i64*"));
+        self.emit(format!("{len} = load i64, i64* {lenptr}"));
+        self.emit(format!("{wide} = sext i32 {index} to i64"));
+        self.emit(format!("{nonnegative} = icmp sge i32 {index}, 0"));
+        self.emit(format!("{widelen} = icmp slt i64 {wide}, {len}"));
+        self.emit(format!("{validindex} = and i1 {nonnegative}, {widelen}"));
+        self.emit(format!(
+            "br i1 {validindex}, label %{valid_label}, label %{invalid_label}"
+        ));
+        self.terminated = true;
+        self.emit_label(&invalid_label);
+        self.emit("call void @abort()");
+        self.emit("unreachable");
+        self.terminated = true;
+        self.emit_label(&valid_label);
+        Ok(wide)
+    }
+
+    fn compile_array_load(
+        &mut self,
+        array: &str,
+        index64: &str,
+        typ: &Type,
+    ) -> Result<(String, Type)> {
+        let stride = element_stride(typ)?;
+        let scaled = self.fresh_temp();
+        let offset = self.fresh_temp();
+        let byteptr = self.fresh_temp();
+        let casted = self.fresh_temp();
+        self.emit(format!("{scaled} = mul i64 {index64}, {stride}"));
+        self.emit(format!("{offset} = add i64 {scaled}, 8"));
+        self.emit(format!("{byteptr} = getelementptr i8, i8* {array}, i64 {offset}"));
+        if Self::pointer_storage(typ) {
+            let temp = self.fresh_temp();
+            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
+            self.emit(format!("{temp} = load i8*, i8** {casted}"));
+            Ok((temp, typ.clone()))
+        } else {
+            match typ {
+                Type::I32 => {
+                    let temp = self.fresh_temp();
+                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                    self.emit(format!("{temp} = load i32, i32* {casted}"));
+                    Ok((temp, Type::I32))
+                }
+                Type::I64 => {
+                    let temp = self.fresh_temp();
+                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
+                    self.emit(format!("{temp} = load i64, i64* {casted}"));
+                    Ok((temp, Type::I64))
+                }
+                Type::Bool => {
+                    let raw = self.fresh_temp();
+                    let temp = self.fresh_temp();
+                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                    self.emit(format!("{raw} = load i32, i32* {casted}"));
+                    self.emit(format!("{temp} = icmp ne i32 {raw}, 0"));
+                    Ok((temp, Type::Bool))
+                }
+                other => err(format!(
+                    "llvm arrays cannot load {}",
+                    other.as_str()
+                )),
+            }
+        }
+    }
+
+    fn compile_array_store(
+        &mut self,
+        array: &str,
+        index64: &str,
+        typ: &Type,
+        value: &str,
+    ) -> Result<()> {
+        let stride = element_stride(typ)?;
+        let scaled = self.fresh_temp();
+        let offset = self.fresh_temp();
+        let byteptr = self.fresh_temp();
+        let casted = self.fresh_temp();
+        self.emit(format!("{scaled} = mul i64 {index64}, {stride}"));
+        self.emit(format!("{offset} = add i64 {scaled}, 8"));
+        self.emit(format!("{byteptr} = getelementptr i8, i8* {array}, i64 {offset}"));
+        if Self::pointer_storage(typ) {
+            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
+            self.emit(format!("store i8* {value}, i8** {casted}"));
+            return Ok(());
+        }
+        match typ {
+            Type::I32 => {
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                self.emit(format!("store i32 {value}, i32* {casted}"));
+            }
+            Type::I64 => {
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
+                self.emit(format!("store i64 {value}, i64* {casted}"));
+            }
+            Type::Bool => {
+                let wide = self.fresh_temp();
+                self.emit(format!("{wide} = zext i1 {value} to i32"));
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                self.emit(format!("store i32 {wide}, i32* {casted}"));
+            }
+            other => {
+                return err(format!(
+                    "llvm arrays cannot store {}",
+                    other.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_array_allocation(&mut self, len: u64, element: &Type) -> Result<String> {
+        let stride = element_stride(element)?;
+        let byte_len = len
+            .checked_mul(stride)
+            .and_then(|value| value.checked_add(8))
+            .ok_or_else(|| CompileError("llvm array allocation size overflow".to_string()))?;
+        let raw = self.fresh_temp();
+        let lenptr = self.fresh_temp();
+        self.emit(format!("{raw} = call noalias i8* @malloc(i64 {byte_len})"));
+        self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
+        self.emit(format!("store i64 {len}, i64* {lenptr}"));
+        Ok(raw)
     }
 
     fn compile_bool_shortcircuit(
@@ -452,19 +659,93 @@ impl<'m> FunctionCompiler<'m> {
                     );
                 }
                 match name.as_str() {
+                    "array" => {
+                        if args.len() != 2 {
+                            return err("array expects two arguments");
+                        }
+                        let len_value = self.compile_expr(&args[0])?;
+                        let len_value = self.compile_conversion(len_value, &Type::I32)?;
+                        let initial = self.compile_expr(&args[1])?;
+                        let element = initial.1.clone();
+                        let stride = element_stride(&element)?;
+                        let nonnegative = self.fresh_temp();
+                        let valid_label = self.fresh_label("array.alloc.valid");
+                        let invalid_label = self.fresh_label("array.alloc.invalid");
+                        let cond_label = self.fresh_label("array.init.cond");
+                        let body_label = self.fresh_label("array.init.body");
+                        let end_label = self.fresh_label("array.init.end");
+                        self.emit(format!(
+                            "{nonnegative} = icmp sge i32 {}, 0",
+                            len_value.0
+                        ));
+                        self.emit(format!(
+                            "br i1 {nonnegative}, label %{valid_label}, label %{invalid_label}"
+                        ));
+                        self.terminated = true;
+                        self.emit_label(&invalid_label);
+                        self.emit("call void @abort()");
+                        self.emit("unreachable");
+                        self.terminated = true;
+
+                        self.emit_label(&valid_label);
+                        let lenwide = self.fresh_temp();
+                        let bytes = self.fresh_temp();
+                        let size = self.fresh_temp();
+                        let raw = self.fresh_temp();
+                        let lenptr = self.fresh_temp();
+                        self.emit(format!("{lenwide} = zext i32 {} to i64", len_value.0));
+                        self.emit(format!("{bytes} = mul i64 {lenwide}, {stride}"));
+                        self.emit(format!("{size} = add i64 {bytes}, 8"));
+                        self.emit(format!("{raw} = call noalias i8* @malloc(i64 {size})"));
+                        self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
+                        self.emit(format!("store i64 {lenwide}, i64* {lenptr}"));
+                        self.emit(format!("br label %{cond_label}"));
+                        self.terminated = true;
+
+                        self.emit_label(&cond_label);
+                        let index = self.fresh_temp();
+                        let done = self.fresh_temp();
+                        let next = self.fresh_temp();
+                        self.emit(format!(
+                            "{index} = phi i64 [ 0, %{valid_label} ], [ {next}, %{body_label} ]"
+                        ));
+                        self.emit(format!("{done} = icmp uge i64 {index}, {lenwide}"));
+                        self.emit(format!(
+                            "br i1 {done}, label %{end_label}, label %{body_label}"
+                        ));
+                        self.terminated = true;
+
+                        self.emit_label(&body_label);
+                        self.compile_array_store(&raw, &index, &element, &initial.0)?;
+                        self.emit(format!("{next} = add i64 {index}, 1"));
+                        self.emit(format!("br label %{cond_label}"));
+                        self.terminated = true;
+
+                        self.emit_label(&end_label);
+                        return Ok((raw, Type::MutSlice(Box::new(element))));
+                    }
                     "len" => {
                         if args.len() != 1 {
                             return err("len expects one argument");
                         }
                         let value = self.compile_expr(&args[0])?;
-                        if value.1 != Type::Str {
-                            return err("llvm backend len currently supports only strings");
+                        if value.1 == Type::Str {
+                            let ptr = self.fresh_temp();
+                            let temp = self.fresh_temp();
+                            self.emit(format!("{ptr} = bitcast i8* {} to i32*", value.0));
+                            self.emit(format!("{temp} = load i32, i32* {ptr}"));
+                            return Ok((temp, Type::I32));
                         }
-                        let ptr = self.fresh_temp();
-                        let temp = self.fresh_temp();
-                        self.emit(format!("{ptr} = bitcast i8* {} to i32*", value.0));
-                        self.emit(format!("{temp} = load i32, i32* {ptr}"));
-                        return Ok((temp, Type::I32));
+                        if array_element_type(&value.1).is_some() {
+                            let ptr = self.fresh_temp();
+                            let wide = self.fresh_temp();
+                            let temp = self.fresh_temp();
+                            self.emit(format!("{ptr} = bitcast i8* {} to i64*", value.0));
+                            self.emit(format!("{wide} = load i64, i64* {ptr}"));
+                            self.emit(format!("{temp} = trunc i64 {wide} to i32"));
+                            return Ok((temp, Type::I32));
+                        }
+                        return err("llvm backend len requires a string or array");
                     }
                     "arg_count" => {
                         if !args.is_empty() {
@@ -569,11 +850,15 @@ impl<'m> FunctionCompiler<'m> {
             }
             Expr::Index(target, index) => {
                 let target_value = self.compile_expr(target)?;
-                if target_value.1 != Type::Str {
-                    return err("llvm backend indexing currently supports only strings");
-                }
                 let index_value = self.compile_expr(index)?;
                 let index_value = self.compile_conversion(index_value, &Type::I32)?;
+                if let Some(element) = array_element_type(&target_value.1) {
+                    let wide = self.compile_array_bounds_check(&target_value.0, &index_value.0)?;
+                    return self.compile_array_load(&target_value.0, &wide, &element);
+                }
+                if target_value.1 != Type::Str {
+                    return err("llvm backend indexing requires a string or array");
+                }
                 let lenptr = self.fresh_temp();
                 let len = self.fresh_temp();
                 let nonnegative = self.fresh_temp();
@@ -610,8 +895,20 @@ impl<'m> FunctionCompiler<'m> {
                 self.emit(format!("{temp} = zext i8 {byte} to i32"));
                 Ok((temp, Type::I32))
             }
-            Expr::ArrayLit(_)
-            | Expr::TupleIndex(_, _)
+            Expr::ArrayLit(items) => {
+                let Some(first) = items.first() else {
+                    return err("llvm backend cannot compile empty array literals");
+                };
+                let element = self.infer_expr(first)?;
+                let array = self.compile_array_allocation(items.len() as u64, &element)?;
+                for (index, item) in items.iter().enumerate() {
+                    let value = self.compile_expr(item)?;
+                    let value = self.compile_conversion(value, &element)?;
+                    self.compile_array_store(&array, &index.to_string(), &element, &value.0)?;
+                }
+                Ok((array, Type::Array(Box::new(element), items.len())))
+            }
+            Expr::TupleIndex(_, _)
             | Expr::RecordLit(_)
             | Expr::Field(_, _)
             | Expr::EnumConstruct { .. }
@@ -664,8 +961,17 @@ impl<'m> FunctionCompiler<'m> {
                     self.terminated = true;
                 }
                 Stmt::While { cond, body } => self.compile_while(cond, body)?,
-                Stmt::IndexAssign { .. } => {
-                    return err("llvm backend does not yet support array assignment");
+                Stmt::IndexAssign { array, index, expr } => {
+                    let array_value = self.compile_expr(array)?;
+                    let Some(element) = array_element_type(&array_value.1) else {
+                        return err("llvm backend index assignment requires an array");
+                    };
+                    let index_value = self.compile_expr(index)?;
+                    let index_value = self.compile_conversion(index_value, &Type::I32)?;
+                    let value = self.compile_expr(expr)?;
+                    let value = self.compile_conversion(value, &element)?;
+                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
+                    self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
                 }
                 Stmt::Break => {
                     let Some((_, end)) = self.loops.last() else {

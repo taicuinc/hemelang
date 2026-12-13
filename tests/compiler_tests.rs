@@ -76,6 +76,41 @@ fn main() -> i32 { fib(10) }
     let _ = fs::remove_file(path.with_extension("ll"));
 }
 
+
+#[test]
+fn llvm_backend_executes_scalar_arrays_and_slices() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn sumwide(xs: [i64]) -> i64 {
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < len(xs) {
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 {
+  let mut wide = array(3, 2i64);
+  wide[1] = 20i64;
+  let booleans = [true, false, true];
+  let first = if booleans[0] { 1 } else { 0 };
+  let third = if booleans[2] { 1 } else { 0 };
+  i32(sumwide(wide)) + first + third + len(booleans)
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-scalar-arrays");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    assert_eq!(status.code(), Some(29));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+}
+
 #[test]
 fn llvm_backend_executes_args_strings_and_console_output() {
     if Command::new("clang").arg("--version").output().is_err() {
