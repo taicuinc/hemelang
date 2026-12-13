@@ -654,8 +654,8 @@ fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_poi
     }
     for forbidden in [
         "@malloc(",
-        "@memcmp(",
-        "@strlen(",
+        "call i32 @memcmp(",
+        "call i64 @strlen(",
         "@write(",
         "@fopen(",
         "@fclose(",
@@ -678,9 +678,12 @@ fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_poi
         "define internal i64 @heme_rt_syscall(",
         "define internal void @heme_rt_abort()",
         "define internal i8* @heme_rt_malloc(",
+        "attributes #0 = { noinline nobuiltin }",
         "define i8* @memcpy(",
         "define i8* @memset(",
         "define i8* @memmove(",
+        "define i64 @strlen(",
+        "define i32 @memcmp(",
         "define internal void @heme_rt_memcpy(",
         "define internal i64 @heme_rt_strlen(",
         "define internal i32 @heme_rt_memcmp(",
