@@ -1124,27 +1124,42 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn extract_place(&self, expr: &Expr, env: &[HashMap<String, (Type, bool)>]) -> Option<BorrowPlace> {
+        self.extract_place_inner(expr, env, false)
+    }
+
+    fn extract_backing_place(&self, expr: &Expr, env: &[HashMap<String, (Type, bool)>]) -> Option<BorrowPlace> {
+        self.extract_place_inner(expr, env, true)
+    }
+
+    fn extract_place_inner(
+        &self,
+        expr: &Expr,
+        env: &[HashMap<String, (Type, bool)>],
+        through_borrows: bool,
+    ) -> Option<BorrowPlace> {
         match expr {
             Expr::Var(name) => {
                 let (_, _, depth) = self.lookup_with_depth(env, name)?;
                 Some(BorrowPlace { root: name.clone(), scope_depth: depth, path: Vec::new() })
             }
             Expr::Field(base, field) => {
-                let mut place = self.extract_place(base, env)?;
+                let mut place = self.extract_place_inner(base, env, through_borrows)?;
                 place.path.push(PathElem::Field(field.clone()));
                 Some(place)
             }
             Expr::TupleIndex(base, index) => {
-                let mut place = self.extract_place(base, env)?;
+                let mut place = self.extract_place_inner(base, env, through_borrows)?;
                 place.path.push(PathElem::Tuple(*index));
                 Some(place)
             }
             Expr::Index(base, _) => {
-                let mut place = self.extract_place(base, env)?;
+                let mut place = self.extract_place_inner(base, env, through_borrows)?;
                 place.path.push(PathElem::Index);
                 Some(place)
             }
-            Expr::Borrow { target, .. } => self.extract_place(target, env),
+            Expr::Borrow { target, .. } if through_borrows => {
+                self.extract_place_inner(target, env, through_borrows)
+            }
             _ => None,
         }
     }
@@ -1293,7 +1308,7 @@ impl<'a> TypeChecker<'a> {
                     } else if matches!(resolved, Type::Slice(_))
                         && matches!(expr_type, Type::Array(_, _) | Type::MutSlice(_))
                     {
-                        if let Some(place) = self.extract_place(expr, env) {
+                        if let Some(place) = self.extract_backing_place(expr, env) {
                             self.check_can_shared_borrow(&place, borrows, f)?;
                             borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: false });
                         }
@@ -1351,7 +1366,10 @@ impl<'a> TypeChecker<'a> {
                     result = res?;
                 }
                 Stmt::IndexAssign { array, index, expr } => {
-                    let array_type = self.check_expr_mode(array, env, borrows, f, false)?;
+                    borrows.push(Vec::new());
+                    let array_type_res = self.check_expr_mode(array, env, borrows, f, false);
+                    borrows.pop();
+                    let array_type = array_type_res?;
                     let element_type = match &array_type {
                         Type::Borrow { mutable: false, .. } => {
                             return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));

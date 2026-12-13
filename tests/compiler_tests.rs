@@ -2335,6 +2335,26 @@ fn main() -> i32 {
 "#).unwrap();
     let err8 = typecheck(&projected_inline_borrow_slice).unwrap_err().to_string();
     assert!(err8.contains("cannot mutate rec.items[_] while rec.items is borrowed"), "{err8}");
+
+    let nested_borrow_expr = parse(r#"
+fn main() -> i32 {
+    let x = 1;
+    let r = & &x;
+    r
+}
+"#).unwrap();
+    assert!(typecheck(&nested_borrow_expr).is_err());
+
+    let inline_mut_borrow_usage = parse(r#"
+fn first(xs: [i32]) -> i32 { xs[0] }
+fn main() -> i32 {
+    let mut xs = [1, 2];
+    (&mut xs)[0] = 9;
+    let mut rec = { items: [3, 4] };
+    first((&mut rec).items) + xs[0]
+}
+"#).unwrap();
+    typecheck(&inline_mut_borrow_usage).unwrap();
 }
 
 #[test]
