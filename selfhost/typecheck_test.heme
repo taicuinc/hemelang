@@ -33,6 +33,7 @@ fn main() -> i32 with fs, console {
   errors = errors + check_file("selfhost/span.heme");
   errors = errors + check_file("selfhost/parser.heme");
   errors = errors + check_file("selfhost/typecheck.heme");
+  errors = errors + check_file("selfhost/comptime.heme");
   errors = errors + check_file("selfhost/pipeline.heme");
   errors = errors + check_file("selfhost/canonical.heme");
   errors = errors + check_file("selfhost/backend.heme");

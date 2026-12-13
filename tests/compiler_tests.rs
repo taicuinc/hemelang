@@ -3481,3 +3481,148 @@ fn self_hosted_spans_and_origin_table_diagnostics() {
     let _ = fs::remove_file(&wasm_stage);
     let _ = fs::remove_file(&wasm_out);
 }
+
+#[test]
+fn self_hosted_comptime_and_module_const() {
+    // 1. Run selfhost/comptime_test.heme via Rust bootstrap native executable.
+    let comptime_test = load_module(&PathBuf::from("selfhost/comptime_test.heme")).unwrap();
+    typecheck(&comptime_test).unwrap();
+    let bootstrap_bin = temp_path("comptime-test-bootstrap");
+    write_native_executable(&comptime_test, &bootstrap_bin).unwrap();
+    let boot_out = run_command_output(&bootstrap_bin, &[]);
+    assert_eq!(
+        boot_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&boot_out.stdout)
+    );
+
+    // 2. Compile and run selfhost/comptime_test.heme via self-hosted native compiler.
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&driver).unwrap();
+    let stage1 = temp_path("comptime-driver-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+    let selfhost_bin = temp_path("comptime-test-selfhost");
+    let compile_out = run_command_output(
+        &stage1,
+        &["selfhost/comptime_test.heme", selfhost_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        compile_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&compile_out.stdout)
+    );
+    let selfhost_out = run_command_output(&selfhost_bin, &[]);
+    assert_eq!(
+        selfhost_out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&selfhost_out.stdout)
+    );
+
+    // 3. End-to-end comptime + const program compiled through native, WASM, and LLVM self-hosted drivers.
+    let e2e_path = temp_path("comptime-e2e.heme");
+    let e2e_src = r#"enum Tag { Zero, Val(i32) }
+
+fn sum_to(n: i32) -> i32 {
+  let mut s = 0;
+  let mut i = 1;
+  while i <= n {
+    s = s + i;
+    i = i + 1;
+  }
+  s
+}
+
+const MAX32: i32 = 2147483647;
+const WRAPPED_OK: bool = comptime { (MAX32 + 1) - 1 == MAX32 };
+const SQUARES: [i32; 4] = comptime {
+  let mut a = array(4, 0);
+  let mut i = 0;
+  while i < 4 {
+    a[i] = i * i;
+    i = i + 1;
+  }
+  a
+};
+const LABEL: str = comptime { concat("he", "me") };
+const CFG: { bonus: i32, tag: Tag } = comptime { { bonus: sum_to(5), tag: Tag::Val(7) } };
+
+fn main() -> i32 {
+  let base = comptime { sum_to(6) };
+  let tval = match CFG.tag {
+    Tag::Zero => { 0 }
+    Tag::Val(n) => { n }
+  };
+  let wrap = if WRAPPED_OK { 1 } else { 0 };
+  base + SQUARES[3] + len(LABEL) + CFG.bonus + tval + wrap
+}
+"#;
+    // Expected: sum_to(6)=21 + SQUARES[3]=9 + len("heme")=4 + sum_to(5)=15 + tval=7 + wrap=1 = 57
+    fs::write(&e2e_path, e2e_src).unwrap();
+
+    // 3a. Self-hosted native backend -> execute -> expect exit code 57.
+    let e2e_bin = temp_path("comptime-e2e-bin");
+    let e2e_native = run_command_output(
+        &stage1,
+        &[e2e_path.to_str().unwrap(), e2e_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        e2e_native.status.code(),
+        Some(0),
+        "native compile stdout: {}",
+        String::from_utf8_lossy(&e2e_native.stdout)
+    );
+    assert_eq!(run_executable(&e2e_bin).code(), Some(57));
+
+    // 3b. Self-hosted WASM backend -> validate with wasmparser.
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_driver).unwrap();
+    let wasm_stage = temp_path("comptime-wasm-stage");
+    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    let e2e_wasm = temp_path("comptime-e2e.wasm");
+    let wasm_compile = run_command_output(
+        &wasm_stage,
+        &[e2e_path.to_str().unwrap(), e2e_wasm.to_str().unwrap()],
+    );
+    assert_eq!(
+        wasm_compile.status.code(),
+        Some(0),
+        "wasm compile stdout: {}",
+        String::from_utf8_lossy(&wasm_compile.stdout)
+    );
+    wasmparser::Validator::new()
+        .validate_all(&fs::read(&e2e_wasm).unwrap())
+        .unwrap();
+
+    // 3c. Self-hosted LLVM IR backend -> verify IR emitted cleanly with lowered constants.
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&llvm_driver).unwrap();
+    let llvm_stage = temp_path("comptime-llvm-stage");
+    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    let e2e_ll = temp_path("comptime-e2e.ll");
+    let llvm_compile = run_command_output(
+        &llvm_stage,
+        &[e2e_path.to_str().unwrap(), e2e_ll.to_str().unwrap()],
+    );
+    assert_eq!(
+        llvm_compile.status.code(),
+        Some(0),
+        "llvm compile stdout: {}",
+        String::from_utf8_lossy(&llvm_compile.stdout)
+    );
+    let ir_text = fs::read_to_string(&e2e_ll).unwrap();
+    assert!(ir_text.contains("define void @heme_start("));
+    assert!(ir_text.contains("define internal i32 @heme_user_main()"));
+
+    let _ = fs::remove_file(&bootstrap_bin);
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&selfhost_bin);
+    let _ = fs::remove_file(&e2e_path);
+    let _ = fs::remove_file(&e2e_bin);
+    let _ = fs::remove_file(&wasm_stage);
+    let _ = fs::remove_file(&e2e_wasm);
+    let _ = fs::remove_file(&llvm_stage);
+    let _ = fs::remove_file(&e2e_ll);
+}

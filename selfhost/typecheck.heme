@@ -1027,6 +1027,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
       }
     }
     ExprNode::EMatch(x) => { infer_match(x.scrutinee, x.arms, env, ctx_with_span(ctx, x.span)) }
+    ExprNode::EComptime(x) => { infer_block(x.body, env, ctx_with_span(ctx, x.span)) }
   }
 }
 
@@ -1499,6 +1500,33 @@ fn resolve_import_path(current_path: str, import_path: str) -> str {
   concat(path_dir(current_path), file)
 }
 
+fn const_name(c: ConstNode) -> str {
+  match c {
+    ConstNode::ConstDef(x) => { x.name }
+  }
+}
+
+fn has_const(xs: [mut ConstNode], name: str) -> bool {
+  let mut i = 0;
+  while i < len(xs) {
+    if const_name(xs[i]) == name { return true; } else { };
+    i = i + 1;
+  }
+  false
+}
+
+fn append_consts(left: [mut ConstNode], right: [mut ConstNode]) -> [mut ConstNode] {
+  let mut out = left;
+  let mut i = 0;
+  while i < len(right) {
+    if !has_const(out, const_name(right[i])) {
+      out = push_const(out, right[i]);
+    } else { };
+    i = i + 1;
+  }
+  out
+}
+
 fn load_module_path_with_origins(path: str, depth: i32, visiting: PathSet, cache: ModuleCache, origins: OriginTable) -> ModuleLoadResult with fs {
   if pathset_contains(visiting, path) {
     return ModuleLoadResult::ModuleLoadError(concat(path, ": circular import"));
@@ -1519,6 +1547,7 @@ fn load_module_path_with_origins(path: str, depth: i32, visiting: PathSet, cache
             ModuleResult::ModuleOk(parsed) => {
               let mut functions = module_functions(parsed.value);
               let mut enums = module_enums(parsed.value);
+              let mut consts = module_consts(parsed.value);
               let imports = module_imports(parsed.value);
               let mut cache_now = cache;
               let mut origins_now = added.table;
@@ -1529,13 +1558,14 @@ fn load_module_path_with_origins(path: str, depth: i32, visiting: PathSet, cache
                   ModuleLoadResult::ModuleLoadOk(loaded) => {
                     functions = append_functions(functions, module_functions(loaded.module));
                     enums = append_enums(enums, module_enums(loaded.module));
+                    consts = append_consts(consts, module_consts(loaded.module));
                     cache_now = loaded.cache;
                     origins_now = loaded.origins;
                   }
                 };
                 i = i + 1;
               }
-              let module = ModuleNode::Module({ enums: enums, functions: functions, imports: imports, origins: origins_now, span: module_span(parsed.value) });
+              let module = ModuleNode::Module({ consts: consts, enums: enums, functions: functions, imports: imports, origins: origins_now, span: module_span(parsed.value) });
               ModuleLoadResult::ModuleLoadOk({ cache: module_cache_push(cache_now, path, module), module: module, origins: origins_now })
             }
           }

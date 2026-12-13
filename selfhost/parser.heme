@@ -36,7 +36,8 @@ enum ExprNode {
   ERecord([mut RecordFieldNode]),
   EField({ target: ExprNode, name: str, span: Span }),
   EEnumConstruct({ enum_name: str, variant: str, has_payload: bool, payload: ExprNode, span: Span }),
-  EMatch({ scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span })
+  EMatch({ scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span }),
+  EComptime({ body: [mut StmtNode], span: Span })
 }
 
 enum RecordFieldNode {
@@ -75,8 +76,12 @@ enum EnumNode {
   EnumDef({ name: str, variants: [mut EnumVariantNode], span: Span })
 }
 
+enum ConstNode {
+  ConstDef({ name: str, has_type: bool, typ: TypeNode, value: ExprNode, span: Span })
+}
+
 enum ModuleNode {
-  Module({ functions: [mut FunctionNode], enums: [mut EnumNode], imports: [mut str], span: Span, origins: OriginTable })
+  Module({ functions: [mut FunctionNode], enums: [mut EnumNode], consts: [mut ConstNode], imports: [mut str], span: Span, origins: OriginTable })
 }
 
 enum ExprResult {
@@ -111,6 +116,11 @@ enum FunctionResult {
 
 enum EnumResult {
   EnumOk({ value: EnumNode, next: i32 }),
+  Error(str)
+}
+
+enum ConstResult {
+  ConstOk({ value: ConstNode, next: i32 }),
   Error(str)
 }
 
@@ -210,6 +220,7 @@ fn expr_span(expr: ExprNode) -> Span {
     ExprNode::EField(x) => { x.span }
     ExprNode::EEnumConstruct(x) => { x.span }
     ExprNode::EMatch(x) => { x.span }
+    ExprNode::EComptime(x) => { x.span }
   }
 }
 
@@ -251,10 +262,16 @@ fn module_origins(m: ModuleNode) -> OriginTable {
   }
 }
 
+fn module_consts(m: ModuleNode) -> [mut ConstNode] {
+  match m {
+    ModuleNode::Module(x) => { x.consts }
+  }
+}
+
 fn module_with_origins(m: ModuleNode, origins: OriginTable) -> ModuleNode {
   match m {
     ModuleNode::Module(x) => {
-      ModuleNode::Module({ enums: x.enums, functions: x.functions, imports: x.imports, origins: origins, span: x.span })
+      ModuleNode::Module({ consts: x.consts, enums: x.enums, functions: x.functions, imports: x.imports, origins: origins, span: x.span })
     }
   }
 }
@@ -430,6 +447,16 @@ fn record_field_buffer_finish(backing: [mut RecordFieldNode], count: i32) -> [mu
     }
     out
   }
+}
+
+fn push_const(xs: [mut ConstNode], value: ConstNode) -> [mut ConstNode] {
+  let mut out = array(len(xs) + 1, value);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
 }
 
 fn arm_buffer_push(backing: [mut MatchArmNode], count: i32, value: MatchArmNode) -> [mut MatchArmNode] {
@@ -686,7 +713,11 @@ fn empty_record_fields() -> [mut RecordFieldNode] { array(0, RecordFieldNode::Re
 fn empty_arms() -> [mut MatchArmNode] { array(0, MatchArmNode::Arm({ binding: "", body: empty_stmts(), enum_name: "", has_binding: false, span: span_none(), variant: "" })) }
 fn empty_functions() -> [mut FunctionNode] { array(0, dummy_function()) }
 fn empty_strings() -> [mut str] { array(0, "") }
+fn dummy_const() -> ConstNode {
+  ConstNode::ConstDef({ has_type: false, name: "", span: span_none(), typ: dummy_type(), value: dummy_expr() })
+}
 fn empty_enums() -> [mut EnumNode] { array(0, dummy_enum()) }
+fn empty_consts() -> [mut ConstNode] { array(0, dummy_const()) }
 fn empty_variants() -> [mut EnumVariantNode] { array(0, EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type(), span: span_none() })) }
 
 fn parse_i32_text(text: str) -> i32 {
@@ -1132,6 +1163,18 @@ fn parse_primary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginT
     return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EString(text_at(tokens, index)) });
   } else {
   };
+  if c == 54 {
+    match parse_block(tokens, index + 1, file_id, origins) {
+      BlockResult::Error(message) => { return ExprResult::Error(message); }
+      BlockResult::BlockOk(parsed_body) => {
+        return ExprResult::ExprOk({
+          next: parsed_body.next,
+          value: ExprNode::EComptime({ body: parsed_body.body, span: span_tokens(file_id, tokens, index, parsed_body.next) })
+        });
+      }
+    }
+  } else {
+  };
   if c == 25 {
     match parse_args(tokens, index + 1, file_id, origins) {
       ExprsResult::Error(message) => { return ExprResult::Error(message); }
@@ -1357,6 +1400,7 @@ fn expr_var_name(expr: ExprNode) -> str {
     ExprNode::EField(x) => { "" }
     ExprNode::EEnumConstruct(x) => { "" }
     ExprNode::EMatch(x) => { "" }
+    ExprNode::EComptime(x) => { "" }
   }
 }
 
@@ -1572,6 +1616,7 @@ fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
               ExprNode::EField(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
               ExprNode::EEnumConstruct(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
               ExprNode::EMatch(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EComptime(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
             }
           }
         }
@@ -1728,12 +1773,62 @@ fn parse_enum_def(tokens: [mut Token], index: i32, file_id: i32, origins: Origin
   EnumResult::EnumOk({ next: pos + 1, value: EnumNode::EnumDef({ name: name, span: span_tokens(file_id, tokens, index, pos + 1), variants: variant_buffer_finish(variants, variant_count) }) })
 }
 
+fn parse_const_def(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ConstResult {
+  if code_at(tokens, index) != 55 {
+    return ConstResult::Error(parse_err(origins, file_id, tokens, index, "expected const"));
+  } else {
+  };
+  if code_at(tokens, index + 1) != 1 {
+    return ConstResult::Error(parse_err(origins, file_id, tokens, index + 1, "expected const name"));
+  } else {
+  };
+  let name = text_at(tokens, index + 1);
+  let mut pos = index + 2;
+  let mut has_type = false;
+  let mut typ = TypeNode::TUnit;
+  if code_at(tokens, pos) == 28 {
+    match parse_type(tokens, pos + 1, file_id, origins) {
+      TypeResult::Error(message) => { return ConstResult::Error(message); }
+      TypeResult::TypeOk(parsed_type) => {
+        has_type = true;
+        typ = parsed_type.value;
+        pos = parsed_type.next;
+      }
+    }
+  } else {
+  };
+  if code_at(tokens, pos) != 39 {
+    return ConstResult::Error(parse_err(origins, file_id, tokens, pos, "expected = in const declaration"));
+  } else {
+  };
+  match parse_expr(tokens, pos + 1, file_id, origins) {
+    ExprResult::Error(message) => { ConstResult::Error(message) }
+    ExprResult::ExprOk(value) => {
+      if code_at(tokens, value.next) != 29 {
+        ConstResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ; after const declaration"))
+      } else {
+        ConstResult::ConstOk({
+          next: value.next + 1,
+          value: ConstNode::ConstDef({
+            has_type: has_type,
+            name: name,
+            span: span_tokens(file_id, tokens, index, value.next + 1),
+            typ: typ,
+            value: value.value
+          })
+        })
+      }
+    }
+  }
+}
+
 fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: OriginTable) -> ModuleResult {
   let mut pos = 0;
   let mut functions = empty_functions();
   let mut function_count = 0;
   let mut enums = empty_enums();
   let mut enum_count = 0;
+  let mut consts = empty_consts();
   let mut imports = empty_strings();
   let mut import_count = 0;
   while code_at(tokens, pos) != 0 {
@@ -1770,11 +1865,20 @@ fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: Origi
         }
       }
     } else {
-      return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "expected import, enum, or function"));
-    }}};
+    if code_at(tokens, pos) == 55 {
+      match parse_const_def(tokens, pos, file_id, origins) {
+        ConstResult::Error(message) => { return ModuleResult::Error(message); }
+        ConstResult::ConstOk(def) => {
+          consts = push_const(consts, def.value);
+          pos = def.next;
+        }
+      }
+    } else {
+      return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "expected import, enum, const, or function"));
+    }}}};
   }
   let mod_span = if pos > 0 { span_tokens(file_id, tokens, 0, pos) } else { span_token(file_id, tokens, 0) };
-  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count), origins: origins, span: mod_span }) })
+  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ consts: consts, enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count), origins: origins, span: mod_span }) })
 }
 
 fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {

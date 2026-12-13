@@ -304,6 +304,7 @@ fn canonical_expr(expr: ExprNode) -> str {
       canon_node3("enum_construct", json_quote(x.enum_name), json_quote(x.variant), payload)
     }
     ExprNode::EMatch(x) => { canon_node2("match", canonical_expr(x.scrutinee), canonical_arms(x.arms)) }
+    ExprNode::EComptime(x) => { canon_node1("comptime", canonical_block(x.body)) }
   }
 }
 
