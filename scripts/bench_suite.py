@@ -242,7 +242,7 @@ def run_wasm_once(wasmtime_mod: Any, engine: Any, module: Any, arg: str | None) 
     fn = instance.exports(store)["run"]
     res = fn(store) if arg is None else fn(store, int(arg))
     wall_ms = (time.perf_counter() - t0) * 1000.0
-    return wall_ms, int(res) & 0xFF
+    return wall_ms, int(res)
 
 
 def verdict_label(ratio: float) -> str:
