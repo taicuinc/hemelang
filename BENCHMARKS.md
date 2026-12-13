@@ -63,6 +63,20 @@ The Heme-written WASM backend constant-folds nested pure literal `i32` arithmeti
 
 Lexing `selfhost/wasm_backend.heme` in the self-hosted WASM lexer uses about 1.07 MB of bump-allocated heap after canonical keyword/operator token text, versus about 1.34 MB before fixed-token canonicalization and identifier interning with per-token dynamically copied text. This is a narrow frontend memory measurement, not a runtime performance claim.
 
+## LLVM backend scalar baseline
+
+The bootstrap compiler now has a real LLVM IR backend for scalar integer/boolean functions, direct calls, `if`, locals, mutation, and `while` control flow. It emits textual LLVM IR and uses `clang -O3` only as the machine-code linker/assembler for that backend. On this VM, one narrow static recursive `fib(30)` process benchmark produced:
+
+| implementation | median process wall time | binary size |
+|---|---:|---:|
+| Heme direct x86-64 ELF | 0.227 ms | 171 B |
+| Heme LLVM IR + clang -O3 | 3.566 ms | 15,904 B |
+| C clang -O3 | 3.731 ms | 15,936 B |
+| C gcc -O3 | 2.687 ms | 15,800 B |
+| Rust rustc -O | 3.887 ms | 4,530,712 B |
+
+This shows the LLVM backend reaches roughly Clang/Rust scalar-code speed in this exact workload, while the direct backend still wins because of its narrow memoized recurrence optimization. It is not a general performance proof and the LLVM backend is still scalar-only.
+
 ## Interpretation
 
 The static-input rows measure aggressive compile-time optimization as well as runtime code. Heme now wins those rows because the native bootstrap performs memoized partial evaluation of pure scalar calls with literal arguments and then removes unreachable functions; `fib(30)` is reduced to a constant exit in a 165-byte executable. This is a legitimate optimization for a fixed literal input, but it does not prove dynamic compute superiority.

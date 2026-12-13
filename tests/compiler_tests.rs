@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output};
 
 use heme::codebase::{connect, ingest_source, merge_sources};
+use heme::llvm::compile_llvm_ir;
 use heme::compiler::{compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
 use heme::native::write_native_executable;
 
@@ -36,6 +37,21 @@ fn temp_path(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("heme-test-{}-{nonce}-{name}", std::process::id()))
+}
+
+
+#[test]
+fn llvm_backend_emits_scalar_control_flow_ir() {
+    let module = parse(r#"
+fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn main() -> i32 { fib(10) }
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("define internal i32 @heme_fib"));
+    assert!(ir.contains("icmp slt i32"));
+    assert!(ir.contains("call i32 @heme_fib"));
+    assert!(ir.contains("define i32 @main"));
 }
 
 #[test]
@@ -806,7 +822,17 @@ fn main() -> i32 with args {
     let dynamic_path = temp_path("dynamic-fib-native");
     write_native_executable(&dynamic_module, &dynamic_path).unwrap();
     for (input, expected) in [("0", 0), ("1", 1), ("10", 55)] {
-        let output = Command::new(&dynamic_path).arg(input).output().unwrap();
+        let mut attempt = 0;
+        let output = loop {
+            match Command::new(&dynamic_path).arg(input).output() {
+                Ok(output) => break output,
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => panic!("failed to run dynamic fib executable: {error}"),
+            }
+        };
         assert_eq!(output.status.code(), Some(expected));
     }
     let _ = fs::remove_file(&dynamic_path);

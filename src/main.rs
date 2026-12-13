@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use heme::codebase;
 use heme::compiler::{self, compile_wasm, load_module, typecheck};
+use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::native::write_native_executable;
 
 fn usage() {
@@ -13,6 +14,8 @@ fn usage() {
     eprintln!("  heme check <input.heme>");
     eprintln!("  heme compile <input.heme> [-o output.wasm]");
     eprintln!("  heme native <input.heme> [-o output]");
+    eprintln!("  heme llvm <input.heme> [-o output]");
+    eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
     eprintln!("  heme ingest <input.heme> [--db .heme/codebase.db]");
     eprintln!("  heme worktree create <name> [--parent main] [--db .heme/codebase.db]");
     eprintln!("  heme worktree list [--db .heme/codebase.db]");
@@ -72,6 +75,20 @@ fn run() -> Result<(), String> {
             write_native_executable(&module, &out).map_err(|e| e.to_string())?;
             let size = fs::metadata(&out).map_err(|e| e.to_string())?.len();
             println!("wrote {} ({size} bytes)", out.display());
+        }
+        "llvm" => {
+            let module = parse_checked(input)?;
+            let out = output_arg(&args, PathBuf::from(input).with_extension(""));
+            write_llvm_executable(&module, &out).map_err(|e| e.to_string())?;
+            let size = fs::metadata(&out).map_err(|e| e.to_string())?.len();
+            println!("wrote {} ({size} bytes)", out.display());
+        }
+        "llvm-ir" => {
+            let module = parse_checked(input)?;
+            let ir = compile_llvm_ir(&module).map_err(|e| e.to_string())?;
+            let out = output_arg(&args, PathBuf::from(input).with_extension("ll"));
+            fs::write(&out, &ir).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            println!("wrote {} ({} bytes)", out.display(), ir.len());
         }
         "ingest" => {
             let db = PathBuf::from(flag_value(&args, "--db", ".heme/codebase.db"));
