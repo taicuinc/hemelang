@@ -410,6 +410,15 @@ fn test_array_aliasing_and_shared_results() -> i32 with console {
   let aliased_typed_expected = "fn main() -> i32 {\n  7\n}\n";
   errors = errors + expect_ok_canonical_eq("aliased_typed_let.heme", aliased_typed_src, "aliased_typed_let_exp.heme", aliased_typed_expected);
 
+  # 11c. Exponential shared enum-payload DAG in typed let must fail boundedly, not stall
+  errors = errors + expect_err_contains(
+    "exp_dag_let.heme",
+    "enum Tree { Leaf, Node([mut Tree]) }\nfn main() -> i32 {\n  comptime {\n    let mut cur = array(2, Tree::Leaf);\n    let mut i = 0;\n    while i < 20 {\n      cur = array(2, Tree::Node(cur));\n      i = i + 1;\n    }\n    let t: [mut Tree] = cur;\n    0\n  }\n}\n",
+    10000,
+    "exp_dag_let.heme:10:",
+    "type validation budget exceeded"
+  );
+
   # 12. Nested write through module const must be rejected, not silently dropped
   errors = errors + expect_err_contains(
     "const_nested_write.heme",

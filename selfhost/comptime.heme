@@ -359,6 +359,16 @@ fn ct_find_record_field(fields: [mut ComptimeField], name: str) -> i32 {
 }
 
 fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> bool {
+  let budget = array(1, ct_max_ast_nodes());
+  ct_val_matches_type_budgeted(val, typ, module, budget)
+}
+
+fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleNode, budget: [mut i32]) -> bool {
+  let mut rem = budget;
+  if rem[0] <= 0 {
+    return false;
+  } else { };
+  rem[0] = rem[0] - 1;
   match typ {
     TypeNode::TI32 => {
       match val {
@@ -454,7 +464,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
                 ComptimeVal::CVRecord(x) => { }
                 ComptimeVal::CVEnum(x) => { }
               };
-              if !skip && !ct_val_matches_type(xs[i], arr_t.elem, module) {
+              if !skip && !ct_val_matches_type_budgeted(xs[i], arr_t.elem, module, rem) {
                 return false;
               } else { };
               i = i + 1;
@@ -497,7 +507,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
               ComptimeVal::CVRecord(x) => { }
               ComptimeVal::CVEnum(x) => { }
             };
-            if !skip && !ct_val_matches_type(xs[i], sl_t.elem, module) {
+            if !skip && !ct_val_matches_type_budgeted(xs[i], sl_t.elem, module, rem) {
               return false;
             } else { };
             i = i + 1;
@@ -539,7 +549,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
               ComptimeVal::CVRecord(x) => { }
               ComptimeVal::CVEnum(x) => { }
             };
-            if !skip && !ct_val_matches_type(xs[i], sl_t.elem, module) {
+            if !skip && !ct_val_matches_type_budgeted(xs[i], sl_t.elem, module, rem) {
               return false;
             } else { };
             i = i + 1;
@@ -564,7 +574,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
           } else {
             let mut i = 0;
             while i < len(xs) {
-              if !ct_val_matches_type(xs[i], elem_types[i], module) {
+              if !ct_val_matches_type_budgeted(xs[i], elem_types[i], module, rem) {
                 return false;
               } else { };
               i = i + 1;
@@ -598,7 +608,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
                   } else {
                     match vfields[idx] {
                       ComptimeField::CField(vf) => {
-                        if !ct_val_matches_type(vf.value, tf.typ, module) {
+                        if !ct_val_matches_type_budgeted(vf.value, tf.typ, module, rem) {
                           return false;
                         } else { };
                       }
@@ -639,7 +649,7 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
                           false
                         } else {
                           if v.has_payload {
-                            ct_val_matches_type(ev.payload, v.payload, module)
+                            ct_val_matches_type_budgeted(ev.payload, v.payload, module, rem)
                           } else {
                             true
                           }
@@ -2158,7 +2168,12 @@ fn ct_eval_block(
               if ct_val_has_cycle(res.value, ct_seen_new(), ct_seen_new()).cycle {
                 return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "cyclic array value in comptime"));
               } else { };
-              if !ct_val_matches_type(res.value, sl.typ, module) {
+              let vbudget = array(1, ct_max_ast_nodes());
+              let ok = ct_val_matches_type_budgeted(res.value, sl.typ, module, vbudget);
+              if vbudget[0] <= 0 {
+                return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "comptime type validation budget exceeded"));
+              } else { };
+              if !ok {
                 return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "let initializer type mismatch in comptime"));
               } else { };
             } else { };
