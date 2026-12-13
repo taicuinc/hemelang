@@ -8,8 +8,12 @@ use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, l
 use heme::native::{compile_native_elf, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
+    run_executable_with_args(path, &[])
+}
+
+fn run_executable_with_args(path: &PathBuf, args: &[&str]) -> ExitStatus {
     for attempt in 0..50 {
-        match Command::new(path).status() {
+        match Command::new(path).args(args).status() {
             Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -2148,7 +2152,7 @@ fn main() -> i32 {
 
     let native_bin = temp_path("zero-init-array-native");
     write_native_executable(&module, &native_bin).unwrap();
-    let native_status = Command::new(&native_bin).status().unwrap();
+    let native_status = run_executable(&native_bin);
     assert_eq!(native_status.code(), Some(0));
     let _ = fs::remove_file(&native_bin);
 
@@ -2157,7 +2161,7 @@ fn main() -> i32 {
     if Command::new("clang").arg("--version").output().is_ok() {
         let llvm_bin = temp_path("zero-init-array-llvm");
         write_llvm_executable(&module, &llvm_bin).unwrap();
-        let llvm_status = Command::new(&llvm_bin).status().unwrap();
+        let llvm_status = run_executable(&llvm_bin);
         assert_eq!(llvm_status.code(), Some(0));
         let _ = fs::remove_file(&llvm_bin);
         let _ = fs::remove_file(llvm_bin.with_extension("ll"));
@@ -2170,14 +2174,14 @@ fn main() -> i32 {
 
     let neg_native = temp_path("zero-init-neg-native");
     write_native_executable(&neg_mod, &neg_native).unwrap();
-    let neg_native_status = Command::new(&neg_native).status().unwrap();
+    let neg_native_status = run_executable(&neg_native);
     assert!(!neg_native_status.success());
     let _ = fs::remove_file(&neg_native);
 
     if Command::new("clang").arg("--version").output().is_ok() {
         let neg_llvm = temp_path("zero-init-neg-llvm");
         write_llvm_executable(&neg_mod, &neg_llvm).unwrap();
-        let neg_llvm_status = Command::new(&neg_llvm).status().unwrap();
+        let neg_llvm_status = run_executable(&neg_llvm);
         assert!(!neg_llvm_status.success());
         let _ = fs::remove_file(&neg_llvm);
         let _ = fs::remove_file(neg_llvm.with_extension("ll"));
@@ -2267,11 +2271,9 @@ fn main() -> i32 with args {
         (0, 100),
     ];
     for (start, limit) in cases {
-        let status = Command::new(&llvm_bin)
-            .arg(start.to_string())
-            .arg(limit.to_string())
-            .status()
-            .unwrap();
+        let start_arg = start.to_string();
+        let limit_arg = limit.to_string();
+        let status = run_executable_with_args(&llvm_bin, &[&start_arg, &limit_arg]);
         assert_eq!(
             status.code(),
             Some(reference(start, limit)),
@@ -2299,7 +2301,7 @@ fn main() -> i32 {
     typecheck(&sc_mod).unwrap();
     let sc_bin = temp_path("affine-shortcircuit-llvm");
     write_llvm_executable(&sc_mod, &sc_bin).unwrap();
-    let sc_status = Command::new(&sc_bin).status().unwrap();
+    let sc_status = run_executable(&sc_bin);
     assert_eq!(sc_status.code(), Some(1));
     let _ = fs::remove_file(&sc_bin);
     let _ = fs::remove_file(sc_bin.with_extension("ll"));
@@ -2386,11 +2388,9 @@ fn main() -> i32 with args {
         (0, 20_000_000),
     ];
     for (start, limit) in cases {
-        let status = Command::new(&native_bin)
-            .arg(start.to_string())
-            .arg(limit.to_string())
-            .status()
-            .unwrap();
+        let start_arg = start.to_string();
+        let limit_arg = limit.to_string();
+        let status = run_executable_with_args(&native_bin, &[&start_arg, &limit_arg]);
         assert_eq!(
             status.code(),
             Some(reference(start, limit)),
@@ -2417,7 +2417,7 @@ fn main() -> i32 {
     typecheck(&neg_sum_mod).unwrap();
     let neg_sum_bin = temp_path("arith-prog-neg-cmp-native");
     write_native_executable(&neg_sum_mod, &neg_sum_bin).unwrap();
-    let neg_sum_status = Command::new(&neg_sum_bin).status().unwrap();
+    let neg_sum_status = run_executable(&neg_sum_bin);
     assert_eq!(neg_sum_status.code(), Some(1));
     let _ = fs::remove_file(&neg_sum_bin);
 }
