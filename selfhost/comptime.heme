@@ -1927,6 +1927,9 @@ fn ct_eval_block(
           CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
           CtEvalResult::CtOk(res) => {
             if sl.has_type {
+              if ct_val_node_count(res.value, ct_max_ast_nodes()) < 0 {
+                return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "comptime value size limit exceeded"));
+              } else { };
               if !ct_val_matches_type(res.value, sl.typ, module) {
                 return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "let initializer type mismatch in comptime"));
               } else { };
