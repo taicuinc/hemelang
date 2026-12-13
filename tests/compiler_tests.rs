@@ -1952,6 +1952,27 @@ fn main() -> i32 {
 "#).unwrap();
     let err7 = typecheck(&mut_borrow_binding).unwrap_err().to_string();
     assert!(err7.contains("borrow binding r cannot be declared mutable"), "{err7}");
+
+    let escape_as_slice = parse(r#"
+fn leak(xs: &[i32; 3]) -> [i32] { xs }
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let s = leak(&xs);
+    xs[0] = 9;
+    s[0]
+}
+"#).unwrap();
+    assert!(typecheck(&escape_as_slice).is_err());
+
+    let explicit_borrow_to_slice = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let view: [i32] = &xs;
+    xs[0] = 9;
+    view[0]
+}
+"#).unwrap();
+    assert!(typecheck(&explicit_borrow_to_slice).is_err());
 }
 
 #[test]

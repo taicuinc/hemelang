@@ -884,7 +884,7 @@ fn types_compatible(expected: &Type, actual: &Type) -> bool {
         }
     }
     if let Type::Slice(expected_elem) = expected {
-        return match peel_borrow(actual) {
+        return match actual {
             Type::Array(actual_elem, _) | Type::MutSlice(actual_elem) | Type::Slice(actual_elem) => expected_elem == actual_elem,
             _ => false,
         };
@@ -1290,10 +1290,11 @@ impl<'a> TypeChecker<'a> {
                             borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: is_mut });
                         }
                     } else if matches!(resolved, Type::Slice(_))
-                        && temp_borrows.is_empty()
-                        && matches!(expr_type, Type::Array(_, _) | Type::MutSlice(_) | Type::Borrow { .. })
+                        && matches!(expr_type, Type::Array(_, _) | Type::MutSlice(_))
                     {
-                        if let Some(place) = self.extract_place(expr, env) {
+                        if !temp_borrows.is_empty() {
+                            borrows.last_mut().unwrap().extend(temp_borrows);
+                        } else if let Some(place) = self.extract_place(expr, env) {
                             self.check_can_shared_borrow(&place, borrows, f)?;
                             borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: false });
                         }
