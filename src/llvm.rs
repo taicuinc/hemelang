@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::compiler::{Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
+use crate::compiler::{peel_borrow, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
 
 pub type Result<T> = std::result::Result<T, CompileError>;
 
@@ -12,7 +12,7 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
 }
 
 fn llvm_type(typ: &Type) -> Result<&'static str> {
-    match typ {
+    match peel_borrow(typ) {
         Type::I32 => Ok("i32"),
         Type::I64 => Ok("i64"),
         Type::Bool => Ok("i1"),
@@ -32,7 +32,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
 }
 
 fn zero_value(typ: &Type) -> Result<&'static str> {
-    match typ {
+    match peel_borrow(typ) {
         Type::I32 | Type::I64 => Ok("0"),
         Type::Bool => Ok("false"),
         Type::Str
@@ -60,7 +60,7 @@ fn signedness(typ: &Type) -> Result<()> {
 }
 
 fn array_element_type(typ: &Type) -> Option<Type> {
-    match typ {
+    match peel_borrow(typ) {
         Type::Array(element, _) | Type::Slice(element) | Type::MutSlice(element) => {
             Some((**element).clone())
         }
@@ -69,15 +69,16 @@ fn array_element_type(typ: &Type) -> Option<Type> {
 }
 
 fn array_conversion_compatible(from: &Type, to: &Type) -> bool {
-    match (from, to) {
+    match (peel_borrow(from), peel_borrow(to)) {
         (Type::Array(left, _), Type::Slice(right)) => left == right,
+        (Type::Array(left, _), Type::MutSlice(right)) => left == right,
         (Type::MutSlice(left), Type::Slice(right)) => left == right,
-        _ => false,
+        (left, right) => left == right,
     }
 }
 
 fn element_stride(typ: &Type) -> Result<u64> {
-    match typ {
+    match peel_borrow(typ) {
         Type::I32 | Type::Bool => Ok(4),
         Type::I64
         | Type::Str
@@ -191,7 +192,10 @@ impl<'m> FunctionCompiler<'m> {
     fn lookup(&self, name: &str) -> Result<Binding> {
         for scope in self.scopes.iter().rev() {
             if let Some(binding) = scope.get(name) {
-                return Ok(binding.clone());
+                return Ok(Binding {
+                    ptr: binding.ptr.clone(),
+                    typ: peel_borrow(&binding.typ).clone(),
+                });
             }
         }
         err(format!("llvm backend unknown variable {name}"))
@@ -251,6 +255,7 @@ impl<'m> FunctionCompiler<'m> {
             Expr::BoolLit(_) => Ok(Type::Bool),
             Expr::StringLit(_) => Ok(Type::Str),
             Expr::Var(name) => Ok(self.lookup(name)?.typ),
+            Expr::Borrow { target, .. } => self.infer_expr(target),
             Expr::Unary(op, inner) => {
                 if op == "!" {
                     Ok(Type::Bool)
@@ -401,6 +406,7 @@ impl<'m> FunctionCompiler<'m> {
         value: (String, Type),
         target: &Type,
     ) -> Result<(String, Type)> {
+        let target = peel_borrow(target);
         if value.1 == *target {
             return Ok(value);
         }
@@ -440,7 +446,7 @@ impl<'m> FunctionCompiler<'m> {
 
     fn pointer_storage(typ: &Type) -> bool {
         matches!(
-            typ,
+            peel_borrow(typ),
             Type::Str
                 | Type::Array(_, _)
                 | Type::Slice(_)
@@ -1229,6 +1235,7 @@ impl<'m> FunctionCompiler<'m> {
                 Ok((object, Type::Enum(enum_name.clone())))
             }
             Expr::Match(scrutinee, arms) => self.compile_match_expr(scrutinee, arms),
+            Expr::Borrow { target, .. } => self.compile_expr(target),
         }
     }
 
@@ -1928,7 +1935,10 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
 fn expr_calls_function(expr: &Expr, name: &str) -> bool {
     match expr {
         Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => false,
-        Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => {
             expr_calls_function(inner, name)
         }
         Expr::Binary(_, left, right) | Expr::Index(left, right) => {
@@ -2032,7 +2042,10 @@ fn collect_expr_strings(expr: &Expr, literals: &mut Vec<String>) {
             }
         }
         Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
-        Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => {
             collect_expr_strings(inner, literals);
         }
         Expr::Binary(_, left, right) | Expr::Index(left, right) => {

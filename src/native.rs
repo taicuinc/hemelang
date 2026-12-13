@@ -87,6 +87,7 @@ fn expr_contains_call(expr: &Expr, name: &str) -> bool {
         Expr::Field(target, _) => expr_contains_call(target, name),
         Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_contains_call(value, name)).unwrap_or(false),
         Expr::Match(scrutinee, arms) => expr_contains_call(scrutinee, name) || arms.iter().any(|arm| block_contains_call(&arm.body, name)),
+        Expr::Borrow { target, .. } => expr_contains_call(target, name),
         _ => false,
     }
 }
@@ -115,7 +116,7 @@ fn self_call_step<'x>(expr: &'x Expr, name: &str) -> Option<&'x Expr> {
 }
 
 fn linear_recursion_shape(f: &Function) -> Option<LinearRecursionShape> {
-    if f.params.len() != 1 || f.return_type != Type::I32 || !f.effects.is_empty() { return None; }
+    if f.params.len() != 1 || f.params[0].typ != Type::I32 || f.return_type != Type::I32 || !f.effects.is_empty() { return None; }
     let body_expr = single_final_expr(&f.body)?;
     let Expr::If(cond, then_block, else_block) = body_expr else { return None; };
     let base = single_final_expr(then_block)?;
@@ -155,6 +156,7 @@ fn expr_is_frameless(expr: &Expr) -> bool {
         Expr::Field(target, _) => expr_is_frameless(target),
         Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_is_frameless(value)).unwrap_or(true),
         Expr::Match(_, _) => false,
+        Expr::Borrow { target, .. } => expr_is_frameless(target),
         _ => true,
     }
 }
@@ -202,7 +204,9 @@ impl<'a> FunctionEmitter<'a> {
 
     fn lookup(&self, name: &str) -> Result<(usize, bool, Type)> {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) { return Ok(value.clone()); }
+            if let Some((slot, mutable, typ)) = scope.get(name) {
+                return Ok((*slot, *mutable, crate::compiler::peel_borrow(typ).clone()));
+            }
         }
         err(format!("internal native backend error: unbound variable {name}"))
     }
@@ -305,6 +309,7 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Var(name) => self.lookup(name).map(|v| v.2).unwrap_or(Type::I32),
+            Expr::Borrow { target, .. } => self.infer_expr_type(target),
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr_type(inner) },
             Expr::Binary(op, left, _) => match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr_type(left),
@@ -1686,6 +1691,9 @@ impl<'a> FunctionEmitter<'a> {
                 let end_target = self.buf.len() as i32;
                 let rel_end = end_target - (end_patch as i32 + 4);
                 self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+            }
+            Expr::Borrow { target, .. } => {
+                self.encode_expr(target)?;
             }
         }
         Ok(())
