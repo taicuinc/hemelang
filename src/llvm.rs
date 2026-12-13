@@ -584,7 +584,7 @@ impl<'m> FunctionCompiler<'m> {
             .ok_or_else(|| CompileError("llvm array allocation size overflow".to_string()))?;
         let raw = self.fresh_temp();
         let lenptr = self.fresh_temp();
-        self.emit(format!("{raw} = call noalias i8* @malloc(i64 {byte_len})"));
+        self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {byte_len})"));
         self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
         self.emit(format!("store i64 {len}, i64* {lenptr}"));
         Ok(raw)
@@ -595,7 +595,7 @@ impl<'m> FunctionCompiler<'m> {
             .checked_mul(8)
             .ok_or_else(|| CompileError("llvm composite allocation size overflow".to_string()))?;
         let raw = self.fresh_temp();
-        self.emit(format!("{raw} = call noalias i8* @malloc(i64 {byte_len})"));
+        self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {byte_len})"));
         Ok(raw)
     }
 
@@ -893,7 +893,7 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("{lenwide} = zext i32 {} to i64", len_value.0));
                         self.emit(format!("{bytes} = mul i64 {lenwide}, {stride}"));
                         self.emit(format!("{size} = add i64 {bytes}, 8"));
-                        self.emit(format!("{raw} = call noalias i8* @malloc(i64 {size})"));
+                        self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {size})"));
                         self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
                         self.emit(format!("store i64 {lenwide}, i64* {lenptr}"));
                         self.emit(format!("br label %{cond_label}"));
@@ -1764,35 +1764,143 @@ fn collect_string_globals(module: &ModuleAst) -> StringGlobals {
 }
 
 const MAIN_WRAPPER_IR: &str = r#"
-define i32 @main(i32 %argc, i8** %argv) {
+module asm ".globl _start\0A_start:\0A  movq (%rsp), %rdi\0A  leaq 8(%rsp), %rsi\0A  andq $-16, %rsp\0A  call heme_start\0A"
+
+define void @heme_start(i64 %argc64, i8** %argv) {
 entry:
+  %argc = trunc i64 %argc64 to i32
   store i32 %argc, i32* @heme_argc
   store i8** %argv, i8*** @heme_argv
   %result = call i32 @heme_user_main()
-  ret i32 %result
+  %exitcode = zext i32 %result to i64
+  %exit = call i64 @heme_rt_syscall(i64 231, i64 %exitcode, i64 0, i64 0, i64 0, i64 0, i64 0)
+  unreachable
 }
 "#;
 
 const LLVM_RUNTIME_IR: &str = r#"
 @heme_argc = internal global i32 0
 @heme_argv = internal global i8** null
+@heme_heap_base = internal global i8* null
+@heme_heap_offset = internal global i64 0
+@heme_heap_end = internal global i64 0
 
-declare noalias i8* @malloc(i64)
-declare i64 @strlen(i8*)
-declare i32 @memcmp(i8*, i8*, i64)
-declare i64 @write(i32, i8*, i64)
-declare i32 @open(i8*, i32, ...)
-declare i64 @read(i32, i8*, i64)
-declare i64 @lseek(i32, i64, i32)
-declare i32 @close(i32)
-declare void @abort()
-declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)
+define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {
+entry:
+  %ret = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6)
+  ret i64 %ret
+}
+
+define internal void @abort() {
+entry:
+  %exit = call i64 @heme_rt_syscall(i64 231, i64 134, i64 0, i64 0, i64 0, i64 0, i64 0)
+  unreachable
+}
+
+define internal i8* @heme_rt_malloc(i64 %size) {
+entry:
+  %aligned0 = add i64 %size, 15
+  %aligned = and i64 %aligned0, -16
+  %offset = load i64, i64* @heme_heap_offset
+  %end = load i64, i64* @heme_heap_end
+  %remaining = sub i64 %end, %offset
+  %fits = icmp uge i64 %remaining, %aligned
+  br i1 %fits, label %current, label %grow
+
+current:
+  %base = load i8*, i8** @heme_heap_base
+  %ptr = getelementptr i8, i8* %base, i64 %offset
+  %newoffset = add i64 %offset, %aligned
+  store i64 %newoffset, i64* @heme_heap_offset
+  ret i8* %ptr
+
+grow:
+  %big = icmp ugt i64 %aligned, 1048576
+  %capacity = select i1 %big, i64 %aligned, i64 1048576
+  %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)
+  %map = inttoptr i64 %mapint to i8*
+  store i8* %map, i8** @heme_heap_base
+  store i64 %aligned, i64* @heme_heap_offset
+  store i64 %capacity, i64* @heme_heap_end
+  ret i8* %map
+}
+
+define internal void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len) {
+entry:
+  br label %loop
+
+loop:
+  %index = phi i64 [ 0, %entry ], [ %next, %body ]
+  %done = icmp uge i64 %index, %len
+  br i1 %done, label %finish, label %body
+
+body:
+  %srcptr = getelementptr i8, i8* %src, i64 %index
+  %dstptr = getelementptr i8, i8* %dst, i64 %index
+  %byte = load i8, i8* %srcptr
+  store i8 %byte, i8* %dstptr
+  %next = add i64 %index, 1
+  br label %loop
+
+finish:
+  ret void
+}
+
+define internal i64 @heme_rt_strlen(i8* %text) {
+entry:
+  br label %loop
+
+loop:
+  %index = phi i64 [ 0, %entry ], [ %next, %body ]
+  %ptr = getelementptr i8, i8* %text, i64 %index
+  %byte = load i8, i8* %ptr
+  %done = icmp eq i8 %byte, 0
+  br i1 %done, label %finish, label %body
+
+body:
+  %next = add i64 %index, 1
+  br label %loop
+
+finish:
+  ret i64 %index
+}
+
+define internal i32 @heme_rt_memcmp(i8* %left, i8* %right, i64 %len) {
+entry:
+  br label %loop
+
+loop:
+  %index = phi i64 [ 0, %entry ], [ %next, %continue ]
+  %done = icmp uge i64 %index, %len
+  br i1 %done, label %equal, label %body
+
+body:
+  %leftptr = getelementptr i8, i8* %left, i64 %index
+  %rightptr = getelementptr i8, i8* %right, i64 %index
+  %leftbyte = load i8, i8* %leftptr
+  %rightbyte = load i8, i8* %rightptr
+  %same = icmp eq i8 %leftbyte, %rightbyte
+  br i1 %same, label %continue, label %different
+
+continue:
+  %next = add i64 %index, 1
+  br label %loop
+
+different:
+  %leftwide = zext i8 %leftbyte to i32
+  %rightwide = zext i8 %rightbyte to i32
+  %difference = sub i32 %leftwide, %rightwide
+  ret i32 %difference
+
+equal:
+  ret i32 0
+}
 
 define internal i8* @heme_rt_alloc_string(i32 %len) {
 entry:
   %wide = zext i32 %len to i64
   %size = add i64 %wide, 5
-  %raw = call noalias i8* @malloc(i64 %size)
+  %raw = call i8* @heme_rt_malloc(i64 %size)
   %lenptr = bitcast i8* %raw to i32*
   store i32 %len, i32* %lenptr
   ret i8* %raw
@@ -1817,11 +1925,11 @@ valid:
   %index64 = sext i32 %index to i64
   %slot = getelementptr i8*, i8** %argv, i64 %index64
   %cstr = load i8*, i8** %slot
-  %len64 = call i64 @strlen(i8* %cstr)
+  %len64 = call i64 @heme_rt_strlen(i8* %cstr)
   %len32 = trunc i64 %len64 to i32
   %out = call i8* @heme_rt_alloc_string(i32 %len32)
   %dst = getelementptr i8, i8* %out, i64 4
-  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %cstr, i64 %len64, i1 false)
+  call void @heme_rt_memcpy(i8* %dst, i8* %cstr, i64 %len64)
   %nul = getelementptr i8, i8* %dst, i64 %len64
   store i8 0, i8* %nul
   ret i8* %out
@@ -1837,7 +1945,8 @@ entry:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %data = getelementptr i8, i8* %text, i64 4
-  %written = call i64 @write(i32 1, i8* %data, i64 %len64)
+  %dataint = ptrtoint i8* %data to i64
+  %written = call i64 @heme_rt_syscall(i64 1, i64 1, i64 %dataint, i64 %len64, i64 0, i64 0, i64 0)
   ret void
 }
 
@@ -1852,11 +1961,11 @@ entry:
   %dst = getelementptr i8, i8* %out, i64 4
   %leftdata = getelementptr i8, i8* %left, i64 4
   %leftwide = zext i32 %leftlen to i64
-  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %leftdata, i64 %leftwide, i1 false)
+  call void @heme_rt_memcpy(i8* %dst, i8* %leftdata, i64 %leftwide)
   %rightdst = getelementptr i8, i8* %dst, i64 %leftwide
   %rightdata = getelementptr i8, i8* %right, i64 4
   %rightwide = zext i32 %rightlen to i64
-  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %rightdst, i8* %rightdata, i64 %rightwide, i1 false)
+  call void @heme_rt_memcpy(i8* %rightdst, i8* %rightdata, i64 %rightwide)
   %totalwide = zext i32 %totallen to i64
   %nul = getelementptr i8, i8* %dst, i64 %totalwide
   store i8 0, i8* %nul
@@ -1882,7 +1991,7 @@ valid:
   %sourcebase = getelementptr i8, i8* %text, i64 4
   %source = getelementptr i8, i8* %sourcebase, i64 %startwide
   %lenwide = zext i32 %len to i64
-  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %source, i64 %lenwide, i1 false)
+  call void @heme_rt_memcpy(i8* %dst, i8* %source, i64 %lenwide)
   %nul = getelementptr i8, i8* %dst, i64 %lenwide
   store i8 0, i8* %nul
   ret i8* %out
@@ -1905,7 +2014,7 @@ compare:
   %leftdata = getelementptr i8, i8* %left, i64 4
   %rightdata = getelementptr i8, i8* %right, i64 4
   %lenwide = zext i32 %leftlen to i64
-  %cmp = call i32 @memcmp(i8* %leftdata, i8* %rightdata, i64 %lenwide)
+  %cmp = call i32 @heme_rt_memcmp(i8* %leftdata, i8* %rightdata, i64 %lenwide)
   %samecontent = icmp eq i32 %cmp, 0
   br label %merge
 
@@ -1967,9 +2076,9 @@ entry:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %size = add i64 %len64, 1
-  %raw = call noalias i8* @malloc(i64 %size)
+  %raw = call i8* @heme_rt_malloc(i64 %size)
   %src = getelementptr i8, i8* %text, i64 4
-  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %raw, i8* %src, i64 %len64, i1 false)
+  call void @heme_rt_memcpy(i8* %raw, i8* %src, i64 %len64)
   %nul = getelementptr i8, i8* %raw, i64 %len64
   store i8 0, i8* %nul
   ret i8* %raw
@@ -1978,26 +2087,28 @@ entry:
 define internal i8* @heme_rt_read_file(i8* %path) {
 entry:
   %cpath = call i8* @heme_rt_cstring(i8* %path)
-  %fd = call i32 (i8*, i32, ...) @open(i8* %cpath, i32 0)
-  %opened = icmp sge i32 %fd, 0
+  %cpathint = ptrtoint i8* %cpath to i64
+  %fd = call i64 @heme_rt_syscall(i64 257, i64 -100, i64 %cpathint, i64 0, i64 0, i64 0, i64 0)
+  %opened = icmp sge i64 %fd, 0
   br i1 %opened, label %openedfile, label %failed
 
 openedfile:
-  %end = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %end = call i64 @heme_rt_syscall(i64 8, i64 %fd, i64 0, i64 2, i64 0, i64 0, i64 0)
   %validend = icmp sge i64 %end, 0
   br i1 %validend, label %readblock, label %closefailed
 
 readblock:
-  %start = call i64 @lseek(i32 %fd, i64 0, i32 0)
+  %start = call i64 @heme_rt_syscall(i64 8, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   %len32 = trunc i64 %end to i32
   %out = call i8* @heme_rt_alloc_string(i32 %len32)
   %data = getelementptr i8, i8* %out, i64 4
-  %bytes = call i64 @read(i32 %fd, i8* %data, i64 %end)
-  %closed = call i32 @close(i32 %fd)
+  %dataint = ptrtoint i8* %data to i64
+  %bytes = call i64 @heme_rt_syscall(i64 0, i64 %fd, i64 %dataint, i64 %end, i64 0, i64 0, i64 0)
+  %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   ret i8* %out
 
 closefailed:
-  %closedbad = call i32 @close(i32 %fd)
+  %closedbad = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   %emptybad = call i8* @heme_rt_alloc_string(i32 0)
   ret i8* %emptybad
 
@@ -2009,8 +2120,9 @@ failed:
 define internal void @heme_rt_write_file(i8* %path, i8* %text) {
 entry:
   %cpath = call i8* @heme_rt_cstring(i8* %path)
-  %fd = call i32 (i8*, i32, ...) @open(i8* %cpath, i32 577, i32 420)
-  %opened = icmp sge i32 %fd, 0
+  %cpathint = ptrtoint i8* %cpath to i64
+  %fd = call i64 @heme_rt_syscall(i64 257, i64 -100, i64 %cpathint, i64 577, i64 420, i64 0, i64 0)
+  %opened = icmp sge i64 %fd, 0
   br i1 %opened, label %writeblock, label %failed
 
 writeblock:
@@ -2018,8 +2130,9 @@ writeblock:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %data = getelementptr i8, i8* %text, i64 4
-  %written = call i64 @write(i32 %fd, i8* %data, i64 %len64)
-  %closed = call i32 @close(i32 %fd)
+  %dataint = ptrtoint i8* %data to i64
+  %written = call i64 @heme_rt_syscall(i64 1, i64 %fd, i64 %dataint, i64 %len64, i64 0, i64 0, i64 0)
+  %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   ret void
 
 failed:
@@ -2070,6 +2183,8 @@ pub fn write_llvm_executable(module: &ModuleAst, output: &Path) -> Result<()> {
         .map_err(|e| CompileError(format!("failed to write {}: {e}", ir_path.display())))?;
     let status = Command::new("clang")
         .arg("-O3")
+        .arg("-nostdlib")
+        .arg("-static")
         .arg(&ir_path)
         .arg("-o")
         .arg(output)
