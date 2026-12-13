@@ -641,12 +641,28 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_print_console(&mut self) {
-        self.emit(b"\x48\x89\xc6"); // mov rsi,rax
-        self.emit(b"\x8b\x10"); // mov edx,[rax] (string length)
-        self.emit(b"\x48\x83\xc6\x04"); // add rsi,4 (bytes after length header)
-        self.emit(b"\x48\xc7\xc7\x01\x00\x00\x00"); // mov rdi,1
-        self.emit(b"\x48\xc7\xc0\x01\x00\x00\x00"); // mov rax,1 (write)
+        self.emit(b"\x49\x89\xc6"); // mov r14,rax (string object)
+        self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
+        self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)
+        let loop_start = self.buf.len();
+        self.emit(b"\x48\xc7\xc7\x01\x00\x00\x00"); // mov rdi,1 (stdout)
+        self.emit(b"\x4b\x8d\x74\x26\x04"); // lea rsi,[r14+r12+4]
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14] (string length)
+        self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
+        self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (write)
         self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02"); // jns +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x74\x0b"); // jz done (+11)
+        self.emit(b"\x49\x01\xc4"); // add r12,rax
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14]
+        self.emit(b"\x49\x39\xd4"); // cmp r12,rdx
+        let back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x72"); // jb loop
+        self.emit(&[back as u8]);
+        self.emit(b"\x41\x5c"); // pop r12
     }
 
     fn emit_read_file(&mut self) {

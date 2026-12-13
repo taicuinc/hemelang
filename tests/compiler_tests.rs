@@ -281,6 +281,41 @@ fn llvm_file_errors_trap_instead_of_silent_empty_results() {
 }
 
 #[test]
+fn native_and_llvm_print_complete_large_strings() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn main() -> i32 with console {
+  let mut s = "";
+  let mut i = 0;
+  while i < 100 {
+    s = concat(s, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    i = i + 1;
+  }
+  print(s);
+  len(s)
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+
+    let native = temp_path("large-print-native");
+    write_native_executable(&module, &native).unwrap();
+    let native_output = Command::new(&native).output().unwrap();
+    assert_eq!(native_output.status.code(), Some(10_000 % 256));
+    assert_eq!(native_output.stdout, vec![b'a'; 10_000]);
+    let _ = fs::remove_file(&native);
+
+    let llvm = temp_path("large-print-llvm");
+    write_llvm_executable(&module, &llvm).unwrap();
+    let llvm_output = Command::new(&llvm).output().unwrap();
+    assert_eq!(llvm_output.status.code(), Some(10_000 % 256));
+    assert_eq!(llvm_output.stdout, vec![b'a'; 10_000]);
+    let _ = fs::remove_file(&llvm);
+    let _ = fs::remove_file(llvm.with_extension("ll"));
+}
+
+#[test]
 fn llvm_read_and_write_file_handle_large_regular_files() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;
