@@ -937,6 +937,11 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for f in &module.functions {
+            for effect in &f.effects {
+                if !matches!(effect.as_str(), "args" | "console" | "fs") {
+                    return err(format!("type error in {}: unknown effect {effect}", f.name));
+                }
+            }
             for param in &f.params {
                 validate_type(&param.typ, &enums)?;
             }

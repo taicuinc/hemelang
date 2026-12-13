@@ -1484,6 +1484,13 @@ fn semantic_merge_combines_independent_statement_edits() {
 }
 
 #[test]
+fn unknown_effects_are_rejected_in_both_typecheckers() {
+    let module = parse("fn main() -> i32 with network { 42 }\n").unwrap();
+    let error = typecheck(&module).unwrap_err().to_string();
+    assert!(error.contains("unknown effect"));
+}
+
+#[test]
 fn canonical_effect_rows_normalize_order_and_duplicates() {
     let db = temp_path("canonical-effects.db");
     let conn = connect(&db).unwrap();
