@@ -5,7 +5,7 @@ use std::process::{Command, ExitStatus, Output};
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::compiler::{compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
-use heme::native::write_native_executable;
+use heme::native::{compile_native_elf, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
     for attempt in 0..50 {
@@ -478,6 +478,17 @@ fn circular_imports_are_rejected() {
     let error = load_module(&dir.join("a.heme")).unwrap_err().to_string();
     let _ = fs::remove_dir_all(&dir);
     assert!(error.contains("circular import"));
+}
+
+#[test]
+fn native_backend_reserves_compiler_scale_heap_virtual_memory() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let elf = compile_native_elf(&module).unwrap();
+    assert_eq!(&elf[0..4], b"\x7fELF");
+    let phdr = 64usize;
+    let memory_size = u64::from_le_bytes(elf[phdr + 40..phdr + 48].try_into().unwrap());
+    assert!(memory_size >= 1024 * 1024 * 1024);
 }
 
 #[test]
