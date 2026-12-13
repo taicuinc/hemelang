@@ -2303,6 +2303,16 @@ fn parse_i32(s: str) -> i32 {
   if neg { 0 - acc } else { acc }
 }
 
+fn sum_to_param(n: i32) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < n {
+    acc = acc + i;
+    i = i + 1;
+  }
+  acc & 127
+}
+
 fn sum_range(start: i32, limit: i32) -> i32 {
   let mut i = start;
   let mut acc = 13;
@@ -2310,7 +2320,8 @@ fn sum_range(start: i32, limit: i32) -> i32 {
     acc = acc + i;
     i = i + 1;
   }
-  (acc + i) & 127
+  let p = sum_to_param(limit);
+  (acc + i + p) & 127
 }
 
 fn main() -> i32 with args {
@@ -2331,7 +2342,13 @@ fn main() -> i32 with args {
             acc = acc.wrapping_add(i);
             i = i.wrapping_add(1);
         }
-        acc.wrapping_add(i) & 127
+        let mut pi = 0;
+        let mut pacc: i32 = 0;
+        while pi < limit {
+            pacc = pacc.wrapping_add(pi);
+            pi = pi.wrapping_add(1);
+        }
+        acc.wrapping_add(i).wrapping_add(pacc & 127) & 127
     };
 
     let cases = [

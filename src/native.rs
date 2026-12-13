@@ -732,9 +732,15 @@ impl<'a> FunctionEmitter<'a> {
         // count = limit - i; sum = count * i + count * (count - 1) / 2 (mod 2^32)
         self.load_slot(i_slot);
         self.emit(b"\x48\x63\xc8"); // movsxd rcx,eax (i)
-        match limit {
-            Limit::Slot(_, slot) => self.load_slot(slot),
-            Limit::Const(value) => self.mov_rax_imm(value),
+        match &limit {
+            Limit::Slot(name, slot) => {
+                if self.is_cached_param(name) {
+                    self.emit(b"\x4c\x89\xe0"); // mov rax,r12 (cached first parameter)
+                } else {
+                    self.load_slot(*slot);
+                }
+            }
+            Limit::Const(value) => self.mov_rax_imm(*value),
         }
         self.emit(b"\x48\x63\xd0"); // movsxd rdx,eax (limit)
         self.emit(b"\x48\x39\xd1"); // cmp rcx,rdx
