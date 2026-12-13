@@ -12,7 +12,7 @@ enum LlvmEnv {
 
 enum LlvmFns {
   FEmpty,
-  FCons({ name: str, ret: i32, ret_node: TypeNode, param_count: i32, parent: LlvmFns })
+  FCons({ name: str, ret: i32, ret_node: TypeNode, param_count: i32, enum_name: str, variant: str, tag: i32, payload: TypeNode, has_payload: bool, parent: LlvmFns })
 }
 
 fn int_to_string(n: i32) -> str {
@@ -52,7 +52,7 @@ fn llvm_type_code(typ: TypeNode) -> i32 {
     TypeNode::TMutSlice(x) => { 10 + llvm_type_code(x.elem) }
     TypeNode::TTuple(x) => { 101 }
     TypeNode::TRecord(x) => { 100 }
-    TypeNode::TEnum(x) => { -1 }
+    TypeNode::TEnum(x) => { 102 }
   }
 }
 
@@ -96,15 +96,57 @@ fn llvm_scalar_suffix(code: i32) -> str {
   }
 }
 
+fn llvm_array_elem_suffix(code: i32) -> str {
+  let scalar = llvm_scalar_suffix(code);
+  if len(scalar) == 0 { "str" } else { scalar }
+}
+
 fn llvm_scan_fns(functions: [mut FunctionNode], index: i32, out: LlvmFns) -> LlvmFns {
   if index < len(functions) {
     match functions[index] {
       FunctionNode::Function(f) => {
-        llvm_scan_fns(functions, index + 1, LlvmFns::FCons({ name: f.name, ret: llvm_type_code(f.return_type), ret_node: llvm_normalize_type(f.return_type), param_count: len(f.params), parent: out }))
+        llvm_scan_fns(functions, index + 1, LlvmFns::FCons({ name: f.name, ret: llvm_type_code(f.return_type), ret_node: llvm_normalize_type(f.return_type), param_count: len(f.params), enum_name: "", variant: "", tag: -1, payload: TypeNode::TNever, has_payload: false, parent: out }))
       }
     }
   } else {
     out
+  }
+}
+
+fn llvm_scan_variants(enum_name: str, variants: [mut EnumVariantNode], index: i32, out: LlvmFns) -> LlvmFns {
+  if index < len(variants) {
+    match variants[index] {
+      EnumVariantNode::EnumVariant(v) => {
+        llvm_scan_variants(enum_name, variants, index + 1, LlvmFns::FCons({ name: "", ret: -3, ret_node: TypeNode::TNever, param_count: 0, enum_name: enum_name, variant: v.name, tag: index, payload: llvm_normalize_type(v.payload), has_payload: v.has_payload, parent: out }))
+      }
+    }
+  } else {
+    out
+  }
+}
+
+fn llvm_scan_enums(enums: [mut EnumNode], index: i32, out: LlvmFns) -> LlvmFns {
+  if index < len(enums) {
+    match enums[index] {
+      EnumNode::EnumDef(e) => {
+        llvm_scan_enums(enums, index + 1, llvm_scan_variants(e.name, e.variants, 0, out))
+      }
+    }
+  } else {
+    out
+  }
+}
+
+fn llvm_variant_info(fns: LlvmFns, enum_name: str, variant: str) -> { found: bool, tag: i32, payload: TypeNode, has_payload: bool } {
+  match fns {
+    LlvmFns::FEmpty => { { found: false, tag: -1, payload: TypeNode::TNever, has_payload: false } }
+    LlvmFns::FCons(f) => {
+      if f.enum_name == enum_name && f.variant == variant {
+        { found: true, tag: f.tag, payload: f.payload, has_payload: f.has_payload }
+      } else {
+        llvm_variant_info(f.parent, enum_name, variant)
+      }
+    }
   }
 }
 
@@ -241,6 +283,23 @@ fn llvm_infer_exact_block(stmts: [mut StmtNode], index: i32, env: LlvmEnv, fns: 
   }
 }
 
+fn llvm_store_value(value: str, code: i32) -> str {
+  if value == "0" && code != 1 && code != 2 && code != 3 { "null" } else { value }
+}
+
+fn llvm_match_arm_env(env: LlvmEnv, fns: LlvmFns, arm: MatchArmNode) -> LlvmEnv {
+  match arm {
+    MatchArmNode::Arm(a) => {
+      let info = llvm_variant_info(fns, a.enum_name, a.variant);
+      if a.has_binding && info.has_payload {
+        LlvmEnv::LCons({ name: a.binding, ptr: "", typ: llvm_type_code(info.payload), node: info.payload, parent: env })
+      } else {
+        env
+      }
+    }
+  }
+}
+
 fn llvm_infer_exact_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> TypeNode {
   match expr {
     ExprNode::EInt(x) => { TypeNode::TI32 }
@@ -268,7 +327,7 @@ fn llvm_infer_exact_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> TypeNode
       if x.name == "i32" { TypeNode::TI32 } else {
         if x.name == "i64" { TypeNode::TI64 } else {
           if x.name == "len" || x.name == "arg_count" { TypeNode::TI32 } else {
-            if x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "arg" || x.name == "read_file" { TypeNode::TStr } else {
+            if x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "bytepack" || x.name == "arg" || x.name == "read_file" { TypeNode::TStr } else {
               if x.name == "print" || x.name == "write_file" { TypeNode::TUnit } else { llvm_fn_ret_node(fns, x.name) }
             }
           }
@@ -351,7 +410,17 @@ fn llvm_infer_exact_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> TypeNode
       }
     }
     ExprNode::EEnumConstruct(x) => { TypeNode::TEnum(x.enum_name) }
-    ExprNode::EMatch(x) => { TypeNode::TNever }
+    ExprNode::EMatch(x) => {
+      if len(x.arms) == 0 {
+        TypeNode::TNever
+      } else {
+        match x.arms[0] {
+          MatchArmNode::Arm(a) => {
+            llvm_infer_exact_block(a.body, 0, llvm_match_arm_env(env, fns, x.arms[0]), fns)
+          }
+        }
+      }
+    }
   }
 }
 
@@ -404,7 +473,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
             if len(x.args) == 2 { 10 + llvm_infer_expr(x.args[1], env, fns) } else { -1 }
           } else {
           if x.name == "len" { 1 } else {
-            if x.name == "concat" || x.name == "substring" || x.name == "byte_string" { 4 } else {
+            if x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "bytepack" { 4 } else {
               if x.name == "print" || x.name == "write_file" { 0 } else {
                 if x.name == "arg_count" { 1 } else {
                   if x.name == "arg" || x.name == "read_file" { 4 } else { llvm_fn_ret(fns, x.name) }
@@ -433,8 +502,8 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
     ExprNode::ETupleIndex(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
     ExprNode::ERecord(xs) => { 100 }
     ExprNode::EField(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
-    ExprNode::EEnumConstruct(x) => { -1 }
-    ExprNode::EMatch(x) => { -1 }
+    ExprNode::EEnumConstruct(x) => { 102 }
+    ExprNode::EMatch(x) => { llvm_type_code(llvm_infer_exact_expr(expr, env, fns)) }
   }
 }
 
@@ -472,6 +541,9 @@ fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, ar
         if name == "byte_string" {
           { valid: true, ret: 4, symbol: "@heme_byte_string", argc: 1 }
         } else {
+          if name == "bytepack" {
+            { valid: true, ret: 4, symbol: "@heme_bytepack", argc: 1 }
+          } else {
           if name == "print" {
             { valid: true, ret: 0, symbol: "@heme_print", argc: 1 }
           } else {
@@ -494,6 +566,7 @@ fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, ar
             }
           }
         }
+      }
       }
     }
   }
@@ -576,7 +649,7 @@ fn llvm_compile_array_new(args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next
       if initial.failed {
         initial
       } else {
-        let suffix = llvm_scalar_suffix(initial.typ);
+        let suffix = llvm_array_elem_suffix(initial.typ);
         if len(suffix) == 0 {
           llvm_expr_error(initial.next, "self-hosted LLVM emitter does not support this array element type")
         } else {
@@ -627,7 +700,7 @@ fn llvm_compile_array_literal(xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, ne
       llvm_expr_error(current_next, error)
     } else {
       let elem = types[0];
-      let suffix = llvm_scalar_suffix(elem);
+      let suffix = llvm_array_elem_suffix(elem);
       if len(suffix) == 0 {
         llvm_expr_error(current_next, "self-hosted LLVM emitter does not support this array element type")
       } else {
@@ -856,6 +929,102 @@ fn llvm_compile_composite_get(target: ExprNode, env: LlvmEnv, fns: LlvmFns, next
   }
 }
 
+fn llvm_compile_match(scrutinee: ExprNode, arms: [mut MatchArmNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+  let result_type = llvm_type_code(result_node);
+  let compiled = llvm_compile_expr(scrutinee, env, fns, next + 1);
+  if compiled.failed {
+    compiled
+  } else {
+    let tag_temp = llvm_temp("t", compiled.next);
+    let result_ptr = if result_type <= 0 { "" } else { llvm_temp("s", compiled.next + 1) };
+    let mut current_next = compiled.next + 2;
+    let mut out = compiled.out;
+    if result_type > 0 {
+      out = concat(out, concat(concat(concat(concat("  ", result_ptr), " = alloca "), llvm_type_name(result_type)), "\n"));
+    } else {
+    };
+    out = concat(out, concat(concat(concat(concat("  ", tag_temp), " = call i32 @heme_composite_get_i32(i8* "), compiled.value), ", i32 0)\n"));
+    let merge_label = llvm_label(next);
+    if len(arms) > 0 {
+      out = concat(out, concat("  br label %", concat(llvm_label(current_next), "\n")));
+    } else {
+    };
+    let mut failed = false;
+    let mut error = "";
+    let mut i = 0;
+    while i < len(arms) && !failed {
+      let check_label = llvm_label(current_next);
+      let body_label = llvm_label(current_next + 1);
+      let next_label = llvm_label(current_next + 2);
+      let cmp_temp = llvm_temp("t", current_next + 3);
+      current_next = current_next + 4;
+      match arms[i] {
+        MatchArmNode::Arm(a) => {
+          let info = llvm_variant_info(fns, a.enum_name, a.variant);
+          if !info.found {
+            failed = true;
+            error = concat("unknown match variant ", a.variant);
+          } else {
+            out = concat(out, concat(check_label, ":\n"));
+            out = concat(out, concat(concat(concat(concat(concat("  ", cmp_temp), " = icmp eq i32 "), tag_temp), ", "), concat(int_to_string(info.tag), "\n")));
+            out = concat(out, concat(concat(concat(concat("  br i1 ", cmp_temp), ", label %"), concat(body_label, concat(", label %", next_label))), "\n"));
+            out = concat(out, concat(body_label, ":\n"));
+            let mut arm_env = env;
+            if a.has_binding && info.has_payload {
+              let payload_ptr = llvm_temp("s", current_next);
+              let payload_temp = llvm_temp("t", current_next + 1);
+              current_next = current_next + 2;
+              let payload_code = llvm_type_code(info.payload);
+              let payload_ty = llvm_type_name(payload_code);
+              let suffix = llvm_storage_suffix(payload_code);
+              out = concat(out, concat(concat(concat(concat("  ", payload_ptr), " = alloca "), payload_ty), "\n"));
+              out = concat(out, concat(concat(concat(concat(concat(concat(concat("  ", payload_temp), " = call "), payload_ty), " @heme_composite_get_"), suffix), "(i8* "), concat(compiled.value, ", i32 1)\n")));
+              out = concat(out, concat(concat(concat(concat("  store ", payload_ty), " "), concat(payload_temp, ", ")), concat(concat(payload_ty, "* "), concat(payload_ptr, "\n"))));
+              arm_env = LlvmEnv::LCons({ name: a.binding, ptr: payload_ptr, typ: payload_code, node: info.payload, parent: env });
+            } else {
+            };
+            let body = llvm_compile_block(a.body, 0, arm_env, fns, current_next, false);
+            if body.failed {
+              failed = true;
+              error = body.err;
+            } else {
+              out = concat(out, body.out);
+              current_next = body.next;
+              if !body.terminated {
+                if result_type > 0 {
+                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(llvm_store_value(body.value, result_type), ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                } else {
+                };
+                out = concat(out, concat("  br label %", concat(merge_label, "\n")));
+              } else {
+              };
+              out = concat(out, concat(next_label, ":\n"));
+              if i + 1 < len(arms) {
+                out = concat(out, concat("  br label %", concat(llvm_label(current_next), "\n")));
+              } else {
+              };
+            }
+          }
+        }
+      };
+      i = i + 1;
+    }
+    if failed {
+      llvm_expr_error(current_next, error)
+    } else {
+      out = concat(out, "  call void @llvm.trap()\n  unreachable\n");
+      out = concat(out, concat(merge_label, ":\n"));
+      if result_type <= 0 {
+        { out: out, next: current_next, value: "0", typ: 0, err: "", failed: false, terminated: false }
+      } else {
+        let result_temp = llvm_temp("t", current_next);
+        out = concat(out, concat(concat(concat(concat(concat("  ", result_temp), " = load "), llvm_type_name(result_type)), ", "), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+        { out: out, next: current_next + 1, value: result_temp, typ: result_type, err: "", failed: false, terminated: false }
+      }
+    }
+  }
+}
+
 fn llvm_compile_conversion_call(name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { out: str, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(args) != 1 {
     llvm_expr_error(next, "integer conversion expects one argument")
@@ -1070,7 +1239,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       if x.name == "array" {
         llvm_compile_array_new(x.args, env, fns, next)
       } else {
-      if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "print" || x.name == "arg_count" || x.name == "arg" || x.name == "read_file" || x.name == "write_file" {
+      if x.name == "len" || x.name == "concat" || x.name == "substring" || x.name == "byte_string" || x.name == "bytepack" || x.name == "print" || x.name == "arg_count" || x.name == "arg" || x.name == "read_file" || x.name == "write_file" {
         llvm_compile_builtin_call(x.name, x.args, env, fns, next)
       } else {
       if x.name == "i32" || x.name == "i64" {
@@ -1159,7 +1328,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
               out = concat(out, then_part.out);
               if !then_part.terminated {
                 if result_type != 0 {
-                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(then_part.value, ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(llvm_store_value(then_part.value, result_type), ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
                 } else {
                 };
                 out = concat(out, concat("  br label %", concat(merge_label, "\n")));
@@ -1169,7 +1338,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
               out = concat(out, else_part.out);
               if !else_part.terminated {
                 if result_type != 0 {
-                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(else_part.value, ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
+                  out = concat(out, concat(concat(concat(concat("  store ", llvm_type_name(result_type)), " "), concat(llvm_store_value(else_part.value, result_type), ", ")), concat(concat(llvm_type_name(result_type), "* "), concat(result_ptr, "\n"))));
                 } else {
                 };
                 out = concat(out, concat("  br label %", concat(merge_label, "\n")));
@@ -1222,7 +1391,7 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
       } else {
         if target_type >= 10 {
           let elem = llvm_array_elem(target_type);
-          let suffix = llvm_scalar_suffix(elem);
+          let suffix = llvm_array_elem_suffix(elem);
           if len(suffix) == 0 {
             llvm_expr_error(next, "self-hosted LLVM emitter does not support this array element type")
           } else {
@@ -1293,8 +1462,30 @@ fn llvm_compile_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> {
         TypeNode::TEnum(t) => { llvm_expr_error(next, "field access requires record target") }
       }
     }
-    ExprNode::EEnumConstruct(x) => { llvm_unsupported_expr(next) }
-    ExprNode::EMatch(x) => { llvm_unsupported_expr(next) }
+    ExprNode::EEnumConstruct(x) => {
+      let info = llvm_variant_info(fns, x.enum_name, x.variant);
+      if !info.found {
+        llvm_expr_error(next, concat(concat("unknown enum variant ", x.enum_name), concat("::", x.variant)))
+      } else {
+        let object = llvm_temp("t", next);
+        let mut line = concat(concat(concat("  ", object), " = call i8* @heme_composite_alloc(i32 2)\n"), "");
+        line = concat(line, concat(concat(concat("  call void @heme_composite_set_i32(i8* ", object), ", i32 0, i32 "), concat(int_to_string(info.tag), ")\n")));
+        if info.has_payload {
+          let payload = llvm_compile_expr(x.payload, env, fns, next + 1);
+          if payload.failed {
+            return llvm_expr_error(payload.next, payload.err);
+          } else {
+          };
+          line = concat(line, payload.out);
+          let suffix = llvm_storage_suffix(payload.typ);
+          line = concat(line, concat(concat(concat(concat(concat(concat(concat("  call void @heme_composite_set_", suffix), "(i8* "), object), ", i32 1, "), llvm_type_name(payload.typ)), " "), concat(payload.value, ")\n")));
+          return { out: line, next: payload.next + 1, value: object, typ: 102, err: "", failed: false, terminated: false };
+        } else {
+        };
+        return { out: line, next: next + 1, value: object, typ: 102, err: "", failed: false, terminated: false };
+      }
+    }
+    ExprNode::EMatch(x) => { llvm_compile_match(x.scrutinee, x.arms, env, fns, next, llvm_infer_exact_expr(expr, env, fns)) }
   }
 }
 
@@ -1384,7 +1575,7 @@ fn llvm_compile_stmt(stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail
         llvm_stmt_error(next, env, "self-hosted LLVM emitter only supports array element assignment")
       } else {
         let elem = llvm_array_elem(target_type);
-        let suffix = llvm_scalar_suffix(elem);
+        let suffix = llvm_array_elem_suffix(elem);
         if len(suffix) == 0 {
           llvm_stmt_error(next, env, "self-hosted LLVM emitter does not support this array element type")
         } else {
@@ -2060,25 +2251,52 @@ fn llvm_runtime_prelude() -> str {
   out = concat(out, "  %v = load i8*, i8** %p\n");
   out = concat(out, "  ret i8* %v\n");
   out = concat(out, "}\n");
+  out = concat(out, "define internal i8* @heme_bytepack(i8* %arr) {\n");
+  out = concat(out, "entry:\n");
+  out = concat(out, "  %len = call i32 @heme_array_len(i8* %arr)\n");
+  out = concat(out, "  %len64 = zext i32 %len to i64\n");
+  out = concat(out, "  %allocsize = add i64 %len64, 5\n");
+  out = concat(out, "  %out = call i8* @malloc(i64 %allocsize)\n");
+  out = concat(out, "  %outlenp = bitcast i8* %out to i32*\n");
+  out = concat(out, "  store i32 %len, i32* %outlenp\n");
+  out = concat(out, "  %ip = alloca i32\n");
+  out = concat(out, "  store i32 0, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "cond:\n");
+  out = concat(out, "  %i = load i32, i32* %ip\n");
+  out = concat(out, "  %ok = icmp slt i32 %i, %len\n");
+  out = concat(out, "  br i1 %ok, label %body, label %done\n");
+  out = concat(out, "body:\n");
+  out = concat(out, "  %value = call i32 @heme_array_get_i32(i8* %arr, i32 %i)\n");
+  out = concat(out, "  %byte = trunc i32 %value to i8\n");
+  out = concat(out, "  %i64v = zext i32 %i to i64\n");
+  out = concat(out, "  %off = add i64 %i64v, 4\n");
+  out = concat(out, "  %dst = getelementptr i8, i8* %out, i64 %off\n");
+  out = concat(out, "  store i8 %byte, i8* %dst\n");
+  out = concat(out, "  %next = add i32 %i, 1\n");
+  out = concat(out, "  store i32 %next, i32* %ip\n");
+  out = concat(out, "  br label %cond\n");
+  out = concat(out, "done:\n");
+  out = concat(out, "  %nulloff = add i64 %len64, 4\n");
+  out = concat(out, "  %nulp = getelementptr i8, i8* %out, i64 %nulloff\n");
+  out = concat(out, "  store i8 0, i8* %nulp\n");
+  out = concat(out, "  ret i8* %out\n");
+  out = concat(out, "}\n");
   out
 }
 
 fn compile_scalar_llvm(module: ModuleNode) -> LlvmResult {
   match module {
     ModuleNode::Module(m) => {
-      if len(m.enums) != 0 {
-        LlvmResult::LlvmError("self-hosted LLVM emitter does not support enums yet")
+      if len(m.functions) == 0 {
+        LlvmResult::LlvmError("missing main function")
       } else {
-        if len(m.functions) == 0 {
-          LlvmResult::LlvmError("missing main function")
+        let fns = llvm_scan_enums(m.enums, 0, llvm_scan_fns(m.functions, 0, LlvmFns::FEmpty));
+        let compiled = llvm_compile_functions(m.functions, 0, fns, "");
+        if compiled.failed {
+          LlvmResult::LlvmError(compiled.err)
         } else {
-          let fns = llvm_scan_fns(m.functions, 0, LlvmFns::FEmpty);
-          let compiled = llvm_compile_functions(m.functions, 0, fns, "");
-          if compiled.failed {
-            LlvmResult::LlvmError(compiled.err)
-          } else {
-            LlvmResult::LlvmOk(concat(concat("target triple = \"x86_64-pc-linux-gnu\"\n\n", llvm_runtime_prelude()), compiled.out))
-          }
+          LlvmResult::LlvmOk(concat(concat("target triple = \"x86_64-pc-linux-gnu\"\n\n", llvm_runtime_prelude()), compiled.out))
         }
       }
     }

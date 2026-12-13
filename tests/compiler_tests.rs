@@ -319,6 +319,15 @@ fn main() -> i32 { i32(big(20i64) - 7i64) }
         ("fn token(kind: i32, start: i32, len: i32) -> { kind: i32, start: i32, len: i32, wide: i64, tag: str } { { len: len, wide: 30i64, kind: kind, tag: \"id\", start: start } }
 fn main() -> i32 { let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64 } = token(7, 20, 3); let p = tuple(5, 20i64, true); t.kind + i32(t.wide) + len(t.tag) + t.start + t.len + p.0 + i32(p.1) + (if p.2 { 1 } else { 0 }) }
 ", 88),
+        ("enum Maybe { None, Some(i32) }
+fn main() -> i32 { let x = Maybe::Some(41); match x { Maybe::Some(v) => { v + 1 } Maybe::None => { 7 } } }
+", 42),
+        ("enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }
+fn size(tree: Tree) -> i32 { match tree { Tree::Leaf(value) => { value } Tree::Node(node) => { size(node.left) + size(node.right) } } }
+fn main() -> i32 { let leaf = Tree::Leaf(15); let mut trees = array(2, leaf); trees[1] = Tree::Node({ left: leaf, right: Tree::Leaf(9) }); size(trees[0]) + size(trees[1]) }
+", 39),
+        ("fn main() -> i32 { let packed = bytepack([72, 101, 109, 101, 0]); len(packed) + packed[0] - 67 }
+", 10),
     ] {
         let input = temp_path("selfhost-llvm-input.heme");
         let ir = temp_path("selfhost-llvm-output.ll");
@@ -355,6 +364,19 @@ fn main() -> i32 { let t: { tag: str, start: i32, kind: i32, len: i32, wide: i64
     let _ = fs::remove_file(&input);
     let _ = fs::remove_file(&ir);
     let _ = fs::remove_file(&binary);
+
+    for (input, expected) in [
+        ("selfhost/lexer_test.heme", 47),
+        ("selfhost/parser_test.heme", 16),
+    ] {
+        let ir = temp_path("selfhost-llvm-compiler-scale.ll");
+        let binary = temp_path("selfhost-llvm-compiler-scale-bin");
+        assert_eq!(Command::new(&stage).arg(input).arg(&ir).status().unwrap().code(), Some(0));
+        assert_eq!(Command::new("clang").arg("-O3").arg(&ir).arg("-o").arg(&binary).status().unwrap().code(), Some(0));
+        assert_eq!(run_executable(&binary).code(), Some(expected));
+        let _ = fs::remove_file(&ir);
+        let _ = fs::remove_file(&binary);
+    }
 
     let _ = fs::remove_file(&stage);
     let _ = fs::remove_file(stage.with_extension("ll"));
