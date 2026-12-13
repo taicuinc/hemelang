@@ -2134,19 +2134,15 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_set(total_len_temp));
         out.extend(Self::local_get(total_len_temp));
         out.extend(Self::local_get(left_len_temp));
-        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on total_len overflow
+        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on total_len unsigned wraparound
+        out.extend(Self::local_get(total_len_temp));
+        out.extend(Self::i32_const(i32::MAX - 5));
+        out.extend([0x4b, 0x04, 0x40, 0x00, 0x0b]); // trap if total_len exceeds signed i32 string max
 
         let mut size_bytes = Self::local_get(total_len_temp);
         size_bytes.extend(Self::i32_const(5)); // length header + NUL terminator
         size_bytes.push(0x6a); // i32.add
-        let size_check_temp = self.alloc_temp();
-        out.extend(size_bytes);
-        out.extend(Self::local_set(size_check_temp));
-        out.extend(Self::local_get(size_check_temp));
-        out.extend(Self::local_get(total_len_temp));
-        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on +5 overflow
-        out.extend(self.encode_bump_alloc(Self::local_get(size_check_temp), out_temp));
-        self.release_temp(size_check_temp);
+        out.extend(self.encode_bump_alloc(size_bytes, out_temp));
 
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(total_len_temp));

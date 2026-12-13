@@ -1647,12 +1647,12 @@ fn wasm_encode_concat(buf: [mut i32], args: [mut ExprNode], parent_env: WasmEnv,
           out = wasm_local_get(out, t2);
           out = wbuf_bytes(out, [73, 4, 64, 0, 11], 0);
           out = wasm_local_get(out, t4);
+          out = push_sleb32(wbuf_push(out, 65), 2147483642);
+          out = wbuf_bytes(out, [75, 4, 64, 0, 11], 0);
+          out = wasm_local_get(out, t4);
           out = push_sleb32(wbuf_push(out, 65), 5);
           out = wbuf_push(out, 106);
           out = wasm_local_set(out, t5);
-          out = wasm_local_get(out, t5);
-          out = wasm_local_get(out, t4);
-          out = wbuf_bytes(out, [73, 4, 64, 0, 11], 0);
           out = wasm_alloc_bytes(out, env, t5, t6);
           out = wasm_local_set(out, t7);
           out = wasm_local_get(out, t7);
