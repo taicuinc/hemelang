@@ -457,12 +457,12 @@ fn ctx_deeper(ctx: CheckCtx) -> CheckCtx {
 }
 
 fn infer_arg_types(args: [ExprNode], env: Env, ctx: CheckCtx) -> TypeListResult {
-  let mut types = empty_types();
+  let mut types = array(len(args), dummy_type());
   let mut i = 0;
   while i < len(args) {
     match infer_expr(args[i], env, ctx) {
       InferResult::InferenceError(message) => { return TypeListResult::TypeListError(message); }
-      InferResult::Inferred(typ) => { types = push_type(types, typ); }
+      InferResult::Inferred(typ) => { types[i] = typ; }
     };
     i = i + 1;
   }
@@ -924,13 +924,13 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
       }
     }
     ExprNode::ERecord(fields) => {
-      let mut out = empty_type_fields();
+      let mut out = array(len(fields), dummy_type_field());
       let mut i = 0;
       while i < len(fields) {
         match infer_expr(ast_record_field_value(fields[i]), env, ctx) {
           InferResult::InferenceError(message) => { return InferResult::InferenceError(message); }
           InferResult::Inferred(field_type) => {
-            out = push_type_field(out, TypeFieldNode::TypeField({ name: ast_record_field_name(fields[i]), typ: field_type }));
+            out[i] = TypeFieldNode::TypeField({ name: ast_record_field_name(fields[i]), typ: field_type });
           }
         };
         i = i + 1;
@@ -1329,30 +1329,76 @@ fn enums_contain(enums: [EnumNode], name: str) -> bool {
   found
 }
 
-fn append_functions(left: [mut FunctionNode], right: [FunctionNode]) -> [mut FunctionNode] {
-  let mut out = left;
+fn functions_contain_prefix(functions: [FunctionNode], count: i32, name: str) -> bool {
+  let mut found = false;
   let mut i = 0;
-  while i < len(right) {
-    if functions_contain(out, function_name(right[i])) {
-    } else {
-      out = push_function(out, right[i]);
+  while i < count {
+    if function_name(functions[i]) == name { found = true; } else {
     };
     i = i + 1;
   }
-  out
+  found
+}
+
+fn enums_contain_prefix(enums: [EnumNode], count: i32, name: str) -> bool {
+  let mut found = false;
+  let mut i = 0;
+  while i < count {
+    if enum_name(enums[i]) == name { found = true; } else {
+    };
+    i = i + 1;
+  }
+  found
+}
+
+fn append_functions(left: [mut FunctionNode], right: [FunctionNode]) -> [mut FunctionNode] {
+  if len(right) == 0 {
+    return left;
+  } else {
+  };
+  let mut out = array(len(left) + len(right), dummy_function());
+  let mut count = 0;
+  let mut i = 0;
+  while i < len(left) {
+    out[count] = left[i];
+    count = count + 1;
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(right) {
+    if functions_contain_prefix(out, count, function_name(right[i])) {
+    } else {
+      out[count] = right[i];
+      count = count + 1;
+    };
+    i = i + 1;
+  }
+  function_buffer_finish(out, count)
 }
 
 fn append_enums(left: [mut EnumNode], right: [EnumNode]) -> [mut EnumNode] {
-  let mut out = left;
+  if len(right) == 0 {
+    return left;
+  } else {
+  };
+  let mut out = array(len(left) + len(right), dummy_enum());
+  let mut count = 0;
   let mut i = 0;
+  while i < len(left) {
+    out[count] = left[i];
+    count = count + 1;
+    i = i + 1;
+  }
+  i = 0;
   while i < len(right) {
-    if enums_contain(out, enum_name(right[i])) {
+    if enums_contain_prefix(out, count, enum_name(right[i])) {
     } else {
-      out = push_enum(out, right[i]);
+      out[count] = right[i];
+      count = count + 1;
     };
     i = i + 1;
   }
-  out
+  enum_buffer_finish(out, count)
 }
 
 fn path_dir(path: str) -> str {

@@ -303,12 +303,12 @@ fn wasm_type_elem(typ: TypeNode) -> TypeNode {
 }
 
 fn wasm_record_literal_type_fields(fields: [mut RecordFieldNode], env: WasmEnv, fns: WasmEnv) -> [mut TypeFieldNode] {
-  let mut out = empty_type_fields();
+  let mut out = array(len(fields), dummy_type_field());
   let mut i = 0;
   while i < len(fields) {
     match fields[i] {
       RecordFieldNode::RecordField(f) => {
-        out = push_type_field(out, TypeFieldNode::TypeField({ name: f.name, typ: wasm_expr_type_node(f.value, env, fns) }));
+        out[i] = TypeFieldNode::TypeField({ name: f.name, typ: wasm_expr_type_node(f.value, env, fns) });
       }
     };
     i = i + 1;

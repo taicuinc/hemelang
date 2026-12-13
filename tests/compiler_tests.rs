@@ -431,6 +431,31 @@ fn main() -> i32 with console { say(); 42 }
 }
 
 #[test]
+fn self_hosted_llvm_backend_uses_nolibc_mmap_allocator() {
+    let module = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let stage = temp_path("selfhost-llvm-driver-native");
+    write_native_executable(&module, &stage).unwrap();
+
+    let ir = temp_path("selfhost-llvm-variants.ll");
+    let status = Command::new(&stage)
+        .arg("examples/variants.heme")
+        .arg(&ir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let ir_text = fs::read_to_string(&ir).unwrap();
+    assert!(ir_text.contains("define internal i64 @heme_rt_syscall("));
+    assert!(ir_text.contains("define internal i8* @heme_rt_malloc("));
+    assert!(ir_text.contains("call i8* @heme_rt_malloc("));
+    assert!(!ir_text.contains("declare i8* @malloc"));
+    assert!(!ir_text.contains("@malloc("));
+
+    let _ = fs::remove_file(&ir);
+    let _ = fs::remove_file(&stage);
+}
+
+#[test]
 fn wasm_backend_emits_valid_module_header() {
     let source = r#"
 fn fib(n: i32) -> i32 {
