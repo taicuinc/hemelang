@@ -1126,11 +1126,11 @@ fn emit_match_arms(input: { buf: { data: [mut i32], len: i32 }, arms: [mut Match
 }
 
 fn emit_arg_count_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [139, 4, 37, 0, 0, 80, 0])
+  emit_bytes(buf, [139, 4, 37, 0, 0, 0, 1])
 }
 
 fn emit_arg_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [72, 139, 4, 37, 8, 0, 80, 0, 72, 139, 52, 248, 72, 137, 247, 49, 192, 72, 199, 193, 255, 255, 255, 255, 242, 174, 72, 137, 202, 72, 247, 210, 72, 255, 202, 73, 137, 240, 73, 137, 209, 76, 141, 82, 5, 76, 137, 248, 77, 1, 215, 68, 137, 8, 73, 137, 196, 72, 141, 120, 4, 76, 137, 198, 68, 137, 201, 243, 164, 198, 7, 0, 76, 137, 224])
+  emit_bytes(buf, [72, 139, 4, 37, 8, 0, 0, 1, 72, 139, 52, 248, 72, 137, 247, 49, 192, 72, 199, 193, 255, 255, 255, 255, 242, 174, 72, 137, 202, 72, 247, 210, 72, 255, 202, 73, 137, 240, 73, 137, 209, 76, 141, 82, 5, 76, 137, 248, 77, 1, 215, 68, 137, 8, 73, 137, 196, 72, 141, 120, 4, 76, 137, 198, 68, 137, 201, 243, 164, 198, 7, 0, 76, 137, 224])
 }
 
 fn emit_print_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
@@ -1557,8 +1557,8 @@ fn emit_elf_header() -> { data: [mut i32], len: i32 } {
   out = push_le64_low(out, 4096);
   out = buf_push(out, 65);
   out = buf_push(out, 191);
-  out = push_le32(out, 5308432);
-  out = emit_bytes(out, [139, 4, 36, 137, 4, 37, 0, 0, 80, 0, 72, 141, 68, 36, 8, 72, 137, 4, 37, 8, 0, 80, 0]);
+  out = push_le32(out, 16842768);
+  out = emit_bytes(out, [139, 4, 36, 137, 4, 37, 0, 0, 0, 1, 72, 141, 68, 36, 8, 72, 137, 4, 37, 8, 0, 0, 1]);
   push_le32(buf_push(out, 233), 0)
 }
 
@@ -1965,7 +1965,7 @@ fn memo_probe_patch(buf: { data: [mut i32], len: i32 }, patch: i32, target: i32)
 }
 
 fn emit_memo_probe(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { data: [mut i32], len: i32 } {
-  let hashed = emit_bytes(buf, [72, 137, 248, 37, 255, 3, 0, 0, 193, 224, 5, 186, 16, 0, 80, 0, 72, 1, 194, 131, 58, 0]);
+  let hashed = emit_bytes(buf, [72, 137, 248, 37, 255, 3, 0, 0, 193, 224, 5, 186, 16, 0, 0, 1, 72, 1, 194, 131, 58, 0]);
   let empty_jump = emit2(hashed, 15, 132);
   let empty_patch = buf_len(empty_jump);
   let empty_space = push_le32(empty_jump, 0);

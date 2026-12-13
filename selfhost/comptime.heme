@@ -13,7 +13,7 @@ enum ComptimeVal {
   CVBool(bool),
   CVString(str),
   CVUnit,
-  CVArray([mut ComptimeVal]),
+  CVArray({ id: i32, items: [mut ComptimeVal] }),
   CVTuple([mut ComptimeVal]),
   CVRecord([mut ComptimeField]),
   CVEnum({ enum_name: str, variant: str, has_payload: bool, payload: ComptimeVal })
@@ -28,7 +28,7 @@ enum CtConstEntry {
 }
 
 enum CtEvalCtx {
-  EvalCtx({ consts: [mut CtConstEntry], depth: i32, module: ModuleNode, origins: OriginTable })
+  EvalCtx({ consts: [mut CtConstEntry], depth: i32, id_gen: [mut i32], module: ModuleNode, origins: OriginTable })
 }
 
 enum CtState {
@@ -43,6 +43,10 @@ fn ct_ctx_depth(ctx: CtEvalCtx) -> i32 {
   match ctx { CtEvalCtx::EvalCtx(c) => { c.depth } }
 }
 
+fn ct_ctx_id_gen(ctx: CtEvalCtx) -> [mut i32] {
+  match ctx { CtEvalCtx::EvalCtx(c) => { c.id_gen } }
+}
+
 fn ct_ctx_module(ctx: CtEvalCtx) -> ModuleNode {
   match ctx { CtEvalCtx::EvalCtx(c) => { c.module } }
 }
@@ -51,10 +55,17 @@ fn ct_ctx_origins(ctx: CtEvalCtx) -> OriginTable {
   match ctx { CtEvalCtx::EvalCtx(c) => { c.origins } }
 }
 
+fn ct_next_array_id(ctx: CtEvalCtx) -> i32 {
+  let mut gen = ct_ctx_id_gen(ctx);
+  let id = gen[0];
+  gen[0] = id + 1;
+  id
+}
+
 fn ct_ctx_with_depth(ctx: CtEvalCtx, depth: i32) -> CtEvalCtx {
   match ctx {
     CtEvalCtx::EvalCtx(c) => {
-      CtEvalCtx::EvalCtx({ consts: c.consts, depth: depth, module: c.module, origins: c.origins })
+      CtEvalCtx::EvalCtx({ consts: c.consts, depth: depth, id_gen: c.id_gen, module: c.module, origins: c.origins })
     }
   }
 }
@@ -417,7 +428,8 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
     TypeNode::TNever => { false }
     TypeNode::TArray(arr_t) => {
       match val {
-        ComptimeVal::CVArray(xs) => {
+        ComptimeVal::CVArray(arr) => {
+          let xs = arr.items;
           if len(xs) != arr_t.len {
             false
           } else {
@@ -443,7 +455,8 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
     }
     TypeNode::TSlice(sl_t) => {
       match val {
-        ComptimeVal::CVArray(xs) => {
+        ComptimeVal::CVArray(arr) => {
+          let xs = arr.items;
           let mut i = 0;
           while i < len(xs) {
             if !ct_val_matches_type(xs[i], sl_t.elem, module) {
@@ -465,7 +478,8 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
     }
     TypeNode::TMutSlice(sl_t) => {
       match val {
-        ComptimeVal::CVArray(xs) => {
+        ComptimeVal::CVArray(arr) => {
+          let xs = arr.items;
           let mut i = 0;
           while i < len(xs) {
             if !ct_val_matches_type(xs[i], sl_t.elem, module) {
@@ -594,6 +608,138 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
   }
 }
 
+fn ct_int_in_list(xs: [mut i32], x: i32) -> bool {
+  let mut i = 0;
+  while i < len(xs) {
+    if xs[i] == x {
+      return true;
+    } else { };
+    i = i + 1;
+  }
+  false
+}
+
+fn ct_push_int(xs: [mut i32], x: i32) -> [mut i32] {
+  let mut out = array(len(xs) + 1, x);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = xs[i];
+    i = i + 1;
+  }
+  out
+}
+
+fn ct_clone_val(val: ComptimeVal, ctx: CtEvalCtx) -> ComptimeVal {
+  match val {
+    ComptimeVal::CVInt(x) => { val }
+    ComptimeVal::CVI64(x) => { val }
+    ComptimeVal::CVBool(x) => { val }
+    ComptimeVal::CVString(x) => { val }
+    ComptimeVal::CVUnit => { val }
+    ComptimeVal::CVArray(arr) => {
+      let xs = arr.items;
+      let mut out = array(len(xs), ct_dummy_val());
+      let mut i = 0;
+      while i < len(xs) {
+        out[i] = ct_clone_val(xs[i], ctx);
+        i = i + 1;
+      }
+      ComptimeVal::CVArray({ id: ct_next_array_id(ctx), items: out })
+    }
+    ComptimeVal::CVTuple(xs) => {
+      let mut out = array(len(xs), ct_dummy_val());
+      let mut i = 0;
+      while i < len(xs) {
+        out[i] = ct_clone_val(xs[i], ctx);
+        i = i + 1;
+      }
+      ComptimeVal::CVTuple(out)
+    }
+    ComptimeVal::CVRecord(fs) => {
+      let mut out = array(len(fs), ct_dummy_field());
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          ComptimeField::CField(f) => {
+            out[i] = ComptimeField::CField({ name: f.name, value: ct_clone_val(f.value, ctx) });
+          }
+        };
+        i = i + 1;
+      }
+      ComptimeVal::CVRecord(out)
+    }
+    ComptimeVal::CVEnum(ev) => {
+      ComptimeVal::CVEnum({
+        enum_name: ev.enum_name,
+        has_payload: ev.has_payload,
+        payload: if ev.has_payload { ct_clone_val(ev.payload, ctx) } else { ct_dummy_val() },
+        variant: ev.variant
+      })
+    }
+  }
+}
+
+fn ct_check_lowerable(val: ComptimeVal, seen: [mut i32], budget: i32) -> { budget: i32, seen: [mut i32], shared: bool } {
+  if budget <= 0 {
+    return { budget: 0 - 1, seen: seen, shared: false };
+  } else { };
+  let mut rem = budget - 1;
+  match val {
+    ComptimeVal::CVInt(x) => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVI64(x) => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVBool(x) => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVString(x) => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVUnit => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVArray(arr) => {
+      if ct_int_in_list(seen, arr.id) {
+        return { budget: rem, seen: seen, shared: true };
+      } else { };
+      let mut cur_seen = ct_push_int(seen, arr.id);
+      let xs = arr.items;
+      let mut i = 0;
+      while i < len(xs) {
+        let r = ct_check_lowerable(xs[i], cur_seen, rem);
+        if r.shared || r.budget < 0 { return r; } else { };
+        cur_seen = r.seen;
+        rem = r.budget;
+        i = i + 1;
+      }
+      { budget: rem, seen: cur_seen, shared: false }
+    }
+    ComptimeVal::CVTuple(xs) => {
+      let mut cur_seen = seen;
+      let mut i = 0;
+      while i < len(xs) {
+        let r = ct_check_lowerable(xs[i], cur_seen, rem);
+        if r.shared || r.budget < 0 { return r; } else { };
+        cur_seen = r.seen;
+        rem = r.budget;
+        i = i + 1;
+      }
+      { budget: rem, seen: cur_seen, shared: false }
+    }
+    ComptimeVal::CVRecord(fs) => {
+      let mut cur_seen = seen;
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          ComptimeField::CField(f) => {
+            let r = ct_check_lowerable(f.value, cur_seen, rem);
+            if r.shared || r.budget < 0 { return r; } else { };
+            cur_seen = r.seen;
+            rem = r.budget;
+          }
+        };
+        i = i + 1;
+      }
+      { budget: rem, seen: cur_seen, shared: false }
+    }
+    ComptimeVal::CVEnum(ev) => {
+      if ev.has_payload { ct_check_lowerable(ev.payload, seen, rem) } else { { budget: rem, seen: seen, shared: false } }
+    }
+  }
+}
+
 fn ct_val_node_count(val: ComptimeVal, budget: i32) -> i32 {
   if budget <= 0 {
     return 0 - 1;
@@ -605,7 +751,8 @@ fn ct_val_node_count(val: ComptimeVal, budget: i32) -> i32 {
     ComptimeVal::CVBool(x) => { rem }
     ComptimeVal::CVString(x) => { rem }
     ComptimeVal::CVUnit => { rem }
-    ComptimeVal::CVArray(xs) => {
+    ComptimeVal::CVArray(arr) => {
+      let xs = arr.items;
       let mut i = 0;
       while i < len(xs) {
         rem = ct_val_node_count(xs[i], rem);
@@ -651,7 +798,8 @@ fn ct_val_to_expr(val: ComptimeVal, span: Span) -> ExprNode {
     ComptimeVal::CVUnit => {
       ExprNode::EIf({ cond: ExprNode::EBool(true), else_body: empty_stmts(), span: span, then_body: empty_stmts() })
     }
-    ComptimeVal::CVArray(xs) => {
+    ComptimeVal::CVArray(arr) => {
+      let xs = arr.items;
       let mut out = array(len(xs), dummy_expr());
       let mut i = 0;
       while i < len(xs) {
@@ -773,11 +921,12 @@ fn ct_eval_binary_i64(op: str, a: i64, b: i64, origins: OriginTable, span: Span,
 fn ct_eval_builtin(
   name: str,
   args: [mut ComptimeVal],
-  origins: OriginTable,
+  ctx: CtEvalCtx,
   span: Span,
   env: [mut CtBinding],
   fuel: i32
 ) -> CtEvalResult {
+  let origins = ct_ctx_origins(ctx);
   if ct_is_effectful_builtin(name) {
     return CtEvalResult::CtErr(ct_err(origins, span, concat("comptime cannot call effectful builtin ", name)));
   } else { };
@@ -819,7 +968,7 @@ fn ct_eval_builtin(
     } else { };
     match args[0] {
       ComptimeVal::CVString(s) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(len(s)) }); }
-      ComptimeVal::CVArray(xs) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(len(xs)) }); }
+      ComptimeVal::CVArray(arr) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(len(arr.items)) }); }
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
@@ -939,7 +1088,7 @@ fn ct_eval_builtin(
         if n > fuel {
           return CtEvalResult::CtErr(ct_err(origins, span, "comptime fuel exhausted"));
         } else { };
-        return CtEvalResult::CtOk({ env: env, fuel: fuel - n, value: ComptimeVal::CVArray(array(n, args[1])) });
+        return CtEvalResult::CtOk({ env: env, fuel: fuel - n, value: ComptimeVal::CVArray({ id: ct_next_array_id(ctx), items: array(n, args[1]) }) });
       }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
@@ -962,7 +1111,8 @@ fn ct_eval_builtin(
       return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects 1 argument"));
     } else { };
     match args[0] {
-      ComptimeVal::CVArray(xs) => {
+      ComptimeVal::CVArray(arr) => {
+        let xs = arr.items;
         let mut bytes = array(len(xs), 0);
         let mut i = 0;
         while i < len(xs) {
@@ -1040,7 +1190,7 @@ fn ct_eval_expr(
           match ct_const_get(consts, name) {
             CtConstLookup::CConstFound(c) => {
               match c {
-                CtConstEntry::CConst(item) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: item.value }) }
+                CtConstEntry::CConst(item) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ct_clone_val(item.value, ctx) }) }
               }
             }
             CtConstLookup::CConstMissing => {
@@ -1266,7 +1416,7 @@ fn ct_eval_expr(
         i = i + 1;
       }
       if ct_is_builtin_name(call.name) {
-        ct_eval_builtin(call.name, arg_vals, origins, span, cur_env, cur_fuel)
+        ct_eval_builtin(call.name, arg_vals, ctx, span, cur_env, cur_fuel)
       } else {
         match lookup_function(module_functions(module), call.name) {
           FunctionLookup::FunctionMissing => {
@@ -1371,7 +1521,7 @@ fn ct_eval_expr(
         };
         i = i + 1;
       }
-      CtEvalResult::CtOk({ env: cur_env, fuel: cur_fuel, value: ComptimeVal::CVArray(vals) })
+      CtEvalResult::CtOk({ env: cur_env, fuel: cur_fuel, value: ComptimeVal::CVArray({ id: ct_next_array_id(ctx), items: vals }) })
     }
     ExprNode::EIndex(ix) => {
       match ct_eval_expr(ix.target, env, ctx, span, rem_fuel) {
@@ -1383,7 +1533,8 @@ fn ct_eval_expr(
               match ires.value {
                 ComptimeVal::CVInt(idx) => {
                   match tres.value {
-                    ComptimeVal::CVArray(xs) => {
+                    ComptimeVal::CVArray(arr) => {
+                      let xs = arr.items;
                       if idx < 0 || idx >= len(xs) {
                         CtEvalResult::CtErr(ct_err(origins, span, "comptime array index out of bounds"))
                       } else {
@@ -1841,9 +1992,27 @@ fn ct_eval_block(
         };
       }
       StmtNode::SIndexAssign(sia) => {
-        match sia.target {
-          ExprNode::EVar(tname) => {
-            match ct_eval_expr(sia.index, cur_env, ctx, sia.span, cur_fuel) {
+        let tname = expr_var_name(sia.target);
+        if len(tname) > 0 {
+          match ct_env_get(cur_env, tname) {
+            CtBindingLookup::CBindMissing => {
+              return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot index-assign to undefined or const ", tname)));
+            }
+            CtBindingLookup::CBindFound(b) => {
+              match b {
+                CtBinding::CBind(item) => {
+                  if !item.mutable {
+                    return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot mutate immutable array ", tname)));
+                  } else { };
+                }
+              };
+            }
+          };
+        } else { };
+        match ct_eval_expr(sia.target, cur_env, ctx, sia.span, cur_fuel) {
+          CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
+          CtEvalResult::CtOk(tres) => {
+            match ct_eval_expr(sia.index, tres.env, ctx, sia.span, tres.fuel) {
               CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
               CtEvalResult::CtOk(ires) => {
                 match ct_eval_expr(sia.value, ires.env, ctx, sia.span, ires.fuel) {
@@ -1851,44 +2020,25 @@ fn ct_eval_block(
                   CtEvalResult::CtOk(vres) => {
                     match ires.value {
                       ComptimeVal::CVInt(idx) => {
-                        match ct_env_get(vres.env, tname) {
-                          CtBindingLookup::CBindMissing => {
-                            return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot index-assign to undefined or const ", tname)));
+                        match tres.value {
+                          ComptimeVal::CVArray(arr) => {
+                            let mut xs = arr.items;
+                            if idx < 0 || idx >= len(xs) {
+                              return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "comptime array index out of bounds"));
+                            } else { };
+                            xs[idx] = vres.value;
+                            cur_env = vres.env;
+                            cur_fuel = vres.fuel;
+                            last_val = ComptimeVal::CVUnit;
                           }
-                          CtBindingLookup::CBindFound(b) => {
-                            match b {
-                              CtBinding::CBind(item) => {
-                                if !item.mutable {
-                                  return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, concat("cannot mutate immutable array ", tname)));
-                                } else { };
-                                match item.value {
-                                  ComptimeVal::CVArray(xs) => {
-                                    if idx < 0 || idx >= len(xs) {
-                                      return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "comptime array index out of bounds"));
-                                    } else { };
-                                    let mut copied = array(len(xs), ct_dummy_val());
-                                    let mut k = 0;
-                                    while k < len(xs) {
-                                      copied[k] = xs[k];
-                                      k = k + 1;
-                                    }
-                                    copied[idx] = vres.value;
-                                    cur_env = ct_env_update(vres.env, tname, ComptimeVal::CVArray(copied));
-                                    cur_fuel = vres.fuel;
-                                    last_val = ComptimeVal::CVUnit;
-                                  }
-                                  ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                  ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
-                                }
-                              }
-                            }
-                          }
+                          ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVTuple(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVRecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVEnum(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
                         }
                       }
                       ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
@@ -1905,22 +2055,6 @@ fn ct_eval_block(
               }
             }
           }
-          ExprNode::EInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EUnary(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EBinary(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::ECall(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EIf(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EIndex(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::ETupleIndex(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::ERecord(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EField(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EEnumConstruct(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EMatch(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
-          ExprNode::EComptime(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment target must be a variable in comptime")); }
         };
       }
       StmtNode::SReturn(ex) => {
@@ -2236,7 +2370,7 @@ fn ct_eval_const_by_name(
       let mut cur_fuel = fuel;
       let mut d = 0;
       while d < len(deps) {
-        match ct_eval_const_by_name(deps[d], defs, next_visiting, CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, module: module, origins: cur_origins }), cur_fuel) {
+        match ct_eval_const_by_name(deps[d], defs, next_visiting, CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, id_gen: ct_ctx_id_gen(ctx), module: module, origins: cur_origins }), cur_fuel) {
           CtConstEvalResult::CtConstErr(msg) => { return CtConstEvalResult::CtConstErr(msg); }
           CtConstEvalResult::CtConstOk(dres) => {
             cur_consts = dres.consts;
@@ -2256,9 +2390,16 @@ fn ct_eval_const_by_name(
       ) {
         AddOriginResult::AddedOrigin(added) => {
           let eval_span = span_with_origin(def.span, added.origin_id);
-          match ct_eval_expr(def.value, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, module: module, origins: added.table }), eval_span, cur_fuel) {
+          match ct_eval_expr(def.value, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: cur_consts, depth: 0, id_gen: ct_ctx_id_gen(ctx), module: module, origins: added.table }), eval_span, cur_fuel) {
             CtEvalResult::CtErr(msg) => { CtConstEvalResult::CtConstErr(msg) }
             CtEvalResult::CtOk(res) => {
+              let chk = ct_check_lowerable(res.value, array(0, 0), ct_max_ast_nodes());
+              if chk.shared {
+                return CtConstEvalResult::CtConstErr(ct_err(added.table, eval_span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"));
+              } else { };
+              if chk.budget < 0 {
+                return CtConstEvalResult::CtConstErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"));
+              } else { };
               if def.has_type {
                 match validate_type_node_at(def.typ, module_with_origins(module, added.table), eval_span) {
                   CheckResult::CheckError(msg) => { return CtConstEvalResult::CtConstErr(msg); }
@@ -2331,7 +2472,11 @@ fn ct_lower_expr(
           CtConstLookup::CConstFound(entry) => {
             match entry {
               CtConstEntry::CConst(c) => {
-                if ct_val_node_count(c.value, ct_max_ast_nodes()) < 0 {
+                let chk = ct_check_lowerable(c.value, array(0, 0), ct_max_ast_nodes());
+                if chk.shared {
+                  return CtLowerExprResult::CtLowerExprErr(ct_err(origins, c.span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"));
+                } else { };
+                if chk.budget < 0 {
                   return CtLowerExprResult::CtLowerExprErr(ct_err(origins, c.span, "comptime lowered AST size limit exceeded"));
                 } else { };
                 CtLowerExprResult::CtLowerExprOk({
@@ -2541,30 +2686,40 @@ fn ct_lower_expr(
       ) {
         AddOriginResult::AddedOrigin(added) => {
           let eval_span = span_with_origin(ct.span, added.origin_id);
-          match ct_eval_block(ct.body, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: consts, depth: 0, module: module, origins: added.table }), eval_span, fuel) {
+          match ct_eval_block(ct.body, ct_empty_env(), CtEvalCtx::EvalCtx({ consts: consts, depth: 0, id_gen: array(1, 1), module: module, origins: added.table }), eval_span, fuel) {
             CtBlockResult::CtBlockErr(msg) => { CtLowerExprResult::CtLowerExprErr(msg) }
             CtBlockResult::CtBlockOk(bres) => {
               match bres.flow {
                 CtFlow::FlowNext => {
-                  if ct_val_node_count(bres.value, ct_max_ast_nodes()) < 0 {
-                    CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
+                  let chk = ct_check_lowerable(bres.value, array(0, 0), ct_max_ast_nodes());
+                  if chk.shared {
+                    CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"))
                   } else {
-                    CtLowerExprResult::CtLowerExprOk({
-                      expr: ct_val_to_expr(bres.value, eval_span),
-                      fuel: bres.fuel,
-                      origins: added.table
-                    })
+                    if chk.budget < 0 {
+                      CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
+                    } else {
+                      CtLowerExprResult::CtLowerExprOk({
+                        expr: ct_val_to_expr(bres.value, eval_span),
+                        fuel: bres.fuel,
+                        origins: added.table
+                      })
+                    }
                   }
                 }
                 CtFlow::FlowReturn(rv) => {
-                  if ct_val_node_count(rv, ct_max_ast_nodes()) < 0 {
-                    CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
+                  let chk = ct_check_lowerable(rv, array(0, 0), ct_max_ast_nodes());
+                  if chk.shared {
+                    CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime result contains shared mutable array that cannot be lowered without breaking aliasing"))
                   } else {
-                    CtLowerExprResult::CtLowerExprOk({
-                      expr: ct_val_to_expr(rv, eval_span),
-                      fuel: bres.fuel,
-                      origins: added.table
-                    })
+                    if chk.budget < 0 {
+                      CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
+                    } else {
+                      CtLowerExprResult::CtLowerExprOk({
+                        expr: ct_val_to_expr(rv, eval_span),
+                        fuel: bres.fuel,
+                        origins: added.table
+                      })
+                    }
                   }
                 }
                 CtFlow::FlowBreak => { CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "unexpected break in comptime block")) }
@@ -2856,7 +3011,7 @@ fn eval_comptime_module_with_fuel(module: ModuleNode, fuel: i32) -> ComptimeModu
       while k < len(md.consts) {
         match md.consts[k] {
           ConstNode::ConstDef(cd) => {
-            match ct_eval_const_by_name(cd.name, md.consts, empty_strings(), CtEvalCtx::EvalCtx({ consts: eval_consts, depth: 0, module: module, origins: cur_origins }), cur_fuel) {
+            match ct_eval_const_by_name(cd.name, md.consts, empty_strings(), CtEvalCtx::EvalCtx({ consts: eval_consts, depth: 0, id_gen: array(1, 1), module: module, origins: cur_origins }), cur_fuel) {
               CtConstEvalResult::CtConstErr(msg) => { return ComptimeModuleResult::ComptimeErr(msg); }
               CtConstEvalResult::CtConstOk(res) => {
                 eval_consts = res.consts;

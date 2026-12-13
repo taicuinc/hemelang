@@ -3323,3 +3323,150 @@ fn main() -> i32 {
     let _ = fs::remove_file(&llvm_stage);
     let _ = fs::remove_file(&e2e_ll);
 }
+
+#[test]
+fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&driver).unwrap();
+    let stage1 = temp_path("comptime-alias-driver-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+
+    // 1. Exact repro: runtime and comptime must both exit 7.
+    let repro_rt_src = r#"fn main() -> i32 {
+  let mut a = array(1, 0);
+  let mut b = a;
+  b[0] = 7;
+  a[0]
+}
+"#;
+    let repro_ct_src = r#"fn main() -> i32 {
+  comptime {
+    let mut a = array(1, 0);
+    let mut b = a;
+    b[0] = 7;
+    a[0]
+  }
+}
+"#;
+    let repro_rt_path = temp_path("alias-repro-rt.heme");
+    let repro_ct_path = temp_path("alias-repro-ct.heme");
+    let repro_rt_bin = temp_path("alias-repro-rt-bin");
+    let repro_ct_bin = temp_path("alias-repro-ct-bin");
+    fs::write(&repro_rt_path, repro_rt_src).unwrap();
+    fs::write(&repro_ct_path, repro_ct_src).unwrap();
+
+    let out_rt = run_command_output(
+        &stage1,
+        &[repro_rt_path.to_str().unwrap(), repro_rt_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        out_rt.status.code(),
+        Some(0),
+        "rt compile: {}",
+        String::from_utf8_lossy(&out_rt.stdout)
+    );
+    let out_ct = run_command_output(
+        &stage1,
+        &[repro_ct_path.to_str().unwrap(), repro_ct_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        out_ct.status.code(),
+        Some(0),
+        "ct compile: {}",
+        String::from_utf8_lossy(&out_ct.stdout)
+    );
+    assert_eq!(run_executable(&repro_rt_bin).code(), Some(7));
+    assert_eq!(run_executable(&repro_ct_bin).code(), Some(7));
+
+    // 2. Runtime/comptime parity for helper-call aliasing, record alias, array(2, a) alias,
+    //    and returning a non-shared mutated array after internal aliasing.
+    let parity_body = r#"  let mut a = array(2, 0);
+  let mut b = a;
+  write0(b, 10);
+  let r = { xs: a };
+  r.xs[1] = 5;
+  let mut c = array(1, 0);
+  let mut dup = array(2, c);
+  dup[0][0] = 7;
+  a[0] + a[1] + dup[1][0]"#;
+    let parity_rt_src = format!(
+        "fn write0(xs: [mut i32], v: i32) -> i32 {{\n  let mut m = xs;\n  m[0] = v;\n  0\n}}\nfn compute_sum() -> i32 {{\n{parity_body}\n}}\nfn main() -> i32 {{\n  let sum = compute_sum();\n  let mut p = array(2, 0);\n  let mut q = p;\n  q[0] = 3;\n  q[1] = 4;\n  sum + p[0] + p[1]\n}}\n"
+    );
+    let parity_ct_src = format!(
+        "fn write0(xs: [mut i32], v: i32) -> i32 {{\n  let mut m = xs;\n  m[0] = v;\n  0\n}}\nfn main() -> i32 {{\n  let sum = comptime {{\n{parity_body}\n  }};\n  let p = comptime {{\n    let mut a = array(2, 0);\n    let mut q = a;\n    q[0] = 3;\n    q[1] = 4;\n    a\n  }};\n  sum + p[0] + p[1]\n}}\n"
+    );
+    let parity_rt_path = temp_path("alias-parity-rt.heme");
+    let parity_ct_path = temp_path("alias-parity-ct.heme");
+    let parity_rt_bin = temp_path("alias-parity-rt-bin");
+    let parity_ct_bin = temp_path("alias-parity-ct-bin");
+    fs::write(&parity_rt_path, &parity_rt_src).unwrap();
+    fs::write(&parity_ct_path, &parity_ct_src).unwrap();
+
+    let p_rt_out = run_command_output(
+        &stage1,
+        &[parity_rt_path.to_str().unwrap(), parity_rt_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        p_rt_out.status.code(),
+        Some(0),
+        "parity rt compile: {}",
+        String::from_utf8_lossy(&p_rt_out.stdout)
+    );
+    let p_ct_out = run_command_output(
+        &stage1,
+        &[parity_ct_path.to_str().unwrap(), parity_ct_bin.to_str().unwrap()],
+    );
+    assert_eq!(
+        p_ct_out.status.code(),
+        Some(0),
+        "parity ct compile: {}",
+        String::from_utf8_lossy(&p_ct_out.stdout)
+    );
+    let rt_code = run_executable(&parity_rt_bin).code();
+    let ct_code = run_executable(&parity_ct_bin).code();
+    assert_eq!(rt_code, Some(29));
+    assert_eq!(ct_code, rt_code);
+
+    // 3. Conservative rejection: returning shared mutable arrays from comptime must fail cleanly.
+    let shared_path = temp_path("alias-shared-reject.heme");
+    let shared_bin = temp_path("alias-shared-reject-bin");
+    fs::write(
+        &shared_path,
+        r#"fn main() -> i32 {
+  let pair = comptime {
+    let mut a = array(1, 0);
+    [a, a]
+  };
+  pair[0][0]
+}
+"#,
+    )
+    .unwrap();
+    let shared_out = run_command_output(
+        &stage1,
+        &[shared_path.to_str().unwrap(), shared_bin.to_str().unwrap()],
+    );
+    assert_ne!(shared_out.status.code(), Some(0));
+    let shared_msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&shared_out.stdout),
+        String::from_utf8_lossy(&shared_out.stderr)
+    );
+    assert!(
+        shared_msg.contains("shared mutable array"),
+        "unexpected diagnostic: {}",
+        shared_msg
+    );
+
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&repro_rt_path);
+    let _ = fs::remove_file(&repro_ct_path);
+    let _ = fs::remove_file(&repro_rt_bin);
+    let _ = fs::remove_file(&repro_ct_bin);
+    let _ = fs::remove_file(&parity_rt_path);
+    let _ = fs::remove_file(&parity_ct_path);
+    let _ = fs::remove_file(&parity_rt_bin);
+    let _ = fs::remove_file(&parity_ct_bin);
+    let _ = fs::remove_file(&shared_path);
+    let _ = fs::remove_file(&shared_bin);
+}
