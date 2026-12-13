@@ -433,9 +433,28 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
           if len(xs) != arr_t.len {
             false
           } else {
+            let mut checked = ct_seen_new();
             let mut i = 0;
             while i < len(xs) {
-              if !ct_val_matches_type(xs[i], arr_t.elem, module) {
+              let mut skip = false;
+              match xs[i] {
+                ComptimeVal::CVArray(sub) => {
+                  if ct_seen_has(checked, sub.id) {
+                    skip = true;
+                  } else {
+                    checked = ct_seen_push(checked, sub.id);
+                  };
+                }
+                ComptimeVal::CVInt(x) => { }
+                ComptimeVal::CVI64(x) => { }
+                ComptimeVal::CVBool(x) => { }
+                ComptimeVal::CVString(x) => { }
+                ComptimeVal::CVUnit => { }
+                ComptimeVal::CVTuple(x) => { }
+                ComptimeVal::CVRecord(x) => { }
+                ComptimeVal::CVEnum(x) => { }
+              };
+              if !skip && !ct_val_matches_type(xs[i], arr_t.elem, module) {
                 return false;
               } else { };
               i = i + 1;
@@ -457,9 +476,28 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
       match val {
         ComptimeVal::CVArray(arr) => {
           let xs = arr.items;
+          let mut checked = ct_seen_new();
           let mut i = 0;
           while i < len(xs) {
-            if !ct_val_matches_type(xs[i], sl_t.elem, module) {
+            let mut skip = false;
+            match xs[i] {
+              ComptimeVal::CVArray(sub) => {
+                if ct_seen_has(checked, sub.id) {
+                  skip = true;
+                } else {
+                  checked = ct_seen_push(checked, sub.id);
+                };
+              }
+              ComptimeVal::CVInt(x) => { }
+              ComptimeVal::CVI64(x) => { }
+              ComptimeVal::CVBool(x) => { }
+              ComptimeVal::CVString(x) => { }
+              ComptimeVal::CVUnit => { }
+              ComptimeVal::CVTuple(x) => { }
+              ComptimeVal::CVRecord(x) => { }
+              ComptimeVal::CVEnum(x) => { }
+            };
+            if !skip && !ct_val_matches_type(xs[i], sl_t.elem, module) {
               return false;
             } else { };
             i = i + 1;
@@ -480,9 +518,28 @@ fn ct_val_matches_type(val: ComptimeVal, typ: TypeNode, module: ModuleNode) -> b
       match val {
         ComptimeVal::CVArray(arr) => {
           let xs = arr.items;
+          let mut checked = ct_seen_new();
           let mut i = 0;
           while i < len(xs) {
-            if !ct_val_matches_type(xs[i], sl_t.elem, module) {
+            let mut skip = false;
+            match xs[i] {
+              ComptimeVal::CVArray(sub) => {
+                if ct_seen_has(checked, sub.id) {
+                  skip = true;
+                } else {
+                  checked = ct_seen_push(checked, sub.id);
+                };
+              }
+              ComptimeVal::CVInt(x) => { }
+              ComptimeVal::CVI64(x) => { }
+              ComptimeVal::CVBool(x) => { }
+              ComptimeVal::CVString(x) => { }
+              ComptimeVal::CVUnit => { }
+              ComptimeVal::CVTuple(x) => { }
+              ComptimeVal::CVRecord(x) => { }
+              ComptimeVal::CVEnum(x) => { }
+            };
+            if !skip && !ct_val_matches_type(xs[i], sl_t.elem, module) {
               return false;
             } else { };
             i = i + 1;
@@ -727,6 +784,77 @@ fn ct_seen_push(buf: { data: [mut i32], len: i32 }, x: i32) -> { data: [mut i32]
   } else { };
   data[buf.len] = x;
   { data: data, len: buf.len + 1 }
+}
+
+fn ct_seen_pop(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  { data: buf.data, len: buf.len - 1 }
+}
+
+fn ct_val_has_cycle(
+  val: ComptimeVal,
+  active: { data: [mut i32], len: i32 },
+  done: { data: [mut i32], len: i32 }
+) -> { active: { data: [mut i32], len: i32 }, cycle: bool, done: { data: [mut i32], len: i32 } } {
+  match val {
+    ComptimeVal::CVInt(x) => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVI64(x) => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVBool(x) => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVString(x) => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVUnit => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVArray(arr) => {
+      if ct_seen_has(active, arr.id) {
+        return { active: active, cycle: true, done: done };
+      } else { };
+      if ct_seen_has(done, arr.id) {
+        return { active: active, cycle: false, done: done };
+      } else { };
+      let mut cur_active = ct_seen_push(active, arr.id);
+      let mut cur_done = done;
+      let xs = arr.items;
+      let mut i = 0;
+      while i < len(xs) {
+        let r = ct_val_has_cycle(xs[i], cur_active, cur_done);
+        if r.cycle { return r; } else { };
+        cur_active = r.active;
+        cur_done = r.done;
+        i = i + 1;
+      }
+      { active: ct_seen_pop(cur_active), cycle: false, done: ct_seen_push(cur_done, arr.id) }
+    }
+    ComptimeVal::CVTuple(xs) => {
+      let mut cur_active = active;
+      let mut cur_done = done;
+      let mut i = 0;
+      while i < len(xs) {
+        let r = ct_val_has_cycle(xs[i], cur_active, cur_done);
+        if r.cycle { return r; } else { };
+        cur_active = r.active;
+        cur_done = r.done;
+        i = i + 1;
+      }
+      { active: cur_active, cycle: false, done: cur_done }
+    }
+    ComptimeVal::CVRecord(fs) => {
+      let mut cur_active = active;
+      let mut cur_done = done;
+      let mut i = 0;
+      while i < len(fs) {
+        match fs[i] {
+          ComptimeField::CField(f) => {
+            let r = ct_val_has_cycle(f.value, cur_active, cur_done);
+            if r.cycle { return r; } else { };
+            cur_active = r.active;
+            cur_done = r.done;
+          }
+        };
+        i = i + 1;
+      }
+      { active: cur_active, cycle: false, done: cur_done }
+    }
+    ComptimeVal::CVEnum(ev) => {
+      if ev.has_payload { ct_val_has_cycle(ev.payload, active, done) } else { { active: active, cycle: false, done: done } }
+    }
+  }
 }
 
 fn ct_clone_val(val: ComptimeVal, ctx: CtEvalCtx) -> ComptimeVal {
@@ -2027,8 +2155,8 @@ fn ct_eval_block(
           CtEvalResult::CtErr(msg) => { return CtBlockResult::CtBlockErr(msg); }
           CtEvalResult::CtOk(res) => {
             if sl.has_type {
-              if ct_val_node_count(res.value, ct_max_ast_nodes()) < 0 {
-                return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "comptime value size limit exceeded"));
+              if ct_val_has_cycle(res.value, ct_seen_new(), ct_seen_new()).cycle {
+                return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "cyclic array value in comptime"));
               } else { };
               if !ct_val_matches_type(res.value, sl.typ, module) {
                 return CtBlockResult::CtBlockErr(ct_err(origins, sl.span, "let initializer type mismatch in comptime"));
