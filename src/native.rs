@@ -202,7 +202,9 @@ impl<'a> FunctionEmitter<'a> {
 
     fn lookup(&self, name: &str) -> Result<(usize, bool, Type)> {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) { return Ok(value.clone()); }
+            if let Some((slot, mutable, typ)) = scope.get(name) {
+                return Ok((*slot, *mutable, crate::compiler::peel_borrow(typ).clone()));
+            }
         }
         err(format!("internal native backend error: unbound variable {name}"))
     }
@@ -305,6 +307,7 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Var(name) => self.lookup(name).map(|v| v.2).unwrap_or(Type::I32),
+            Expr::Borrow { target, .. } => self.infer_expr_type(target),
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr_type(inner) },
             Expr::Binary(op, left, _) => match op.as_str() {
                 "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr_type(left),
@@ -1526,6 +1529,9 @@ impl<'a> FunctionEmitter<'a> {
                 let end_target = self.buf.len() as i32;
                 let rel_end = end_target - (end_patch as i32 + 4);
                 self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+            }
+            Expr::Borrow { target, .. } => {
+                self.encode_expr(target)?;
             }
         }
         Ok(())

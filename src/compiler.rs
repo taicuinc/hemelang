@@ -177,8 +177,16 @@ pub enum Type {
     Tuple(Vec<Type>),
     Record(Vec<(String, Type)>),
     Enum(String),
+    Borrow { elem: Box<Type>, mutable: bool },
     Unit,
     Never,
+}
+
+pub fn peel_borrow(typ: &Type) -> &Type {
+    match typ {
+        Type::Borrow { elem, .. } => peel_borrow(elem),
+        other => other,
+    }
 }
 
 impl Type {
@@ -201,6 +209,13 @@ impl Type {
             Type::Tuple(items) => format!("({})", items.iter().map(Type::canonical_name).collect::<Vec<_>>().join(", ")),
             Type::Record(fields) => format!("{{ {} }}", fields.iter().map(|(name, typ)| format!("{name}: {}", typ.canonical_name())).collect::<Vec<_>>().join(", ")),
             Type::Enum(name) => name.clone(),
+            Type::Borrow { elem, mutable } => {
+                if *mutable {
+                    format!("&mut {}", elem.canonical_name())
+                } else {
+                    format!("&{}", elem.canonical_name())
+                }
+            }
             _ => self.as_str().to_string(),
         }
     }
@@ -217,6 +232,8 @@ impl Type {
             Type::Tuple(_) => "tuple",
             Type::Record(_) => "record",
             Type::Enum(_) => "enum",
+            Type::Borrow { mutable: false, .. } => "shared borrow",
+            Type::Borrow { mutable: true, .. } => "mutable borrow",
             Type::Unit => "unit",
             Type::Never => "never",
         }
@@ -224,7 +241,7 @@ impl Type {
 }
 
 pub fn type_width(typ: &Type) -> u32 {
-    if *typ == Type::I64 { 8 } else { 4 }
+    if *peel_borrow(typ) == Type::I64 { 8 } else { 4 }
 }
 
 pub fn record_layout(fields: &[(String, Type)]) -> (Vec<u32>, u32) {
@@ -266,6 +283,7 @@ pub enum Expr {
     Field(Box<Expr>, String),
     EnumConstruct { enum_name: String, variant: String, payload: Option<Box<Expr>> },
     Match(Box<Expr>, Vec<MatchArm>),
+    Borrow { target: Box<Expr>, mutable: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -436,6 +454,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Type> {
+        if self.accept("&") {
+            let mutable = self.accept("mut");
+            let elem = self.parse_type()?;
+            return Ok(Type::Borrow { elem: Box::new(elem), mutable });
+        }
         if self.accept("{") {
             let mut fields = Vec::new();
             if !self.at("}") {
@@ -648,6 +671,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
+        if self.accept("&") {
+            let mutable = self.accept("mut");
+            return Ok(Expr::Borrow { target: Box::new(self.parse_unary()?), mutable });
+        }
         if self.at("-") || self.at("!") {
             let op = self.take(None)?.kind;
             return Ok(Expr::Unary(op, Box::new(self.parse_unary()?)));
@@ -851,28 +878,72 @@ pub struct Signature {
 
 fn types_compatible(expected: &Type, actual: &Type) -> bool {
     if expected == actual { return true; }
-    let Type::Slice(expected_elem) = expected else { return false; };
-    match actual {
-        Type::Array(actual_elem, _) | Type::MutSlice(actual_elem) => expected_elem == actual_elem,
-        _ => false,
+    if let (Type::Borrow { elem: expected_elem, mutable: false }, Type::Borrow { elem: actual_elem, mutable: true }) = (expected, actual) {
+        if expected_elem == actual_elem {
+            return true;
+        }
     }
+    if let Type::Slice(expected_elem) = expected {
+        return match peel_borrow(actual) {
+            Type::Array(actual_elem, _) | Type::MutSlice(actual_elem) | Type::Slice(actual_elem) => expected_elem == actual_elem,
+            _ => false,
+        };
+    }
+    if let Type::Borrow { elem: expected_inner, mutable: false } = expected {
+        if let Type::Slice(expected_elem) = expected_inner.as_ref() {
+            if let Type::Borrow { elem: actual_inner, .. } = actual {
+                return match actual_inner.as_ref() {
+                    Type::Array(actual_elem, _) | Type::MutSlice(actual_elem) | Type::Slice(actual_elem) => expected_elem == actual_elem,
+                    _ => false,
+                };
+            }
+        }
+    }
+    if let Type::Borrow { elem: expected_inner, mutable: true } = expected {
+        if let Type::MutSlice(expected_elem) = expected_inner.as_ref() {
+            if let Type::Borrow { elem: actual_inner, mutable: true } = actual {
+                return match actual_inner.as_ref() {
+                    Type::Array(actual_elem, _) | Type::MutSlice(actual_elem) => expected_elem == actual_elem,
+                    _ => false,
+                };
+            }
+        }
+    }
+    if matches!(expected, Type::I32 | Type::I64 | Type::Bool | Type::Unit | Type::Str) {
+        if let Type::Borrow { elem, .. } = actual {
+            return **elem == *expected;
+        }
+    }
+    false
 }
 
 pub fn array_element_type(typ: &Type) -> Option<Type> {
-    match typ {
+    match peel_borrow(typ) {
         Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => Some((**elem).clone()),
         _ => None,
     }
 }
 
-fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>) -> Result<()> {
+fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>, allow_borrow: bool) -> Result<()> {
     match typ {
-        Type::Tuple(items) => {
-            for item in items { validate_type(item, enums)?; }
+        Type::Borrow { elem, .. } => {
+            if !allow_borrow {
+                return err(format!(
+                    "type error: second-class borrow {} is only allowed in function parameters and local let bindings",
+                    typ.canonical_name()
+                ));
+            }
+            if matches!(elem.as_ref(), Type::Borrow { .. }) {
+                return err(format!("type error: nested borrow {} is not supported", typ.canonical_name()));
+            }
+            validate_type(elem, enums, false)?;
         }
-        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => validate_type(elem, enums)?,
+        Type::Tuple(items) => {
+            for item in items { validate_type(item, enums, false)?; }
+        }
+        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => validate_type(elem, enums, false)?,
         Type::Record(fields) => {
-            for (_, item) in fields { validate_type(item, enums)?; }
+            for (_, item) in fields { validate_type(item, enums, false)?; }
         }
         Type::Enum(name) if !enums.contains_key(name) => {
             return err(format!("type error: unknown enum type {name}"));
@@ -880,6 +951,61 @@ fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathElem {
+    Field(String),
+    Tuple(usize),
+    Index,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BorrowPlace {
+    root: String,
+    scope_depth: usize,
+    path: Vec<PathElem>,
+}
+
+impl BorrowPlace {
+    fn display_name(&self) -> String {
+        let mut out = self.root.clone();
+        for elem in &self.path {
+            match elem {
+                PathElem::Field(name) => {
+                    out.push('.');
+                    out.push_str(name);
+                }
+                PathElem::Tuple(index) => {
+                    out.push('.');
+                    out.push_str(&index.to_string());
+                }
+                PathElem::Index => out.push_str("[_]"),
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveBorrow {
+    place: BorrowPlace,
+    mutable: bool,
+}
+
+fn places_overlap(a: &BorrowPlace, b: &BorrowPlace) -> bool {
+    if a.root != b.root || a.scope_depth != b.scope_depth {
+        return false;
+    }
+    for (left, right) in a.path.iter().zip(b.path.iter()) {
+        match (left, right) {
+            (PathElem::Field(f1), PathElem::Field(f2)) if f1 != f2 => return false,
+            (PathElem::Tuple(i1), PathElem::Tuple(i2)) if i1 != i2 => return false,
+            (PathElem::Index, PathElem::Index) => return true,
+            _ => {}
+        }
+    }
+    true
 }
 
 pub struct TypeChecker<'a> {
@@ -934,7 +1060,7 @@ impl<'a> TypeChecker<'a> {
         for declaration in &module.enums {
             for variant in &declaration.variants {
                 if let Some(payload) = &variant.payload {
-                    validate_type(payload, &enums)?;
+                    validate_type(payload, &enums, false)?;
                 }
             }
         }
@@ -945,9 +1071,9 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             for param in &f.params {
-                validate_type(&param.typ, &enums)?;
+                validate_type(&param.typ, &enums, true)?;
             }
-            validate_type(&f.return_type, &enums)?;
+            validate_type(&f.return_type, &enums, false)?;
             if functions.insert(f.name.clone(), Signature {
                 params: f.params.iter().map(|p| p.typ.clone()).collect(),
                 result: f.return_type.clone(),
@@ -968,12 +1094,13 @@ impl<'a> TypeChecker<'a> {
 
     fn check_function(&self, f: &Function) -> Result<()> {
         let mut env = vec![HashMap::new()];
+        let mut borrows = vec![Vec::new()];
         for p in &f.params {
             if env.last_mut().unwrap().insert(p.name.clone(), (p.typ.clone(), false)).is_some() {
                 return err(format!("type error in {}: duplicate parameter {}", f.name, p.name));
             }
         }
-        let body_type = self.check_block(&f.body, &mut env, f)?;
+        let body_type = self.check_block(&f.body, &mut env, &mut borrows, f)?;
         if body_type != Type::Never && !types_compatible(&f.return_type, &body_type) {
             return err(format!(
                 "type error in {}: body returns {}, declared return type is {}",
@@ -987,20 +1114,189 @@ impl<'a> TypeChecker<'a> {
         env.iter().rev().find_map(|scope| scope.get(name).cloned())
     }
 
-    fn check_block(&self, block: &Block, env: &mut Vec<HashMap<String, (Type, bool)>>, f: &Function) -> Result<Type> {
+    fn lookup_with_depth(&self, env: &[HashMap<String, (Type, bool)>], name: &str) -> Option<(Type, bool, usize)> {
+        for (depth, scope) in env.iter().enumerate().rev() {
+            if let Some((typ, mutable)) = scope.get(name) {
+                return Some((typ.clone(), *mutable, depth));
+            }
+        }
+        None
+    }
+
+    fn extract_place(&self, expr: &Expr, env: &[HashMap<String, (Type, bool)>]) -> Option<BorrowPlace> {
+        match expr {
+            Expr::Var(name) => {
+                let (_, _, depth) = self.lookup_with_depth(env, name)?;
+                Some(BorrowPlace { root: name.clone(), scope_depth: depth, path: Vec::new() })
+            }
+            Expr::Field(base, field) => {
+                let mut place = self.extract_place(base, env)?;
+                place.path.push(PathElem::Field(field.clone()));
+                Some(place)
+            }
+            Expr::TupleIndex(base, index) => {
+                let mut place = self.extract_place(base, env)?;
+                place.path.push(PathElem::Tuple(*index));
+                Some(place)
+            }
+            Expr::Index(base, _) => {
+                let mut place = self.extract_place(base, env)?;
+                place.path.push(PathElem::Index);
+                Some(place)
+            }
+            _ => None,
+        }
+    }
+
+    fn check_can_read(&self, place: &BorrowPlace, borrows: &[Vec<ActiveBorrow>], f: &Function) -> Result<()> {
+        for scope in borrows {
+            for active in scope {
+                if active.mutable && places_overlap(&active.place, place) {
+                    return err(format!(
+                        "type error in {}: cannot read {} while {} is mutably borrowed",
+                        f.name, place.display_name(), active.place.display_name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_can_mutate(&self, place: &BorrowPlace, borrows: &[Vec<ActiveBorrow>], f: &Function) -> Result<()> {
+        for scope in borrows {
+            for active in scope {
+                if places_overlap(&active.place, place) {
+                    return err(format!(
+                        "type error in {}: cannot mutate {} while {} is borrowed",
+                        f.name, place.display_name(), active.place.display_name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_can_shared_borrow(&self, place: &BorrowPlace, borrows: &[Vec<ActiveBorrow>], f: &Function) -> Result<()> {
+        for scope in borrows {
+            for active in scope {
+                if active.mutable && places_overlap(&active.place, place) {
+                    return err(format!(
+                        "type error in {}: cannot immutably borrow {} while {} is mutably borrowed",
+                        f.name, place.display_name(), active.place.display_name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_can_mut_borrow(&self, place: &BorrowPlace, borrows: &[Vec<ActiveBorrow>], f: &Function) -> Result<()> {
+        for scope in borrows {
+            for active in scope {
+                if places_overlap(&active.place, place) {
+                    if active.mutable {
+                        return err(format!(
+                            "type error in {}: cannot mutably borrow {} more than once at a time (conflicts with {})",
+                            f.name, place.display_name(), active.place.display_name()
+                        ));
+                    }
+                    return err(format!(
+                        "type error in {}: cannot mutably borrow {} while {} is already borrowed",
+                        f.name, place.display_name(), active.place.display_name()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_place_mutability(
+        &self,
+        expr: &Expr,
+        env: &mut Vec<HashMap<String, (Type, bool)>>,
+        borrows: &mut Vec<Vec<ActiveBorrow>>,
+        f: &Function,
+    ) -> Result<()> {
+        match expr {
+            Expr::Var(name) => {
+                let Some((typ, mutable, _)) = self.lookup_with_depth(env, name) else {
+                    return err(format!("type error in {}: unknown variable {name}", f.name));
+                };
+                match typ {
+                    Type::Borrow { mutable: true, .. } => Ok(()),
+                    Type::Borrow { mutable: false, .. } => {
+                        err(format!("type error in {}: cannot mutably borrow through immutable borrow {name}", f.name))
+                    }
+                    _ if mutable => Ok(()),
+                    _ => err(format!("type error in {}: cannot mutably borrow immutable variable {name}", f.name)),
+                }
+            }
+            Expr::Field(base, _) | Expr::TupleIndex(base, _) => {
+                self.check_place_mutability(base, env, borrows, f)
+            }
+            Expr::Index(base, _) => {
+                self.check_place_mutability(base, env, borrows, f)?;
+                let base_type = self.check_expr_mode(base, env, borrows, f, false)?;
+                if matches!(peel_borrow(&base_type), Type::Slice(_) | Type::Str) {
+                    return err(format!(
+                        "type error in {}: cannot mutably borrow element of immutable {}",
+                        f.name, peel_borrow(&base_type).as_str()
+                    ));
+                }
+                Ok(())
+            }
+            _ => err(format!("type error in {}: borrow target must be a variable, field, or array element", f.name)),
+        }
+    }
+
+    fn check_block(
+        &self,
+        block: &Block,
+        env: &mut Vec<HashMap<String, (Type, bool)>>,
+        borrows: &mut Vec<Vec<ActiveBorrow>>,
+        f: &Function,
+    ) -> Result<Type> {
         env.push(HashMap::new());
+        borrows.push(Vec::new());
         let mut result = Type::Unit;
         for stmt in block {
             match stmt {
                 Stmt::Let { name, typ, expr, mutable, .. } => {
-                    let expr_type = self.check_expr(expr, env, f)?;
                     if let Some(annotation) = typ {
-                        validate_type(annotation, &self.enums)?;
+                        validate_type(annotation, &self.enums, true)?;
                     }
+                    borrows.push(Vec::new());
+                    let expr_type_res = self.check_expr(expr, env, borrows, f);
+                    let temp_borrows = borrows.pop().unwrap();
+                    let expr_type = expr_type_res?;
                     let resolved = typ.clone().unwrap_or_else(|| expr_type.clone());
                     if !types_compatible(&resolved, &expr_type) {
                         return err(format!("type error in {}: let {name} is {}, initializer is {}",
                             f.name, resolved.as_str(), expr_type.as_str()));
+                    }
+                    if matches!(resolved, Type::Borrow { .. }) {
+                        if *mutable {
+                            return err(format!("type error in {}: borrow binding {name} cannot be declared mutable", f.name));
+                        }
+                        if !temp_borrows.is_empty() {
+                            borrows.last_mut().unwrap().extend(temp_borrows);
+                        } else if let Some(place) = self.extract_place(expr, env) {
+                            let is_mut = matches!(resolved, Type::Borrow { mutable: true, .. });
+                            if is_mut {
+                                self.check_can_mut_borrow(&place, borrows, f)?;
+                            } else {
+                                self.check_can_shared_borrow(&place, borrows, f)?;
+                            }
+                            borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: is_mut });
+                        }
+                    } else if matches!(resolved, Type::Slice(_))
+                        && temp_borrows.is_empty()
+                        && matches!(expr_type, Type::Array(_, _) | Type::MutSlice(_) | Type::Borrow { .. })
+                    {
+                        if let Some(place) = self.extract_place(expr, env) {
+                            self.check_can_shared_borrow(&place, borrows, f)?;
+                            borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: false });
+                        }
                     }
                     if env.last().unwrap().contains_key(name) {
                         return err(format!("type error in {}: duplicate local {name}", f.name));
@@ -1009,13 +1305,21 @@ impl<'a> TypeChecker<'a> {
                     result = Type::Unit;
                 }
                 Stmt::Assign { name, expr } => {
-                    let Some((typ, mutable)) = self.lookup(env, name) else {
+                    let Some((typ, mutable, depth)) = self.lookup_with_depth(env, name) else {
                         return err(format!("type error in {}: unknown variable {name}", f.name));
                     };
+                    if matches!(typ, Type::Borrow { .. }) {
+                        return err(format!("type error in {}: cannot reassign borrow variable {name}", f.name));
+                    }
                     if !mutable {
                         return err(format!("type error in {}: cannot assign immutable variable {name}", f.name));
                     }
-                    let expr_type = self.check_expr(expr, env, f)?;
+                    borrows.push(Vec::new());
+                    let expr_type_res = self.check_expr(expr, env, borrows, f);
+                    borrows.pop();
+                    let expr_type = expr_type_res?;
+                    let place = BorrowPlace { root: name.clone(), scope_depth: depth, path: Vec::new() };
+                    self.check_can_mutate(&place, borrows, f)?;
                     if !types_compatible(&typ, &expr_type) {
                         return err(format!("type error in {}: assignment to {name} expects {}, got {}",
                             f.name, typ.as_str(), expr_type.as_str()));
@@ -1023,7 +1327,10 @@ impl<'a> TypeChecker<'a> {
                     result = Type::Unit;
                 }
                 Stmt::Return(expr) => {
-                    let expr_type = self.check_expr(expr, env, f)?;
+                    borrows.push(Vec::new());
+                    let expr_type_res = self.check_expr(expr, env, borrows, f);
+                    borrows.pop();
+                    let expr_type = expr_type_res?;
                     if expr_type != Type::Never && !types_compatible(&f.return_type, &expr_type) {
                         return err(format!("type error in {}: return expects {}, got {}",
                             f.name, f.return_type.as_str(), expr_type.as_str()));
@@ -1031,38 +1338,71 @@ impl<'a> TypeChecker<'a> {
                     result = Type::Never;
                 }
                 Stmt::ExprStmt(expr) => {
-                    self.check_expr(expr, env, f)?;
+                    borrows.push(Vec::new());
+                    let res = self.check_expr(expr, env, borrows, f);
+                    borrows.pop();
+                    res?;
                     result = Type::Unit;
                 }
                 Stmt::FinalExpr(expr) => {
-                    result = self.check_expr(expr, env, f)?;
+                    borrows.push(Vec::new());
+                    let res = self.check_expr(expr, env, borrows, f);
+                    borrows.pop();
+                    result = res?;
                 }
                 Stmt::IndexAssign { array, index, expr } => {
-                    if let Expr::Var(name) = array {
-                        if let Some((_, false)) = self.lookup(env, name) {
-                            return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
+                    let array_type = self.check_expr_mode(array, env, borrows, f, false)?;
+                    let element_type = match &array_type {
+                        Type::Borrow { mutable: false, .. } => {
+                            return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
                         }
-                    }
-                    let array_type = self.check_expr(array, env, f)?;
-                    let Some(element_type) = array_element_type(&array_type).filter(|_| matches!(array_type, Type::Array(_, _) | Type::MutSlice(_))) else {
-                        return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.as_str()));
+                        Type::Borrow { elem, mutable: true } => {
+                            let Some(elem_type) = array_element_type(elem).filter(|_| matches!(elem.as_ref(), Type::Array(_, _) | Type::MutSlice(_))) else {
+                                return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.canonical_name()));
+                            };
+                            elem_type
+                        }
+                        Type::Array(_, _) | Type::MutSlice(_) => {
+                            if let Expr::Var(name) = array {
+                                if let Some((_, false)) = self.lookup(env, name) {
+                                    return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
+                                }
+                            }
+                            array_element_type(&array_type).unwrap()
+                        }
+                        _ => {
+                            return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.as_str()));
+                        }
                     };
-                    let index_type = self.check_expr(index, env, f)?;
-                    if index_type != Type::I32 {
+                    if let Some(mut place) = self.extract_place(array, env) {
+                        place.path.push(PathElem::Index);
+                        self.check_can_mutate(&place, borrows, f)?;
+                    }
+                    borrows.push(Vec::new());
+                    let index_type_res = self.check_expr(index, env, borrows, f);
+                    borrows.pop();
+                    let index_type = index_type_res?;
+                    if *peel_borrow(&index_type) != Type::I32 {
                         return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
                     }
-                    let value_type = self.check_expr(expr, env, f)?;
+                    borrows.push(Vec::new());
+                    let value_type_res = self.check_expr(expr, env, borrows, f);
+                    borrows.pop();
+                    let value_type = value_type_res?;
                     if !types_compatible(&element_type, &value_type) {
                         return err(format!("type error in {}: array element assignment expects {}, got {}", f.name, element_type.as_str(), value_type.as_str()));
                     }
                     result = Type::Unit;
                 }
                 Stmt::While { cond, body } => {
-                    let cond_type = self.check_expr(cond, env, f)?;
-                    if cond_type != Type::Bool {
+                    borrows.push(Vec::new());
+                    let cond_type_res = self.check_expr(cond, env, borrows, f);
+                    borrows.pop();
+                    let cond_type = cond_type_res?;
+                    if *peel_borrow(&cond_type) != Type::Bool {
                         return err(format!("type error in {}: while condition must be bool, got {}", f.name, cond_type.as_str()));
                     }
-                    self.check_block(body, env, f)?;
+                    self.check_block(body, env, borrows, f)?;
                     result = Type::Unit;
                 }
                 Stmt::Break | Stmt::Continue => {
@@ -1070,11 +1410,34 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        borrows.pop();
         env.pop();
         Ok(result)
     }
 
-    fn check_expr(&self, expr: &Expr, env: &mut Vec<HashMap<String, (Type, bool)>>, f: &Function) -> Result<Type> {
+    fn check_expr(
+        &self,
+        expr: &Expr,
+        env: &mut Vec<HashMap<String, (Type, bool)>>,
+        borrows: &mut Vec<Vec<ActiveBorrow>>,
+        f: &Function,
+    ) -> Result<Type> {
+        self.check_expr_mode(expr, env, borrows, f, true)
+    }
+
+    fn check_expr_mode(
+        &self,
+        expr: &Expr,
+        env: &mut Vec<HashMap<String, (Type, bool)>>,
+        borrows: &mut Vec<Vec<ActiveBorrow>>,
+        f: &Function,
+        check_read: bool,
+    ) -> Result<Type> {
+        if check_read && matches!(expr, Expr::Var(_) | Expr::Field(_, _) | Expr::TupleIndex(_, _) | Expr::Index(_, _)) {
+            if let Some(place) = self.extract_place(expr, env) {
+                self.check_can_read(&place, borrows, f)?;
+            }
+        }
         match expr {
             Expr::IntLit(_) => Ok(Type::I32),
             Expr::I64Lit(_) => Ok(Type::I64),
@@ -1087,9 +1450,24 @@ impl<'a> TypeChecker<'a> {
                     err(format!("type error in {}: unknown variable {name}", f.name))
                 }
             }
+            Expr::Borrow { target, mutable } => {
+                let target_type = self.check_expr_mode(target, env, borrows, f, false)?;
+                let Some(place) = self.extract_place(target, env) else {
+                    return err(format!("type error in {}: borrow target must be a variable, field, or array element", f.name));
+                };
+                if *mutable {
+                    self.check_place_mutability(target, env, borrows, f)?;
+                    self.check_can_mut_borrow(&place, borrows, f)?;
+                    borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: true });
+                } else {
+                    self.check_can_shared_borrow(&place, borrows, f)?;
+                    borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: false });
+                }
+                Ok(Type::Borrow { elem: Box::new(peel_borrow(&target_type).clone()), mutable: *mutable })
+            }
             Expr::Unary(op, inner) => {
-                let inner_type = self.check_expr(inner, env, f)?;
-                match (op.as_str(), &inner_type) {
+                let inner_type = self.check_expr(inner, env, borrows, f)?;
+                match (op.as_str(), peel_borrow(&inner_type)) {
                     ("-", Type::I32) => Ok(Type::I32),
                     ("-", Type::I64) => Ok(Type::I64),
                     ("!", Type::Bool) => Ok(Type::Bool),
@@ -1097,30 +1475,32 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Binary(op, left, right) => {
-                let lt = self.check_expr(left, env, f)?;
-                let rt = self.check_expr(right, env, f)?;
+                let lt = self.check_expr(left, env, borrows, f)?;
+                let rt = self.check_expr(right, env, borrows, f)?;
+                let lp = peel_borrow(&lt);
+                let rp = peel_borrow(&rt);
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
-                        if lt == rt && matches!(lt, Type::I32 | Type::I64) { Ok(lt.clone()) } else {
+                        if lp == rp && matches!(lp, Type::I32 | Type::I64) { Ok(lp.clone()) } else {
                             err(format!("type error in {}: arithmetic requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
                     }
                     "<" | "<=" | ">" | ">=" => {
-                        if lt == rt && matches!(lt, Type::I32 | Type::I64) { Ok(Type::Bool) } else {
+                        if lp == rp && matches!(lp, Type::I32 | Type::I64) { Ok(Type::Bool) } else {
                             err(format!("type error in {}: comparison requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
                     }
                     "==" | "!=" => {
-                        if lt != rt {
+                        if lp != rp {
                             err(format!("type error in {}: equality operands differ: {} and {}", f.name, lt.as_str(), rt.as_str()))
-                        } else if matches!(lt, Type::I32 | Type::I64 | Type::Bool | Type::Str) {
+                        } else if matches!(lp, Type::I32 | Type::I64 | Type::Bool | Type::Str) {
                             Ok(Type::Bool)
                         } else {
                             err(format!("type error in {}: equality is not implemented for {}", f.name, lt.as_str()))
                         }
                     }
                     "&&" | "||" => {
-                        if lt == Type::Bool && rt == Type::Bool { Ok(Type::Bool) } else {
+                        if *lp == Type::Bool && *rp == Type::Bool { Ok(Type::Bool) } else {
                             err(format!("type error in {}: logical operators require bool operands", f.name))
                         }
                     }
@@ -1128,131 +1508,21 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Call(name, args) => {
-                if name == "tuple" {
-                    if args.len() < 2 {
-                        return err(format!("type error in {}: tuple expects at least two elements", f.name));
-                    }
-                    let mut items = Vec::new();
-                    for arg in args {
-                        items.push(self.check_expr(arg, env, f)?);
-                    }
-                    return Ok(Type::Tuple(items));
-                }
-                if name == "i64" || name == "i32" {
-                    if args.len() != 1 {
-                        return err(format!("type error in {}: {name} expects exactly one integer argument", f.name));
-                    }
-                    let actual = self.check_expr(&args[0], env, f)?;
-                    let expected = if name == "i64" { Type::I32 } else { Type::I64 };
-                    if actual != expected {
-                        return err(format!("type error in {}: {name} conversion expects {}, got {}", f.name, expected.as_str(), actual.as_str()));
-                    }
-                    return Ok(if name == "i64" { Type::I64 } else { Type::I32 });
-                }
-                if name == "substring" {
-                    if args.len() != 3 {
-                        return err(format!("type error in {}: substring expects string, start, and length arguments", f.name));
-                    }
-                    let string_type = self.check_expr(&args[0], env, f)?;
-                    if string_type != Type::Str {
-                        return err(format!("type error in {}: substring first argument must be str, got {}", f.name, string_type.as_str()));
-                    }
-                    for (index, arg) in args[1..].iter().enumerate() {
-                        let actual = self.check_expr(arg, env, f)?;
-                        if actual != Type::I32 {
-                            return err(format!("type error in {}: substring argument {} must be i32, got {}", f.name, index + 2, actual.as_str()));
-                        }
-                    }
-                    return Ok(Type::Str);
-                }
-                if name == "byte_string" {
-                    if args.len() != 1 {
-                        return err(format!("type error in {}: byte_string expects exactly one i32 byte argument", f.name));
-                    }
-                    let actual = self.check_expr(&args[0], env, f)?;
-                    if actual != Type::I32 {
-                        return err(format!("type error in {}: byte_string argument must be i32, got {}", f.name, actual.as_str()));
-                    }
-                    return Ok(Type::Str);
-                }
-                if name == "bytepack" {
-                    if args.len() != 1 {
-                        return err(format!("type error in {}: bytepack expects exactly one i32 slice argument", f.name));
-                    }
-                    let actual = self.check_expr(&args[0], env, f)?;
-                    let Some(element) = array_element_type(&actual) else {
-                        return err(format!("type error in {}: bytepack expects array or slice memory, got {}", f.name, actual.as_str()));
-                    };
-                    if element != Type::I32 {
-                        return err(format!("type error in {}: bytepack elements must be i32, got {}", f.name, element.as_str()));
-                    }
-                    return Ok(Type::Str);
-                }
-                if name == "concat" {
-                    if args.len() != 2 {
-                        return err(format!("type error in {}: concat expects exactly two string arguments", f.name));
-                    }
-                    for (index, arg) in args.iter().enumerate() {
-                        let actual = self.check_expr(arg, env, f)?;
-                        if actual != Type::Str {
-                            return err(format!("type error in {}: concat argument {} must be str, got {}", f.name, index + 1, actual.as_str()));
-                        }
-                    }
-                    return Ok(Type::Str);
-                }
-                if name == "array" {
-                    if args.len() != 2 {
-                        return err(format!("type error in {}: array expects length and initial element arguments", f.name));
-                    }
-                    let len_type = self.check_expr(&args[0], env, f)?;
-                    if len_type != Type::I32 {
-                        return err(format!("type error in {}: array length must be i32, got {}", f.name, len_type.as_str()));
-                    }
-                    let element_type = self.check_expr(&args[1], env, f)?;
-                    return Ok(Type::MutSlice(Box::new(element_type)));
-                }
-                if name == "len" {
-                    if args.len() != 1 {
-                        return err(format!("type error in {}: len expects exactly one array argument", f.name));
-                    }
-                    let array_type = self.check_expr(&args[0], env, f)?;
-                    if array_element_type(&array_type).is_none() && array_type != Type::Str {
-                        return err(format!("type error in {}: len expects an array, slice, or string, got {}", f.name, array_type.as_str()));
-                    }
-                    return Ok(Type::I32);
-                }
-                let Some(sig) = self.functions.get(name) else {
-                    return err(format!("type error in {}: unknown function {name}", f.name));
-                };
-                if args.len() != sig.params.len() {
-                    return err(format!("type error in {}: {name} expects {} args, got {}", f.name, sig.params.len(), args.len()));
-                }
-                for effect in &sig.effects {
-                    if !f.effects.contains(effect) {
-                        return err(format!(
-                            "type error in {}: call to {name} requires effect {effect}, but {} only declares {}",
-                            f.name,
-                            f.name,
-                            if f.effects.is_empty() { "no effects".to_string() } else { f.effects.join(",") }
-                        ));
-                    }
-                }
-                for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
-                    let actual = self.check_expr(arg, env, f)?;
-                    if !types_compatible(expected, &actual) {
-                        return err(format!("type error in {}: argument {} to {name} expects {}, got {}",
-                            f.name, index + 1, expected.as_str(), actual.as_str()));
-                    }
-                }
-                Ok(sig.result.clone())
+                borrows.push(Vec::new());
+                let call_result = self.check_call(name, args, env, borrows, f);
+                borrows.pop();
+                call_result
             }
             Expr::ArrayLit(items) => {
                 if items.is_empty() {
                     return err(format!("type error in {}: empty array literals cannot infer an element type", f.name));
                 }
-                let element_type = self.check_expr(&items[0], env, f)?;
+                let element_type = self.check_expr(&items[0], env, borrows, f)?;
+                if matches!(element_type, Type::Borrow { .. }) {
+                    return err(format!("type error in {}: second-class borrow cannot be stored in an array", f.name));
+                }
                 for item in &items[1..] {
-                    let item_type = self.check_expr(item, env, f)?;
+                    let item_type = self.check_expr(item, env, borrows, f)?;
                     if item_type != element_type {
                         return err(format!("type error in {}: array elements have types {} and {}", f.name, element_type.as_str(), item_type.as_str()));
                     }
@@ -1265,16 +1535,20 @@ impl<'a> TypeChecker<'a> {
                     if typed_fields.iter().any(|(existing, _)| existing == name) {
                         return err(format!("type error in {}: duplicate record field {name}", f.name));
                     }
-                    let typ = self.check_expr(value, env, f)?;
+                    let typ = self.check_expr(value, env, borrows, f)?;
+                    if matches!(typ, Type::Borrow { .. }) {
+                        return err(format!("type error in {}: second-class borrow cannot be stored in record field {name}", f.name));
+                    }
                     typed_fields.push((name.clone(), typ));
                 }
                 typed_fields.sort_by(|a, b| a.0.cmp(&b.0));
                 Ok(Type::Record(typed_fields))
             }
             Expr::Field(record, field) => {
-                let record_type = self.check_expr(record, env, f)?;
+                let record_type = self.check_expr_mode(record, env, borrows, f, false)?;
+                let peeled = peel_borrow(&record_type);
                 let type_name = record_type.canonical_name();
-                let Type::Record(fields) = record_type else {
+                let Type::Record(fields) = peeled else {
                     return err(format!("type error in {}: field access requires a record, got {}", f.name, type_name));
                 };
                 let Some((_, typ)) = fields.iter().find(|(name, _)| name == field) else {
@@ -1283,9 +1557,10 @@ impl<'a> TypeChecker<'a> {
                 Ok(typ.clone())
             }
             Expr::TupleIndex(tuple, field) => {
-                let tuple_type = self.check_expr(tuple, env, f)?;
+                let tuple_type = self.check_expr_mode(tuple, env, borrows, f, false)?;
+                let peeled = peel_borrow(&tuple_type);
                 let type_name = tuple_type.canonical_name();
-                let Type::Tuple(items) = tuple_type else {
+                let Type::Tuple(items) = peeled else {
                     return err(format!("type error in {}: field access requires a tuple, got {}", f.name, type_name));
                 };
                 if *field >= items.len() {
@@ -1294,16 +1569,16 @@ impl<'a> TypeChecker<'a> {
                 Ok(items[*field].clone())
             }
             Expr::Index(array, index) => {
-                let array_type = self.check_expr(array, env, f)?;
-                let element_type = if array_type == Type::Str {
+                let array_type = self.check_expr_mode(array, env, borrows, f, false)?;
+                let element_type = if *peel_borrow(&array_type) == Type::Str {
                     Type::I32
                 } else if let Some(element_type) = array_element_type(&array_type) {
                     element_type
                 } else {
                     return err(format!("type error in {}: indexing requires an array, slice, or string, got {}", f.name, array_type.as_str()));
                 };
-                let index_type = self.check_expr(index, env, f)?;
-                if index_type != Type::I32 {
+                let index_type = self.check_expr(index, env, borrows, f)?;
+                if *peel_borrow(&index_type) != Type::I32 {
                     return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
                 }
                 Ok(element_type)
@@ -1317,7 +1592,10 @@ impl<'a> TypeChecker<'a> {
                 };
                 match (&declared.payload, payload) {
                     (Some(expected), Some(actual)) => {
-                        let actual_type = self.check_expr(actual, env, f)?;
+                        let actual_type = self.check_expr(actual, env, borrows, f)?;
+                        if matches!(actual_type, Type::Borrow { .. }) {
+                            return err(format!("type error in {}: second-class borrow cannot be stored in enum variant {enum_name}::{variant}", f.name));
+                        }
                         if !types_compatible(expected, &actual_type) {
                             return err(format!("type error in {}: variant {enum_name}::{variant} expects {}, got {}", f.name, expected.as_str(), actual_type.as_str()));
                         }
@@ -1333,67 +1611,81 @@ impl<'a> TypeChecker<'a> {
                 Ok(Type::Enum(enum_name.clone()))
             }
             Expr::Match(scrutinee, arms) => {
-                let scrutinee_type = self.check_expr(scrutinee, env, f)?;
-                let type_name = scrutinee_type.canonical_name();
-                let Type::Enum(enum_name) = scrutinee_type else {
-                    return err(format!("type error in {}: match requires an enum, got {}", f.name, type_name));
-                };
-                let declaration = self.enums.get(&enum_name).expect("validated enum type").clone();
-                let mut seen = HashSet::new();
-                let mut result: Option<Type> = None;
-                for arm in arms {
-                    if arm.enum_name != enum_name {
-                        return err(format!("type error in {}: match arm {}::{} does not match scrutinee enum {}", f.name, arm.enum_name, arm.variant, enum_name));
-                    }
-                    if !seen.insert(arm.variant.clone()) {
-                        return err(format!("type error in {}: duplicate match arm {}", f.name, arm.variant));
-                    }
-                    let Some(variant) = declaration.variants.iter().find(|item| item.name == arm.variant) else {
-                        return err(format!("type error in {}: enum {} has no variant {}", f.name, enum_name, arm.variant));
+                borrows.push(Vec::new());
+                let res = (|| -> Result<Type> {
+                    let scrutinee_type = self.check_expr(scrutinee, env, borrows, f)?;
+                    let type_name = scrutinee_type.canonical_name();
+                    let Type::Enum(enum_name) = peel_borrow(&scrutinee_type).clone() else {
+                        return err(format!("type error in {}: match requires an enum, got {}", f.name, type_name));
                     };
-                    match (&variant.payload, &arm.binding) {
-                        (Some(_), None) => {
-                            return err(format!("type error in {}: match arm {}::{} must bind its payload", f.name, enum_name, arm.variant));
+                    let declaration = self.enums.get(&enum_name).expect("validated enum type").clone();
+                    let mut seen = HashSet::new();
+                    let mut result: Option<Type> = None;
+                    for arm in arms {
+                        if arm.enum_name != enum_name {
+                            return err(format!("type error in {}: match arm {}::{} does not match scrutinee enum {}", f.name, arm.enum_name, arm.variant, enum_name));
                         }
-                        (None, Some(_)) => {
-                            return err(format!("type error in {}: match arm {}::{} has no payload to bind", f.name, enum_name, arm.variant));
+                        if !seen.insert(arm.variant.clone()) {
+                            return err(format!("type error in {}: duplicate match arm {}", f.name, arm.variant));
                         }
-                        _ => {}
-                    }
-                    env.push(HashMap::new());
-                    if let (Some(payload), Some(binding)) = (&variant.payload, &arm.binding) {
-                        env.last_mut().unwrap().insert(binding.clone(), (payload.clone(), false));
-                    }
-                    let arm_type = self.check_block(&arm.body, env, f);
-                    env.pop();
-                    let arm_type = arm_type?;
-                    if arm_type != Type::Never {
-                        if let Some(existing) = &result {
-                            if *existing != arm_type {
-                                return err(format!("type error in {}: match arms return {} and {}", f.name, existing.as_str(), arm_type.as_str()));
+                        let Some(variant) = declaration.variants.iter().find(|item| item.name == arm.variant) else {
+                            return err(format!("type error in {}: enum {} has no variant {}", f.name, enum_name, arm.variant));
+                        };
+                        match (&variant.payload, &arm.binding) {
+                            (Some(_), None) => {
+                                return err(format!("type error in {}: match arm {}::{} must bind its payload", f.name, enum_name, arm.variant));
                             }
-                        } else {
-                            result = Some(arm_type);
+                            (None, Some(_)) => {
+                                return err(format!("type error in {}: match arm {}::{} has no payload to bind", f.name, enum_name, arm.variant));
+                            }
+                            _ => {}
+                        }
+                        env.push(HashMap::new());
+                        if let (Some(payload), Some(binding)) = (&variant.payload, &arm.binding) {
+                            env.last_mut().unwrap().insert(binding.clone(), (payload.clone(), false));
+                        }
+                        let arm_type = self.check_block(&arm.body, env, borrows, f);
+                        env.pop();
+                        let arm_type = arm_type?;
+                        if matches!(arm_type, Type::Borrow { .. }) {
+                            return err(format!("type error in {}: second-class borrow cannot escape a match arm", f.name));
+                        }
+                        if arm_type != Type::Never {
+                            if let Some(existing) = &result {
+                                if *existing != arm_type {
+                                    return err(format!("type error in {}: match arms return {} and {}", f.name, existing.as_str(), arm_type.as_str()));
+                                }
+                            } else {
+                                result = Some(arm_type);
+                            }
                         }
                     }
-                }
-                if seen.len() != declaration.variants.len() {
-                    let missing = declaration.variants.iter()
-                        .filter(|variant| !seen.contains(&variant.name))
-                        .map(|variant| variant.name.clone())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return err(format!("type error in {}: non-exhaustive match on {}; missing {}", f.name, enum_name, missing));
-                }
-                Ok(result.unwrap_or(Type::Never))
+                    if seen.len() != declaration.variants.len() {
+                        let missing = declaration.variants.iter()
+                            .filter(|variant| !seen.contains(&variant.name))
+                            .map(|variant| variant.name.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return err(format!("type error in {}: non-exhaustive match on {}; missing {}", f.name, enum_name, missing));
+                    }
+                    Ok(result.unwrap_or(Type::Never))
+                })();
+                borrows.pop();
+                res
             }
             Expr::If(cond, then_block, else_block) => {
-                let cond_type = self.check_expr(cond, env, f)?;
-                if cond_type != Type::Bool {
+                borrows.push(Vec::new());
+                let cond_type_res = self.check_expr(cond, env, borrows, f);
+                borrows.pop();
+                let cond_type = cond_type_res?;
+                if *peel_borrow(&cond_type) != Type::Bool {
                     return err(format!("type error in {}: if condition must be bool, got {}", f.name, cond_type.as_str()));
                 }
-                let tt = self.check_block(then_block, env, f)?;
-                let et = self.check_block(else_block, env, f)?;
+                let tt = self.check_block(then_block, env, borrows, f)?;
+                let et = self.check_block(else_block, env, borrows, f)?;
+                if matches!(tt, Type::Borrow { .. }) || matches!(et, Type::Borrow { .. }) {
+                    return err(format!("type error in {}: second-class borrow cannot escape an if expression", f.name));
+                }
                 if tt == et { Ok(tt) }
                 else if tt == Type::Never { Ok(et) }
                 else if et == Type::Never { Ok(tt) }
@@ -1402,6 +1694,163 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+    }
+
+    fn check_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        env: &mut Vec<HashMap<String, (Type, bool)>>,
+        borrows: &mut Vec<Vec<ActiveBorrow>>,
+        f: &Function,
+    ) -> Result<Type> {
+        if name == "tuple" {
+            if args.len() < 2 {
+                return err(format!("type error in {}: tuple expects at least two elements", f.name));
+            }
+            let mut items = Vec::new();
+            for arg in args {
+                let item = self.check_expr(arg, env, borrows, f)?;
+                if matches!(item, Type::Borrow { .. }) {
+                    return err(format!("type error in {}: second-class borrow cannot be stored in a tuple", f.name));
+                }
+                items.push(item);
+            }
+            return Ok(Type::Tuple(items));
+        }
+        if name == "i64" || name == "i32" {
+            if args.len() != 1 {
+                return err(format!("type error in {}: {name} expects exactly one integer argument", f.name));
+            }
+            let actual = self.check_expr(&args[0], env, borrows, f)?;
+            let expected = if name == "i64" { Type::I32 } else { Type::I64 };
+            if *peel_borrow(&actual) != expected {
+                return err(format!("type error in {}: {name} conversion expects {}, got {}", f.name, expected.as_str(), actual.as_str()));
+            }
+            return Ok(if name == "i64" { Type::I64 } else { Type::I32 });
+        }
+        if name == "substring" {
+            if args.len() != 3 {
+                return err(format!("type error in {}: substring expects string, start, and length arguments", f.name));
+            }
+            let string_type = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&string_type) != Type::Str {
+                return err(format!("type error in {}: substring first argument must be str, got {}", f.name, string_type.as_str()));
+            }
+            for (index, arg) in args[1..].iter().enumerate() {
+                let actual = self.check_expr(arg, env, borrows, f)?;
+                if *peel_borrow(&actual) != Type::I32 {
+                    return err(format!("type error in {}: substring argument {} must be i32, got {}", f.name, index + 2, actual.as_str()));
+                }
+            }
+            return Ok(Type::Str);
+        }
+        if name == "byte_string" {
+            if args.len() != 1 {
+                return err(format!("type error in {}: byte_string expects exactly one i32 byte argument", f.name));
+            }
+            let actual = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&actual) != Type::I32 {
+                return err(format!("type error in {}: byte_string argument must be i32, got {}", f.name, actual.as_str()));
+            }
+            return Ok(Type::Str);
+        }
+        if name == "bytepack" {
+            if args.len() != 1 {
+                return err(format!("type error in {}: bytepack expects exactly one i32 slice argument", f.name));
+            }
+            let actual = self.check_expr(&args[0], env, borrows, f)?;
+            let Some(element) = array_element_type(&actual) else {
+                return err(format!("type error in {}: bytepack expects array or slice memory, got {}", f.name, actual.as_str()));
+            };
+            if element != Type::I32 {
+                return err(format!("type error in {}: bytepack elements must be i32, got {}", f.name, element.as_str()));
+            }
+            return Ok(Type::Str);
+        }
+        if name == "concat" {
+            if args.len() != 2 {
+                return err(format!("type error in {}: concat expects exactly two string arguments", f.name));
+            }
+            for (index, arg) in args.iter().enumerate() {
+                let actual = self.check_expr(arg, env, borrows, f)?;
+                if *peel_borrow(&actual) != Type::Str {
+                    return err(format!("type error in {}: concat argument {} must be str, got {}", f.name, index + 1, actual.as_str()));
+                }
+            }
+            return Ok(Type::Str);
+        }
+        if name == "array" {
+            if args.len() != 2 {
+                return err(format!("type error in {}: array expects length and initial element arguments", f.name));
+            }
+            let len_type = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&len_type) != Type::I32 {
+                return err(format!("type error in {}: array length must be i32, got {}", f.name, len_type.as_str()));
+            }
+            let element_type = self.check_expr(&args[1], env, borrows, f)?;
+            if matches!(element_type, Type::Borrow { .. }) {
+                return err(format!("type error in {}: second-class borrow cannot be stored in an array", f.name));
+            }
+            return Ok(Type::MutSlice(Box::new(element_type)));
+        }
+        if name == "len" {
+            if args.len() != 1 {
+                return err(format!("type error in {}: len expects exactly one array argument", f.name));
+            }
+            let array_type = self.check_expr(&args[0], env, borrows, f)?;
+            if array_element_type(&array_type).is_none() && *peel_borrow(&array_type) != Type::Str {
+                return err(format!("type error in {}: len expects an array, slice, or string, got {}", f.name, array_type.as_str()));
+            }
+            return Ok(Type::I32);
+        }
+        let Some(sig) = self.functions.get(name) else {
+            return err(format!("type error in {}: unknown function {name}", f.name));
+        };
+        if args.len() != sig.params.len() {
+            return err(format!("type error in {}: {name} expects {} args, got {}", f.name, sig.params.len(), args.len()));
+        }
+        for effect in &sig.effects {
+            if !f.effects.contains(effect) {
+                return err(format!(
+                    "type error in {}: call to {name} requires effect {effect}, but {} only declares {}",
+                    f.name,
+                    f.name,
+                    if f.effects.is_empty() { "no effects".to_string() } else { f.effects.join(",") }
+                ));
+            }
+        }
+        for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
+            let actual = self.check_expr(arg, env, borrows, f)?;
+            if !types_compatible(expected, &actual) {
+                return err(format!("type error in {}: argument {} to {name} expects {}, got {}",
+                    f.name, index + 1, expected.canonical_name(), actual.canonical_name()));
+            }
+            if !matches!(arg, Expr::Borrow { .. }) {
+                match expected {
+                    Type::Borrow { mutable, .. } => {
+                        if let Some(place) = self.extract_place(arg, env) {
+                            if *mutable {
+                                self.check_can_mut_borrow(&place, borrows, f)?;
+                            } else {
+                                self.check_can_shared_borrow(&place, borrows, f)?;
+                            }
+                            borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: *mutable });
+                        }
+                    }
+                    Type::Slice(_) => {
+                        if matches!(actual, Type::Array(_, _) | Type::MutSlice(_) | Type::Borrow { .. }) {
+                            if let Some(place) = self.extract_place(arg, env) {
+                                self.check_can_shared_borrow(&place, borrows, f)?;
+                                borrows.last_mut().unwrap().push(ActiveBorrow { place, mutable: false });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(sig.result.clone())
     }
 }
 
@@ -1418,6 +1867,7 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
         }
         match expr {
             Expr::Unary(_, inner) => exprs(inner, loop_depth, function_name),
+            Expr::Borrow { target, .. } => exprs(target, loop_depth, function_name),
             Expr::Binary(_, left, right) => {
                 exprs(left, loop_depth, function_name)?;
                 exprs(right, loop_depth, function_name)
@@ -1712,6 +2162,7 @@ fn fold_constant_block(block: &mut Block, evaluator: &mut ConstEvaluator) {
 fn collect_expr_calls(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Unary(_, inner) => collect_expr_calls(inner, out),
+        Expr::Borrow { target, .. } => collect_expr_calls(target, out),
         Expr::Binary(_, left, right) => {
             collect_expr_calls(left, out);
             collect_expr_calls(right, out);
@@ -2461,7 +2912,9 @@ impl<'a> WasmFunctionCompiler<'a> {
 
     fn lookup(&self, name: &str) -> (usize, Type, bool) {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) { return value.clone(); }
+            if let Some((index, typ, mutable)) = scope.get(name) {
+                return (*index, peel_borrow(typ).clone(), *mutable);
+            }
         }
         panic!("internal wasm backend error: unbound variable {name}")
     }
@@ -2473,6 +2926,7 @@ impl<'a> WasmFunctionCompiler<'a> {
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::Str,
             Expr::Var(name) => self.lookup(name).1,
+            Expr::Borrow { target, .. } => self.infer_expr(target),
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr(inner) },
             Expr::ArrayLit(items) => {
                 let elem = items.first().map(|item| self.infer_expr(item)).unwrap_or(Type::I32);
@@ -2689,6 +3143,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(uleb(index as u64));
                 out
             }
+            Expr::Borrow { target, .. } => self.encode_expr(target),
             Expr::Unary(op, inner) => {
                 let mut out = self.encode_expr(inner);
                 match op.as_str() {
@@ -2972,6 +3427,7 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
                 if !out.contains(value) { out.push(value.clone()); }
             }
             Expr::Unary(_, inner) => exprs(inner, out),
+            Expr::Borrow { target, .. } => exprs(target, out),
             Expr::Binary(_, left, right) => {
                 exprs(left, out);
                 exprs(right, out);
@@ -3025,6 +3481,7 @@ pub fn module_uses_function(module: &ModuleAst, wanted: &str) -> bool {
         match expr {
             Expr::Call(name, args) => name == wanted || args.iter().any(|arg| exprs(arg, wanted)),
             Expr::Unary(_, inner) => exprs(inner, wanted),
+            Expr::Borrow { target, .. } => exprs(target, wanted),
             Expr::Binary(_, left, right) => exprs(left, wanted) || exprs(right, wanted),
             Expr::If(cond, then_block, else_block) => exprs(cond, wanted) || block(then_block, wanted) || block(else_block, wanted),
             Expr::ArrayLit(items) => items.iter().any(|item| exprs(item, wanted)),
@@ -3072,7 +3529,7 @@ fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
 }
 
 fn wasm_valtype(typ: &Type) -> u8 {
-    match typ {
+    match peel_borrow(typ) {
         Type::I64 => 0x7e,
         _ => 0x7f,
     }
@@ -3271,6 +3728,7 @@ pub fn canonical_expr(expr: &Expr) -> String {
                 canonical_block(&arm.body)
             )).collect::<Vec<_>>().join(",")
         ),
+        Expr::Borrow { target, mutable } => format!("[\"borrow\",{mutable},{}]", canonical_expr(target)),
     }
 }
 

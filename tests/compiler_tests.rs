@@ -1612,3 +1612,388 @@ fn sqlite_codebase_ingests_content_addressed_definitions() {
     let _ = fs::remove_file(&db);
     assert_eq!(name, "main");
 }
+
+#[test]
+fn borrows_allow_multiple_shared_borrows_and_lexical_release() {
+    let module = parse(r#"
+fn sum_pair(a: &[i32; 3], b: &[i32]) -> i32 {
+    a[0] + b[2]
+}
+fn main() -> i32 {
+    let mut xs = [10, 20, 30];
+    let first = if true {
+        let r1 = &xs;
+        let r2 = &xs;
+        sum_pair(r1, r2)
+    } else {
+        0
+    };
+    xs[0] = 2;
+    let m = &mut xs;
+    m[2] = first;
+    m[0] + m[2]
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
+fn borrows_allow_mutable_borrow_mutation_and_coercions() {
+    let module = parse(r#"
+fn bump_first(xs: &mut [mut i32], delta: i32) -> i32 {
+    xs[0] = xs[0] + delta;
+    xs[0]
+}
+fn read_first(xs: &[i32]) -> i32 {
+    xs[0]
+}
+fn main() -> i32 {
+    let mut fixed = [10, 20, 30];
+    let mut dynamic = array(2, 5);
+    let a = bump_first(&mut fixed, 7);
+    let b = bump_first(&mut dynamic, 3);
+    let c = read_first(&fixed);
+    let d = read_first(&mut dynamic);
+    a + b + c + d
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
+fn borrows_allow_disjoint_record_and_tuple_fields() {
+    let module = parse(r#"
+fn add_refs(a: &mut i32, b: &mut i32) -> i32 {
+    a + b
+}
+fn main() -> i32 {
+    let mut rec = { left: 10, right: 12 };
+    let rl = &mut rec.left;
+    let rr = &mut rec.right;
+    let sum_rec = rl + rr;
+    let mut pair = tuple(8, 12);
+    let sum_pair = add_refs(&mut pair.0, &mut pair.1);
+    sum_rec + sum_pair
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
+fn borrows_allow_sequential_mut_borrows_in_calls_and_loops() {
+    let module = parse(r#"
+fn inc(xs: &mut [i32; 2]) -> i32 {
+    xs[0] = xs[0] + 1;
+    xs[0]
+}
+fn main() -> i32 {
+    let mut xs = [0, 1];
+    let mut i = 0;
+    while i < 5 {
+        let _v = inc(&mut xs);
+        i = i + 1;
+    }
+    let _x = inc(&mut xs);
+    inc(&mut xs)
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+}
+
+#[test]
+fn borrows_reject_double_mutable_borrow_in_scope_and_calls() {
+    let in_scope = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let r1 = &mut xs;
+    let r2 = &mut xs;
+    r1[0] + r2[0]
+}
+"#).unwrap();
+    let err1 = typecheck(&in_scope).unwrap_err().to_string();
+    assert!(err1.contains("cannot mutably borrow xs more than once"), "{err1}");
+
+    let in_call = parse(r#"
+fn both(a: &mut [i32; 3], b: &mut [i32; 3]) -> i32 { a[0] + b[0] }
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    both(&mut xs, &mut xs)
+}
+"#).unwrap();
+    let err2 = typecheck(&in_call).unwrap_err().to_string();
+    assert!(err2.contains("cannot mutably borrow xs more than once"), "{err2}");
+
+    let aliased_param = parse(r#"
+fn both(a: &mut [i32; 3], b: &mut [i32; 3]) -> i32 { a[0] + b[0] }
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let r = &mut xs;
+    both(r, r)
+}
+"#).unwrap();
+    let err3 = typecheck(&aliased_param).unwrap_err().to_string();
+    assert!(err3.contains("while r is mutably borrowed"), "{err3}");
+}
+
+#[test]
+fn borrows_reject_shared_and_mutable_overlap() {
+    let shared_then_mut = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let r = &xs;
+    let m = &mut xs;
+    r[0] + m[0]
+}
+"#).unwrap();
+    let err1 = typecheck(&shared_then_mut).unwrap_err().to_string();
+    assert!(err1.contains("cannot mutably borrow xs while xs is already borrowed"), "{err1}");
+
+    let mut_then_shared = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let m = &mut xs;
+    let r = &xs;
+    m[0] + r[0]
+}
+"#).unwrap();
+    let err2 = typecheck(&mut_then_shared).unwrap_err().to_string();
+    assert!(err2.contains("cannot immutably borrow xs while xs is mutably borrowed"), "{err2}");
+
+    let call_slice_and_mut = parse(r#"
+fn mix(a: [i32], b: &mut [i32; 3]) -> i32 { a[0] + b[0] }
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    mix(xs, &mut xs)
+}
+"#).unwrap();
+    let err3 = typecheck(&call_slice_and_mut).unwrap_err().to_string();
+    assert!(err3.contains("cannot mutably borrow xs while xs is already borrowed"), "{err3}");
+}
+
+#[test]
+fn borrows_reject_owner_access_while_borrowed() {
+    let read_while_mut = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let m = &mut xs;
+    let v = xs[0];
+    m[0] + v
+}
+"#).unwrap();
+    let err1 = typecheck(&read_while_mut).unwrap_err().to_string();
+    assert!(err1.contains("cannot read xs[_] while xs is mutably borrowed"), "{err1}");
+
+    let mutate_while_shared = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let r = &xs;
+    xs[0] = 9;
+    r[0]
+}
+"#).unwrap();
+    let err2 = typecheck(&mutate_while_shared).unwrap_err().to_string();
+    assert!(err2.contains("cannot mutate xs[_] while xs is borrowed"), "{err2}");
+
+    let assign_local_while_borrowed = parse(r#"
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &x;
+    x = 2;
+    r
+}
+"#).unwrap();
+    let err3 = typecheck(&assign_local_while_borrowed).unwrap_err().to_string();
+    assert!(err3.contains("cannot mutate x while x is borrowed"), "{err3}");
+}
+
+#[test]
+fn borrows_reject_mutating_immutable_place_or_borrow() {
+    let mut_borrow_immut_var = parse(r#"
+fn main() -> i32 {
+    let x = 1;
+    let r = &mut x;
+    r
+}
+"#).unwrap();
+    let err1 = typecheck(&mut_borrow_immut_var).unwrap_err().to_string();
+    assert!(err1.contains("cannot mutably borrow immutable variable x"), "{err1}");
+
+    let write_through_shared = parse(r#"
+fn bad(xs: &[i32; 3]) -> i32 {
+    xs[0] = 1;
+    xs[0]
+}
+fn main() -> i32 {
+    let xs = [0, 0, 0];
+    bad(&xs)
+}
+"#).unwrap();
+    let err2 = typecheck(&write_through_shared).unwrap_err().to_string();
+    assert!(err2.contains("cannot mutate elements through immutable borrow"), "{err2}");
+
+    let upgrade_shared_borrow = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let r = &xs;
+    let m = &mut r;
+    m[0]
+}
+"#).unwrap();
+    let err3 = typecheck(&upgrade_shared_borrow).unwrap_err().to_string();
+    assert!(err3.contains("cannot mutably borrow through immutable borrow r"), "{err3}");
+}
+
+#[test]
+fn borrows_reject_conservative_array_index_aliasing_and_overlapping_fields() {
+    let array_indices = parse(r#"
+fn main() -> i32 {
+    let mut xs = [1, 2, 3];
+    let a = &mut xs[0];
+    let b = &mut xs[1];
+    a + b
+}
+"#).unwrap();
+    let err1 = typecheck(&array_indices).unwrap_err().to_string();
+    assert!(err1.contains("cannot mutably borrow xs[_] more than once"), "{err1}");
+
+    let parent_and_field = parse(r#"
+fn main() -> i32 {
+    let mut rec = { left: 1, right: 2 };
+    let whole = &mut rec;
+    let part = &mut rec.left;
+    whole.right + part
+}
+"#).unwrap();
+    let err2 = typecheck(&parent_and_field).unwrap_err().to_string();
+    assert!(err2.contains("cannot mutably borrow rec.left more than once"), "{err2}");
+
+    let same_field = parse(r#"
+fn main() -> i32 {
+    let mut rec = { left: 1, right: 2 };
+    let a = &mut rec.left;
+    let b = &mut rec.left;
+    a + b
+}
+"#).unwrap();
+    let err3 = typecheck(&same_field).unwrap_err().to_string();
+    assert!(err3.contains("cannot mutably borrow rec.left more than once"), "{err3}");
+}
+
+#[test]
+fn borrows_reject_second_class_escapes() {
+    let return_borrow = parse("fn bad(x: &i32) -> &i32 { x }\nfn main() -> i32 { 0 }\n").unwrap();
+    let err1 = typecheck(&return_borrow).unwrap_err().to_string();
+    assert!(err1.contains("second-class borrow"), "{err1}");
+
+    let record_borrow = parse(r#"
+fn main() -> i32 {
+    let x = 1;
+    let rec = { r: &x };
+    rec.r
+}
+"#).unwrap();
+    let err2 = typecheck(&record_borrow).unwrap_err().to_string();
+    assert!(err2.contains("second-class borrow cannot be stored in record field"), "{err2}");
+
+    let array_borrow = parse(r#"
+fn main() -> i32 {
+    let x = 1;
+    let xs = [&x];
+    xs[0]
+}
+"#).unwrap();
+    let err3 = typecheck(&array_borrow).unwrap_err().to_string();
+    assert!(err3.contains("second-class borrow cannot be stored in an array"), "{err3}");
+
+    let tuple_borrow = parse(r#"
+fn main() -> i32 {
+    let x = 1;
+    let pair = tuple(&x, 2);
+    pair.0
+}
+"#).unwrap();
+    let err4 = typecheck(&tuple_borrow).unwrap_err().to_string();
+    assert!(err4.contains("second-class borrow cannot be stored in a tuple"), "{err4}");
+
+    let if_escape = parse(r#"
+fn main() -> i32 {
+    let a = [1, 2];
+    let b = [3, 4];
+    let r = if true { &a } else { &b };
+    r[0]
+}
+"#).unwrap();
+    let err5 = typecheck(&if_escape).unwrap_err().to_string();
+    assert!(err5.contains("second-class borrow cannot escape an if expression"), "{err5}");
+
+    let nested_borrow = parse("fn bad(x: & &i32) -> i32 { x }\nfn main() -> i32 { 0 }\n").unwrap();
+    let err6 = typecheck(&nested_borrow).unwrap_err().to_string();
+    assert!(err6.contains("nested borrow"), "{err6}");
+
+    let mut_borrow_binding = parse(r#"
+fn main() -> i32 {
+    let x = 1;
+    let mut r = &x;
+    r
+}
+"#).unwrap();
+    let err7 = typecheck(&mut_borrow_binding).unwrap_err().to_string();
+    assert!(err7.contains("borrow binding r cannot be declared mutable"), "{err7}");
+}
+
+#[test]
+fn borrows_execute_natively_validate_wasm_and_execute_llvm() {
+    let source = r#"
+fn add_into(xs: &mut [mut i32], idx: i32, delta: i32) -> i32 {
+    xs[idx] = xs[idx] + delta;
+    xs[idx]
+}
+fn sum_slice(xs: &[i32]) -> i32 {
+    let mut i = 0;
+    let mut total = 0;
+    while i < len(xs) {
+        total = total + xs[i];
+        i = i + 1;
+    }
+    total
+}
+fn read_record(r: &{ left: i32, right: i32 }) -> i32 {
+    r.left + r.right
+}
+fn main() -> i32 {
+    let mut xs = [10, 12, 5];
+    let _a = add_into(&mut xs, 0, 5);
+    let _b = add_into(&mut xs, 2, 3);
+    let rec = { left: 4, right: 3 };
+    let rec_sum = read_record(&rec);
+    sum_slice(&xs) + rec_sum
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    // WASM validation smoke test
+    let wasm = compile_wasm(&module).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+
+    // Native x86-64 execution smoke test
+    let native_path = temp_path("borrows-native");
+    write_native_executable(&module, &native_path).unwrap();
+    let native_status = run_executable(&native_path);
+    let _ = fs::remove_file(&native_path);
+    assert_eq!(native_status.code(), Some(42));
+
+    // LLVM IR emission smoke test (and native execution when clang is installed)
+    let llvm_ir = compile_llvm_ir(&module).unwrap();
+    assert!(llvm_ir.contains("define internal i32 @heme_add_into(i8*"));
+    assert!(llvm_ir.contains("define internal i32 @heme_sum_slice(i8*"));
+    assert!(llvm_ir.contains("define internal i32 @heme_read_record(i8*"));
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let llvm_path = temp_path("borrows-llvm");
+        write_llvm_executable(&module, &llvm_path).unwrap();
+        let llvm_status = run_executable(&llvm_path);
+        let _ = fs::remove_file(&llvm_path);
+        let _ = fs::remove_file(llvm_path.with_extension("ll"));
+        assert_eq!(llvm_status.code(), Some(42));
+    }
+}
