@@ -111,6 +111,31 @@ fn main() -> i32 {
     let _ = fs::remove_file(path.with_extension("ll"));
 }
 
+
+#[test]
+fn llvm_backend_executes_records_tuples_and_composite_arrays() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let module = parse(r#"
+fn pair(x: i32) -> (i32, i64, str) { tuple(x, 40i64, "hi") }
+fn main() -> i32 {
+  let p: (i32, i64, str) = pair(5);
+  let record = { len: 3, wide: 30i64, kind: 7, tag: "id", start: 20 };
+  let records = [{ v: 2 }, { v: 5 }];
+  let pairs = [tuple(3, 4i64), tuple(5, 6i64)];
+  record.kind + i32(record.wide) + len(record.tag) + records[1].v + pairs[0].0 + i32(p.1)
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-composites");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    assert_eq!(status.code(), Some(87));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+}
+
 #[test]
 fn llvm_backend_executes_args_strings_and_console_output() {
     if Command::new("clang").arg("--version").output().is_err() {

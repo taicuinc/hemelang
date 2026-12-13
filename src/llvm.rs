@@ -16,7 +16,13 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
         Type::I32 => Ok("i32"),
         Type::I64 => Ok("i64"),
         Type::Bool => Ok("i1"),
-        Type::Str | Type::Array(_, _) | Type::Slice(_) | Type::MutSlice(_) => Ok("i8*"),
+        Type::Str
+        | Type::Array(_, _)
+        | Type::Slice(_)
+        | Type::MutSlice(_)
+        | Type::Tuple(_)
+        | Type::Record(_)
+        | Type::Enum(_) => Ok("i8*"),
         Type::Unit => Ok("void"),
         other => err(format!(
             "llvm backend does not yet support {} values",
@@ -29,7 +35,13 @@ fn zero_value(typ: &Type) -> Result<&'static str> {
     match typ {
         Type::I32 | Type::I64 => Ok("0"),
         Type::Bool => Ok("false"),
-        Type::Str | Type::Array(_, _) | Type::Slice(_) | Type::MutSlice(_) => Ok("null"),
+        Type::Str
+        | Type::Array(_, _)
+        | Type::Slice(_)
+        | Type::MutSlice(_)
+        | Type::Tuple(_)
+        | Type::Record(_)
+        | Type::Enum(_) => Ok("null"),
         other => err(format!(
             "llvm backend cannot zero-initialize {}",
             other.as_str()
@@ -262,6 +274,13 @@ impl<'m> FunctionCompiler<'m> {
                     }
                     return Ok(Type::MutSlice(Box::new(self.infer_expr(&args[1])?)));
                 }
+                if name == "tuple" {
+                    return Ok(Type::Tuple(
+                        args.iter()
+                            .map(|arg| self.infer_expr(arg))
+                            .collect::<Result<Vec<_>>>()?,
+                    ));
+                }
                 if name == "arg" || name == "concat" || name == "substring" {
                     return Ok(Type::Str);
                 }
@@ -299,11 +318,34 @@ impl<'m> FunctionCompiler<'m> {
                 };
                 Ok(Type::Array(Box::new(self.infer_expr(first)?), items.len()))
             }
-            Expr::TupleIndex(_, _)
-            | Expr::RecordLit(_)
-            | Expr::Field(_, _)
-            | Expr::EnumConstruct { .. }
-            | Expr::Match(_, _) => err("llvm backend does not yet support composite data"),
+            Expr::TupleIndex(tuple, field) => {
+                let Type::Tuple(items) = self.infer_expr(tuple)? else {
+                    return err("llvm tuple access requires a tuple");
+                };
+                items.get(*field).cloned().ok_or_else(|| {
+                    CompileError(format!("llvm tuple field .{field} is out of range"))
+                })
+            }
+            Expr::RecordLit(fields) => {
+                let mut typed = Vec::new();
+                for (name, value) in fields {
+                    typed.push((name.clone(), self.infer_expr(value)?));
+                }
+                typed.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(Type::Record(typed))
+            }
+            Expr::Field(record, field) => {
+                let Type::Record(fields) = self.infer_expr(record)? else {
+                    return err("llvm field access requires a record");
+                };
+                fields
+                    .iter()
+                    .find(|(name, _)| name == field)
+                    .map(|(_, typ)| typ.clone())
+                    .ok_or_else(|| CompileError(format!("llvm record has no field {field}")))
+            }
+            Expr::EnumConstruct { .. }
+            | Expr::Match(_, _) => err("llvm backend does not yet support enums or matching"),
         }
     }
 
@@ -501,6 +543,104 @@ impl<'m> FunctionCompiler<'m> {
         Ok(raw)
     }
 
+    fn compile_composite_allocation(&mut self, fields: usize) -> Result<String> {
+        let byte_len = fields
+            .checked_mul(8)
+            .ok_or_else(|| CompileError("llvm composite allocation size overflow".to_string()))?;
+        let raw = self.fresh_temp();
+        self.emit(format!("{raw} = call noalias i8* @malloc(i64 {byte_len})"));
+        Ok(raw)
+    }
+
+    fn compile_composite_store(
+        &mut self,
+        composite: &str,
+        index: usize,
+        typ: &Type,
+        value: &str,
+    ) -> Result<()> {
+        let byteptr = self.fresh_temp();
+        let casted = self.fresh_temp();
+        let offset = index * 8;
+        self.emit(format!(
+            "{byteptr} = getelementptr i8, i8* {composite}, i64 {offset}"
+        ));
+        if Self::pointer_storage(typ) {
+            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
+            self.emit(format!("store i8* {value}, i8** {casted}"));
+            return Ok(());
+        }
+        match typ {
+            Type::I32 => {
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                self.emit(format!("store i32 {value}, i32* {casted}"));
+            }
+            Type::I64 => {
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
+                self.emit(format!("store i64 {value}, i64* {casted}"));
+            }
+            Type::Bool => {
+                let wide = self.fresh_temp();
+                self.emit(format!("{wide} = zext i1 {value} to i32"));
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                self.emit(format!("store i32 {wide}, i32* {casted}"));
+            }
+            other => {
+                return err(format!(
+                    "llvm composites cannot store {}",
+                    other.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_composite_load(
+        &mut self,
+        composite: &str,
+        index: usize,
+        typ: &Type,
+    ) -> Result<(String, Type)> {
+        let byteptr = self.fresh_temp();
+        let casted = self.fresh_temp();
+        let offset = index * 8;
+        self.emit(format!(
+            "{byteptr} = getelementptr i8, i8* {composite}, i64 {offset}"
+        ));
+        if Self::pointer_storage(typ) {
+            let temp = self.fresh_temp();
+            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
+            self.emit(format!("{temp} = load i8*, i8** {casted}"));
+            return Ok((temp, typ.clone()));
+        }
+        match typ {
+            Type::I32 => {
+                let temp = self.fresh_temp();
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                self.emit(format!("{temp} = load i32, i32* {casted}"));
+                Ok((temp, Type::I32))
+            }
+            Type::I64 => {
+                let temp = self.fresh_temp();
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
+                self.emit(format!("{temp} = load i64, i64* {casted}"));
+                Ok((temp, Type::I64))
+            }
+            Type::Bool => {
+                let raw = self.fresh_temp();
+                let temp = self.fresh_temp();
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
+                self.emit(format!("{raw} = load i32, i32* {casted}"));
+                self.emit(format!("{temp} = icmp ne i32 {raw}, 0"));
+                Ok((temp, Type::Bool))
+            }
+            other => err(format!(
+                "llvm composites cannot load {}",
+                other.as_str()
+            )),
+        }
+    }
+
     fn compile_bool_shortcircuit(
         &mut self,
         op: &str,
@@ -659,6 +799,16 @@ impl<'m> FunctionCompiler<'m> {
                     );
                 }
                 match name.as_str() {
+                    "tuple" => {
+                        let tuple = self.compile_composite_allocation(args.len())?;
+                        let mut types = Vec::new();
+                        for (index, arg) in args.iter().enumerate() {
+                            let value = self.compile_expr(arg)?;
+                            types.push(value.1.clone());
+                            self.compile_composite_store(&tuple, index, &value.1, &value.0)?;
+                        }
+                        return Ok((tuple, Type::Tuple(types)));
+                    }
                     "array" => {
                         if args.len() != 2 {
                             return err("array expects two arguments");
@@ -908,11 +1058,47 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 Ok((array, Type::Array(Box::new(element), items.len())))
             }
-            Expr::TupleIndex(_, _)
-            | Expr::RecordLit(_)
-            | Expr::Field(_, _)
-            | Expr::EnumConstruct { .. }
-            | Expr::Match(_, _) => err("llvm backend does not yet support composite data"),
+            Expr::TupleIndex(tuple, field) => {
+                let tuple_value = self.compile_expr(tuple)?;
+                let Type::Tuple(items) = tuple_value.1.clone() else {
+                    return err("llvm tuple access requires a tuple");
+                };
+                let Some(element) = items.get(*field).cloned() else {
+                    return err(format!("llvm tuple field .{field} is out of range"));
+                };
+                self.compile_composite_load(&tuple_value.0, *field, &element)
+            }
+            Expr::RecordLit(fields) => {
+                let mut evaluated = Vec::new();
+                for (name, value) in fields {
+                    let compiled = self.compile_expr(value)?;
+                    evaluated.push((name.clone(), compiled));
+                }
+                evaluated.sort_by(|a, b| a.0.cmp(&b.0));
+                let record = self.compile_composite_allocation(evaluated.len())?;
+                let mut typed = Vec::new();
+                for (index, (name, value)) in evaluated.iter().enumerate() {
+                    typed.push((name.clone(), value.1.clone()));
+                    self.compile_composite_store(&record, index, &value.1, &value.0)?;
+                }
+                Ok((record, Type::Record(typed)))
+            }
+            Expr::Field(record, field) => {
+                let record_value = self.compile_expr(record)?;
+                let Type::Record(fields) = record_value.1.clone() else {
+                    return err("llvm field access requires a record");
+                };
+                let Some((index, (_, element))) = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (name, _))| name == field)
+                else {
+                    return err(format!("llvm record has no field {field}"));
+                };
+                self.compile_composite_load(&record_value.0, index, element)
+            }
+            Expr::EnumConstruct { .. }
+            | Expr::Match(_, _) => err("llvm backend does not yet support enums or matching"),
         }
     }
 
