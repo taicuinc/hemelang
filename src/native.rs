@@ -1158,9 +1158,10 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_dynamic_array_alloc(&mut self, element_type: &Type, zero_initialized: bool) {
-        self.emit(b"\x48\x85\xc9"); // test rcx,rcx
+        self.emit(b"\x85\xc9"); // test ecx,ecx
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x89\xc9"); // mov ecx,ecx (zero-extend non-negative i32 length)
         self.emit(b"\x48\x89\xc8"); // mov rax,rcx
         self.emit(if type_width(element_type) == 8 { b"\x48\xc1\xe0\x03" } else { b"\x48\xc1\xe0\x02" }); // shl rax,log2(element width)
         self.emit(b"\x48\x83\xc0\x04"); // add rax,4

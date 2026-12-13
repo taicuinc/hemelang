@@ -2163,8 +2163,8 @@ fn main() -> i32 {
         let _ = fs::remove_file(llvm_bin.with_extension("ll"));
     }
 
-    // Negative length must still trap on both backends even with zero literal.
-    let neg_source = "fn main() -> i32 { let a = array(-1, 0); len(a) }";
+    // Negative length (including zero-extended wrapping i32) must still trap on both backends.
+    let neg_source = "fn main() -> i32 { let n = 2147483647 + 1; let a = array(n, 0); 0 }";
     let neg_mod = parse(neg_source).unwrap();
     typecheck(&neg_mod).unwrap();
 
