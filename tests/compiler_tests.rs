@@ -2968,7 +2968,8 @@ fn self_hosted_pipeline_and_canonical_parity() {
     assert_eq!(status.code(), Some(0));
     let llvm_ir = fs::read_to_string(&llvm_out).unwrap();
     assert!(llvm_ir.contains("target triple"));
-    assert!(llvm_ir.contains("define i32 @main("));
+    assert!(llvm_ir.contains("define void @heme_start("));
+    assert!(llvm_ir.contains("define internal i32 @heme_user_main()"));
 
     // 5. Assert byte-for-byte parity between selfhost/canonical.heme and Rust's canonical_module + codebase semantic_hash.
     let fixture_source = "\
