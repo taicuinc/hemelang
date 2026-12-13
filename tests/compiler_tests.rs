@@ -1497,7 +1497,7 @@ fn sqlite_codebase_ingests_enums_as_content_addressed_definitions() {
     let hashes = ingest_source(&conn, &source_path, source).unwrap();
     let kind: String = conn.query_row("SELECT kind FROM defs WHERE hash=?1", [hashes[0].clone()], |row| row.get(0)).unwrap();
     let name: String = conn.query_row("SELECT name FROM defs WHERE hash=?1", [hashes[0].clone()], |row| row.get(0)).unwrap();
-    let refs: i64 = conn.query_row("SELECT COUNT(*) FROM def_refs WHERE def_hash=?1 AND ref_name='Maybe'", [hashes[1].clone()], |row| row.get(0)).unwrap();
+    let refs: i64 = conn.query_row("SELECT COUNT(*) FROM def_refs WHERE def_hash=?1 AND ref_name='Maybe' AND edge_kind='type'", [hashes[1].clone()], |row| row.get(0)).unwrap();
     let _ = fs::remove_file(&db);
     assert_eq!(kind, "enum");
     assert_eq!(name, "Maybe");
@@ -1533,8 +1533,13 @@ fn canonical_effect_rows_normalize_order_and_duplicates() {
     let second = ingest_source(&conn, &source_path, "fn main() -> i32 with console, fs, console { 42 }\n").unwrap();
     let first_semantic: String = conn.query_row("SELECT semantic_hash FROM defs WHERE hash=?1", [first[0].clone()], |row| row.get(0)).unwrap();
     let second_semantic: String = conn.query_row("SELECT semantic_hash FROM defs WHERE hash=?1", [second[0].clone()], |row| row.get(0)).unwrap();
+    let first_effect_hash: String = conn.query_row("SELECT effect_hash FROM defs WHERE hash=?1", [first[0].clone()], |row| row.get(0)).unwrap();
+    let second_effect_hash: String = conn.query_row("SELECT effect_hash FROM defs WHERE hash=?1", [second[0].clone()], |row| row.get(0)).unwrap();
+    let effect_edges: i64 = conn.query_row("SELECT COUNT(*) FROM def_refs WHERE def_hash=?1 AND edge_kind='effect'", [first[0].clone()], |row| row.get(0)).unwrap();
     let _ = fs::remove_file(&db);
     assert_eq!(first_semantic, second_semantic);
+    assert_eq!(first_effect_hash, second_effect_hash);
+    assert_eq!(effect_edges, 2);
     let module = parse("fn main() -> i32 with fs, console, fs { 42 }\n").unwrap();
     assert_eq!(module.functions[0].effects, vec!["console".to_string(), "fs".to_string()]);
 }

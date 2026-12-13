@@ -58,7 +58,7 @@ The resulting native executable is not a Heme bytecode interpreter or wrapper bi
 
 - `src/compiler.rs` — lexer, parser, type checker, canonical AST, direct WASM emitter
 - `src/native.rs` — direct x86-64 Linux ELF machine-code emitter
-- `src/codebase.rs` — SQLite content-addressed definitions, worktrees, semantic merge prototype
+- `src/codebase.rs` — SQLite content-addressed definitions with typed dependency/effect edges, worktrees, semantic merge prototype
 - `src/main.rs` — command-line interface
 - `examples/` — Heme examples
 - `selfhost/` — compiler components being rewritten in Heme: lexer, parser, type/effect checker, initial native/LLVM backends, and stage1 drivers

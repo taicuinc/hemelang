@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS defs(
   kind TEXT NOT NULL,
   source TEXT NOT NULL,
   semantic_hash TEXT NOT NULL,
+  effect_hash TEXT NOT NULL DEFAULT '',
   type_signature TEXT NOT NULL,
   created_at REAL NOT NULL
 );
@@ -33,7 +34,8 @@ CREATE INDEX IF NOT EXISTS defs_name_idx ON defs(name);
 CREATE TABLE IF NOT EXISTS def_refs(
   def_hash TEXT NOT NULL,
   ref_name TEXT NOT NULL,
-  PRIMARY KEY(def_hash, ref_name)
+  edge_kind TEXT NOT NULL DEFAULT 'value',
+  PRIMARY KEY(def_hash, ref_name, edge_kind)
 );
 CREATE TABLE IF NOT EXISTS worktrees(
   name TEXT PRIMARY KEY,
@@ -51,12 +53,31 @@ CREATE TABLE IF NOT EXISTS merge_log(
 );
 "#;
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let query = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&query).map_err(|e| CompileError(e.to_string()))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|e| CompileError(e.to_string()))?;
+    let mut found = false;
+    for row in rows {
+        if row.map_err(|e| CompileError(e.to_string()))? == column {
+            found = true;
+        }
+    }
+    if !found {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])
+            .map_err(|e| CompileError(format!("failed to migrate {table}.{column}: {e}")))?;
+    }
+    Ok(())
+}
+
 pub fn connect(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| CompileError(format!("failed to create {}: {e}", parent.display())))?;
     }
     let conn = Connection::open(path).map_err(|e| CompileError(format!("failed to open {}: {e}", path.display())))?;
     conn.execute_batch(SCHEMA).map_err(|e| CompileError(format!("failed to initialize schema: {e}")))?;
+    ensure_column(&conn, "defs", "effect_hash", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(&conn, "def_refs", "edge_kind", "TEXT NOT NULL DEFAULT 'value'")?;
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
         .map_err(|e| CompileError(e.to_string()))?;
     if count == 0 {
@@ -79,6 +100,8 @@ pub fn type_signature(f: &Function) -> String {
 fn semantic_hash(f: &Function) -> String { sha256_text(&canonical_function(f)) }
 
 fn semantic_enum_hash(declaration: &EnumDecl) -> String { sha256_text(&canonical_enum(declaration)) }
+
+fn effect_hash(effects: &[String]) -> String { sha256_text(&effects.join(",")) }
 
 fn referenced_type_names(typ: &Type, names: &mut HashSet<String>) {
     match typ {
@@ -114,8 +137,7 @@ fn called_functions(f: &Function) -> HashSet<String> {
             }
             Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => walk_expr(tuple, names),
             Expr::RecordLit(fields) => for (_, value) in fields { walk_expr(value, names); },
-            Expr::EnumConstruct { enum_name, payload, .. } => {
-                names.insert(enum_name.clone());
+            Expr::EnumConstruct { payload, .. } => {
                 if let Some(payload) = payload { walk_expr(payload, names); }
             },
             Expr::Match(scrutinee, arms) => {
@@ -146,9 +168,71 @@ fn called_functions(f: &Function) -> HashSet<String> {
     }
     let mut names = HashSet::new();
     walk_block(&f.body, &mut names);
+    names.remove(&f.name);
+    names
+}
+
+fn type_dependencies(f: &Function) -> HashSet<String> {
+    fn walk_expr(expr: &Expr, names: &mut HashSet<String>) {
+        match expr {
+            Expr::Call(_, args) => for arg in args { walk_expr(arg, names); },
+            Expr::Binary(_, left, right) => {
+                walk_expr(left, names);
+                walk_expr(right, names);
+            }
+            Expr::Unary(_, inner) => walk_expr(inner, names),
+            Expr::If(cond, then_block, else_block) => {
+                walk_expr(cond, names);
+                walk_block(then_block, names);
+                walk_block(else_block, names);
+            }
+            Expr::ArrayLit(items) => for item in items { walk_expr(item, names); },
+            Expr::Index(array, index) => {
+                walk_expr(array, names);
+                walk_expr(index, names);
+            }
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => walk_expr(tuple, names),
+            Expr::RecordLit(fields) => for (_, value) in fields { walk_expr(value, names); },
+            Expr::EnumConstruct { enum_name, payload, .. } => {
+                names.insert(enum_name.clone());
+                if let Some(payload) = payload { walk_expr(payload, names); }
+            }
+            Expr::Match(scrutinee, arms) => {
+                walk_expr(scrutinee, names);
+                for arm in arms {
+                    names.insert(arm.enum_name.clone());
+                    walk_block(&arm.body, names);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
+        match stmt {
+            Stmt::Let { typ, expr, .. } => {
+                if let Some(typ) = typ { referenced_type_names(typ, names); }
+                walk_expr(expr, names);
+            }
+            Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => walk_expr(expr, names),
+            Stmt::While { cond, body } => {
+                walk_expr(cond, names);
+                walk_block(body, names);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                walk_expr(array, names);
+                walk_expr(index, names);
+                walk_expr(expr, names);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    fn walk_block(block: &[Stmt], names: &mut HashSet<String>) {
+        for stmt in block { walk_stmt(stmt, names); }
+    }
+    let mut names = HashSet::new();
+    walk_block(&f.body, &mut names);
     for param in &f.params { referenced_type_names(&param.typ, &mut names); }
     referenced_type_names(&f.return_type, &mut names);
-    names.remove(&f.name);
     names
 }
 
@@ -160,8 +244,8 @@ pub fn ingest_source(conn: &Connection, source_name: &Path, source: &str) -> Res
         let enum_source = &source[declaration.start..declaration.end];
         let content_hash = sha256_text(&(enum_source.to_string() + "\n" + &sem));
         conn.execute(
-            "INSERT OR IGNORE INTO defs(hash,name,kind,source,semantic_hash,type_signature,created_at) VALUES (?,?,?,?,?,?,?)",
-            params![content_hash, declaration.name, "enum", enum_source, sem, canonical_enum(declaration), now()],
+            "INSERT OR IGNORE INTO defs(hash,name,kind,source,semantic_hash,effect_hash,type_signature,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            params![content_hash, declaration.name, "enum", enum_source, sem, effect_hash(&[]), canonical_enum(declaration), now()],
         ).map_err(|e| CompileError(format!("failed to ingest {}: {e}", source_name.display())))?;
         let mut type_refs = HashSet::new();
         for variant in &declaration.variants {
@@ -170,8 +254,8 @@ pub fn ingest_source(conn: &Connection, source_name: &Path, source: &str) -> Res
         type_refs.remove(&declaration.name);
         for referenced in type_refs {
             conn.execute(
-                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name) VALUES (?,?)",
-                params![content_hash, referenced],
+                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name,edge_kind) VALUES (?,?,?)",
+                params![content_hash, referenced, "type"],
             ).map_err(|e| CompileError(e.to_string()))?;
         }
         hashes.push(content_hash);
@@ -181,13 +265,25 @@ pub fn ingest_source(conn: &Connection, source_name: &Path, source: &str) -> Res
         let fn_source = &source[f.start..f.end];
         let content_hash = sha256_text(&(fn_source.to_string() + "\n" + &sem));
         conn.execute(
-            "INSERT OR IGNORE INTO defs(hash,name,kind,source,semantic_hash,type_signature,created_at) VALUES (?,?,?,?,?,?,?)",
-            params![content_hash, f.name, "fn", fn_source, sem, type_signature(f), now()],
+            "INSERT OR IGNORE INTO defs(hash,name,kind,source,semantic_hash,effect_hash,type_signature,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            params![content_hash, f.name, "fn", fn_source, sem, effect_hash(&f.effects), type_signature(f), now()],
         ).map_err(|e| CompileError(format!("failed to ingest {}: {e}", source_name.display())))?;
         for called in called_functions(f) {
             conn.execute(
-                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name) VALUES (?,?)",
-                params![content_hash, called],
+                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name,edge_kind) VALUES (?,?,?)",
+                params![content_hash, called, "value"],
+            ).map_err(|e| CompileError(e.to_string()))?;
+        }
+        for referenced in type_dependencies(f) {
+            conn.execute(
+                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name,edge_kind) VALUES (?,?,?)",
+                params![content_hash, referenced, "type"],
+            ).map_err(|e| CompileError(e.to_string()))?;
+        }
+        for effect in &f.effects {
+            conn.execute(
+                "INSERT OR IGNORE INTO def_refs(def_hash,ref_name,edge_kind) VALUES (?,?,?)",
+                params![content_hash, effect, "effect"],
             ).map_err(|e| CompileError(e.to_string()))?;
         }
         hashes.push(content_hash);
