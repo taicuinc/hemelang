@@ -309,6 +309,9 @@ fn main() -> i32 { fib(10) }
         ("fn alpha(c: i32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
 fn main() -> i32 { if alpha(102) { 42 } else { 1 } }
 ", 42),
+        ("fn big(n: i64) -> i64 { n * 3i64 + 7i64 }
+fn main() -> i32 { i32(big(20i64) - 7i64) }
+", 60),
     ] {
         let input = temp_path("selfhost-llvm-input.heme");
         let ir = temp_path("selfhost-llvm-output.ll");
