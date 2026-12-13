@@ -1,0 +1,59 @@
+tir target=wasm32 ptr=4 types=9 enums=0
+t0 = i32 : size=4 align=4 val=i32 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t1 = i64 : size=8 align=8 val=i64 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t2 = bool : size=4 align=4 val=i1 stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t3 = str : size=4 align=4 val=ptr stride=1 tag=0 payload=4 heap=-1/4 offsets=[]
+t4 = unit : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t5 = never : size=0 align=1 val=void stride=0 tag=0 payload=0 heap=0/0 offsets=[]
+t6 = [i32] : size=4 align=4 val=ptr stride=4 tag=0 payload=4 heap=-1/4 offsets=[]
+t7 = [i32; 3] : size=4 align=4 val=ptr stride=4 tag=0 payload=4 heap=16/4 offsets=[]
+t8 = [i32; 4] : size=4 align=4 val=ptr stride=4 tag=0 payload=4 heap=20/4 offsets=[]
+elab funcs=2 locals=5 blocks=3 stmts=7 exprs=31 loops=1 arms=0
+f0 sum[l0] -> t0 = b1
+f1 main[] -> t0 = b2
+l0 xs: t6 param ptr f0
+l1 i: t0 let mut i32 f0
+l2 acc: t0 let mut i32 f0
+l3 small: t7 let ptr f1
+l4 large: t8 let ptr f1
+b0: t4 void [s2 s3] tail=-
+b1: t0 i32 [s0 s1 s4] tail=e14
+b2: t0 i32 [s5 s6] tail=e30
+s0 let l1 = e0
+s1 let l2 = e1
+s2 assign l2 = e10
+s3 assign l1 = e13
+s4 while loop0 e5 b0
+s5 let l3 = e18
+s6 let l4 = e23
+e0: t0 KI32 0
+e1: t0 KI32 0
+e2: t0 KLocal l1
+e3: t6 KLocal l0
+e4: t0 KIntrinsic Len [e3]
+e5: t2 KBinary LtI32 e2 e4
+e6: t0 KLocal l2
+e7: t6 KLocal l0
+e8: t0 KLocal l1
+e9: t0 KIndex e7 e8
+e10: t0 KBinary AddI32 e6 e9
+e11: t0 KLocal l1
+e12: t0 KI32 1
+e13: t0 KBinary AddI32 e11 e12
+e14: t0 KLocal l2
+e15: t0 KI32 1
+e16: t0 KI32 2
+e17: t0 KI32 3
+e18: t7 KArrayLit [e15 e16 e17]
+e19: t0 KI32 4
+e20: t0 KI32 5
+e21: t0 KI32 6
+e22: t0 KI32 7
+e23: t8 KArrayLit [e19 e20 e21 e22]
+e24: t7 KLocal l3
+e25: t6 KCoerce ArrayToSlice e24
+e26: t0 KCall f0 [e25]
+e27: t8 KLocal l4
+e28: t6 KCoerce ArrayToSlice e27
+e29: t0 KCall f0 [e28]
+e30: t0 KBinary AddI32 e26 e29

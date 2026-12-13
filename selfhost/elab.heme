@@ -1,15 +1,21 @@
-# Typed-IR elaborator, milestone T1: expressions and blocks.
+# Typed-IR elaborator (milestones T1 + T2).
 #
 # elaborate_module runs the existing checker first (so diagnostics are
-# unchanged), then lowers every function body into TIR: scalar literals,
+# unchanged), then lowers every function body into TIR. T1: scalar literals,
 # locals, unary/binary operators with opcodes resolved by type, calls,
 # intrinsics, `if`, `while`, `break`/`continue`, `let`, assignment and
-# `return`. Data expressions (array/tuple/record literals, indexing,
-# projections, variants, `match`) and index assignment belong to T2; they
-# stay as typed KOpaque/TOpaque placeholders whose type comes from the
-# checker. No backend consumes this yet.
+# `return`. T2: array literals and `array(n, x)`, slice coercions, indexing
+# (str index = byte load), tuples and records (fields in canonical order with
+# the source evaluation order kept in `order`), projections, enum variants
+# (tag = declaration index), `match` with one arm per tag in tag order, and
+# index assignment. No backend consumes this yet.
 import "typecheck";
 import "tir";
+
+# tag: variant index in declaration order; binding: LocalId or -1; body: BlockId.
+enum TArm {
+  TA({ binding: i32, body: i32, tag: i32 })
+}
 
 enum TExprKind {
   KI32(i32),
@@ -26,7 +32,13 @@ enum TExprKind {
   KIntrinsic({ op: i32, args: [mut i32] }),
   KCoerce({ kind: i32, arg: i32 }),
   KIf({ cond: i32, then_b: i32, else_b: i32 }),
-  KOpaque(i32)
+  KAggregate({ fields: [mut i32], order: [mut i32] }),
+  KProject({ base: i32, index: i32 }),
+  KArrayLit([mut i32]),
+  KArrayNew({ init: i32, len: i32 }),
+  KIndex({ base: i32, index: i32 }),
+  KVariant({ enum_id: i32, payload: i32, tag: i32 }),
+  KMatch({ arms: [mut TArm], scrut: i32 })
 }
 
 enum TExpr {
@@ -41,7 +53,7 @@ enum TStmt {
   TWhile({ loop_id: i32, cond: i32, body: i32 }),
   TBreak({ loop_id: i32 }),
   TContinue({ loop_id: i32 }),
-  TOpaque(i32)
+  TStore({ base: i32, index: i32, value: i32 })
 }
 
 # tail: ExprId of the final expression or -1. diverges: the block's type is never.
@@ -49,7 +61,7 @@ enum TBlock {
   TB({ stmts: [mut i32], tail: i32, ty: i32, val: ValKind, diverges: bool })
 }
 
-# kind: 0 param, 1 let.
+# kind: 0 param, 1 let, 2 match binding.
 enum TLocal {
   TL({ name: str, ty: i32, val: ValKind, kind: i32, mutable: bool, func: i32 })
 }
@@ -60,7 +72,7 @@ enum TFunc {
 
 # Builder is a mutable handle: each arena sits in a one-slot box so pushes
 # can grow it in place, and counts[] holds the arena sizes
-# (0 exprs, 1 stmts, 2 blocks, 3 locals, 4 funcs, 5 strings, 6 loops, 7 opaque).
+# (0 exprs, 1 stmts, 2 blocks, 3 locals, 4 funcs, 5 strings, 6 loops, 7 match arms).
 enum Builder {
   Bld({ module: [mut TirModule], exprs: [mut [mut TExpr]], stmts: [mut [mut TStmt]], blocks: [mut [mut TBlock]],
         locals: [mut [mut TLocal]], funcs: [mut [mut TFunc]], strings: [mut [mut str]], counts: [mut i32] })
@@ -85,6 +97,11 @@ enum ElabBlock {
   ElabBlockError(str)
 }
 
+enum ElabItems {
+  ElabItemsOk({ ids: [mut i32], nodes: [mut TypeNode] }),
+  ElabItemsError(str)
+}
+
 enum ElabList {
   ElabListOk([mut i32]),
   ElabListError(str)
@@ -97,8 +114,8 @@ enum TirResult {
 
 # ---- builder ----
 
-fn elab_none_expr() -> TExpr { TExpr::TE({ kind: TExprKind::KOpaque(0), ty: 0 - 1 }) }
-fn elab_none_stmt() -> TStmt { TStmt::TOpaque(0) }
+fn elab_none_expr() -> TExpr { TExpr::TE({ kind: TExprKind::KI32(0), ty: 0 - 1 }) }
+fn elab_none_stmt() -> TStmt { TStmt::TBreak({ loop_id: 0 - 1 }) }
 fn elab_none_block() -> TBlock { TBlock::TB({ diverges: false, stmts: array(0, 0), tail: 0 - 1, ty: 0 - 1, val: ValKind::VVoid }) }
 fn elab_none_local() -> TLocal { TLocal::TL({ func: 0 - 1, kind: 0, mutable: false, name: "", ty: 0 - 1, val: ValKind::VVoid }) }
 fn elab_none_func() -> TFunc { TFunc::TF({ body: 0 - 1, name: "", params: array(0, 0), ret: 0 - 1 }) }
@@ -308,7 +325,7 @@ fn elab_block_count(b: Builder) -> i32 { elab_count(b, 2) }
 fn elab_local_count(b: Builder) -> i32 { elab_count(b, 3) }
 fn elab_func_count(b: Builder) -> i32 { elab_count(b, 4) }
 fn elab_loop_count(b: Builder) -> i32 { elab_count(b, 6) }
-fn elab_opaque_count(b: Builder) -> i32 { elab_count(b, 7) }
+fn elab_arm_count(b: Builder) -> i32 { elab_count(b, 7) }
 
 fn elab_expr_kind(b: Builder, id: i32) -> TExprKind {
   match elab_exprs(b)[id] { TExpr::TE(e) => { e.kind } }
@@ -531,32 +548,31 @@ fn elab_intrinsic_ret(op: i32) -> TypeNode {
   if op == 7 || op == 9 { TypeNode::TUnit } else { TypeNode::TStr } } }
 }
 
-# Opaque (T2) expression codes.
-fn elab_opaque_name(code: i32) -> str {
-  if code == 1 { "Array" } else { if code == 2 { "Index" } else { if code == 3 { "TupleIndex" } else {
-  if code == 4 { "Record" } else { if code == 5 { "Field" } else { if code == 6 { "Variant" } else {
-  if code == 7 { "Match" } else { if code == 8 { "ArrayNew" } else { if code == 9 { "TupleNew" } else { "IndexAssign" } } } } } } } } }
+# Like lookup_variant, the last duplicate wins.
+fn elab_variant_tag(m: TirModule, enum_id: i32, name: str) -> i32 {
+  let mut found = 0 - 1;
+  let mut i = 0;
+  while i < tir_variant_count(m, enum_id) {
+    if tir_variant_name(m, enum_id, i) == name { found = i; } else {
+    };
+    i = i + 1;
+  }
+  found
 }
 
-fn elab_opaque_code(expr: ExprNode) -> i32 {
-  match expr {
-    ExprNode::EArray(x) => { 1 }
-    ExprNode::EIndex(x) => { 2 }
-    ExprNode::ETupleIndex(x) => { 3 }
-    ExprNode::ERecord(x) => { 4 }
-    ExprNode::EField(x) => { 5 }
-    ExprNode::EEnumConstruct(x) => { 6 }
-    ExprNode::EMatch(x) => { 7 }
-    ExprNode::ECall(x) => { if x.name == "array" { 8 } else { 9 } }
-    ExprNode::EInt(x) => { 0 }
-    ExprNode::EI64(x) => { 0 }
-    ExprNode::EBool(x) => { 0 }
-    ExprNode::EString(x) => { 0 }
-    ExprNode::EVar(x) => { 0 }
-    ExprNode::EUnary(x) => { 0 }
-    ExprNode::EBinary(x) => { 0 }
-    ExprNode::EIf(x) => { 0 }
+# Canonical slot of a record field (records are interned with sorted fields).
+fn elab_field_slot(t: Ty, name: str) -> i32 {
+  let mut i = 0;
+  while i < tir_ty_arity(t) {
+    if tir_ty_item_name(t, i) == name { return i; } else {
+    };
+    i = i + 1;
   }
+  0 - 1
+}
+
+fn elab_arm_tag(arm: TArm) -> i32 {
+  match arm { TArm::TA(a) => { a.tag } }
 }
 
 # ---- elaboration ----
@@ -576,17 +592,6 @@ fn elab_coerce(b: Builder, expr: i32, to: i32) -> i32 {
   }
 }
 
-fn elab_opaque(expr: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
-  match infer_expr(expr, elab_cx_env(cx), elab_cx_check(cx)) {
-    InferResult::InferenceError(message) => { Elab::ElabError(message) }
-    InferResult::Inferred(node) => {
-      let ty = elab_type_id(b, node);
-      elab_bump(b, 7);
-      elab_ok(elab_add_expr(b, TExprKind::KOpaque(elab_opaque_code(expr)), ty), ty, node)
-    }
-  }
-}
-
 fn elab_args(args: [ExprNode], cx: ElabCtx, b: Builder) -> ElabList {
   let mut ids = array(len(args), 0);
   let mut i = 0;
@@ -598,6 +603,244 @@ fn elab_args(args: [ExprNode], cx: ElabCtx, b: Builder) -> ElabList {
     i = i + 1;
   }
   ElabList::ElabListOk(ids)
+}
+
+fn elab_items(args: [ExprNode], cx: ElabCtx, b: Builder) -> ElabItems {
+  let mut ids = array(len(args), 0);
+  let mut nodes = array(len(args), TypeNode::TUnit);
+  let mut i = 0;
+  while i < len(args) {
+    match elab_expr(args[i], cx, b) {
+      Elab::ElabError(message) => { return ElabItems::ElabItemsError(message); }
+      Elab::ElabOk(v) => {
+        ids[i] = v.expr;
+        nodes[i] = v.node;
+      }
+    };
+    i = i + 1;
+  }
+  ElabItems::ElabItemsOk({ ids: ids, nodes: nodes })
+}
+
+fn elab_array_lit(items: [ExprNode], cx: ElabCtx, b: Builder) -> Elab {
+  match elab_items(items, cx, b) {
+    ElabItems::ElabItemsError(message) => { Elab::ElabError(message) }
+    ElabItems::ElabItemsOk(r) => {
+      let node = TypeNode::TArray({ elem: r.nodes[0], len: len(items) });
+      let ty = elab_type_id(b, node);
+      elab_ok(elab_add_expr(b, TExprKind::KArrayLit(r.ids), ty), ty, node)
+    }
+  }
+}
+
+fn elab_array_new(args: [ExprNode], cx: ElabCtx, b: Builder) -> Elab {
+  match elab_items(args, cx, b) {
+    ElabItems::ElabItemsError(message) => { Elab::ElabError(message) }
+    ElabItems::ElabItemsOk(r) => {
+      let node = TypeNode::TMutSlice({ elem: r.nodes[1] });
+      let ty = elab_type_id(b, node);
+      elab_ok(elab_add_expr(b, TExprKind::KArrayNew({ init: r.ids[1], len: r.ids[0] }), ty), ty, node)
+    }
+  }
+}
+
+fn elab_tuple(args: [ExprNode], cx: ElabCtx, b: Builder) -> Elab {
+  match elab_items(args, cx, b) {
+    ElabItems::ElabItemsError(message) => { Elab::ElabError(message) }
+    ElabItems::ElabItemsOk(r) => {
+      let node = TypeNode::TTuple(r.nodes);
+      let ty = elab_type_id(b, node);
+      let mut order = array(len(args), 0);
+      let mut i = 0;
+      while i < len(args) {
+        order[i] = i;
+        i = i + 1;
+      }
+      elab_ok(elab_add_expr(b, TExprKind::KAggregate({ fields: r.ids, order: order }), ty), ty, node)
+    }
+  }
+}
+
+# Fields are elaborated in source order; KAggregate.fields is in canonical
+# (sorted) order and order[i] is the canonical slot of the i-th source field.
+fn elab_record(fields: [RecordFieldNode], cx: ElabCtx, b: Builder) -> Elab {
+  let mut ids = array(len(fields), 0);
+  let mut out = empty_type_fields();
+  let mut i = 0;
+  while i < len(fields) {
+    match elab_expr(ast_record_field_value(fields[i]), cx, b) {
+      Elab::ElabError(message) => { return Elab::ElabError(message); }
+      Elab::ElabOk(v) => {
+        ids[i] = v.expr;
+        out = push_type_field(out, TypeFieldNode::TypeField({ name: ast_record_field_name(fields[i]), typ: v.node }));
+      }
+    };
+    i = i + 1;
+  }
+  let node = TypeNode::TRecord(out);
+  let ty = elab_type_id(b, node);
+  let t = tir_type(elab_module(b), ty);
+  let mut canon = array(len(fields), 0);
+  let mut order = array(len(fields), 0);
+  i = 0;
+  while i < len(fields) {
+    let slot = elab_field_slot(t, ast_record_field_name(fields[i]));
+    canon[slot] = ids[i];
+    order[i] = slot;
+    i = i + 1;
+  }
+  elab_ok(elab_add_expr(b, TExprKind::KAggregate({ fields: canon, order: order }), ty), ty, node)
+}
+
+fn elab_field(target: ExprNode, name: str, cx: ElabCtx, b: Builder) -> Elab {
+  match elab_expr(target, cx, b) {
+    Elab::ElabError(message) => { Elab::ElabError(message) }
+    Elab::ElabOk(v) => {
+      let slot = elab_field_slot(tir_type(elab_module(b), v.ty), name);
+      match lookup_record_type(type_record_fields(v.node), name, 0) {
+        TypeFieldResult::TypeFieldMissing => { Elab::ElabError("internal: unknown record field after check") }
+        TypeFieldResult::TypeFieldFound(node) => {
+          let ty = elab_type_id(b, node);
+          elab_ok(elab_add_expr(b, TExprKind::KProject({ base: v.expr, index: slot }), ty), ty, node)
+        }
+      }
+    }
+  }
+}
+
+fn elab_tuple_index(target: ExprNode, index: i32, cx: ElabCtx, b: Builder) -> Elab {
+  match elab_expr(target, cx, b) {
+    Elab::ElabError(message) => { Elab::ElabError(message) }
+    Elab::ElabOk(v) => {
+      let node = type_tuple_items(v.node)[index];
+      let ty = elab_type_id(b, node);
+      elab_ok(elab_add_expr(b, TExprKind::KProject({ base: v.expr, index: index }), ty), ty, node)
+    }
+  }
+}
+
+fn elab_index(target: ExprNode, index: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
+  match elab_expr(target, cx, b) {
+    Elab::ElabError(message) => { Elab::ElabError(message) }
+    Elab::ElabOk(base) => {
+      match elab_expr(index, cx, b) {
+        Elab::ElabError(message) => { Elab::ElabError(message) }
+        Elab::ElabOk(idx) => {
+          let node = if type_kind(base.node) == 3 { TypeNode::TI32 } else { type_elem(base.node) };
+          let ty = elab_type_id(b, node);
+          elab_ok(elab_add_expr(b, TExprKind::KIndex({ base: base.expr, index: idx.expr }), ty), ty, node)
+        }
+      }
+    }
+  }
+}
+
+fn elab_variant(enum_name: str, variant: str, has_payload: bool, payload: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
+  let node = TypeNode::TEnum(enum_name);
+  let ty = elab_type_id(b, node);
+  let enum_id = elab_enum_id(elab_module(b), enum_name);
+  let tag = elab_variant_tag(elab_module(b), enum_id, variant);
+  if !has_payload {
+    return elab_ok(elab_add_expr(b, TExprKind::KVariant({ enum_id: enum_id, payload: 0 - 1, tag: tag }), ty), ty, node);
+  } else {
+  };
+  match elab_expr(payload, cx, b) {
+    Elab::ElabError(message) => { Elab::ElabError(message) }
+    Elab::ElabOk(v) => {
+      let value = elab_coerce(b, v.expr, tir_variant_payload(elab_module(b), enum_id, tag));
+      elab_ok(elab_add_expr(b, TExprKind::KVariant({ enum_id: enum_id, payload: value, tag: tag }), ty), ty, node)
+    }
+  }
+}
+
+# One arm per tag, in tag order. The checker guarantees exhaustiveness; for a
+# repeated variant only the first source arm is reachable and is kept. The
+# result type follows infer_match: the first arm (in source order) that does
+# not diverge decides, including a dropped repeated arm (typed by the checker).
+fn elab_match(scrutinee: ExprNode, arms: [MatchArmNode], cx: ElabCtx, b: Builder) -> Elab {
+  match elab_expr(scrutinee, cx, b) {
+    Elab::ElabError(message) => { Elab::ElabError(message) }
+    Elab::ElabOk(scrut) => {
+      let name = type_enum_name(scrut.node);
+      let enum_id = elab_enum_id(elab_module(b), name);
+      match lookup_enum(module_enums(ctx_module(elab_cx_check(cx))), name) {
+        EnumLookup::EnumMissing => { Elab::ElabError("internal: unknown enum in match after check") }
+        EnumLookup::EnumFound(def) => {
+          let variants = enum_variants(def);
+          let mut out = array(len(variants), TArm::TA({ binding: 0 - 1, body: 0 - 1, tag: 0 - 1 }));
+          let mut ty = tir_ty_never();
+          let mut node = TypeNode::TNever;
+          let mut i = 0;
+          while i < len(arms) {
+            let tag = elab_variant_tag(elab_module(b), enum_id, arm_variant_name(arms[i]));
+            if elab_arm_tag(out[tag]) < 0 {
+              let mut arm_cx = cx;
+              let mut binding = 0 - 1;
+              if arm_has_binding(arms[i]) {
+                let pnode = variant_payload(variants[tag]);
+                let pty = elab_type_id(b, pnode);
+                binding = elab_add_local(b, TLocal::TL({ func: elab_cx_func(cx), kind: 2, mutable: false, name: arm_binding(arms[i]), ty: pty, val: elab_val(b, pty) }));
+                arm_cx = elab_cx_bind(cx, arm_binding(arms[i]), pnode, false, binding);
+              } else {
+              };
+              match elab_block(arm_body(arms[i]), arm_cx, b) {
+                ElabBlock::ElabBlockError(message) => { return Elab::ElabError(message); }
+                ElabBlock::ElabBlockOk(body) => {
+                  out[tag] = TArm::TA({ binding: binding, body: body.block, tag: tag });
+                  elab_bump(b, 7);
+                  if ty == tir_ty_never() {
+                    ty = body.ty;
+                    node = body.node;
+                  } else {
+                  };
+                }
+              };
+            } else {
+              if ty == tir_ty_never() {
+                let mut arm_env = elab_cx_env(cx);
+                if arm_has_binding(arms[i]) {
+                  arm_env = env_push(arm_env, arm_binding(arms[i]), variant_payload(variants[tag]), false);
+                } else {
+                };
+                match infer_block(arm_body(arms[i]), arm_env, elab_cx_check(cx)) {
+                  InferResult::InferenceError(message) => { return Elab::ElabError(message); }
+                  InferResult::Inferred(arm_node) => {
+                    ty = elab_type_id(b, arm_node);
+                    node = arm_node;
+                  }
+                };
+              } else {
+              };
+            };
+            i = i + 1;
+          }
+          elab_ok(elab_add_expr(b, TExprKind::KMatch({ arms: out, scrut: scrut.expr }), ty), ty, node)
+        }
+      }
+    }
+  }
+}
+
+fn elab_store(target: ExprNode, index: ExprNode, value: ExprNode, cx: ElabCtx, b: Builder) -> ElabList {
+  match elab_expr(target, cx, b) {
+    Elab::ElabError(message) => { ElabList::ElabListError(message) }
+    Elab::ElabOk(base) => {
+      match elab_expr(index, cx, b) {
+        Elab::ElabError(message) => { ElabList::ElabListError(message) }
+        Elab::ElabOk(idx) => {
+          match elab_expr(value, cx, b) {
+            Elab::ElabError(message) => { ElabList::ElabListError(message) }
+            Elab::ElabOk(v) => {
+              let stored = elab_coerce(b, v.expr, tir_ty_elem(tir_type(elab_module(b), base.ty)));
+              let mut out = array(1, 0);
+              out[0] = elab_add_stmt(b, TStmt::TStore({ base: base.expr, index: idx.expr, value: stored }));
+              ElabList::ElabListOk(out)
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 fn elab_call(name: str, args: [ExprNode], cx: ElabCtx, b: Builder) -> Elab {
@@ -717,16 +960,17 @@ fn elab_expr(expr: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
       }
     }
     ExprNode::ECall(x) => {
-      if x.name == "array" || x.name == "tuple" { elab_opaque(expr, cx, b) } else { elab_call(x.name, x.args, cx, b) }
+      if x.name == "array" { elab_array_new(x.args, cx, b) } else {
+      if x.name == "tuple" { elab_tuple(x.args, cx, b) } else { elab_call(x.name, x.args, cx, b) } }
     }
     ExprNode::EIf(x) => { elab_if(x.cond, x.then_body, x.else_body, cx, b) }
-    ExprNode::EArray(x) => { elab_opaque(expr, cx, b) }
-    ExprNode::EIndex(x) => { elab_opaque(expr, cx, b) }
-    ExprNode::ETupleIndex(x) => { elab_opaque(expr, cx, b) }
-    ExprNode::ERecord(x) => { elab_opaque(expr, cx, b) }
-    ExprNode::EField(x) => { elab_opaque(expr, cx, b) }
-    ExprNode::EEnumConstruct(x) => { elab_opaque(expr, cx, b) }
-    ExprNode::EMatch(x) => { elab_opaque(expr, cx, b) }
+    ExprNode::EArray(items) => { elab_array_lit(items, cx, b) }
+    ExprNode::EIndex(x) => { elab_index(x.target, x.index, cx, b) }
+    ExprNode::ETupleIndex(x) => { elab_tuple_index(x.target, x.index, cx, b) }
+    ExprNode::ERecord(fields) => { elab_record(fields, cx, b) }
+    ExprNode::EField(x) => { elab_field(x.target, x.name, cx, b) }
+    ExprNode::EEnumConstruct(x) => { elab_variant(x.enum_name, x.variant, x.has_payload, x.payload, cx, b) }
+    ExprNode::EMatch(x) => { elab_match(x.scrutinee, x.arms, cx, b) }
   }
 }
 
@@ -801,11 +1045,15 @@ fn elab_block(body: [StmtNode], cx: ElabCtx, b: Builder) -> ElabBlock {
         }
       }
       StmtNode::SIndexAssign(x) => {
-        elab_bump(b, 7);
-        stmts[count] = elab_add_stmt(b, TStmt::TOpaque(10));
-        count = count + 1;
-        ty = tir_ty_unit();
-        node = TypeNode::TUnit;
+        match elab_store(x.target, x.index, x.value, scope, b) {
+          ElabList::ElabListError(message) => { return ElabBlock::ElabBlockError(message); }
+          ElabList::ElabListOk(store) => {
+            stmts[count] = store[0];
+            count = count + 1;
+            ty = tir_ty_unit();
+            node = TypeNode::TUnit;
+          }
+        }
       }
       StmtNode::SReturn(x) => {
         match elab_expr(x, scope, b) {
@@ -926,7 +1174,136 @@ fn elab_check_module(module: ModuleNode) -> CheckResult {
   }
 }
 
-# ---- verifier (T1 subset of tir_verify) ----
+# ---- verifier (tir_verify for T1 + T2 nodes) ----
+
+fn elab_verify_list(b: Builder, ids: [i32], func: i32, loop_id: i32) -> str {
+  let mut i = 0;
+  while i < len(ids) {
+    let err = elab_verify_expr(b, ids[i], func, loop_id);
+    if len(err) > 0 { return err; } else {
+    };
+    i = i + 1;
+  }
+  ""
+}
+
+fn elab_ty_at(b: Builder, expr: i32) -> Ty {
+  tir_type(elab_module(b), elab_expr_ty(b, expr))
+}
+
+fn elab_verify_coerce(b: Builder, kind: i32, arg: i32, ty: i32) -> str {
+  let from = elab_ty_at(b, arg);
+  let to = tir_type(elab_module(b), ty);
+  let from_kind = if kind == 1 { 6 } else { 7 };
+  if tir_kind(to) != 7 || tir_ty_mutable(to) || tir_kind(from) != from_kind || tir_ty_elem(from) != tir_ty_elem(to) { return "invalid coercion"; } else {
+  };
+  if kind == 2 && !tir_ty_mutable(from) { "invalid coercion" } else { "" }
+}
+
+fn elab_verify_aggregate(b: Builder, fields: [i32], order: [i32], ty: i32) -> str {
+  let t = tir_type(elab_module(b), ty);
+  let k = tir_kind(t);
+  if (k != 8 && k != 9) || tir_ty_arity(t) != len(fields) || len(order) != len(fields) { return "aggregate shape mismatch"; } else {
+  };
+  let mut seen = array(len(fields), false);
+  let mut i = 0;
+  while i < len(fields) {
+    if !elab_ty_fits(b, fields[i], tir_ty_item(t, i)) { return "aggregate field type mismatch"; } else {
+    };
+    let slot = order[i];
+    if slot < 0 || slot >= len(fields) { return "aggregate order out of range"; } else {
+    };
+    if seen[slot] { return "aggregate order is not a permutation"; } else {
+    };
+    seen[slot] = true;
+    i = i + 1;
+  }
+  ""
+}
+
+fn elab_verify_project(b: Builder, base: i32, index: i32, ty: i32) -> str {
+  let t = elab_ty_at(b, base);
+  let k = tir_kind(t);
+  if (k != 8 && k != 9) || index < 0 || index >= tir_ty_arity(t) { return "projection out of range"; } else {
+  };
+  if tir_ty_item(t, index) != ty { "projection type mismatch" } else { "" }
+}
+
+fn elab_verify_array_lit(b: Builder, items: [i32], ty: i32) -> str {
+  let t = tir_type(elab_module(b), ty);
+  if tir_kind(t) != 6 || tir_ty_len(t) != len(items) { return "array literal shape mismatch"; } else {
+  };
+  let mut i = 0;
+  while i < len(items) {
+    if !elab_ty_fits(b, items[i], tir_ty_elem(t)) { return "array element type mismatch"; } else {
+    };
+    i = i + 1;
+  }
+  ""
+}
+
+fn elab_verify_index(b: Builder, base: i32, index: i32, ty: i32) -> str {
+  if elab_expr_ty(b, index) != tir_ty_i32() { return "index is not i32"; } else {
+  };
+  let t = elab_ty_at(b, base);
+  let k = tir_kind(t);
+  if k == 3 {
+    if ty != tir_ty_i32() { "string index is not i32" } else { "" }
+  } else {
+    if k == 6 || k == 7 {
+      if tir_ty_elem(t) != ty { "index type mismatch" } else { "" }
+    } else {
+      "index base is not indexable"
+    }
+  }
+}
+
+fn elab_verify_variant(b: Builder, enum_id: i32, tag: i32, payload: i32, ty: i32) -> str {
+  let m = elab_module(b);
+  let t = tir_type(m, ty);
+  if tir_kind(t) != 10 || tir_ty_enum_id(t) != enum_id { return "variant type mismatch"; } else {
+  };
+  if tag < 0 || tag >= tir_variant_count(m, enum_id) { return "variant tag out of range"; } else {
+  };
+  let p = tir_variant_payload(m, enum_id, tag);
+  if (p < 0) != (payload < 0) { return "variant payload presence mismatch"; } else {
+  };
+  if payload >= 0 && !elab_ty_fits(b, payload, p) { "variant payload type mismatch" } else { "" }
+}
+
+# Arms must be exhaustive, unique and tag-ordered: arm i has tag i.
+fn elab_verify_match(b: Builder, scrut: i32, arms: [TArm], ty: i32, func: i32, loop_id: i32) -> str {
+  let m = elab_module(b);
+  let t = elab_ty_at(b, scrut);
+  if tir_kind(t) != 10 { return "match scrutinee is not an enum"; } else {
+  };
+  let enum_id = tir_ty_enum_id(t);
+  if len(arms) != tir_variant_count(m, enum_id) { return "match arms are not exhaustive"; } else {
+  };
+  let mut i = 0;
+  while i < len(arms) {
+    match arms[i] {
+      TArm::TA(a) => {
+        if a.tag != i { return "match arms are not tag-ordered and unique"; } else {
+        };
+        let p = tir_variant_payload(m, enum_id, i);
+        if a.binding >= 0 {
+          if p < 0 || elab_local_ty(b, a.binding) != p || elab_local_func(b, a.binding) != func { return "match binding mismatch"; } else {
+          };
+        } else {
+        };
+        let err = elab_verify_block(b, a.body, func, loop_id);
+        if len(err) > 0 { return err; } else {
+        };
+        let body_ty = elab_block_ty(b, a.body);
+        if body_ty != ty && body_ty != tir_ty_never() { return "match arm type mismatch"; } else {
+        };
+      }
+    };
+    i = i + 1;
+  }
+  ""
+}
 
 fn elab_verify_expr(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
   if id < 0 || id >= elab_expr_count(b) { return "expression id out of range"; } else {
@@ -993,7 +1370,52 @@ fn elab_verify_expr(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
       }
       ""
     }
-    TExprKind::KCoerce(x) => { elab_verify_expr(b, x.arg, func, loop_id) }
+    TExprKind::KCoerce(x) => {
+      let err = elab_verify_expr(b, x.arg, func, loop_id);
+      if len(err) > 0 { err } else { elab_verify_coerce(b, x.kind, x.arg, ty) }
+    }
+    TExprKind::KAggregate(x) => {
+      let err = elab_verify_list(b, x.fields, func, loop_id);
+      if len(err) > 0 { err } else { elab_verify_aggregate(b, x.fields, x.order, ty) }
+    }
+    TExprKind::KProject(x) => {
+      let err = elab_verify_expr(b, x.base, func, loop_id);
+      if len(err) > 0 { err } else { elab_verify_project(b, x.base, x.index, ty) }
+    }
+    TExprKind::KArrayLit(items) => {
+      let err = elab_verify_list(b, items, func, loop_id);
+      if len(err) > 0 { err } else { elab_verify_array_lit(b, items, ty) }
+    }
+    TExprKind::KArrayNew(x) => {
+      let err = elab_verify_expr(b, x.len, func, loop_id);
+      if len(err) > 0 { return err; } else {
+      };
+      let err2 = elab_verify_expr(b, x.init, func, loop_id);
+      if len(err2) > 0 { return err2; } else {
+      };
+      let t = tir_type(elab_module(b), ty);
+      if tir_kind(t) != 7 || !tir_ty_mutable(t) || elab_expr_ty(b, x.len) != tir_ty_i32() || !elab_ty_fits(b, x.init, tir_ty_elem(t)) { "array allocation type mismatch" } else { "" }
+    }
+    TExprKind::KIndex(x) => {
+      let err = elab_verify_expr(b, x.base, func, loop_id);
+      if len(err) > 0 { return err; } else {
+      };
+      let err2 = elab_verify_expr(b, x.index, func, loop_id);
+      if len(err2) > 0 { err2 } else { elab_verify_index(b, x.base, x.index, ty) }
+    }
+    TExprKind::KVariant(x) => {
+      if x.payload >= 0 {
+        let err = elab_verify_expr(b, x.payload, func, loop_id);
+        if len(err) > 0 { return err; } else {
+        };
+      } else {
+      };
+      elab_verify_variant(b, x.enum_id, x.tag, x.payload, ty)
+    }
+    TExprKind::KMatch(x) => {
+      let err = elab_verify_expr(b, x.scrut, func, loop_id);
+      if len(err) > 0 { err } else { elab_verify_match(b, x.scrut, x.arms, ty, func, loop_id) }
+    }
     TExprKind::KIf(x) => {
       let err = elab_verify_expr(b, x.cond, func, loop_id);
       if len(err) > 0 { return err; } else {
@@ -1009,7 +1431,6 @@ fn elab_verify_expr(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
     TExprKind::KI64(v64) => { if ty != tir_ty_i64() { "i64 literal type mismatch" } else { "" } }
     TExprKind::KBool(vb) => { if ty != tir_ty_bool() { "bool literal type mismatch" } else { "" } }
     TExprKind::KStr(x) => { if ty != tir_ty_str() { "str literal type mismatch" } else { "" } }
-    TExprKind::KOpaque(x) => { "" }
   }
 }
 
@@ -1057,7 +1478,18 @@ fn elab_verify_stmt(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
     }
     TStmt::TBreak(x) => { if x.loop_id < 0 || x.loop_id != loop_id { "break does not target the enclosing loop" } else { "" } }
     TStmt::TContinue(x) => { if x.loop_id < 0 || x.loop_id != loop_id { "continue does not target the enclosing loop" } else { "" } }
-    TStmt::TOpaque(x) => { "" }
+    TStmt::TStore(x) => {
+      let err = elab_verify_list(b, [x.base, x.index, x.value], func, loop_id);
+      if len(err) > 0 { return err; } else {
+      };
+      let t = elab_ty_at(b, x.base);
+      let k = tir_kind(t);
+      if k != 6 && !(k == 7 && tir_ty_mutable(t)) { return "store target is not mutable array memory"; } else {
+      };
+      if elab_expr_ty(b, x.index) != tir_ty_i32() { return "store index is not i32"; } else {
+      };
+      if !elab_ty_fits(b, x.value, tir_ty_elem(t)) { "store value type mismatch" } else { "" }
+    }
   }
 }
 
@@ -1154,7 +1586,16 @@ fn elab_kind_text(b: Builder, kind: TExprKind) -> str {
     TExprKind::KIntrinsic(x) => { concat("KIntrinsic ", concat(elab_intrinsic_text(x.op), concat(" ", elab_refs("e", x.args)))) }
     TExprKind::KCoerce(x) => { concat(if x.kind == 1 { "KCoerce ArrayToSlice " } else { "KCoerce MutSliceToSlice " }, elab_ref("e", x.arg)) }
     TExprKind::KIf(x) => { elab_join(["KIf ", elab_ref("e", x.cond), " ", elab_ref("b", x.then_b), " ", elab_ref("b", x.else_b)]) }
-    TExprKind::KOpaque(x) => { concat("KOpaque ", elab_opaque_name(x)) }
+    TExprKind::KAggregate(x) => { elab_join(["KAggregate ", elab_refs("e", x.fields), " order=", elab_refs("", x.order)]) }
+    TExprKind::KProject(x) => { elab_join(["KProject ", elab_ref("e", x.base), " .", tir_int_text(x.index)]) }
+    TExprKind::KArrayLit(items) => { concat("KArrayLit ", elab_refs("e", items)) }
+    TExprKind::KArrayNew(x) => { elab_join(["KArrayNew len=", elab_ref("e", x.len), " init=", elab_ref("e", x.init)]) }
+    TExprKind::KIndex(x) => { elab_join(["KIndex ", elab_ref("e", x.base), " ", elab_ref("e", x.index)]) }
+    TExprKind::KVariant(x) => {
+      elab_join(["KVariant ", tir_enum_name(elab_module(b), x.enum_id), "::", tir_variant_name(elab_module(b), x.enum_id, x.tag),
+                 " tag=", tir_int_text(x.tag), " ", elab_ref("e", x.payload)])
+    }
+    TExprKind::KMatch(x) => { elab_join(["KMatch ", elab_ref("e", x.scrut), " ", elab_arms_text(x.arms)]) }
   }
 }
 
@@ -1167,7 +1608,7 @@ fn elab_stmt_text(stmt: TStmt) -> str {
     TStmt::TWhile(x) => { elab_join(["while ", elab_ref("loop", x.loop_id), " ", elab_ref("e", x.cond), " ", elab_ref("b", x.body)]) }
     TStmt::TBreak(x) => { concat("break ", elab_ref("loop", x.loop_id)) }
     TStmt::TContinue(x) => { concat("continue ", elab_ref("loop", x.loop_id)) }
-    TStmt::TOpaque(x) => { concat("opaque ", elab_opaque_name(x)) }
+    TStmt::TStore(x) => { elab_join(["store ", elab_ref("e", x.base), "[", elab_ref("e", x.index), "] = ", elab_ref("e", x.value)]) }
   }
 }
 
@@ -1183,6 +1624,20 @@ fn elab_join(parts: [str]) -> str {
   out
 }
 
+fn elab_arms_text(arms: [TArm]) -> str {
+  let mut out = "[";
+  let mut i = 0;
+  while i < len(arms) {
+    if i > 0 { out = concat(out, " "); } else {
+    };
+    match arms[i] {
+      TArm::TA(a) => { out = concat(out, elab_join(["t", tir_int_text(a.tag), ":", elab_ref("l", a.binding), "->", elab_ref("b", a.body)])); }
+    };
+    i = i + 1;
+  }
+  concat(out, "]")
+}
+
 fn elab_line(head: str, body: str) -> str {
   concat(head, concat(body, "\n"))
 }
@@ -1191,7 +1646,7 @@ fn elab_dump(b: Builder) -> str {
   let mut out = elab_join(["elab funcs=", tir_int_text(elab_func_count(b)), " locals=", tir_int_text(elab_local_count(b)),
     " blocks=", tir_int_text(elab_block_count(b)), " stmts=", tir_int_text(elab_stmt_count(b)),
     " exprs=", tir_int_text(elab_expr_count(b)), " loops=", tir_int_text(elab_loop_count(b)),
-    " opaque=", tir_int_text(elab_opaque_count(b)), "\n"]);
+    " arms=", tir_int_text(elab_arm_count(b)), "\n"]);
   let mut i = 0;
   while i < elab_func_count(b) {
     out = concat(out, elab_line(elab_ref("f", i), elab_join([" ", elab_func_name(b, i), elab_refs("l", elab_func_params(b, i)),
@@ -1203,7 +1658,7 @@ fn elab_dump(b: Builder) -> str {
     match elab_locals(b)[i] {
       TLocal::TL(x) => {
         out = concat(out, elab_line(elab_ref("l", i), elab_join([" ", x.name, ": ", tir_type_ref_text(x.ty),
-          if x.kind == 0 { " param" } else { " let" }, if x.mutable { " mut " } else { " " }, tir_val_text(x.val), " ", elab_ref("f", x.func)])));
+          if x.kind == 0 { " param" } else { if x.kind == 1 { " let" } else { " bind" } }, if x.mutable { " mut " } else { " " }, tir_val_text(x.val), " ", elab_ref("f", x.func)])));
       }
     };
     i = i + 1;

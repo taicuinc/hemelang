@@ -1,8 +1,8 @@
-# T1 elaborator smoke test. Without arguments: every example elaborates and
-# verifies, negative fixtures report exactly the checker's diagnostics, and
-# two small fixtures match golden TIR dumps. With arguments: elaborate and
-# verify the given paths (the regression suite passes each self-hosted
-# source in its own process).
+# Elaborator smoke test (T1 + T2). Without arguments: every example elaborates
+# and verifies, negative fixtures report exactly the checker's diagnostics, and
+# small fixtures match golden TIR dumps. With arguments: elaborate and verify
+# the given paths (the regression suite passes each self-hosted source in its
+# own process). `--check` first runs only the checker, as a heap baseline.
 import "elab";
 
 fn et_load(path: str) -> ModuleLoadResult with fs {
@@ -28,9 +28,30 @@ fn et_elaborate(path: str) -> i32 with fs, console {
             1
           } else {
             print(elab_join(["ELAB ", path, " funcs=", tir_int_text(elab_func_count(b)), " exprs=", tir_int_text(elab_expr_count(b)),
-              " opaque=", tir_int_text(elab_opaque_count(b)), "\n"]));
+              " arms=", tir_int_text(elab_arm_count(b)), "\n"]));
             0
           }
+        }
+      }
+    }
+  }
+}
+
+fn et_check_only(path: str) -> i32 with fs, console {
+  match et_load(path) {
+    ModuleLoadResult::ModuleLoadError(message) => {
+      print(elab_join(["FAIL load ", path, ": ", message, "\n"]));
+      1
+    }
+    ModuleLoadResult::ModuleLoadOk(loaded) => {
+      match check_module(loaded.module) {
+        CheckResult::CheckError(message) => {
+          print(elab_join(["FAIL check ", path, ": ", message, "\n"]));
+          1
+        }
+        CheckResult::CheckOk => {
+          print(elab_join(["CHECK ", path, "\n"]));
+          0
         }
       }
     }
@@ -102,9 +123,10 @@ fn et_golden(path: str, golden: str) -> i32 with fs, console {
 fn main() -> i32 with fs, console, args {
   if arg_count() > 1 {
     let mut failed = 0;
-    let mut a = 1;
+    let check_only = arg(1) == "--check";
+    let mut a = if check_only { 2 } else { 1 };
     while a < arg_count() {
-      failed = failed + et_elaborate(arg(a));
+      failed = failed + if check_only { et_check_only(arg(a)) } else { et_elaborate(arg(a)) };
       a = a + 1;
     }
     return failed;
@@ -136,5 +158,9 @@ fn main() -> i32 with fs, console, args {
   }
   failures = failures + et_golden("examples/fib.heme", "selfhost/testdata/elab-fib.golden");
   failures = failures + et_golden("examples/loop-control.heme", "selfhost/testdata/elab-loop-control.golden");
+  failures = failures + et_golden("examples/allocated-array.heme", "selfhost/testdata/elab-allocated-array.golden");
+  failures = failures + et_golden("examples/slices.heme", "selfhost/testdata/elab-slices.golden");
+  failures = failures + et_golden("examples/records.heme", "selfhost/testdata/elab-records.golden");
+  failures = failures + et_golden("examples/variants.heme", "selfhost/testdata/elab-variants.golden");
   failures
 }
