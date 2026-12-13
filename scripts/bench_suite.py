@@ -500,7 +500,7 @@ def main() -> None:
                 ("Heme WASM (`heme compile`)", [str(heme_bin), "compile", str(driver_src), "-o", str(tmp / "wasm-driver.wasm")], tmp / "wasm-driver.wasm")
             )
             for label, cmd, out_path in driver_targets:
-                c_ms = measure_compile(cmd, max(1, min(3, args.compile_rounds)))
+                c_ms = measure_compile(cmd, args.compile_rounds)
                 sz = out_path.stat().st_size
                 all_results["compiler_scale"][label] = {"compile_ms": c_ms, "size_bytes": sz}
                 print(f"| {label} | {c_ms:.1f} ms | {sz:,} B |")
