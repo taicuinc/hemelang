@@ -685,6 +685,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15 (output string)
         self.emit(b"\x48\x83\xc0\x05"); // add rax,5 (header + NUL)
         self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes read)
 
         let loop_start = self.buf.len();
@@ -711,6 +712,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x44\x89\x23"); // mov [rbx],r12d (string length)
         self.emit(b"\x4a\x8d\x44\x23\x04"); // lea rax,[rbx+r12+4]
         self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
+        self.emit(b"\x41\x5c"); // pop r12
         self.emit(b"\x48\x89\xd8"); // mov rax,rbx
     }
 
@@ -726,6 +728,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
         self.emit(b"\x49\x89\xc5"); // mov r13,rax (fd)
+        self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
 
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)
         let loop_start = self.buf.len();
@@ -746,6 +749,7 @@ impl<'a> FunctionEmitter<'a> {
         let back = loop_start as i32 - (self.buf.len() as i32 + 2);
         self.emit(b"\x72"); // jb loop
         self.emit(&[back as u8]);
+        self.emit(b"\x41\x5c"); // pop r12
 
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13
         self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (close)

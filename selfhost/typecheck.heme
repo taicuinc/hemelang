@@ -1222,7 +1222,7 @@ fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
   let mut e = 0;
   while e < len(effects) {
     if !effect_known(effects[e]) {
-      return CheckResult::CheckError("unknown effect");
+      return CheckResult::CheckError(concat("unknown effect ", effects[e]));
     } else {
     };
     e = e + 1;
