@@ -266,6 +266,18 @@ fn main() -> i32 {
 }
 
 #[test]
+fn llvm_file_errors_trap_instead_of_silent_empty_results() {
+    let module = parse("fn main() -> i32 with fs { len(read_file(\"/definitely/missing/heme-file\")) }\n").unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-missing-file");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(status.code(), Some(134));
+}
+
+#[test]
 fn llvm_backend_compiles_selfhosted_wasm_driver() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;

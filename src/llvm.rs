@@ -2168,12 +2168,12 @@ readblock:
 
 closefailed:
   %closedbad = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
-  %emptybad = call i8* @heme_rt_alloc_string(i32 0)
-  ret i8* %emptybad
+  call void @abort()
+  unreachable
 
 failed:
-  %empty = call i8* @heme_rt_alloc_string(i32 0)
-  ret i8* %empty
+  call void @abort()
+  unreachable
 }
 
 define internal void @heme_rt_write_file(i8* %path, i8* %text) {
@@ -2195,7 +2195,8 @@ writeblock:
   ret void
 
 failed:
-  ret void
+  call void @abort()
+  unreachable
 }
 "#;
 
