@@ -122,6 +122,7 @@ enum ComptimeModuleResult {
 fn ct_default_fuel() -> i32 { 10000 }
 fn ct_max_call_depth() -> i32 { 64 }
 fn ct_max_array_len() -> i32 { 4096 }
+fn ct_max_ast_nodes() -> i32 { 8192 }
 
 fn ct_i32_min() -> i32 { 0 - 2147483647 - 1 }
 fn ct_i64_min() -> i64 { 0i64 - 9223372036854775807i64 - 1i64 }
@@ -1288,7 +1289,7 @@ fn ct_eval_expr(
                 while p < len(f.params) {
                   match f.params[p] {
                     ParamNode::Param(pm) => {
-                      if ct_val_node_count(arg_vals[p], ct_max_array_len()) < 0 {
+                      if ct_val_node_count(arg_vals[p], ct_max_ast_nodes()) < 0 {
                         return CtEvalResult::CtErr(ct_err(origins, span, "comptime argument value size limit exceeded"));
                       } else { };
                       if !ct_val_matches_type(arg_vals[p], pm.typ, module) {
@@ -2330,7 +2331,7 @@ fn ct_lower_expr(
           CtConstLookup::CConstFound(entry) => {
             match entry {
               CtConstEntry::CConst(c) => {
-                if ct_val_node_count(c.value, ct_max_array_len()) < 0 {
+                if ct_val_node_count(c.value, ct_max_ast_nodes()) < 0 {
                   return CtLowerExprResult::CtLowerExprErr(ct_err(origins, c.span, "comptime lowered AST size limit exceeded"));
                 } else { };
                 CtLowerExprResult::CtLowerExprOk({
@@ -2545,7 +2546,7 @@ fn ct_lower_expr(
             CtBlockResult::CtBlockOk(bres) => {
               match bres.flow {
                 CtFlow::FlowNext => {
-                  if ct_val_node_count(bres.value, ct_max_array_len()) < 0 {
+                  if ct_val_node_count(bres.value, ct_max_ast_nodes()) < 0 {
                     CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
                   } else {
                     CtLowerExprResult::CtLowerExprOk({
@@ -2556,7 +2557,7 @@ fn ct_lower_expr(
                   }
                 }
                 CtFlow::FlowReturn(rv) => {
-                  if ct_val_node_count(rv, ct_max_array_len()) < 0 {
+                  if ct_val_node_count(rv, ct_max_ast_nodes()) < 0 {
                     CtLowerExprResult::CtLowerExprErr(ct_err(added.table, eval_span, "comptime lowered AST size limit exceeded"))
                   } else {
                     CtLowerExprResult::CtLowerExprOk({
