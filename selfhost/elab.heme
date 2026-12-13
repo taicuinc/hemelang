@@ -665,14 +665,14 @@ fn elab_tuple(args: [ExprNode], cx: ElabCtx, b: Builder) -> Elab {
 # (sorted) order and order[i] is the canonical slot of the i-th source field.
 fn elab_record(fields: [RecordFieldNode], cx: ElabCtx, b: Builder) -> Elab {
   let mut ids = array(len(fields), 0);
-  let mut out = empty_type_fields();
+  let mut out = array(len(fields), TypeFieldNode::TypeField({ name: "", typ: TypeNode::TUnit }));
   let mut i = 0;
   while i < len(fields) {
     match elab_expr(ast_record_field_value(fields[i]), cx, b) {
       Elab::ElabError(message) => { return Elab::ElabError(message); }
       Elab::ElabOk(v) => {
         ids[i] = v.expr;
-        out = push_type_field(out, TypeFieldNode::TypeField({ name: ast_record_field_name(fields[i]), typ: v.node }));
+        out[i] = TypeFieldNode::TypeField({ name: ast_record_field_name(fields[i]), typ: v.node });
       }
     };
     i = i + 1;
