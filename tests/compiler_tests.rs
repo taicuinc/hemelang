@@ -511,16 +511,16 @@ fn main() -> i32 { fib(10) }
 #[test]
 fn effect_annotations_are_enforced_across_calls() {
     let rejected = r#"
-fn io_action() -> i32 with io { 1 }
+fn io_action() -> i32 with console { 1 }
 fn main() -> i32 { io_action() }
 "#;
     let module = parse(rejected).unwrap();
     let error = typecheck(&module).unwrap_err().to_string();
-    assert!(error.contains("requires effect io"));
+    assert!(error.contains("requires effect console"));
 
     let accepted = r#"
-fn io_action() -> i32 with io { 1 }
-fn main() -> i32 with io { io_action() }
+fn io_action() -> i32 with console { 1 }
+fn main() -> i32 with console { io_action() }
 "#;
     let module = parse(accepted).unwrap();
     typecheck(&module).unwrap();
@@ -1125,7 +1125,7 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let _ = fs::remove_file(&negative_path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("EXPECTED ").count(), 7);
+    assert_eq!(stdout.matches("EXPECTED ").count(), 8);
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
 }
@@ -1468,6 +1468,37 @@ fn semantic_merge_combines_independent_additions() {
     assert!(conflicts.is_empty());
     assert!(merged.contains("fn ours()"));
     assert!(merged.contains("fn theirs()"));
+}
+
+#[test]
+fn semantic_merge_preserves_imports_and_combines_enum_additions() {
+    let base = "import \"lexer\";\n\nenum Maybe { None, Some(i32) }\nfn main() -> i32 { 1 }\n";
+    let ours = "import \"lexer\";\nimport \"parser\";\n\nenum Maybe { None, Some(i32), ours(i64) }\nenum OursOnly { A }\nfn main() -> i32 { 1 }\n";
+    let theirs = "import \"lexer\";\n\nenum Maybe { None, Some(i32), Boxed(bool) }\nenum TheirsOnly { B }\nfn main() -> i32 { 1 }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty());
+    assert!(merged.contains("import \"lexer\";"));
+    assert!(merged.contains("import \"parser\";"));
+    assert!(merged.contains("enum Maybe { None, Some(i32), ours(i64), Boxed(bool) }"));
+    assert!(merged.contains("enum OursOnly { A }"));
+    assert!(merged.contains("enum TheirsOnly { B }"));
+    parse(&merged).unwrap();
+}
+
+#[test]
+fn sqlite_codebase_ingests_enums_as_content_addressed_definitions() {
+    let db = temp_path("enum-codebase.db");
+    let conn = connect(&db).unwrap();
+    let source_path = PathBuf::from("test.heme");
+    let source = "enum Maybe { None, Some(i32) }\nfn main() -> i32 { let x = Maybe::None; 42 }\n";
+    let hashes = ingest_source(&conn, &source_path, source).unwrap();
+    let kind: String = conn.query_row("SELECT kind FROM defs WHERE hash=?1", [hashes[0].clone()], |row| row.get(0)).unwrap();
+    let name: String = conn.query_row("SELECT name FROM defs WHERE hash=?1", [hashes[0].clone()], |row| row.get(0)).unwrap();
+    let refs: i64 = conn.query_row("SELECT COUNT(*) FROM def_refs WHERE def_hash=?1 AND ref_name='Maybe'", [hashes[1].clone()], |row| row.get(0)).unwrap();
+    let _ = fs::remove_file(&db);
+    assert_eq!(kind, "enum");
+    assert_eq!(name, "Maybe");
+    assert_eq!(refs, 1);
 }
 
 #[test]

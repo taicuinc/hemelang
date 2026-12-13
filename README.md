@@ -18,7 +18,7 @@ Implemented in `src/`:
 - direct static x86-64 Linux ELF machine-code emission without libc, assembler text, C, or another language intermediate;
 - SQLite content-addressed definition store;
 - zero-copy worktree metadata;
-- semantic three-way merge at definition granularity plus simple independent statement edits.
+- semantic three-way merge across imports, enums (including independent variant additions), functions, and simple independent statement edits.
 
 Read [LANGUAGE_SPEC.md](LANGUAGE_SPEC.md) for the target design: effects, proofs, quantities, metaprogramming, semantic merging, zero-cost worktrees, WASM components, parallelism, and benchmark discipline. Read [BENCHMARKS.md](BENCHMARKS.md) for the current honest Rust comparison baseline.
 

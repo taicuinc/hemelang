@@ -304,6 +304,8 @@ pub struct VariantDecl {
 pub struct EnumDecl {
     pub name: String,
     pub variants: Vec<VariantDecl>,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -381,7 +383,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_enum(&mut self) -> Result<EnumDecl> {
-        self.take(Some("enum"))?;
+        let start_tok = self.take(Some("enum"))?;
         let name = self.take(Some("ident"))?.value;
         self.take(Some("{"))?;
         let mut variants = Vec::new();
@@ -397,8 +399,8 @@ impl<'a> Parser<'a> {
             variants.push(VariantDecl { name: variant_name, payload });
             if !self.accept(",") { break; }
         }
-        self.take(Some("}"))?;
-        Ok(EnumDecl { name, variants })
+        let end = self.take(Some("}"))?.end;
+        Ok(EnumDecl { name, variants, start: start_tok.pos, end })
     }
 
     fn parse_function(&mut self) -> Result<Function> {
@@ -3305,6 +3307,21 @@ pub fn canonical_function(f: &Function) -> String {
     )
 }
 
+pub fn canonical_enum(declaration: &EnumDecl) -> String {
+    let variants = declaration.variants.iter().map(|variant| {
+        format!(
+            "[{},{}]",
+            json_quote(&variant.name),
+            variant.payload.as_ref().map(|typ| json_quote(&typ.canonical_name())).unwrap_or_else(|| "null".to_string())
+        )
+    }).collect::<Vec<_>>().join(",");
+    format!("{{\"name\":{},\"variants\":[{}]}}", json_quote(&declaration.name), variants)
+}
+
 pub fn canonical_module(module: &ModuleAst) -> String {
-    format!("[{}]", module.functions.iter().map(canonical_function).collect::<Vec<_>>().join(","))
+    format!(
+        "{{\"enums\":[{}],\"functions\":[{}]}}",
+        module.enums.iter().map(canonical_enum).collect::<Vec<_>>().join(","),
+        module.functions.iter().map(canonical_function).collect::<Vec<_>>().join(",")
+    )
 }
