@@ -1496,6 +1496,18 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(primitive_output.status.code(), Some(7));
     assert_eq!(fs::read("/tmp/heme-stage1-copy").unwrap(), b"abcdef\n");
 
+    fs::write("/tmp/heme-stage1-input", vec![b'a'; 1_500_037]).unwrap();
+    let primitive_output = Command::new(&output).arg("/tmp/heme-stage1-input").output().unwrap();
+    assert_eq!(primitive_output.status.code(), Some((1_500_037usize % 256) as i32));
+    assert_eq!(fs::metadata("/tmp/heme-stage1-copy").unwrap().len(), 1_500_037);
+
+    fs::write(&input, "fn main() -> i32 with console { let mut s = \"\"; let mut i = 0; while i < 100 { s = concat(s, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"); i = i + 1; } print(s); len(s) }\n").unwrap();
+    let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let print_output = Command::new(&output).output().unwrap();
+    assert_eq!(print_output.status.code(), Some(10_000 % 256));
+    assert_eq!(print_output.stdout, vec![b'a'; 10_000]);
+
     fs::write(&input, fs::read_to_string("examples/variants.heme").unwrap()).unwrap();
     let status = Command::new(&stage1).arg(&input).arg(&output).status().unwrap();
     assert_eq!(status.code(), Some(0));
