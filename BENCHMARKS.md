@@ -117,6 +117,10 @@ Current narrow runtime-input measurements on this VM, 9 interleaved rounds after
 
 The sum row shows LLVM's scalar-loop optimization plus Heme's low-startup no-libc runtime. The array row is mostly memory-bandwidth/allocation work and is effectively a tie with a small Heme advantage in this harness. Neither row is a universal superiority proof.
 
+## LLVM compiler-scale validation
+
+The LLVM backend is no longer limited to small examples: it compiles the complete Heme-written `selfhost/wasm_driver.heme` into a 229 KB static no-libc executable. That LLVM-compiled compiler then compiles `fn main() -> i32 { 42 }` into a validating 354-byte WASM module returning `42`. This is a correctness/self-hosting milestone, not a benchmark of compiler throughput.
+
 ## Interpretation
 
 The static-input rows measure aggressive compile-time optimization as well as runtime code. Heme now wins those rows because the native bootstrap performs memoized partial evaluation of pure scalar calls with literal arguments and then removes unreachable functions; `fib(30)` is reduced to a constant exit in a 165-byte executable. This is a legitimate optimization for a fixed literal input, but it does not prove dynamic compute superiority.
