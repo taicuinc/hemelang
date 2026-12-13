@@ -1,0 +1,140 @@
+# T1 elaborator smoke test. Without arguments: every example elaborates and
+# verifies, negative fixtures report exactly the checker's diagnostics, and
+# two small fixtures match golden TIR dumps. With arguments: elaborate and
+# verify the given paths (the regression suite passes each self-hosted
+# source in its own process).
+import "elab";
+
+fn et_load(path: str) -> ModuleLoadResult with fs {
+  load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty)
+}
+
+fn et_elaborate(path: str) -> i32 with fs, console {
+  match et_load(path) {
+    ModuleLoadResult::ModuleLoadError(message) => {
+      print(concat("FAIL load ", concat(path, concat(": ", concat(message, "\n")))));
+      1
+    }
+    ModuleLoadResult::ModuleLoadOk(loaded) => {
+      match elaborate_module(loaded.module, tir_target_wasm32()) {
+        TirResult::TirError(message) => {
+          print(concat("FAIL elaborate ", concat(path, concat(": ", concat(message, "\n")))));
+          1
+        }
+        TirResult::TirOk(b) => {
+          let err = elab_verify(b);
+          if len(err) > 0 {
+            print(concat("FAIL verify ", concat(path, concat(": ", concat(err, "\n")))));
+            1
+          } else {
+            print(elab_join(["ELAB ", path, " funcs=", tir_int_text(elab_func_count(b)), " exprs=", tir_int_text(elab_expr_count(b)),
+              " opaque=", tir_int_text(elab_opaque_count(b)), "\n"]));
+            0
+          }
+        }
+      }
+    }
+  }
+}
+
+fn et_negative(path: str) -> i32 with fs, console {
+  match et_load(path) {
+    ModuleLoadResult::ModuleLoadError(message) => {
+      print(concat("SAME ", concat(path, concat(": ", concat(message, "\n")))));
+      0
+    }
+    ModuleLoadResult::ModuleLoadOk(loaded) => {
+      match check_module(loaded.module) {
+        CheckResult::CheckOk => {
+          print(concat("FAIL negative fixture checks ok ", concat(path, "\n")));
+          1
+        }
+        CheckResult::CheckError(expected) => {
+          match elab_check_module(loaded.module) {
+            CheckResult::CheckOk => {
+              print(concat("FAIL elaborated a rejected module ", concat(path, "\n")));
+              1
+            }
+            CheckResult::CheckError(actual) => {
+              if actual == expected {
+                print(concat("SAME ", concat(path, concat(": ", concat(actual, "\n")))));
+                0
+              } else {
+                print(concat("FAIL diagnostic changed ", concat(path, concat(": ", concat(actual, "\n")))));
+                1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn et_golden(path: str, golden: str) -> i32 with fs, console {
+  match et_load(path) {
+    ModuleLoadResult::ModuleLoadError(message) => {
+      print(concat("FAIL load ", concat(path, "\n")));
+      1
+    }
+    ModuleLoadResult::ModuleLoadOk(loaded) => {
+      match elaborate_module(loaded.module, tir_target_wasm32()) {
+        TirResult::TirError(message) => {
+          print(concat("FAIL elaborate ", concat(path, "\n")));
+          1
+        }
+        TirResult::TirOk(b) => {
+          let dump = concat(tir_dump(elab_module(b)), elab_dump(b));
+          print(dump);
+          if dump == read_file(golden) {
+            print(concat("OK golden ", concat(golden, "\n")));
+            0
+          } else {
+            print(concat("FAIL golden ", concat(golden, "\n")));
+            1
+          }
+        }
+      }
+    }
+  }
+}
+
+fn main() -> i32 with fs, console, args {
+  if arg_count() > 1 {
+    let mut failed = 0;
+    let mut a = 1;
+    while a < arg_count() {
+      failed = failed + et_elaborate(arg(a));
+      a = a + 1;
+    }
+    return failed;
+  } else {
+  };
+  let paths = [
+    "examples/allocated-array.heme", "examples/args.heme", "examples/arrays.heme", "examples/bitwise.heme",
+    "examples/bytepack.heme", "examples/effects-preview.heme", "examples/fib.heme", "examples/file-effects.heme",
+    "examples/hello.heme", "examples/i64-array-init.heme", "examples/imports.heme", "examples/int-to-string.heme",
+    "examples/integers.heme", "examples/iterative.heme", "examples/loop-control.heme", "examples/records.heme",
+    "examples/returned-array-index.heme", "examples/slices.heme", "examples/strings.heme", "examples/substring.heme",
+    "examples/tuples.heme", "examples/typed-arrays.heme", "examples/variants.heme", "examples/lib/math.heme"
+  ];
+  let negatives = [
+    "selfhost/testdata/missing-console.heme", "selfhost/testdata/bad-let.heme", "selfhost/testdata/non-exhaustive.heme",
+    "selfhost/testdata/bad-return.heme", "selfhost/testdata/immutable-array.heme", "selfhost/testdata/cycle-a.heme",
+    "selfhost/testdata/missing-type.heme"
+  ];
+  let mut failures = 0;
+  let mut i = 0;
+  while i < len(paths) {
+    failures = failures + et_elaborate(paths[i]);
+    i = i + 1;
+  }
+  i = 0;
+  while i < len(negatives) {
+    failures = failures + et_negative(negatives[i]);
+    i = i + 1;
+  }
+  failures = failures + et_golden("examples/fib.heme", "selfhost/testdata/elab-fib.golden");
+  failures = failures + et_golden("examples/loop-control.heme", "selfhost/testdata/elab-loop-control.golden");
+  failures
+}
