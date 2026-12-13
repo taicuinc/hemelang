@@ -1,15 +1,10 @@
-import "typecheck";
+import "pipeline";
 import "llvm_backend";
 
 fn compile_file(path: str) -> LlvmResult with fs {
-  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
-    ModuleLoadResult::ModuleLoadError(message) => { LlvmResult::LlvmError(message) }
-    ModuleLoadResult::ModuleLoadOk(loaded) => {
-      match check_module(loaded.module) {
-        CheckResult::CheckError(message) => { LlvmResult::LlvmError(message) }
-        CheckResult::CheckOk => { compile_scalar_llvm(loaded.module) }
-      }
-    }
+  match compile_frontend_file(path) {
+    FrontendResult::FrontendError(message) => { LlvmResult::LlvmError(message) }
+    FrontendResult::FrontendOk(module) => { compile_scalar_llvm(module) }
   }
 }
 

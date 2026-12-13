@@ -32,6 +32,8 @@ fn main() -> i32 with fs, console {
   errors = errors + check_file("selfhost/lexer.heme");
   errors = errors + check_file("selfhost/parser.heme");
   errors = errors + check_file("selfhost/typecheck.heme");
+  errors = errors + check_file("selfhost/pipeline.heme");
+  errors = errors + check_file("selfhost/canonical.heme");
   errors = errors + check_file("selfhost/backend.heme");
   errors = errors + check_file("selfhost/compiler_driver.heme");
   errors = errors + check_file("selfhost/tir.heme");

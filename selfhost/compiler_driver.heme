@@ -1,27 +1,17 @@
-import "typecheck";
+import "pipeline";
 import "backend";
 
 fn compile_source(source: str) -> BackendResult {
-  match parse_module_source(source) {
-    ModuleResult::Error(message) => { BackendResult::BackendError(message) }
-    ModuleResult::ModuleOk(parsed) => {
-      match check_module(parsed.value) {
-        CheckResult::CheckError(message) => { BackendResult::BackendError(message) }
-        CheckResult::CheckOk => { compile_integer_main(parsed.value) }
-      }
-    }
+  match compile_frontend_source(source) {
+    FrontendResult::FrontendError(message) => { BackendResult::BackendError(message) }
+    FrontendResult::FrontendOk(module) => { compile_integer_main(module) }
   }
 }
 
 fn compile_file(path: str) -> BackendResult with fs {
-  match load_module_path(path, 0, PathSet::PathEmpty, ModuleCache::CacheEmpty) {
-    ModuleLoadResult::ModuleLoadError(message) => { BackendResult::BackendError(message) }
-    ModuleLoadResult::ModuleLoadOk(loaded) => {
-      match check_module(loaded.module) {
-        CheckResult::CheckError(message) => { BackendResult::BackendError(message) }
-        CheckResult::CheckOk => { compile_integer_main(loaded.module) }
-      }
-    }
+  match compile_frontend_file(path) {
+    FrontendResult::FrontendError(message) => { BackendResult::BackendError(message) }
+    FrontendResult::FrontendOk(module) => { compile_integer_main(module) }
   }
 }
 

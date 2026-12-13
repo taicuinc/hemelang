@@ -1,0 +1,511 @@
+import "parser";
+
+# Canonical AST serialization and semantic hashing written in Heme.
+#
+# The JSON layout of canonical_expr/canonical_stmt/canonical_function/canonical_module is
+# byte-identical to the bootstrap serializer in src/compiler.rs, so semantic_hash_function
+# reproduces the `defs.semantic_hash` values stored by src/codebase.rs. Record literal fields,
+# record type fields, and effect rows are sorted so that source order never changes a hash.
+
+fn canon_i32_pos(n: i32) -> str {
+  if n < 10 {
+    byte_string(48 + n)
+  } else {
+    concat(canon_i32_pos(n / 10), byte_string(48 + (n % 10)))
+  }
+}
+
+fn canon_i32_text(n: i32) -> str {
+  if n < 0 {
+    let q = 0 - (n / 10);
+    let r = 0 - (n % 10);
+    if q == 0 {
+      concat("-", byte_string(48 + r))
+    } else {
+      concat("-", concat(canon_i32_pos(q), byte_string(48 + r)))
+    }
+  } else {
+    canon_i32_pos(n)
+  }
+}
+
+fn canon_i64_pos(n: i64) -> str {
+  if n < 10i64 {
+    byte_string(48 + i32(n))
+  } else {
+    concat(canon_i64_pos(n / 10i64), byte_string(48 + i32(n % 10i64)))
+  }
+}
+
+fn canon_i64_text(n: i64) -> str {
+  if n < 0i64 {
+    let q = 0i64 - (n / 10i64);
+    let r = 0 - i32(n % 10i64);
+    if q == 0i64 {
+      concat("-", byte_string(48 + r))
+    } else {
+      concat("-", concat(canon_i64_pos(q), byte_string(48 + r)))
+    }
+  } else {
+    canon_i64_pos(n)
+  }
+}
+
+fn canon_bool_text(value: bool) -> str {
+  if value { "true" } else { "false" }
+}
+
+fn canon_hex_digit(n: i32) -> i32 {
+  if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn canon_is_c1_control(text: str, i: i32) -> bool {
+  (text[i] & 255) == 194 && i + 1 < len(text) && (text[i + 1] & 255) >= 128 && (text[i + 1] & 255) <= 159
+}
+
+fn canon_escape_width(text: str, i: i32) -> i32 {
+  let c = text[i] & 255;
+  if c == 92 || c == 34 || c == 10 || c == 13 || c == 9 { 2 } else {
+  if c < 32 || c == 127 { 6 } else {
+  if canon_is_c1_control(text, i) { 6 } else { 1 }}}
+}
+
+# Matches Rust's json_quote: escapes \\, \", \n, \r, \t, and every Unicode control
+# character (C0, DEL, and the UTF-8 encoded C1 range) as \u00XX.
+fn json_quote(text: str) -> str {
+  let mut size = 2;
+  let mut plain = true;
+  let mut i = 0;
+  while i < len(text) {
+    let width = canon_escape_width(text, i);
+    if width == 1 {
+      size = size + 1;
+      i = i + 1;
+    } else {
+      plain = false;
+      size = size + width;
+      if canon_is_c1_control(text, i) { i = i + 2; } else { i = i + 1; };
+    };
+  }
+  if plain {
+    return concat("\"", concat(text, "\""));
+  } else {
+  };
+  let mut out = array(size, 0);
+  out[0] = 34;
+  let mut pos = 1;
+  i = 0;
+  while i < len(text) {
+    let c = text[i] & 255;
+    let width = canon_escape_width(text, i);
+    if width == 1 {
+      out[pos] = c;
+      pos = pos + 1;
+      i = i + 1;
+    } else {
+      out[pos] = 92;
+      if width == 2 {
+        out[pos + 1] = if c == 10 { 110 } else { if c == 13 { 114 } else { if c == 9 { 116 } else { c } } };
+        pos = pos + 2;
+        i = i + 1;
+      } else {
+        let code = if canon_is_c1_control(text, i) { text[i + 1] & 255 } else { c };
+        out[pos + 1] = 117;
+        out[pos + 2] = 48;
+        out[pos + 3] = 48;
+        out[pos + 4] = canon_hex_digit(code / 16);
+        out[pos + 5] = canon_hex_digit(code % 16);
+        pos = pos + 6;
+        if canon_is_c1_control(text, i) { i = i + 2; } else { i = i + 1; };
+      };
+    };
+  }
+  out[pos] = 34;
+  bytepack(out)
+}
+
+# Balanced joins keep concatenation cost O(n log n) instead of quadratic for long lists.
+fn canon_join_range(parts: [str], lo: i32, hi: i32, sep: str) -> str {
+  if hi - lo <= 0 {
+    ""
+  } else {
+    if hi - lo == 1 {
+      parts[lo]
+    } else {
+      let mid = lo + (hi - lo) / 2;
+      concat(canon_join_range(parts, lo, mid, sep), concat(sep, canon_join_range(parts, mid, hi, sep)))
+    }
+  }
+}
+
+fn canon_join(parts: [str], sep: str) -> str {
+  canon_join_range(parts, 0, len(parts), sep)
+}
+
+fn canon_list(parts: [str]) -> str {
+  concat("[", concat(canon_join(parts, ","), "]"))
+}
+
+# Stable insertion sort of `values` keyed by `names` (byte-lexicographic, like Rust's String::cmp).
+fn canon_sort_by_names(names: [str], values: [str]) -> [mut str] {
+  let mut keys = array(len(names), "");
+  let mut out = array(len(values), "");
+  let mut i = 0;
+  while i < len(names) {
+    keys[i] = names[i];
+    out[i] = values[i];
+    i = i + 1;
+  }
+  i = 1;
+  while i < len(keys) {
+    let key = keys[i];
+    let value = out[i];
+    let mut j = i;
+    while j > 0 && str_less(key, keys[j - 1]) {
+      keys[j] = keys[j - 1];
+      out[j] = out[j - 1];
+      j = j - 1;
+    }
+    keys[j] = key;
+    out[j] = value;
+    i = i + 1;
+  }
+  out
+}
+
+fn canon_node1(tag: str, a: str) -> str {
+  concat("[\"", concat(tag, concat("\",", concat(a, "]"))))
+}
+
+fn canon_node2(tag: str, a: str, b: str) -> str {
+  canon_node1(tag, concat(a, concat(",", b)))
+}
+
+fn canon_node3(tag: str, a: str, b: str, c: str) -> str {
+  canon_node1(tag, concat(a, concat(",", concat(b, concat(",", c)))))
+}
+
+fn canon_node4(tag: str, a: str, b: str, c: str, d: str) -> str {
+  canon_node1(tag, concat(a, concat(",", concat(b, concat(",", concat(c, concat(",", d)))))))
+}
+
+fn canonical_type_name(typ: TypeNode) -> str {
+  match typ {
+    TypeNode::TI32 => { "i32" }
+    TypeNode::TI64 => { "i64" }
+    TypeNode::TBool => { "bool" }
+    TypeNode::TStr => { "str" }
+    TypeNode::TUnit => { "unit" }
+    TypeNode::TNever => { "never" }
+    TypeNode::TArray(x) => { concat("[", concat(canonical_type_name(x.elem), concat("; ", concat(canon_i32_text(x.len), "]")))) }
+    TypeNode::TSlice(x) => { concat("[", concat(canonical_type_name(x.elem), "]")) }
+    TypeNode::TMutSlice(x) => { concat("[mut ", concat(canonical_type_name(x.elem), "]")) }
+    TypeNode::TTuple(items) => {
+      let mut parts = array(len(items), "");
+      let mut i = 0;
+      while i < len(items) {
+        parts[i] = canonical_type_name(items[i]);
+        i = i + 1;
+      }
+      concat("(", concat(canon_join(parts, ", "), ")"))
+    }
+    TypeNode::TRecord(fields) => {
+      let mut names = array(len(fields), "");
+      let mut parts = array(len(fields), "");
+      let mut i = 0;
+      while i < len(fields) {
+        match fields[i] {
+          TypeFieldNode::TypeField(field) => {
+            names[i] = field.name;
+            parts[i] = concat(field.name, concat(": ", canonical_type_name(field.typ)));
+          }
+        };
+        i = i + 1;
+      }
+      concat("{ ", concat(canon_join(canon_sort_by_names(names, parts), ", "), " }"))
+    }
+    TypeNode::TEnum(name) => { name }
+  }
+}
+
+fn canonical_exprs(items: [mut ExprNode]) -> str {
+  let mut parts = array(len(items), "");
+  let mut i = 0;
+  while i < len(items) {
+    parts[i] = canonical_expr(items[i]);
+    i = i + 1;
+  }
+  canon_list(parts)
+}
+
+fn canonical_block(body: [mut StmtNode]) -> str {
+  let mut parts = array(len(body), "");
+  let mut i = 0;
+  while i < len(body) {
+    parts[i] = canonical_stmt(body[i]);
+    i = i + 1;
+  }
+  canon_list(parts)
+}
+
+fn canonical_record_fields(fields: [mut RecordFieldNode]) -> str {
+  let mut names = array(len(fields), "");
+  let mut parts = array(len(fields), "");
+  let mut i = 0;
+  while i < len(fields) {
+    match fields[i] {
+      RecordFieldNode::RecordField(field) => {
+        names[i] = field.name;
+        parts[i] = concat("[", concat(json_quote(field.name), concat(",", concat(canonical_expr(field.value), "]"))));
+      }
+    };
+    i = i + 1;
+  }
+  canon_list(canon_sort_by_names(names, parts))
+}
+
+fn canonical_arm(arm: MatchArmNode) -> str {
+  match arm {
+    MatchArmNode::Arm(x) => {
+      let binding = if x.has_binding { json_quote(x.binding) } else { "null" };
+      canon_list([json_quote(x.enum_name), json_quote(x.variant), binding, canonical_block(x.body)])
+    }
+  }
+}
+
+fn canonical_arms(arms: [mut MatchArmNode]) -> str {
+  let mut parts = array(len(arms), "");
+  let mut i = 0;
+  while i < len(arms) {
+    parts[i] = canonical_arm(arms[i]);
+    i = i + 1;
+  }
+  canon_list(parts)
+}
+
+fn canonical_expr(expr: ExprNode) -> str {
+  match expr {
+    ExprNode::EInt(v) => { canon_node1("int", canon_i32_text(v)) }
+    ExprNode::EI64(v) => { canon_node1("int64", canon_i64_text(v)) }
+    ExprNode::EBool(v) => { canon_node1("bool", canon_bool_text(v)) }
+    ExprNode::EString(v) => { canon_node1("string", json_quote(v)) }
+    ExprNode::EVar(name) => { canon_node1("var", json_quote(name)) }
+    ExprNode::EUnary(x) => { canon_node2("unary", json_quote(x.op), canonical_expr(x.expr)) }
+    ExprNode::EBinary(x) => { canon_node3("binary", json_quote(x.op), canonical_expr(x.left), canonical_expr(x.right)) }
+    ExprNode::ECall(x) => { canon_node2("call", json_quote(x.name), canonical_exprs(x.args)) }
+    ExprNode::EIf(x) => { canon_node3("if", canonical_expr(x.cond), canonical_block(x.then_body), canonical_block(x.else_body)) }
+    ExprNode::EArray(items) => { canon_node1("array", canonical_exprs(items)) }
+    ExprNode::EIndex(x) => { canon_node2("index", canonical_expr(x.target), canonical_expr(x.index)) }
+    ExprNode::ETupleIndex(x) => { canon_node2("tuple_index", canonical_expr(x.target), canon_i32_text(x.index)) }
+    ExprNode::ERecord(fields) => { canon_node1("record", canonical_record_fields(fields)) }
+    ExprNode::EField(x) => { canon_node2("field", canonical_expr(x.target), json_quote(x.name)) }
+    ExprNode::EEnumConstruct(x) => {
+      let payload = if x.has_payload { canonical_expr(x.payload) } else { "null" };
+      canon_node3("enum_construct", json_quote(x.enum_name), json_quote(x.variant), payload)
+    }
+    ExprNode::EMatch(x) => { canon_node2("match", canonical_expr(x.scrutinee), canonical_arms(x.arms)) }
+  }
+}
+
+fn canonical_stmt(stmt: StmtNode) -> str {
+  match stmt {
+    StmtNode::SLet(x) => {
+      let typ = if x.has_type { json_quote(canonical_type_name(x.typ)) } else { "null" };
+      canon_node4("let", json_quote(x.name), typ, canon_bool_text(x.mutable), canonical_expr(x.value))
+    }
+    StmtNode::SAssign(x) => { canon_node2("assign", json_quote(x.name), canonical_expr(x.value)) }
+    StmtNode::SReturn(value) => { canon_node1("return", canonical_expr(value)) }
+    StmtNode::SExpr(value) => { canon_node1("expr", canonical_expr(value)) }
+    StmtNode::SFinal(value) => { canon_node1("final", canonical_expr(value)) }
+    StmtNode::SWhile(x) => { canon_node2("while", canonical_expr(x.cond), canonical_block(x.body)) }
+    StmtNode::SIndexAssign(x) => { canon_node3("index_assign", canonical_expr(x.target), canonical_expr(x.index), canonical_expr(x.value)) }
+    StmtNode::SBreak => { "[\"break\"]" }
+    StmtNode::SContinue => { "[\"continue\"]" }
+  }
+}
+
+fn canonical_function(function: FunctionNode) -> str {
+  match function {
+    FunctionNode::Function(f) => {
+      let mut params = array(len(f.params), "");
+      let mut i = 0;
+      while i < len(f.params) {
+        match f.params[i] {
+          ParamNode::Param(p) => {
+            params[i] = concat("[", concat(json_quote(p.name), concat(",", concat(json_quote(canonical_type_name(p.typ)), "]"))));
+          }
+        };
+        i = i + 1;
+      }
+      let effect_row = canonical_strings(f.effects);
+      let mut effects = array(len(effect_row), "");
+      i = 0;
+      while i < len(effect_row) {
+        effects[i] = json_quote(effect_row[i]);
+        i = i + 1;
+      }
+      let mut out = concat("{\"name\":", json_quote(f.name));
+      out = concat(out, concat(",\"params\":", canon_list(params)));
+      out = concat(out, concat(",\"return_type\":", json_quote(canonical_type_name(f.return_type))));
+      out = concat(out, concat(",\"effects\":", canon_list(effects)));
+      out = concat(out, concat(",\"body\":", canonical_block(f.body)));
+      concat(out, "}")
+    }
+  }
+}
+
+fn canonical_enum(decl: EnumNode) -> str {
+  match decl {
+    EnumNode::EnumDef(e) => {
+      let mut variants = array(len(e.variants), "");
+      let mut i = 0;
+      while i < len(e.variants) {
+        match e.variants[i] {
+          EnumVariantNode::EnumVariant(v) => {
+            let payload = if v.has_payload { json_quote(canonical_type_name(v.payload)) } else { "null" };
+            variants[i] = concat("[", concat(json_quote(v.name), concat(",", concat(payload, "]"))));
+          }
+        };
+        i = i + 1;
+      }
+      concat("{\"name\":", concat(json_quote(e.name), concat(",\"variants\":", concat(canon_list(variants), "}"))))
+    }
+  }
+}
+
+fn canonical_module(module: ModuleNode) -> str {
+  match module {
+    ModuleNode::Module(m) => {
+      let mut enums = array(len(m.enums), "");
+      let mut i = 0;
+      while i < len(m.enums) {
+        enums[i] = canonical_enum(m.enums[i]);
+        i = i + 1;
+      }
+      let mut funcs = array(len(m.functions), "");
+      i = 0;
+      while i < len(m.functions) {
+        funcs[i] = canonical_function(m.functions[i]);
+        i = i + 1;
+      }
+      concat("{\"enums\":", concat(canon_list(enums), concat(",\"functions\":", concat(canon_list(funcs), "}"))))
+    }
+  }
+}
+
+# SHA-256 (FIPS 180-4) over the bytes of a string, using wrapping i32 arithmetic.
+
+fn sha_shr(x: i32, n: i32) -> i32 {
+  (x >> n) & (2147483647 >> (n - 1))
+}
+
+fn sha_rotr(x: i32, n: i32) -> i32 {
+  sha_shr(x, n) | (x << (32 - n))
+}
+
+fn sha_padded_len(n: i32) -> i32 {
+  ((n + 8) / 64 + 1) * 64
+}
+
+fn sha_msg_byte(msg: str, total: i32, i: i32) -> i32 {
+  let n = len(msg);
+  if i < n { msg[i] & 255 } else {
+  if i == n { 128 } else {
+  if i >= total - 4 { ((n << 3) >> ((total - 1 - i) * 8)) & 255 } else {
+  if i >= total - 8 { ((n >> 29) >> ((total - 5 - i) * 8)) & 255 } else { 0 }}}}
+}
+
+fn sha256_k() -> [i32; 64] {
+  [1116352408, 1899447441, -1245643825, -373957723, 961987163, 1508970993, -1841331548, -1424204075,
+   -670586216, 310598401, 607225278, 1426881987, 1925078388, -2132889090, -1680079193, -1046744716,
+   -459576895, -272742522, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+   -1740746414, -1473132947, -1341970488, -1084653625, -958395405, -710438585, 113926993, 338241895,
+   666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, -2117940946, -1838011259,
+   -1564481375, -1474664885, -1035236496, -949202525, -778901479, -694614492, -200395387, 275423344,
+   430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+   1955562222, 2024104815, -2067236844, -1933114872, -1866530822, -1538233109, -1090935817, -965641998]
+}
+
+fn sha256_hex(msg: str) -> str {
+  let k = sha256_k();
+  let mut h = array(8, 0);
+  h[0] = 1779033703;
+  h[1] = -1150833019;
+  h[2] = 1013904242;
+  h[3] = -1521486534;
+  h[4] = 1359893119;
+  h[5] = -1694144372;
+  h[6] = 528734635;
+  h[7] = 1541459225;
+  let total = sha_padded_len(len(msg));
+  let mut w = array(64, 0);
+  let mut block = 0;
+  while block < total {
+    let mut t = 0;
+    while t < 16 {
+      let pos = block + t * 4;
+      w[t] = (sha_msg_byte(msg, total, pos) << 24) | (sha_msg_byte(msg, total, pos + 1) << 16) | (sha_msg_byte(msg, total, pos + 2) << 8) | sha_msg_byte(msg, total, pos + 3);
+      t = t + 1;
+    }
+    while t < 64 {
+      let s0 = sha_rotr(w[t - 15], 7) ^ sha_rotr(w[t - 15], 18) ^ sha_shr(w[t - 15], 3);
+      let s1 = sha_rotr(w[t - 2], 17) ^ sha_rotr(w[t - 2], 19) ^ sha_shr(w[t - 2], 10);
+      w[t] = w[t - 16] + s0 + w[t - 7] + s1;
+      t = t + 1;
+    }
+    let mut a = h[0];
+    let mut b = h[1];
+    let mut c = h[2];
+    let mut d = h[3];
+    let mut e = h[4];
+    let mut f = h[5];
+    let mut g = h[6];
+    let mut hh = h[7];
+    t = 0;
+    while t < 64 {
+      let big_s1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+      let choose = (e & f) ^ ((e ^ -1) & g);
+      let temp1 = hh + big_s1 + choose + k[t] + w[t];
+      let big_s0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+      let majority = (a & b) ^ (a & c) ^ (b & c);
+      let temp2 = big_s0 + majority;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+      t = t + 1;
+    }
+    h[0] = h[0] + a;
+    h[1] = h[1] + b;
+    h[2] = h[2] + c;
+    h[3] = h[3] + d;
+    h[4] = h[4] + e;
+    h[5] = h[5] + f;
+    h[6] = h[6] + g;
+    h[7] = h[7] + hh;
+    block = block + 64;
+  }
+  let mut out = array(64, 0);
+  let mut i = 0;
+  while i < 64 {
+    out[i] = canon_hex_digit((h[i / 8] >> (28 - (i % 8) * 4)) & 15);
+    i = i + 1;
+  }
+  bytepack(out)
+}
+
+fn semantic_hash_function(function: FunctionNode) -> str {
+  sha256_hex(canonical_function(function))
+}
+
+fn semantic_hash_enum(decl: EnumNode) -> str {
+  sha256_hex(canonical_enum(decl))
+}
+
+fn semantic_hash_module(module: ModuleNode) -> str {
+  sha256_hex(canonical_module(module))
+}
