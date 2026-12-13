@@ -257,6 +257,57 @@ fn push_string(xs: [mut str], value: str) -> [mut str] {
   out
 }
 
+fn str_less(a: str, b: str) -> bool {
+  let mut i = 0;
+  let mut out = false;
+  let mut done = false;
+  let smaller = if len(a) < len(b) { len(a) } else { len(b) };
+  while i < smaller && !done {
+    if a[i] < b[i] {
+      out = true;
+      done = true;
+    } else {
+      if a[i] > b[i] { done = true; } else { };
+    };
+    i = i + 1;
+  }
+  if !done && len(a) < len(b) { true } else { out }
+}
+
+fn canonical_strings(xs: [mut str]) -> [mut str] {
+  let mut copy = array(len(xs), "");
+  let mut i = 0;
+  while i < len(xs) {
+    copy[i] = xs[i];
+    i = i + 1;
+  }
+  i = 1;
+  while i < len(copy) {
+    let value = copy[i];
+    let mut j = i;
+    while j > 0 && str_less(value, copy[j - 1]) {
+      copy[j] = copy[j - 1];
+      j = j - 1;
+    }
+    copy[j] = value;
+    i = i + 1;
+  }
+  let mut out = empty_strings();
+  let mut last = "";
+  let mut has_last = false;
+  i = 0;
+  while i < len(copy) {
+    if !has_last || copy[i] != last {
+      out = push_string(out, copy[i]);
+      last = copy[i];
+      has_last = true;
+    } else {
+    };
+    i = i + 1;
+  }
+  out
+}
+
 fn empty_exprs() -> [mut ExprNode] { array(0, dummy_expr()) }
 fn empty_stmts() -> [mut StmtNode] { array(0, dummy_stmt()) }
 fn empty_params() -> [mut ParamNode] { array(0, dummy_param()) }
@@ -1222,6 +1273,7 @@ fn parse_function(tokens: [mut Token], index: i32) -> FunctionResult {
     }
   } else {
   };
+  effects = canonical_strings(effects);
   match parse_block(tokens, pos) {
     BlockResult::Error(message) => { FunctionResult::Error(message) }
     BlockResult::BlockOk(body) => {

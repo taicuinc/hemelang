@@ -13,7 +13,7 @@ Implemented in `src/`:
 - handwritten bootstrap lexer/parser/type checker plus the first self-hosted lexer written in Heme;
 - `i32`, `i64`, `bool`, static `str`, arrays/slices, tuples, records, recursive enums, `unit`;
 - functions, recursion, mutable locals, assignment, `while`, `break`, `continue`, `if/else`, arithmetic/comparison/logical/bitwise/shift operators;
-- effect annotations checked as part of function signatures, including the primitive `console` effect for `print`;
+- canonical sorted/deduplicated effect annotations checked as part of function signatures, including primitive `console`/`fs`/`args` capabilities;
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission without libc, assembler text, C, or another language intermediate;
 - SQLite content-addressed definition store;

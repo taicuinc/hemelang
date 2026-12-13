@@ -425,6 +425,8 @@ impl<'a> Parser<'a> {
                 if !self.accept(",") { break; }
             }
         }
+        effects.sort();
+        effects.dedup();
         let body = self.parse_block()?;
         let end = self.tokens[self.index - 1].end;
         let _ = self.source;

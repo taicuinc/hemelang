@@ -1461,6 +1461,21 @@ fn semantic_merge_combines_independent_statement_edits() {
 }
 
 #[test]
+fn canonical_effect_rows_normalize_order_and_duplicates() {
+    let db = temp_path("canonical-effects.db");
+    let conn = connect(&db).unwrap();
+    let source_path = PathBuf::from("test.heme");
+    let first = ingest_source(&conn, &source_path, "fn main() -> i32 with fs, console { 42 }\n").unwrap();
+    let second = ingest_source(&conn, &source_path, "fn main() -> i32 with console, fs, console { 42 }\n").unwrap();
+    let first_semantic: String = conn.query_row("SELECT semantic_hash FROM defs WHERE hash=?1", [first[0].clone()], |row| row.get(0)).unwrap();
+    let second_semantic: String = conn.query_row("SELECT semantic_hash FROM defs WHERE hash=?1", [second[0].clone()], |row| row.get(0)).unwrap();
+    let _ = fs::remove_file(&db);
+    assert_eq!(first_semantic, second_semantic);
+    let module = parse("fn main() -> i32 with fs, console, fs { 42 }\n").unwrap();
+    assert_eq!(module.functions[0].effects, vec!["console".to_string(), "fs".to_string()]);
+}
+
+#[test]
 fn sqlite_codebase_ingests_content_addressed_definitions() {
     let db = temp_path("codebase.db");
     let conn = connect(&db).unwrap();
