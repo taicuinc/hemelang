@@ -338,15 +338,16 @@ fn elab_func_ret(b: Builder, id: i32) -> i32 { match elab_funcs(b)[id] { TFunc::
 fn elab_func_body(b: Builder, id: i32) -> i32 { match elab_funcs(b)[id] { TFunc::TF(x) => { x.body } } }
 
 # FuncId = position in module_functions, so forward calls resolve before the
-# callee is elaborated.
+# callee is elaborated. Like lookup_function, the last duplicate wins.
 fn elab_func_index(functions: [FunctionNode], name: str) -> i32 {
+  let mut found = 0 - 1;
   let mut i = 0;
   while i < len(functions) {
-    if function_name(functions[i]) == name { return i; } else {
+    if function_name(functions[i]) == name { found = i; } else {
     };
     i = i + 1;
   }
-  0 - 1
+  found
 }
 
 fn elab_val(b: Builder, ty: i32) -> ValKind {
@@ -405,14 +406,16 @@ fn elab_lookup_node(lenv: LEnv, name: str) -> TypeNode {
 
 # ---- types ----
 
+# Like lookup_enum, the last duplicate wins.
 fn elab_enum_id(m: TirModule, name: str) -> i32 {
+  let mut found = 0 - 1;
   let mut i = 0;
   while i < tir_enum_count(m) {
-    if tir_enum_name(m, i) == name { return i; } else {
+    if tir_enum_name(m, i) == name { found = i; } else {
     };
     i = i + 1;
   }
-  0 - 1
+  found
 }
 
 fn elab_type_id(b: Builder, node: TypeNode) -> i32 {
