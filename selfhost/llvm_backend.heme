@@ -1396,7 +1396,7 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprN
               llvm_expr_error(buf, argnext, error)
             } else {
               let temp = llvm_temp("t", argnext);
-              let fname = if x.name == "main" { "@heme_user_main" } else { concat("@heme_", x.name) };
+              let fname = if x.name == "main" { "@heme_user_main" } else { concat("@heme_fn_", x.name) };
               if ret == 0 {
                 buf = sb_push4(buf, "  call void ", fname, "(", operands);
                 buf = sb_push(buf, ")\n");
@@ -1901,7 +1901,7 @@ fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32] }, fnode: 
   match fnode {
     FunctionNode::Function(f) => {
       let ret = llvm_type_code(f.return_type);
-      let fname = if f.name == "main" { "@heme_user_main" } else { concat("@heme_", f.name) };
+      let fname = if f.name == "main" { "@heme_user_main" } else { concat("@heme_fn_", f.name) };
       let params_text = llvm_param_text(f.params, 0, "");
       let mut buf = sb_push4(in_buf, "define internal ", llvm_type_name(ret), " ", fname);
       buf = sb_push3(buf, "(", params_text, ") {\nentry:\n");
