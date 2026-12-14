@@ -53,10 +53,11 @@ void *memset(void *dst, int value, unsigned long n);
 void *memmove(void *dst, const void *src, unsigned long n);
 int heme_memory_probe(void) {
   static char dst[6];
-  memcpy(dst, "abc", 4);
-  memset(dst + 3, 'd', 2);
-  memmove(dst + 1, dst, 4);
-  return dst[0] == 'a' && dst[1] == 'a' && dst[2] == 'b' && dst[3] == 'c' && dst[4] == 'd' && dst[5] == 0 ? 38 : 1;
+  void *copyret = memcpy(dst, "abc", 4);
+  void *setret = memset(dst + 3, 'd', 2);
+  void *moveret = memmove(dst + 1, dst, 4);
+  return copyret == dst && setret == dst + 3 && moveret == dst + 1
+    && dst[0] == 'a' && dst[1] == 'a' && dst[2] == 'b' && dst[3] == 'c' && dst[4] == 'd' && dst[5] == 0 ? 38 : 1;
 }
 "#).unwrap();
     let compiled = Command::new("clang")
@@ -166,6 +167,63 @@ fn main() -> i32 with ffi {
     let output = exec_output_retry(&mut Command::new(&binary));
     assert_eq!(output.status.code(), Some(36));
     cleanup_binary(&binary);
+}
+
+#[test]
+fn foreign_unit_return_is_valid_in_unit_returns_but_not_storage() {
+    let archive = build_fixture_archive();
+    let source = r#"
+foreign "C" fn heme_unit() -> unit;
+fn wrapper() -> unit with ffi {
+  return heme_unit();
+}
+fn main() -> i32 with ffi {
+  wrapper();
+  42
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(!ir.contains("ret void void"), "unit return must not use a void value: {ir}");
+    let binary = temp_path("unit-return");
+    write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
+    let output = exec_output_retry(&mut Command::new(&binary));
+    assert_eq!(output.status.code(), Some(42));
+    cleanup_binary(&binary);
+
+    let stored = r#"
+foreign "C" fn heme_unit() -> unit;
+fn main() -> i32 with ffi {
+  let x = heme_unit();
+  0
+}
+"#;
+    let module = parse(stored).unwrap();
+    typecheck(&module).unwrap();
+    let error = compile_llvm_ir(&module).unwrap_err().to_string();
+    assert!(error.contains("cannot bind unit values"), "unexpected error: {error}");
+}
+
+#[test]
+fn foreign_calls_disable_sound_heap_scoping_conservatively() {
+    let source = r#"
+foreign "C" fn heme_add(a: i32, b: i32) -> i32;
+fn foreign_alloc() -> i32 with ffi {
+  let values = array(8, 0);
+  heme_add(values[0], 1)
+}
+fn pure_alloc() -> i32 {
+  let values = array(8, 0);
+  values[0]
+}
+fn main() -> i32 with ffi { foreign_alloc() + pure_alloc() }
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(!ir.contains("heme.scoped.foreign_alloc"), "foreign-calling allocation must not be heap-scoped");
+    assert!(ir.contains("heme.scoped.pure_alloc"), "pure allocation should remain heap-scoped");
 }
 
 #[test]

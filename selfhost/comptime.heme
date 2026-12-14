@@ -266,7 +266,7 @@ fn ct_str_in_list(xs: [mut str], name: str) -> bool {
 }
 
 fn ct_is_effectful_builtin(name: str) -> bool {
-  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count" || name == "clock_monotonic_ns" || name == "sys_openat" || name == "sys_close" || name == "sys_read" || name == "sys_write" || name == "sys_lseek" || name == "sys_fstat_size" || name == "sys_clock_gettime_ns" || name == "sys_statx" || name == "sys_openat2" || name == "sys_mkdirat" || name == "sys_unlinkat" || name == "sys_renameat2" || name == "sys_getdents64" || name == "sys_ftruncate" || name == "sys_fsync" || name == "sys_getrandom" || name == "sys_envp_count" || name == "sys_envp" || name == "sys_auxv"
+  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count" || name == "clock_monotonic_ns" || name == "sys_openat" || name == "sys_close" || name == "sys_read" || name == "sys_write" || name == "sys_lseek" || name == "sys_fstat_size" || name == "sys_clock_gettime_ns" || name == "sys_statx" || name == "sys_openat2" || name == "sys_mkdirat" || name == "sys_unlinkat" || name == "sys_renameat2" || name == "sys_getdents64" || name == "sys_ftruncate" || name == "sys_fsync" || name == "sys_getrandom" || name == "sys_envp_count" || name == "sys_envp" || name == "sys_auxv" || name == "sys_pipe2" || name == "sys_dup" || name == "sys_dup3" || name == "sys_fork" || name == "sys_execve" || name == "sys_wait4"
 }
 
 fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {

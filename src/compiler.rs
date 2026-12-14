@@ -1151,6 +1151,22 @@ pub fn sys_statx_result_type() -> Type {
     ])
 }
 
+pub fn sys_pipe_result_type() -> Type {
+    Type::Record(vec![
+        ("errno".to_string(), Type::I32),
+        ("read_fd".to_string(), Type::I32),
+        ("write_fd".to_string(), Type::I32),
+    ])
+}
+
+pub fn sys_wait_result_type() -> Type {
+    Type::Record(vec![
+        ("errno".to_string(), Type::I32),
+        ("pid".to_string(), Type::I32),
+        ("status".to_string(), Type::I32),
+    ])
+}
+
 pub fn is_intrinsic_function_name(name: &str) -> bool {
     matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64" | "sys_is_err" | "sys_errno")
         || all_host_import_specs().iter().any(|spec| spec.name == name)
@@ -1269,7 +1285,7 @@ impl<'a> TypeChecker<'a> {
         }
         for f in &module.functions {
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "clock" | "console" | "env" | "entropy" | "ffi" | "fs") {
+                if !matches!(effect.as_str(), "args" | "clock" | "console" | "env" | "entropy" | "ffi" | "fs" | "pipe" | "process") {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -2304,6 +2320,197 @@ fn validate_no_return_in_par_block(block: &Block, function_name: &str) -> Result
     Ok(())
 }
 
+fn visit_block_exprs(block: &Block, visit: &mut dyn FnMut(&Expr)) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Return(expr)
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr) => visit_expr(expr, visit),
+            Stmt::While { cond, body } => {
+                visit_expr(cond, visit);
+                visit_block_exprs(body, visit);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                visit_expr(array, visit);
+                visit_expr(index, visit);
+                visit_expr(expr, visit);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => visit_expr(inner, visit),
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            visit_expr(left, visit);
+            visit_expr(right, visit);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            visit_expr(cond, visit);
+            visit_block_exprs(then_block, visit);
+            visit_block_exprs(else_block, visit);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                visit_expr(value, visit);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                visit_expr(payload, visit);
+            }
+        }
+        Expr::Match(target, arms) => {
+            visit_expr(target, visit);
+            for arm in arms {
+                visit_block_exprs(&arm.body, visit);
+            }
+        }        Expr::ParMap { start, end, body, .. } => {
+            visit_expr(start, visit);
+            visit_expr(end, visit);
+            visit_block_exprs(body, visit);
+        }
+    }
+}
+
+/// True when no heap pointer can be stored into a value of this type after it
+/// is built: tuples, records and enums are immutable, and the only mutable
+/// containers allowed hold scalars.
+fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut HashSet<String>) -> bool {
+    match typ {
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => true,
+        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
+            matches!(**elem, Type::I32 | Type::I64 | Type::Bool)
+        }
+        Type::Borrow { elem, .. } => pointer_store_free(elem, enums, seen),
+        Type::Tuple(items) => items.iter().all(|item| pointer_store_free(item, enums, seen)),
+        Type::Record(fields) => fields.iter().all(|(_, field)| pointer_store_free(field, enums, seen)),
+        Type::Enum(name) => {
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let Some(decl) = enums.get(name.as_str()) else {
+                return false;
+            };
+            decl.variants.iter().all(|variant| {
+                variant
+                    .payload
+                    .as_ref()
+                    .map_or(true, |payload| pointer_store_free(payload, enums, seen))
+            })
+        }
+    }
+}
+
+/// Functions whose heap allocations provably die when they return, so the
+/// bump pointer can be rolled back to its entry value.
+///
+/// Heme has no globals and no field assignment, so a heap pointer created
+/// during a call can only outlive it through the return value or through an
+/// index store into memory reachable from a parameter. Both are ruled out by
+/// types: the result must be a scalar or unit, and every parameter type must be
+/// `pointer_store_free`. Memoized functions keep their own wrapper and are
+/// skipped. A function is only scoped when it may allocate without an inner
+/// scoped call already resetting that memory.
+pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<String>) -> HashSet<String> {
+    let enums: HashMap<&str, &EnumDecl> =
+        module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect();
+    let user: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let foreign: HashSet<&str> = module.foreigns.iter().map(|f| f.name.as_str()).collect();
+    let mut safe = HashSet::new();
+    let mut allocates = HashSet::new();
+    let mut foreign_tainted = HashSet::new();
+    let mut callees: HashMap<&str, HashSet<String>> = HashMap::new();
+    for function in &module.functions {
+        let name = function.name.as_str();
+        if name != "main"
+            && !memoized.contains(name)
+            && matches!(function.return_type, Type::I32 | Type::I64 | Type::Bool | Type::Unit)
+            && function
+                .params
+                .iter()
+                .all(|param| pointer_store_free(&param.typ, &enums, &mut HashSet::new()))
+        {
+            safe.insert(name);
+        }
+        let mut direct = false;
+        let mut called = HashSet::new();
+        visit_block_exprs(&function.body, &mut |expr| match expr {
+            Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
+                direct = true
+            }
+            Expr::Call(callee, _) if foreign.contains(callee.as_str()) => {
+                foreign_tainted.insert(name.to_string());
+                direct = true;
+            }
+            Expr::Call(callee, _) if user.contains(callee.as_str()) => {
+                called.insert(callee.clone());
+            }
+            Expr::Call(callee, _) => {
+                if !matches!(
+                    callee.as_str(),
+                    "i32" | "i64" | "len" | "arg_count" | "clock_monotonic_ns" | "print"
+                ) {
+                    direct = true;
+                }
+            }
+            _ => {}
+        });
+        if direct {
+            allocates.insert(name);
+        }
+        callees.insert(name, called);
+    }
+    loop {
+        let mut changed = false;
+        for function in &module.functions {
+            let name = function.name.as_str();
+            if !foreign_tainted.contains(name)
+                && callees[name]
+                    .iter()
+                    .any(|callee| foreign_tainted.contains(callee.as_str()))
+            {
+                foreign_tainted.insert(name.to_string());
+                changed = true;
+            }
+            if allocates.contains(name) {
+                continue;
+            }
+            if callees[name]
+                .iter()
+                .any(|callee| allocates.contains(callee.as_str()) && !safe.contains(callee.as_str()))
+            {
+                allocates.insert(name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Foreign code is capability-audited but not memory-safe by construction:
+    // it can retain or mutate any heap address it is given. Do not reclaim the
+    // arena around any direct or indirect foreign call until the FFI gains a
+    // stronger no-capture/memory contract.
+    safe.retain(|name| !foreign_tainted.contains(*name));
+    safe.intersection(&allocates).map(|name| name.to_string()).collect()
+}
+
+
 pub fn collect_free_vars_block(block: &Block, outer_bound: &HashSet<String>, out: &mut Vec<String>) {
     let mut bound = outer_bound.clone();
     for stmt in block {
@@ -3162,9 +3369,18 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn encode_bump_alloc(&mut self, size_bytes: Vec<u8>, ptr_temp: usize) -> Vec<u8> {
+        self.encode_bump_alloc_sized(size_bytes, ptr_temp, false)
+    }
+
+    // When `size_ptr_width` is true, `size_bytes` already produces a pointer-width
+    // value (required for >4 GiB allocations on wasm64, where i32 byte-size math
+    // would wrap); otherwise it produces i32 and is zero-extended here.
+    fn encode_bump_alloc_sized(&mut self, size_bytes: Vec<u8>, ptr_temp: usize, size_ptr_width: bool) -> Vec<u8> {
         let size_temp = self.alloc_ptr_temp();
         let mut out = size_bytes;
-        out.extend(self.ptr_extend_i32_u());
+        if !size_ptr_width {
+            out.extend(self.ptr_extend_i32_u());
+        }
         if self.target.is_wasm64() {
             out.extend(self.ptr_const(7));
             out.push(0x7c); // i64.add
@@ -3899,43 +4115,68 @@ impl<'a> WasmFunctionCompiler<'a> {
                     out.extend(self.encode_expr(&args[1]));
                     out.extend(Self::local_set(init_temp));
 
-                    let max_count = ((i32::MAX as u32 - 4) / width) as i32;
-                    out.extend(Self::local_get(len_temp));
-                    out.extend(Self::i32_const(max_count));
-                    out.push(0x4b); // i32.gt_u (rejects negative counts and len * width + 4 overflow)
-                    out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+                    if self.target.is_wasm64() {
+                        // len is a signed i32 element count; the byte size is computed in
+                        // 64 bits so arrays spanning more than 4 GiB are addressable.
+                        out.extend(Self::local_get(len_temp));
+                        out.extend(Self::i32_const(0));
+                        out.push(0x48); // i32.lt_s
+                        out.extend([0x04, 0x40, 0x00, 0x0b]); // trap on negative length
+                        let mut size_bytes = Self::local_get(len_temp);
+                        size_bytes.extend(self.ptr_extend_i32_u());
+                        size_bytes.extend(self.ptr_const(width as u64));
+                        size_bytes.push(self.ptr_mul_op());
+                        size_bytes.extend(self.ptr_const(4));
+                        size_bytes.push(self.ptr_add_op());
+                        out.extend(self.encode_bump_alloc_sized(size_bytes, ptr_temp, true));
+                    } else {
+                        let max_count = ((i32::MAX as u32 - 4) / width) as i32;
+                        out.extend(Self::local_get(len_temp));
+                        out.extend(Self::i32_const(max_count));
+                        out.push(0x4b); // i32.gt_u (rejects negative counts and len * width + 4 overflow)
+                        out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
-                    let mut size_bytes = Self::local_get(len_temp);
-                    size_bytes.extend(Self::i32_const(width as i32));
-                    size_bytes.push(0x6c); // i32.mul
-                    size_bytes.extend(Self::i32_const(4));
-                    size_bytes.push(0x6a); // i32.add
-                    out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                        let mut size_bytes = Self::local_get(len_temp);
+                        size_bytes.extend(Self::i32_const(width as i32));
+                        size_bytes.push(0x6c); // i32.mul
+                        size_bytes.extend(Self::i32_const(4));
+                        size_bytes.push(0x6a); // i32.add
+                        out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                    }
 
                     out.extend(Self::local_get(ptr_temp));
                     out.extend(Self::local_get(len_temp));
                     out.extend(Self::i32_store(0));
-                    out.extend(Self::i32_const(0));
-                    out.extend(Self::local_set(index_temp));
 
-                    out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
-                    out.extend(Self::local_get(index_temp));
-                    out.extend(Self::local_get(len_temp));
-                    out.push(0x4e); // i32.ge_s
-                    out.extend([0x0d, 0x01]); // br_if block
-                    out.extend(Self::local_get(ptr_temp));
-                    out.extend(Self::local_get(index_temp));
-                    out.extend(self.ptr_extend_i32_u());
-                    out.extend(self.ptr_const(width as u64));
-                    out.push(self.ptr_mul_op());
-                    out.push(self.ptr_add_op());
-                    out.extend(Self::local_get(init_temp));
-                    out.extend(self.typed_store_for(&element_type, 4));
-                    out.extend(Self::local_get(index_temp));
-                    out.extend(Self::i32_const(1));
-                    out.push(0x6a); // i32.add
-                    out.extend(Self::local_set(index_temp));
-                    out.extend([0x0c, 0x00, 0x0b, 0x0b]); // br loop; end loop; end block
+                    // Zero-initializing element-by-element is redundant: linear memory is
+                    // zeroed by instantiation/growth and the leak-only bump arena never
+                    // recycles bytes, so fresh allocations are already zero. This holds
+                    // only for the numeric/bool zero literals (a zero bit pattern is a
+                    // valid value for exactly those types).
+                    let zero_init = matches!(&args[1], Expr::IntLit(0) | Expr::I64Lit(0) | Expr::BoolLit(false));
+                    if !zero_init {
+                        out.extend(Self::i32_const(0));
+                        out.extend(Self::local_set(index_temp));
+
+                        out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+                        out.extend(Self::local_get(index_temp));
+                        out.extend(Self::local_get(len_temp));
+                        out.push(0x4e); // i32.ge_s
+                        out.extend([0x0d, 0x01]); // br_if block
+                        out.extend(Self::local_get(ptr_temp));
+                        out.extend(Self::local_get(index_temp));
+                        out.extend(self.ptr_extend_i32_u());
+                        out.extend(self.ptr_const(width as u64));
+                        out.push(self.ptr_mul_op());
+                        out.push(self.ptr_add_op());
+                        out.extend(Self::local_get(init_temp));
+                        out.extend(self.typed_store_for(&element_type, 4));
+                        out.extend(Self::local_get(index_temp));
+                        out.extend(Self::i32_const(1));
+                        out.push(0x6a); // i32.add
+                        out.extend(Self::local_set(index_temp));
+                        out.extend([0x0c, 0x00, 0x0b, 0x0b]); // br loop; end loop; end block
+                    }
 
                     out.extend(Self::local_get(ptr_temp));
                     self.release_temp(index_temp);
@@ -4001,18 +4242,32 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.push(0x0b); // end
                 out.extend(Self::local_set(len_temp));
 
-                let max_count = ((i32::MAX as u32 - 4) / width) as i32;
-                out.extend(Self::local_get(len_temp));
-                out.extend(Self::i32_const(max_count));
-                out.push(0x4b); // i32.gt_u
-                out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+                if self.target.is_wasm64() {
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_const(0));
+                    out.push(0x48); // i32.lt_s
+                    out.extend([0x04, 0x40, 0x00, 0x0b]); // trap on negative length
+                    let mut size_bytes = Self::local_get(len_temp);
+                    size_bytes.extend(self.ptr_extend_i32_u());
+                    size_bytes.extend(self.ptr_const(width as u64));
+                    size_bytes.push(self.ptr_mul_op());
+                    size_bytes.extend(self.ptr_const(4));
+                    size_bytes.push(self.ptr_add_op());
+                    out.extend(self.encode_bump_alloc_sized(size_bytes, ptr_temp, true));
+                } else {
+                    let max_count = ((i32::MAX as u32 - 4) / width) as i32;
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_const(max_count));
+                    out.push(0x4b); // i32.gt_u
+                    out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
-                let mut size_bytes = Self::local_get(len_temp);
-                size_bytes.extend(Self::i32_const(width as i32));
-                size_bytes.push(0x6c); // i32.mul
-                size_bytes.extend(Self::i32_const(4));
-                size_bytes.push(0x6a); // i32.add
-                out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                    let mut size_bytes = Self::local_get(len_temp);
+                    size_bytes.extend(Self::i32_const(width as i32));
+                    size_bytes.push(0x6c); // i32.mul
+                    size_bytes.extend(Self::i32_const(4));
+                    size_bytes.push(0x6a); // i32.add
+                    out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                }
 
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::local_get(len_temp));
@@ -4074,6 +4329,252 @@ impl<'a> WasmFunctionCompiler<'a> {
         let mut out = Vec::new();
         for stmt in block { out.extend(self.encode_stmt(stmt)); }
         self.scopes.pop();
+        out
+    }
+
+    fn expr_is_pure_scalar_no_trap(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+            Expr::Var(name) => {
+                let (_, typ, _) = self.lookup(name);
+                matches!(typ, Type::I32 | Type::I64 | Type::Bool)
+            }
+            Expr::Unary(_, inner) => self.expr_is_pure_scalar_no_trap(inner),
+            Expr::Binary(op, left, right) => {
+                op != "/"
+                    && op != "%"
+                    && op != "&&"
+                    && op != "||"
+                    && self.expr_is_pure_scalar_no_trap(left)
+                    && self.expr_is_pure_scalar_no_trap(right)
+            }
+            _ => false,
+        }
+    }
+
+    // Exact affine-recurrence-aware unrolling for canonical scalar loops.
+    // The accepted slice is deliberately small: continue-free straight-line
+    // assignments, a final `i = i + 1`, and literal coefficients in
+    // `x = x*A + C`. Recurrences are composed modulo 2^32 for eight steps,
+    // exposing independent multiplies to the Wasm JIT while leaving all other
+    // statements in their original order. Any other shape falls through to
+    // the ordinary loop encoder below.
+    fn try_encode_unrolled_affine_while(&mut self, cond: &Expr, body: &Block) -> Option<Vec<u8>> {
+        const UNROLL: usize = 8;
+
+        let Expr::Binary(op, left, right) = cond else {
+            return None;
+        };
+        if op != "<" {
+            return None;
+        }
+        let Expr::Var(counter) = left.as_ref() else {
+            return None;
+        };
+        let (counter_index, counter_type, _) = self.lookup(counter);
+        if counter_type != Type::I32 {
+            return None;
+        }
+
+        enum Limit {
+            Var(String, usize),
+            Const(i32),
+        }
+        let limit = match right.as_ref() {
+            Expr::Var(limit_name) => {
+                if limit_name == counter {
+                    return None;
+                }
+                let (index, typ, _) = self.lookup(limit_name);
+                if typ != Type::I32 {
+                    return None;
+                }
+                Limit::Var(limit_name.clone(), index)
+            }
+            Expr::IntLit(value) => Limit::Const(*value),
+            _ => return None,
+        };
+
+        if body.len() < 2 || body.len() > 12 {
+            return None;
+        }
+        let Stmt::Assign { name: last_name, expr: last_expr } = &body[body.len() - 1] else {
+            return None;
+        };
+        if last_name != counter || !wasm_match_increment_by_one(last_expr, counter) {
+            return None;
+        }
+
+        let inner = &body[..body.len() - 1];
+        for stmt in inner {
+            let Stmt::Assign { name, expr } = stmt else {
+                return None;
+            };
+            if name == counter || !self.expr_is_pure_scalar_no_trap(expr) {
+                return None;
+            }
+            if let Limit::Var(limit_name, _) = &limit {
+                if name == limit_name {
+                    return None;
+                }
+            }
+        }
+
+        let mut recurrences: Vec<(usize, String, usize, [(i32, i32); UNROLL])> = Vec::new();
+        for (idx, stmt) in inner.iter().enumerate() {
+            let Stmt::Assign { name, expr } = stmt else {
+                continue;
+            };
+            let (_, typ, _) = self.lookup(name);
+            if typ != Type::I32 {
+                continue;
+            }
+            let Some((a, b)) = wasm_match_affine_i32_step(expr, name) else {
+                continue;
+            };
+            let used_before = inner[..idx].iter().any(|prev| {
+                let Stmt::Assign { name: prev_name, expr: prev_expr } = prev else {
+                    return true;
+                };
+                prev_name == name || wasm_expr_reads_var(prev_expr, name)
+            });
+            let written_after = inner[idx + 1..].iter().any(|next| {
+                matches!(next, Stmt::Assign { name: next_name, .. } if next_name == name)
+            });
+            if used_before || written_after {
+                continue;
+            }
+            let mut coeffs = [(0i32, 0i32); UNROLL];
+            let mut ak = a;
+            let mut bk = b;
+            for slot in &mut coeffs {
+                *slot = (ak, bk);
+                ak = ak.wrapping_mul(a);
+                bk = bk.wrapping_mul(a).wrapping_add(b);
+            }
+            let (index, _, _) = self.lookup(name);
+            recurrences.push((idx, name.clone(), index, coeffs));
+        }
+        if recurrences.is_empty() {
+            return None;
+        }
+
+        let counter_read_in_inner = inner.iter().enumerate().any(|(idx, stmt)| {
+            if recurrences.iter().any(|(ridx, _, _, _)| *ridx == idx) {
+                return false;
+            }
+            matches!(stmt, Stmt::Assign { expr, .. } if wasm_expr_reads_var(expr, counter))
+        });
+
+        struct RecTemps {
+            stmt_index: usize,
+            var_index: usize,
+            base_temp: usize,
+            value_temps: Vec<usize>,
+            coeffs: [(i32, i32); UNROLL],
+        }
+        let mut rec_temps = Vec::new();
+        for (stmt_index, _, var_index, coeffs) in &recurrences {
+            let base_temp = self.alloc_temp();
+            let value_temps = (0..UNROLL).map(|_| self.alloc_temp()).collect::<Vec<_>>();
+            rec_temps.push(RecTemps {
+                stmt_index: *stmt_index,
+                var_index: *var_index,
+                base_temp,
+                value_temps,
+                coeffs: *coeffs,
+            });
+        }
+
+        let cur64_temp = self.alloc_typed_temp(&Type::I64);
+        let limit_m64_temp = self.alloc_typed_temp(&Type::I64);
+        let mut out = Vec::new();
+
+        out.extend(Self::local_get(counter_index));
+        out.push(0xac); // i64.extend_i32_s
+        out.extend(Self::local_set(cur64_temp));
+        match &limit {
+            Limit::Var(_, index) => out.extend(Self::local_get(*index)),
+            Limit::Const(value) => out.extend(Self::i32_const(*value)),
+        }
+        out.push(0xac); // i64.extend_i32_s
+        out.extend(Self::i64_const(UNROLL as i64));
+        out.push(0x7d); // i64.sub
+        out.extend(Self::local_set(limit_m64_temp));
+
+        out.extend(Self::local_get(cur64_temp));
+        out.extend(Self::local_get(limit_m64_temp));
+        out.push(0x57); // i64.le_s: at least UNROLL signed iterations remain
+        out.extend([0x04, 0x40]); // if void
+        out.extend([0x03, 0x40]); // loop void
+
+        for rec in &rec_temps {
+            out.extend(Self::local_get(rec.var_index));
+            out.extend(Self::local_set(rec.base_temp));
+            for (value_temp, (ak, bk)) in rec.value_temps.iter().zip(&rec.coeffs) {
+                out.extend(Self::local_get(rec.base_temp));
+                out.extend(Self::i32_const(*ak));
+                out.push(0x6c); // i32.mul (wrapping)
+                if *bk != 0 {
+                    out.extend(Self::i32_const(*bk));
+                    out.push(0x6a); // i32.add (wrapping)
+                }
+                out.extend(Self::local_set(*value_temp));
+            }
+        }
+
+        for step in 0..UNROLL {
+            if counter_read_in_inner {
+                out.extend(Self::local_get(cur64_temp));
+                out.push(0xa7); // i32.wrap_i64
+                if step != 0 {
+                    out.extend(Self::i32_const(step as i32));
+                    out.push(0x6a); // i32.add
+                }
+                out.extend(Self::local_set(counter_index));
+            }
+            for (idx, stmt) in inner.iter().enumerate() {
+                if let Some(rec) = rec_temps.iter().find(|rec| rec.stmt_index == idx) {
+                    out.extend(Self::local_get(rec.value_temps[step]));
+                    out.extend(Self::local_set(rec.var_index));
+                } else if let Stmt::Assign { name, expr } = stmt {
+                    let (index, _, _) = self.lookup(name);
+                    out.extend(self.encode_expr(expr));
+                    out.extend(Self::local_set(index));
+                }
+            }
+        }
+
+        out.extend(Self::local_get(cur64_temp));
+        out.extend(Self::i64_const(UNROLL as i64));
+        out.push(0x7c); // i64.add
+        out.extend(Self::local_set(cur64_temp));
+        out.extend(Self::local_get(cur64_temp));
+        out.extend(Self::local_get(limit_m64_temp));
+        out.push(0x57); // i64.le_s
+        out.extend([0x0d, 0x00]); // br_if loop
+        out.push(0x0b); // end loop
+
+        out.extend(Self::local_get(cur64_temp));
+        out.push(0xa7); // i32.wrap_i64
+        out.extend(Self::local_set(counter_index));
+        out.push(0x0b); // end if
+
+        out.extend(self.encode_normal_while_loop(cond, body));
+        Some(out)
+    }
+
+    fn encode_normal_while_loop(&mut self, cond: &Expr, body: &Block) -> Vec<u8> {
+        let mut out = vec![0x02, 0x40, 0x03, 0x40];
+        out.extend(self.encode_expr(cond));
+        out.extend([0x45, 0x0d, 0x01]);
+        let base = self.structured_depth + 2;
+        self.structured_depth += 2;
+        self.loop_bases.push(base);
+        out.extend(self.encode_block(body));
+        self.loop_bases.pop();
+        self.structured_depth -= 2;
+        out.extend([0x0c, 0x00, 0x0b, 0x0b]);
         out
     }
 
@@ -4294,17 +4795,10 @@ impl<'a> WasmFunctionCompiler<'a> {
                 if let Some(fast) = self.try_encode_arithmetic_progression_while(cond, body) {
                     return fast;
                 }
-                let mut out = vec![0x02, 0x40, 0x03, 0x40];
-                out.extend(self.encode_expr(cond));
-                out.extend([0x45, 0x0d, 0x01]);
-                let base = self.structured_depth + 2;
-                self.structured_depth += 2;
-                self.loop_bases.push(base);
-                out.extend(self.encode_block(body));
-                self.loop_bases.pop();
-                self.structured_depth -= 2;
-                out.extend([0x0c, 0x00, 0x0b, 0x0b]);
-                out
+                if let Some(fast) = self.try_encode_unrolled_affine_while(cond, body) {
+                    return fast;
+                }
+                self.encode_normal_while_loop(cond, body)
             }
             Stmt::Break | Stmt::Continue => {
                 let Some(base) = self.loop_bases.last() else {
@@ -4346,6 +4840,97 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(code);
         out
     }
+}
+
+fn wasm_expr_reads_var(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Var(name) => name == target,
+        Expr::Unary(_, inner) => wasm_expr_reads_var(inner, target),
+        Expr::Binary(_, left, right) => {
+            wasm_expr_reads_var(left, target) || wasm_expr_reads_var(right, target)
+        }
+        _ => false,
+    }
+}
+
+fn wasm_match_i32_const(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::IntLit(value) => Some(*value),
+        Expr::Unary(op, inner) if op == "-" => {
+            wasm_match_i32_const(inner).map(|value| value.wrapping_neg())
+        }
+        _ => None,
+    }
+}
+
+fn wasm_match_var_mul_const(expr: &Expr, var: &str) -> Option<i32> {
+    let Expr::Binary(op, left, right) = expr else {
+        return None;
+    };
+    if op != "*" {
+        return None;
+    }
+    if matches!(left.as_ref(), Expr::Var(name) if name == var) {
+        return wasm_match_i32_const(right);
+    }
+    if matches!(right.as_ref(), Expr::Var(name) if name == var) {
+        return wasm_match_i32_const(left);
+    }
+    None
+}
+
+fn wasm_match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
+    let (a, b) = if let Some(a) = wasm_match_var_mul_const(expr, var) {
+        (a, 0)
+    } else if let Expr::Binary(op, left, right) = expr {
+        match op.as_str() {
+            "+" => {
+                if let (Some(a), Some(b)) = (
+                    wasm_match_var_mul_const(left, var),
+                    wasm_match_i32_const(right),
+                ) {
+                    (a, b)
+                } else if let (Some(b), Some(a)) = (
+                    wasm_match_i32_const(left),
+                    wasm_match_var_mul_const(right, var),
+                ) {
+                    (a, b)
+                } else {
+                    return None;
+                }
+            }
+            "-" => {
+                if let (Some(a), Some(b)) = (
+                    wasm_match_var_mul_const(left, var),
+                    wasm_match_i32_const(right),
+                ) {
+                    (a, b.wrapping_neg())
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if a == 0 || a == 1 {
+        return None;
+    }
+    Some((a, b))
+}
+
+fn wasm_match_increment_by_one(expr: &Expr, var: &str) -> bool {
+    let Expr::Binary(op, left, right) = expr else {
+        return false;
+    };
+    if op != "+" {
+        return false;
+    }
+    (matches!(left.as_ref(), Expr::Var(name) if name == var)
+        && wasm_match_i32_const(right) == Some(1))
+        || (wasm_match_i32_const(left) == Some(1)
+            && matches!(right.as_ref(), Expr::Var(name) if name == var))
 }
 
 pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
@@ -4545,6 +5130,34 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "sys_ftruncate", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("length", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_fsync", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
         HostImportSpec {
+            name: "sys_pipe2",
+            interface: "pipe",
+            effect: "pipe",
+            params: vec![hp("pipe_flags", Type::I32)],
+            result: sys_pipe_result_type(),
+        },
+        HostImportSpec { name: "sys_dup", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_dup3", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32), hp("newfd", Type::I32), hp("dup_flags", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_fork", interface: "process", effect: "process", params: vec![], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_execve",
+            interface: "process",
+            effect: "process",
+            params: vec![
+                hp("path", Type::Str),
+                hp("argv", Type::Slice(Box::new(Type::Str))),
+                hp("envp", Type::Slice(Box::new(Type::Str))),
+            ],
+            result: Type::I64,
+        },
+        HostImportSpec {
+            name: "sys_wait4",
+            interface: "process",
+            effect: "process",
+            params: vec![hp("pid", Type::I32), hp("options", Type::I32)],
+            result: sys_wait_result_type(),
+        },
+        HostImportSpec {
             name: "sys_getrandom",
             interface: "entropy",
             effect: "entropy",
@@ -4568,7 +5181,41 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     compile_wasm_with_target(module, WasmTarget::Wasm32)
 }
 
+pub(crate) struct WasmMemoryLayout {
+    pub heap_start: u32,
+    pub initial_pages: u64,
+}
+
+pub(crate) fn wasm_memory_layout(module: &ModuleAst, target: WasmTarget) -> WasmMemoryLayout {
+    let strings = collect_string_literals(module);
+    let mut next_string_offset = 16u32;
+    for value in strings {
+        next_string_offset = (next_string_offset + 3) & !3;
+        next_string_offset += 4 + value.len() as u32 + 1;
+    }
+    let heap_start = if target.is_wasm64() {
+        (next_string_offset + 7) & !7
+    } else {
+        (next_string_offset + 3) & !3
+    };
+    WasmMemoryLayout {
+        heap_start,
+        initial_pages: ((heap_start as u64 + 65535) / 65536).max(1),
+    }
+}
+
 pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Result<Vec<u8>> {
+    compile_wasm_impl(module, target, false)
+}
+
+pub(crate) fn compile_wasm_importing_runtime_with_target(
+    module: &ModuleAst,
+    target: WasmTarget,
+) -> Result<Vec<u8>> {
+    compile_wasm_impl(module, target, true)
+}
+
+fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memory: bool) -> Result<Vec<u8>> {
     if !module.foreigns.is_empty() {
         return err("wasm backend does not yet support foreign function declarations; use the llvm backend");
     }
@@ -4624,16 +5271,31 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     }
 
     let types_section = section(1, vec_bytes(&type_entries));
-    let import_section = if import_specs.is_empty() {
+    let mut imports = import_specs.iter().map(|(name, params, result)| {
+        let mut import = name_bytes("env");
+        import.extend(name_bytes(name));
+        import.push(0);
+        import.extend(uleb(type_map[&(params.clone(), result.clone())] as u64));
+        import
+    }).collect::<Vec<_>>();
+    if import_runtime_memory {
+        let mut memory_import = name_bytes("runtime");
+        memory_import.extend(name_bytes("memory"));
+        memory_import.push(0x02);
+        memory_import.push(target.memory_limits_flag());
+        memory_import.extend(uleb(wasm_memory_layout(module, target).initial_pages));
+        imports.push(memory_import);
+
+        let mut heap_import = name_bytes("runtime");
+        heap_import.extend(name_bytes("__heme_heap"));
+        heap_import.push(0x03);
+        heap_import.push(target.ptr_valtype());
+        heap_import.push(0x01);
+        imports.push(heap_import);
+    }
+    let import_section = if imports.is_empty() {
         None
     } else {
-        let imports = import_specs.iter().map(|(name, params, result)| {
-            let mut import = name_bytes("env");
-            import.extend(name_bytes(name));
-            import.push(0);
-            import.extend(uleb(type_map[&(params.clone(), result.clone())] as u64));
-            import
-        }).collect::<Vec<_>>();
         Some(section(2, vec_bytes(&imports)))
     };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
@@ -4650,16 +5312,23 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     heap_global.extend(sleb(heap_start as i64));
     heap_global.push(0x0b);
     let global_section = section(6, vec_bytes(&[heap_global]));
+    let memory_and_global_sections = if import_runtime_memory {
+        None
+    } else {
+        Some((memory_section, global_section))
+    };
     let mut exports = module.functions.iter().enumerate().map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
         out.extend(uleb((index + imported_functions) as u64));
         out
     }).collect::<Vec<_>>();
-    let mut memory_export = name_bytes("memory");
-    memory_export.push(0x02);
-    memory_export.extend(uleb(0));
-    exports.push(memory_export);
+    if !import_runtime_memory {
+        let mut memory_export = name_bytes("memory");
+        memory_export.push(0x02);
+        memory_export.extend(uleb(0));
+        exports.push(memory_export);
+    }
     let export_section = section(7, vec_bytes(&exports));
     let enums = enum_map(module);
     let codes = module.functions.iter().map(|f| {
@@ -4686,8 +5355,10 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
         out.extend(import_section);
     }
     out.extend(function_section);
-    out.extend(memory_section);
-    out.extend(global_section);
+    if let Some((memory_section, global_section)) = memory_and_global_sections {
+        out.extend(memory_section);
+        out.extend(global_section);
+    }
     out.extend(export_section);
     out.extend(code_section);
     out.extend(data_section);

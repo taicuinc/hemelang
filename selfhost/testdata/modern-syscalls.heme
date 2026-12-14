@@ -1,4 +1,4 @@
-fn main() -> i32 with fs, env, entropy {
+fn main() -> i32 with fs, env, entropy, pipe, process {
   let st = sys_statx(0 - 100, "/tmp", 0, 2047);
   let fd = sys_openat2(0 - 100, "/tmp", 0, 0, 0i64);
   let mk = sys_mkdirat(0 - 100, "/tmp/heme-typecheck-missing", 493);
@@ -11,5 +11,13 @@ fn main() -> i32 with fs, env, entropy {
   let count = sys_envp_count();
   let first = sys_envp(0);
   let pagesz = sys_auxv(6i64);
-  if st.errno == 22 && len(entries.data) == 0 && len(random.data) == 0 && count == 0 && len(first) == 0 && pagesz == 0i64 && fd == mk && un == rn && tr == sy { 1 } else { 0 }
+  let pipe = sys_pipe2(0);
+  let dup_rc = sys_dup(0);
+  let dup3_rc = sys_dup3(0, 1, 0);
+  let fork_rc = sys_fork();
+  let argv = ["sh"];
+  let empty_env = array(0, "");
+  let exec_rc = sys_execve("/bin/sh", argv, empty_env);
+  let waited = sys_wait4(0, 0);
+  if st.errno == 22 && len(entries.data) == 0 && len(random.data) == 0 && count == 0 && len(first) == 0 && pagesz == 0i64 && fd == mk && un == rn && tr == sy && pipe.errno == 22 && dup_rc == dup3_rc && fork_rc == exec_rc && waited.errno == 10 { 1 } else { 0 }
 }

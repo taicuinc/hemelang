@@ -5,10 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::artifact::{
-    serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path, EmbeddedArtifactMetadata,
-    EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
+    canonical_slot_capacity, serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path,
+    EmbeddedArtifactMetadata, EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
 };
-use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_statx_result_type, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, heap_scoped_functions, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -31,6 +31,7 @@ enum Reg {
     R12 = 12,
     R13 = 13,
     R14 = 14,
+    R15 = 15,
 }
 
 impl Reg {
@@ -672,6 +673,8 @@ struct FunctionEmitter<'a> {
     frame_patch_pos: usize,
     saved_callee_slots: Vec<(Reg, usize)>,
     frameless: bool,
+    heap_scoped: bool,
+    heap_mark_slot: Option<usize>,
     loop_contexts: Vec<LoopContext>,
     temp_counter: usize,
     checked_bounds: HashSet<(String, CheckedIndex)>,
@@ -792,8 +795,13 @@ fn function_can_be_frameless(f: &Function) -> bool {
 }
 
 impl<'a> FunctionEmitter<'a> {
-    fn new(f: &'a Function, signatures: &'a HashMap<String, Signature>, enums: &'a HashMap<String, EnumDecl>) -> Self {
-        let frameless = function_can_be_frameless(f);
+    fn new(
+        f: &'a Function,
+        signatures: &'a HashMap<String, Signature>,
+        enums: &'a HashMap<String, EnumDecl>,
+        heap_scoped: bool,
+    ) -> Self {
+        let frameless = !heap_scoped && function_can_be_frameless(f);
         let plan = analyze_function_vars(f, frameless);
         Self {
             f,
@@ -809,6 +817,8 @@ impl<'a> FunctionEmitter<'a> {
             frame_patch_pos: 0,
             saved_callee_slots: Vec::new(),
             frameless,
+            heap_scoped,
+            heap_mark_slot: None,
             loop_contexts: Vec::new(),
             temp_counter: 0,
             checked_bounds: HashSet::new(),
@@ -1289,6 +1299,25 @@ impl<'a> FunctionEmitter<'a> {
         self.buf.push(4);
     }
 
+    fn emit_store_u64_indexed(&mut self, base: Reg, idx: Reg, src: Reg) {
+        debug_assert!(idx != Reg::Rsp);
+        self.emit_rex(true, src.is_ext(), idx.is_ext(), base.is_ext());
+        self.buf.push(0x89);
+        self.buf.push(modrm(1, src.low3(), 4));
+        self.buf.push(sib(3, idx.low3(), base.low3()));
+        self.buf.push(0);
+    }
+
+    fn emit_store_zero_u64_indexed(&mut self, base: Reg, idx: Reg) {
+        debug_assert!(idx != Reg::Rsp);
+        self.emit_rex(true, false, idx.is_ext(), base.is_ext());
+        self.buf.push(0xc7);
+        self.buf.push(modrm(1, 0, 4));
+        self.buf.push(sib(3, idx.low3(), base.low3()));
+        self.buf.push(0);
+        self.emit(&0u32.to_le_bytes());
+    }
+
     fn load_var_to_reg(&mut self, info: &VarInfo, dst: Reg) {
         let wide = is_wide_type(&info.typ);
         match info.loc {
@@ -1331,6 +1360,28 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(&i32bytes(value));
     }
 
+    fn emit_heap_scope_prologue(&mut self) {
+        let slot = self.alloc_raw_slot();
+        self.heap_mark_slot = Some(slot);
+        self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::R15, true);
+    }
+
+    /// Updates the arena dirty high-water mark and rolls the bump pointer back
+    /// to the scoped call's entry mark. Clobbers only r10 and flags; rax (the
+    /// scalar result) is preserved.
+    fn emit_heap_scope_epilogue(&mut self) {
+        let slot = self.heap_mark_slot.expect("scoped functions emit a heap mark slot");
+        self.emit(b"\x4c\x8b\x14\x25"); // mov r10,[ABS dirty_highwater]
+        self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
+        self.emit_alu_rr(AluOp::Cmp, Reg::R15, Reg::R10, true);
+        let skip_store = self.emit_jcc32(0x86); // jbe: existing high-water is higher
+        self.emit(b"\x4c\x89\x3c\x25"); // mov [ABS dirty_highwater],r15
+        self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
+        let store_done = self.buf.len();
+        self.patch_rel32(skip_store, store_done);
+        self.emit_mov_r_rbp(Reg::R15, Self::slot_disp(slot), true);
+    }
+
     fn emit_epilogue(&mut self) {
         if self.frameless {
             if self.f.params.first().is_some() {
@@ -1338,6 +1389,9 @@ impl<'a> FunctionEmitter<'a> {
             }
             self.emit(b"\xc3"); // ret
             return;
+        }
+        if self.heap_scoped {
+            self.emit_heap_scope_epilogue();
         }
         for &(reg, slot) in &self.saved_callee_slots.clone() {
             self.emit_mov_r_rbp(reg, Self::slot_disp(slot), true);
@@ -1448,6 +1502,10 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_ftruncate"
                 || name == "sys_fsync"
                 || name == "sys_auxv"
+                || name == "sys_dup"
+                || name == "sys_dup3"
+                || name == "sys_fork"
+                || name == "sys_execve"
             {
                 Type::I64
             } else if name == "sys_envp_count" {
@@ -1456,6 +1514,10 @@ impl<'a> FunctionEmitter<'a> {
                 sys_bytes_result_type()
             } else if name == "sys_statx" {
                 sys_statx_result_type()
+            } else if name == "sys_pipe2" {
+                sys_pipe_result_type()
+            } else if name == "sys_wait4" {
+                sys_wait_result_type()
             } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" || name == "sys_envp" {
                 Type::Str
             } else {
@@ -1654,6 +1716,10 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(b"\x48\x81\xec");
             self.frame_patch_pos = self.buf.len();
             self.emit(b"\x00\x00\x00\x00");
+
+            if self.heap_scoped {
+                self.emit_heap_scope_prologue();
+            }
 
             let callee_regs = self.plan.used_callee_saved.clone();
             for reg in callee_regs {
@@ -2649,6 +2715,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (capacity)
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15 (output string)
         self.emit(b"\x48\x83\xc0\x05"); // add rax,5 (header + NUL)
+        self.emit_static_heap_allocation_guard();
         self.emit(b"\x49\x01\xc7"); // add r15,rax
         self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes read)
@@ -3457,6 +3524,199 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_syscall_once(74);
     }
 
+
+    fn emit_sys_pipe2(&mut self) {
+        // Input: eax = flags. Returns { errno, read_fd, write_fd }; pipe2 is atomic,
+        // so there is no partial-I/O or EINTR completion state to repair.
+        self.emit_push_reg(Reg::Rbx);
+        self.emit(b"\x48\x83\xec\x08"); // sub rsp,8 (int fd pair)
+        self.emit_movsxd_rr(Reg::Rsi, Reg::Rax);
+        self.emit_mov_rr(Reg::Rdi, Reg::Rsp, true);
+        self.emit_syscall_once(293); // pipe2
+
+        self.emit_mov_rr(Reg::Rbx, Reg::R15, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::R15, 16, true);
+        self.emit_store_imm32_mem(Reg::Rbx, 0, 3);
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, -4095, true);
+        let err_patch = self.emit_jcc32(0x83); // jae error
+
+        self.emit_store_imm32_mem(Reg::Rbx, 4, 0);
+        self.emit_load_mem(Reg::Rcx, Reg::Rsp, 0, false);
+        self.emit_store_mem(Reg::Rbx, 8, Reg::Rcx, false);
+        self.emit_load_mem(Reg::Rcx, Reg::Rsp, 4, false);
+        self.emit_store_mem(Reg::Rbx, 12, Reg::Rcx, false);
+        let ok_done = self.emit_jmp32();
+
+        let err_target = self.buf.len();
+        self.patch_rel32(err_patch, err_target);
+        self.emit_mov_rr(Reg::Rdx, Reg::Rax, false);
+        self.emit_neg_r(Reg::Rdx, false);
+        self.emit_store_mem(Reg::Rbx, 4, Reg::Rdx, false);
+        self.emit_store_imm32_mem(Reg::Rbx, 8, 0);
+        self.emit_store_imm32_mem(Reg::Rbx, 12, 0);
+
+        let done = self.buf.len();
+        self.patch_rel32(ok_done, done);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsp, 8, true);
+        self.emit_mov_rr(Reg::Rax, Reg::Rbx, true);
+        self.emit_pop_reg(Reg::Rbx);
+    }
+
+    fn emit_sys_dup(&mut self) {
+        self.emit_movsxd_rr(Reg::Rdi, Reg::Rax);
+        self.emit_syscall_once(32); // dup
+    }
+
+    fn emit_sys_dup3(&mut self) {
+        // Stack: [oldfd, newfd]; rax = flags. dup3 atomically closes an
+        // existing newfd before reusing it; exact ownership is caller-visible.
+        self.emit_movsxd_rr(Reg::Rdx, Reg::Rax);
+        self.emit_pop_reg(Reg::Rsi);
+        self.emit_movsxd_rr(Reg::Rsi, Reg::Rsi);
+        self.emit_pop_reg(Reg::Rdi);
+        self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        self.emit_syscall_once(292); // dup3
+    }
+
+    fn emit_sys_fork(&mut self) {
+        self.emit_syscall_once(57); // fork
+    }
+
+    fn emit_sys_wait4(&mut self) {
+        // Stack: [pid]; rax = options. The rusage argument is NULL in this
+        // exact subset; the raw Linux wait status word is preserved unchanged.
+        self.emit_pop_reg(Reg::Rdi);
+        self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        self.emit_movsxd_rr(Reg::Rdx, Reg::Rax);
+        self.emit_push_reg(Reg::Rbx);
+        self.emit(b"\x48\x83\xec\x08"); // sub rsp,8 (status word storage)
+        self.emit_mov_rr(Reg::Rsi, Reg::Rsp, true);
+        self.emit_alu_rr(AluOp::Xor, Reg::R10, Reg::R10, false);
+        self.emit_syscall_once(61); // wait4
+
+        self.emit_mov_rr(Reg::Rbx, Reg::R15, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::R15, 16, true);
+        self.emit_store_imm32_mem(Reg::Rbx, 0, 3);
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, -4095, true);
+        let err_patch = self.emit_jcc32(0x83); // jae error
+
+        self.emit_store_imm32_mem(Reg::Rbx, 4, 0);
+        self.emit_store_mem(Reg::Rbx, 8, Reg::Rax, false);
+        self.emit_load_mem(Reg::Rcx, Reg::Rsp, 0, false);
+        self.emit_store_mem(Reg::Rbx, 12, Reg::Rcx, false);
+        let ok_done = self.emit_jmp32();
+
+        let err_target = self.buf.len();
+        self.patch_rel32(err_patch, err_target);
+        self.emit_mov_rr(Reg::Rdx, Reg::Rax, false);
+        self.emit_neg_r(Reg::Rdx, false);
+        self.emit_store_mem(Reg::Rbx, 4, Reg::Rdx, false);
+        self.emit_store_imm32_mem(Reg::Rbx, 8, 0);
+        self.emit_store_imm32_mem(Reg::Rbx, 12, 0);
+
+        let done = self.buf.len();
+        self.patch_rel32(ok_done, done);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsp, 8, true);
+        self.emit_mov_rr(Reg::Rax, Reg::Rbx, true);
+        self.emit_pop_reg(Reg::Rbx);
+    }
+
+    fn emit_sys_execve(&mut self) {
+        // Stack: [path, argv]; rax = envp. Heme strings already carry a trailing
+        // NUL after their length-prefixed bytes; every declared byte range is
+        // scanned first so Linux never silently truncates an embedded-NUL string.
+        // Array elements are direct-native u32 heap object addresses. This routine
+        // materializes the kernel's required NULL-terminated u64 pointer vectors.
+        self.emit_load_mem(Reg::R8, Reg::Rsp, 0, true); // argv object
+        self.emit_load_mem(Reg::R9, Reg::Rsp, 8, true); // path object
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsp, 16, true);
+        self.emit_push_reg(Reg::Rbx);
+        self.emit_push_reg(Reg::R12);
+        self.emit_push_reg(Reg::R13);
+        self.emit_push_reg(Reg::R14);
+        self.emit_mov_rr(Reg::R14, Reg::Rax, true); // envp object
+        self.emit_mov_rr(Reg::R12, Reg::R9, true); // path object
+        self.emit_mov_rr(Reg::R13, Reg::R8, true); // argv object
+
+        let mut invalid_patches = Vec::new();
+        invalid_patches.push(self.emit_path_embedded_nul_check(Reg::R12));
+        self.emit_load_mem(Reg::R10, Reg::R13, 0, false); // argc, zero-extended
+        self.emit_load_mem(Reg::R9, Reg::R14, 0, false); // envc, zero-extended
+
+        self.emit_mov_rr(Reg::Rax, Reg::R10, true);
+        self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::R9, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 2, true);
+        self.emit_shift_r_imm(ShiftOp::Shl, Reg::Rax, 3, true);
+        self.emit_static_heap_allocation_guard();
+        self.emit_mov_rr(Reg::Rbx, Reg::R15, true);
+        self.emit_alu_rr(AluOp::Add, Reg::R15, Reg::Rax, true);
+
+        // argv vector at rbx[0..argc], followed by NULL.
+        self.emit_alu_rr(AluOp::Xor, Reg::R8, Reg::R8, false);
+        let argv_loop = self.buf.len();
+        self.emit_alu_rr(AluOp::Cmp, Reg::R8, Reg::R10, true);
+        let argv_done_patch = self.emit_jcc32(0x83); // jae argv_done
+        self.emit_sib_load(Reg::Rax, Reg::R13, Reg::R8, &Type::Str, false);
+        self.emit_mov_rr(Reg::Rsi, Reg::Rax, true);
+        invalid_patches.push(self.emit_path_embedded_nul_check(Reg::Rsi));
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 4, true); // bytes after length prefix
+        self.emit_store_u64_indexed(Reg::Rbx, Reg::R8, Reg::Rax);
+        self.emit_alu_r_imm(AluOp::Add, Reg::R8, 1, true);
+        self.emit(b"\xe9");
+        let argv_back = argv_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(argv_back));
+
+        let argv_done = self.buf.len();
+        self.patch_rel32(argv_done_patch, argv_done);
+        self.emit_store_zero_u64_indexed(Reg::Rbx, Reg::R8);
+
+        // rdi = envp vector base (argv vector base + (argc + 1) * 8).
+        self.emit_mov_rr(Reg::Rdi, Reg::Rbx, true);
+        self.emit_mov_rr(Reg::Rax, Reg::R8, true);
+        self.emit_shift_r_imm(ShiftOp::Shl, Reg::Rax, 3, true);
+        self.emit_alu_rr(AluOp::Add, Reg::Rdi, Reg::Rax, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rdi, 8, true);
+
+        self.emit_alu_rr(AluOp::Xor, Reg::R8, Reg::R8, false);
+        let env_loop = self.buf.len();
+        self.emit_alu_rr(AluOp::Cmp, Reg::R8, Reg::R9, true);
+        let env_done_patch = self.emit_jcc32(0x83); // jae env_done
+        self.emit_sib_load(Reg::Rax, Reg::R14, Reg::R8, &Type::Str, false);
+        self.emit_mov_rr(Reg::Rsi, Reg::Rax, true);
+        invalid_patches.push(self.emit_path_embedded_nul_check(Reg::Rsi));
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 4, true);
+        self.emit_store_u64_indexed(Reg::Rdi, Reg::R8, Reg::Rax);
+        self.emit_alu_r_imm(AluOp::Add, Reg::R8, 1, true);
+        self.emit(b"\xe9");
+        let env_back = env_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(env_back));
+
+        let env_done = self.buf.len();
+        self.patch_rel32(env_done_patch, env_done);
+        self.emit_store_zero_u64_indexed(Reg::Rdi, Reg::R8);
+
+        // execve(path + 4, argv vector, envp vector). Success does not return;
+        // failure returns the exact raw negative errno in rax.
+        self.emit_mov_rr(Reg::Rdx, Reg::Rdi, true);
+        self.emit(b"\x49\x8d\x7c\x24\x04"); // lea rdi,[r12+4]
+        self.emit_mov_rr(Reg::Rsi, Reg::Rbx, true);
+        self.emit_syscall_once(59); // execve
+        let syscall_done = self.emit_jmp32();
+
+        let invalid_target = self.buf.len();
+        for patch in invalid_patches {
+            self.patch_rel32(patch, invalid_target);
+        }
+        self.emit_mov_r_imm(Reg::Rax, -22, true); // -EINVAL
+
+        let done = self.buf.len();
+        self.patch_rel32(syscall_done, done);
+        self.emit_pop_reg(Reg::R14);
+        self.emit_pop_reg(Reg::R13);
+        self.emit_pop_reg(Reg::R12);
+        self.emit_pop_reg(Reg::Rbx);
+    }
+
     fn emit_sys_statx(&mut self) {
         // Stack: [dirfd, path, flags]; rax = mask. Returns the typed stat record.
         let Type::Record(fields) = sys_statx_result_type() else { unreachable!() };
@@ -3965,6 +4225,38 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_pop_reg(Reg::Rbx);
     }
 
+    /// Zeroes the element bytes of a fresh dynamic-array allocation when they
+    /// overlap memory that a scoped reset may previously have handed out.
+    /// Input: r8 = allocation base, r15 = allocation end. Preserves rdi and
+    /// leaves the eventual array result construction to the caller.
+    fn emit_rezero_reused_array_memory(&mut self) {
+        self.emit_push_reg(Reg::Rdi);
+        self.emit(b"\x4c\x8b\x14\x25"); // mov r10,[ABS dirty_highwater]
+        self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
+        self.emit_alu_rr(AluOp::Cmp, Reg::R8, Reg::R10, true);
+        let fresh_patch = self.emit_jcc32(0x83); // jae restore: allocation starts at/above dirty water
+
+        self.emit_mov_rr(Reg::R9, Reg::R15, true);
+        self.emit_alu_rr(AluOp::Cmp, Reg::R9, Reg::R10, true);
+        let end_ready_patch = self.emit_jcc32(0x86); // jbe end_ready: whole allocation is below dirty water
+        self.emit_mov_rr(Reg::R9, Reg::R10, true);
+        let end_ready = self.buf.len();
+        self.patch_rel32(end_ready_patch, end_ready);
+
+        self.emit(b"\x49\x8d\x78\x04"); // lea rdi,[r8+4] (element bytes; header is explicit)
+        self.emit_alu_rr(AluOp::Cmp, Reg::Rdi, Reg::R9, true);
+        let empty_patch = self.emit_jcc32(0x83); // jae restore: no dirty element bytes
+        self.emit_mov_rr(Reg::Rcx, Reg::R9, true);
+        self.emit_alu_rr(AluOp::Sub, Reg::Rcx, Reg::Rdi, true);
+        self.emit(b"\x31\xc0"); // xor eax,eax
+        self.emit(b"\xf3\xaa"); // rep stosb
+
+        let restore = self.buf.len();
+        self.patch_rel32(fresh_patch, restore);
+        self.patch_rel32(empty_patch, restore);
+        self.emit_pop_reg(Reg::Rdi);
+    }
+
     fn emit_dynamic_array_alloc(&mut self, element_type: &Type, zero_initialized: bool) {
         self.emit(b"\x85\xc9"); // test ecx,ecx
         self.emit(b"\x79\x02"); // jns +2
@@ -3998,6 +4290,9 @@ impl<'a> FunctionEmitter<'a> {
             let done = self.buf.len() as i32;
             let rel = done - (done_patch as i32 + 4);
             self.buf[done_patch..done_patch + 4].copy_from_slice(&i32bytes(rel));
+        }
+        if zero_initialized {
+            self.emit_rezero_reused_array_memory();
         }
         self.emit(b"\x4c\x89\xc0"); // mov rax,r8
     }
@@ -4812,6 +5107,63 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_sys_fsync();
                     return Ok(());
                 }
+                if name == "sys_pipe2" {
+                    if args.len() != 1 {
+                        return err("native sys_pipe2 expects 1 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_pipe2();
+                    return Ok(());
+                }
+                if name == "sys_dup" {
+                    if args.len() != 1 {
+                        return err("native sys_dup expects 1 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_dup();
+                    return Ok(());
+                }
+                if name == "sys_dup3" {
+                    if args.len() != 3 {
+                        return err("native sys_dup3 expects 3 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_dup3();
+                    return Ok(());
+                }
+                if name == "sys_fork" {
+                    if !args.is_empty() {
+                        return err("native sys_fork expects no arguments");
+                    }
+                    self.emit_sys_fork();
+                    return Ok(());
+                }
+                if name == "sys_execve" {
+                    if args.len() != 3 {
+                        return err("native sys_execve expects 3 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_execve();
+                    return Ok(());
+                }
+                if name == "sys_wait4" {
+                    if args.len() != 2 {
+                        return err("native sys_wait4 expects 2 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_wait4();
+                    return Ok(());
+                }
                 if name == "sys_getrandom" {
                     if args.len() != 1 {
                         return err("native sys_getrandom expects 1 argument");
@@ -5152,6 +5504,9 @@ const PF_R: u32 = 4;
 const DIRECT_NATIVE_HEAP_BASE: u64 = 0x500000;
 const DIRECT_NATIVE_HEAP_SIZE: u64 = 1024 * 1024 * 1024;
 const DIRECT_NATIVE_HEAP_METADATA_BYTES: u64 = 16 + 65536;
+// First free qword after the 1024-entry linear-recursion memo cache
+// (0x500010..0x504010) and the two vDSO cache words at 0x504010/0x504018.
+const DIRECT_NATIVE_HEAP_HIGHWATER_ADDR: u64 = DIRECT_NATIVE_HEAP_BASE + 0x4020;
 const DIRECT_NATIVE_HEAP_MEMSZ: u64 = align_up_const(
     DIRECT_NATIVE_HEAP_SIZE + DIRECT_NATIVE_HEAP_METADATA_BYTES + ELF_PAGE_SIZE,
     ELF_PAGE_SIZE,
@@ -5265,11 +5620,22 @@ pub fn compile_native_elf_with_metadata(
     }
 
     let sigs = signatures(module);
+    // The direct-native backend has no general memoization wrapper. Its only
+    // memoized representation is the specialized linear-recursion cache, whose
+    // fast-hit paths contain raw `ret` instructions that cannot run scoped
+    // epilogues; exclude those functions rather than weakening reset safety.
+    let native_memoized: HashSet<String> = module
+        .functions
+        .iter()
+        .filter(|function| linear_recursion_shape(function).is_some())
+        .map(|function| function.name.clone())
+        .collect();
+    let heap_scoped = heap_scoped_functions(module, &native_memoized);
     let mut bodies = Vec::new();
     let mut patches = Vec::new();
     for f in &module.functions {
         let enums = enum_map(module);
-        let emitter = FunctionEmitter::new(f, &sigs, &enums);
+        let emitter = FunctionEmitter::new(f, &sigs, &enums, heap_scoped.contains(&f.name));
         let (body, fn_patches, string_patches) = emitter.compile()?;
         patches.push((f.name.clone(), fn_patches, string_patches));
         bodies.push((f.name.clone(), body));
@@ -5284,15 +5650,13 @@ pub fn compile_native_elf_with_metadata(
     // This guarantees 8..=23 bytes of 0xCC slack in every slot while bounding
     // padding overhead below 24 bytes per function. Slots are contiguous and
     // never reordered, so equal-length patches preserve every range boundary.
-    const SLOT_GRANULARITY: usize = 16;
-    const SLOT_MINIMUM_SLACK: usize = 8;
-    let slot_capacity = |used_bytes: usize| -> usize {
-        std::cmp::max(
-            SLOT_GRANULARITY,
-            align_up((used_bytes + SLOT_MINIMUM_SLACK) as u64, SLOT_GRANULARITY as u64) as usize,
-        )
-    };
-    let capacities: Vec<usize> = bodies.iter().map(|(_, body)| slot_capacity(body.len())).collect();
+    let capacities: Vec<usize> = bodies
+        .iter()
+        .map(|(_, body)| {
+            canonical_slot_capacity(body.len() as u64)
+                .expect("in-memory function body length must fit the canonical slot formula") as usize
+        })
+        .collect();
 
     let mut offsets = HashMap::new();
     let mut cursor = entry_len;

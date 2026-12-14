@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::compiler::{
-    collect_free_vars_block, peel_borrow, sys_bytes_result_type, sys_statx_result_type, Block,
+    collect_free_vars_block, heap_scoped_functions, peel_borrow, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, Block,
     CompileError, EnumDecl, Expr, ForeignFunction, Function, ModuleAst, Stmt, Type,
 };
 
@@ -334,6 +334,10 @@ impl<'m> FunctionCompiler<'m> {
                     || name == "sys_ftruncate"
                     || name == "sys_fsync"
                     || name == "sys_auxv"
+                    || name == "sys_dup"
+                    || name == "sys_dup3"
+                    || name == "sys_fork"
+                    || name == "sys_execve"
                 {
                     return Ok(Type::I64);
                 }
@@ -348,6 +352,12 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 if name == "sys_statx" {
                     return Ok(sys_statx_result_type());
+                }
+                if name == "sys_pipe2" {
+                    return Ok(sys_pipe_result_type());
+                }
+                if name == "sys_wait4" {
+                    return Ok(sys_wait_result_type());
                 }
                 if name == "array" {
                     if args.len() != 2 {
@@ -1505,6 +1515,85 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("{temp} = call i64 @heme_rt_sys_fsync(i32 {})", fd.0));
                         return Ok((temp, Type::I64));
                     }
+                    "sys_pipe2" => {
+                        if args.len() != 1 {
+                            return err("sys_pipe2 expects flags");
+                        }
+                        let flags_raw = self.compile_expr(&args[0])?;
+                        let flags = self.compile_conversion(flags_raw, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i8* @heme_rt_sys_pipe2(i32 {})", flags.0));
+                        return Ok((temp, sys_pipe_result_type()));
+                    }
+                    "sys_dup" => {
+                        if args.len() != 1 {
+                            return err("sys_dup expects one i32 oldfd");
+                        }
+                        let oldfd_raw = self.compile_expr(&args[0])?;
+                        let oldfd = self.compile_conversion(oldfd_raw, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_dup(i32 {})", oldfd.0));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_dup3" => {
+                        if args.len() != 3 {
+                            return err("sys_dup3 expects (oldfd, newfd, flags)");
+                        }
+                        let oldfd_raw = self.compile_expr(&args[0])?;
+                        let oldfd = self.compile_conversion(oldfd_raw, &Type::I32)?;
+                        let newfd_raw = self.compile_expr(&args[1])?;
+                        let newfd = self.compile_conversion(newfd_raw, &Type::I32)?;
+                        let flags_raw = self.compile_expr(&args[2])?;
+                        let flags = self.compile_conversion(flags_raw, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_dup3(i32 {}, i32 {}, i32 {})",
+                            oldfd.0, newfd.0, flags.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_fork" => {
+                        if !args.is_empty() {
+                            return err("sys_fork expects no arguments");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_fork()"));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_execve" => {
+                        if args.len() != 3 {
+                            return err("sys_execve expects (path, argv, envp)");
+                        }
+                        let path = self.compile_expr(&args[0])?;
+                        if path.1 != Type::Str {
+                            return err("sys_execve path must be str");
+                        }
+                        let argv = self.compile_expr(&args[1])?;
+                        let argv = self.compile_conversion(argv, &Type::Slice(Box::new(Type::Str)))?;
+                        let envp = self.compile_expr(&args[2])?;
+                        let envp = self.compile_conversion(envp, &Type::Slice(Box::new(Type::Str)))?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_execve(i8* {}, i8* {}, i8* {})",
+                            path.0, argv.0, envp.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_wait4" => {
+                        if args.len() != 2 {
+                            return err("sys_wait4 expects (pid, options)");
+                        }
+                        let pid_raw = self.compile_expr(&args[0])?;
+                        let pid = self.compile_conversion(pid_raw, &Type::I32)?;
+                        let options_raw = self.compile_expr(&args[1])?;
+                        let options = self.compile_conversion(options_raw, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_sys_wait4(i32 {}, i32 {})",
+                            pid.0, options.0
+                        ));
+                        return Ok((temp, sys_wait_result_type()));
+                    }
                     "sys_getrandom" => {
                         if args.len() != 1 {
                             return err("sys_getrandom expects max_bytes");
@@ -1969,6 +2058,9 @@ impl<'m> FunctionCompiler<'m> {
                 } => {
                     let value = self.compile_expr(expr)?;
                     let resolved = typ.clone().unwrap_or(value.1.clone());
+                    if resolved == Type::Unit {
+                        return err("llvm backend cannot bind unit values; use unit calls as expression statements or unit returns");
+                    }
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
                     let llvm = llvm_type(&resolved)?;
@@ -1996,8 +2088,12 @@ impl<'m> FunctionCompiler<'m> {
                         self.compile_tail_expr(expr)?;
                     } else {
                         let value = self.compile_expr(expr)?;
-                        let llvm = llvm_type(&value.1)?;
-                        self.emit(format!("ret {llvm} {}", value.0));
+                        if value.1 == Type::Unit {
+                            self.emit("ret void");
+                        } else {
+                            let llvm = llvm_type(&value.1)?;
+                            self.emit(format!("ret {llvm} {}", value.0));
+                        }
                         self.terminated = true;
                     }
                 }
@@ -2046,6 +2142,9 @@ impl<'m> FunctionCompiler<'m> {
                 } => {
                     let value = self.compile_expr(expr)?;
                     let resolved = typ.clone().unwrap_or(value.1.clone());
+                    if resolved == Type::Unit {
+                        return err("llvm backend cannot bind unit values; use unit calls as expression statements or unit returns");
+                    }
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
                     let llvm = llvm_type(&resolved)?;
@@ -3361,6 +3460,12 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "sys_getdents64"
             | "sys_ftruncate"
             | "sys_fsync"
+            | "sys_pipe2"
+            | "sys_dup"
+            | "sys_dup3"
+            | "sys_fork"
+            | "sys_execve"
+            | "sys_wait4"
             | "sys_getrandom"
             | "sys_envp_count"
             | "sys_envp"
@@ -3574,177 +3679,6 @@ fn memoization_candidate(function: &Function) -> bool {
         && function.return_type == Type::I32
         && function.name != "main"
         && block_calls_function(&function.body, &function.name)
-}
-
-fn visit_block_exprs(block: &Block, visit: &mut dyn FnMut(&Expr)) {
-    for stmt in block {
-        match stmt {
-            Stmt::Let { expr, .. }
-            | Stmt::Assign { expr, .. }
-            | Stmt::Return(expr)
-            | Stmt::ExprStmt(expr)
-            | Stmt::FinalExpr(expr) => visit_expr(expr, visit),
-            Stmt::While { cond, body } => {
-                visit_expr(cond, visit);
-                visit_block_exprs(body, visit);
-            }
-            Stmt::IndexAssign { array, index, expr } => {
-                visit_expr(array, visit);
-                visit_expr(index, visit);
-                visit_expr(expr, visit);
-            }
-            Stmt::Break | Stmt::Continue => {}
-        }
-    }
-}
-
-fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
-    visit(expr);
-    match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
-        Expr::Unary(_, inner)
-        | Expr::TupleIndex(inner, _)
-        | Expr::Field(inner, _)
-        | Expr::Borrow { target: inner, .. } => visit_expr(inner, visit),
-        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
-            visit_expr(left, visit);
-            visit_expr(right, visit);
-        }
-        Expr::Call(_, args) | Expr::ArrayLit(args) => {
-            for arg in args {
-                visit_expr(arg, visit);
-            }
-        }
-        Expr::If(cond, then_block, else_block) => {
-            visit_expr(cond, visit);
-            visit_block_exprs(then_block, visit);
-            visit_block_exprs(else_block, visit);
-        }
-        Expr::RecordLit(fields) => {
-            for (_, value) in fields {
-                visit_expr(value, visit);
-            }
-        }
-        Expr::EnumConstruct { payload, .. } => {
-            if let Some(payload) = payload {
-                visit_expr(payload, visit);
-            }
-        }
-        Expr::Match(target, arms) => {
-            visit_expr(target, visit);
-            for arm in arms {
-                visit_block_exprs(&arm.body, visit);
-            }
-        }        Expr::ParMap { start, end, body, .. } => {
-            visit_expr(start, visit);
-            visit_expr(end, visit);
-            visit_block_exprs(body, visit);
-        }
-    }
-}
-
-/// True when no heap pointer can be stored into a value of this type after it
-/// is built: tuples, records and enums are immutable, and the only mutable
-/// containers allowed hold scalars.
-fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut HashSet<String>) -> bool {
-    match typ {
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => true,
-        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
-            matches!(**elem, Type::I32 | Type::I64 | Type::Bool)
-        }
-        Type::Borrow { elem, .. } => pointer_store_free(elem, enums, seen),
-        Type::Tuple(items) => items.iter().all(|item| pointer_store_free(item, enums, seen)),
-        Type::Record(fields) => fields.iter().all(|(_, field)| pointer_store_free(field, enums, seen)),
-        Type::Enum(name) => {
-            if !seen.insert(name.clone()) {
-                return true;
-            }
-            let Some(decl) = enums.get(name.as_str()) else {
-                return false;
-            };
-            decl.variants.iter().all(|variant| {
-                variant
-                    .payload
-                    .as_ref()
-                    .map_or(true, |payload| pointer_store_free(payload, enums, seen))
-            })
-        }
-    }
-}
-
-/// Functions whose heap allocations provably die when they return, so the
-/// bump pointer can be rolled back to its entry value.
-///
-/// Heme has no globals and no field assignment, so a heap pointer created
-/// during a call can only outlive it through the return value or through an
-/// index store into memory reachable from a parameter. Both are ruled out by
-/// types: the result must be a scalar or unit, and every parameter type must be
-/// `pointer_store_free`. Memoized functions keep their own wrapper and are
-/// skipped. A function is only scoped when it may allocate without an inner
-/// scoped call already resetting that memory.
-fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<String>) -> HashSet<String> {
-    let enums: HashMap<&str, &EnumDecl> =
-        module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect();
-    let user: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
-    let mut safe = HashSet::new();
-    let mut allocates = HashSet::new();
-    let mut callees: HashMap<&str, HashSet<String>> = HashMap::new();
-    for function in &module.functions {
-        let name = function.name.as_str();
-        if name != "main"
-            && !memoized.contains(name)
-            && matches!(function.return_type, Type::I32 | Type::I64 | Type::Bool | Type::Unit)
-            && function
-                .params
-                .iter()
-                .all(|param| pointer_store_free(&param.typ, &enums, &mut HashSet::new()))
-        {
-            safe.insert(name);
-        }
-        let mut direct = false;
-        let mut called = HashSet::new();
-        visit_block_exprs(&function.body, &mut |expr| match expr {
-            Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
-                direct = true
-            }
-            Expr::Call(callee, _) if user.contains(callee.as_str()) => {
-                called.insert(callee.clone());
-            }
-            Expr::Call(callee, _) => {
-                if !matches!(
-                    callee.as_str(),
-                    "i32" | "i64" | "len" | "arg_count" | "clock_monotonic_ns" | "print"
-                ) {
-                    direct = true;
-                }
-            }
-            _ => {}
-        });
-        if direct {
-            allocates.insert(name);
-        }
-        callees.insert(name, called);
-    }
-    loop {
-        let mut changed = false;
-        for function in &module.functions {
-            let name = function.name.as_str();
-            if allocates.contains(name) {
-                continue;
-            }
-            if callees[name]
-                .iter()
-                .any(|callee| allocates.contains(callee.as_str()) && !safe.contains(callee.as_str()))
-            {
-                allocates.insert(name);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    safe.intersection(&allocates).map(|name| name.to_string()).collect()
 }
 
 fn compile_heap_scope_wrapper(function: &Function, inner_symbol: &str) -> Result<String> {
@@ -4353,14 +4287,14 @@ define i8* @memcpy(i8* %dst, i8* %src, i64 %len) {
 entry:
   %dstint = ptrtoint i8* %dst to i64
   %srcint = ptrtoint i8* %src to i64
-  call void asm sideeffect "rep movsb", "{rdi},{rsi},{rcx},~{memory},~{flags}"(i64 %dstint, i64 %srcint, i64 %len)
+  %out = call { i64, i64, i64 } asm sideeffect "rep movsb", "={rdi},={rsi},={rcx},0,1,2,~{memory},~{flags}"(i64 %dstint, i64 %srcint, i64 %len)
   ret i8* %dst
 }
 
 define i8* @memset(i8* %dst, i32 %value, i64 %len) {
 entry:
   %dstint = ptrtoint i8* %dst to i64
-  call void asm sideeffect "rep stosb", "{rdi},{eax},{rcx},~{memory},~{flags}"(i64 %dstint, i32 %value, i64 %len)
+  %out = call { i64, i32, i64 } asm sideeffect "rep stosb", "={rdi},={eax},={rcx},0,1,2,~{memory},~{flags}"(i64 %dstint, i32 %value, i64 %len)
   ret i8* %dst
 }
 
@@ -5681,6 +5615,195 @@ ret_ok:
   ret i8* %rec
 }
 
+
+define internal i8* @heme_rt_sys_pipe2(i32 %flags) {
+entry:
+  %fds = alloca [2 x i32], align 4
+  %fdsraw = bitcast [2 x i32]* %fds to i8*
+  %fdsint = ptrtoint i8* %fdsraw to i64
+  %flags64 = sext i32 %flags to i64
+  %rc = call i64 @heme_rt_syscall(i64 293, i64 %fdsint, i64 %flags64, i64 0, i64 0, i64 0, i64 0)
+  %rec = call noalias i8* @heme_rt_malloc(i64 24)
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %err, label %ok
+
+err:
+  %neg = sub i64 0, %rc
+  %errno = trunc i64 %neg to i32
+  %e0 = bitcast i8* %rec to i32*
+  store i32 %errno, i32* %e0
+  %r8 = getelementptr i8, i8* %rec, i64 8
+  %r8p = bitcast i8* %r8 to i32*
+  store i32 0, i32* %r8p
+  %w16 = getelementptr i8, i8* %rec, i64 16
+  %w16p = bitcast i8* %w16 to i32*
+  store i32 0, i32* %w16p
+  ret i8* %rec
+
+ok:
+  %eok = bitcast i8* %rec to i32*
+  store i32 0, i32* %eok
+  %f0p = getelementptr [2 x i32], [2 x i32]* %fds, i64 0, i64 0
+  %f1p = getelementptr [2 x i32], [2 x i32]* %fds, i64 0, i64 1
+  %f0 = load i32, i32* %f0p
+  %f1 = load i32, i32* %f1p
+  %r8ok = getelementptr i8, i8* %rec, i64 8
+  %r8okp = bitcast i8* %r8ok to i32*
+  store i32 %f0, i32* %r8okp
+  %w16ok = getelementptr i8, i8* %rec, i64 16
+  %w16okp = bitcast i8* %w16ok to i32*
+  store i32 %f1, i32* %w16okp
+  ret i8* %rec
+}
+
+define internal i64 @heme_rt_sys_dup(i32 %oldfd) {
+entry:
+  %oldfd64 = sext i32 %oldfd to i64
+  %rc = call i64 @heme_rt_syscall(i64 32, i64 %oldfd64, i64 0, i64 0, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_dup3(i32 %oldfd, i32 %newfd, i32 %flags) {
+entry:
+  %oldfd64 = sext i32 %oldfd to i64
+  %newfd64 = sext i32 %newfd to i64
+  %flags64 = sext i32 %flags to i64
+  %rc = call i64 @heme_rt_syscall(i64 292, i64 %oldfd64, i64 %newfd64, i64 %flags64, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_fork() {
+entry:
+  %rc = call i64 @heme_rt_syscall(i64 57, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i8* @heme_rt_sys_wait4(i32 %pid, i32 %options) {
+entry:
+  %statusslot = alloca i32, align 4
+  %statusraw = bitcast i32* %statusslot to i8*
+  %statusint = ptrtoint i8* %statusraw to i64
+  %pid64 = sext i32 %pid to i64
+  %options64 = sext i32 %options to i64
+  %rc = call i64 @heme_rt_syscall(i64 61, i64 %pid64, i64 %statusint, i64 %options64, i64 0, i64 0, i64 0)
+  %rec = call noalias i8* @heme_rt_malloc(i64 24)
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %err, label %ok
+
+err:
+  %neg = sub i64 0, %rc
+  %errno = trunc i64 %neg to i32
+  %e0 = bitcast i8* %rec to i32*
+  store i32 %errno, i32* %e0
+  %p8 = getelementptr i8, i8* %rec, i64 8
+  %p8p = bitcast i8* %p8 to i32*
+  store i32 0, i32* %p8p
+  %s16 = getelementptr i8, i8* %rec, i64 16
+  %s16p = bitcast i8* %s16 to i32*
+  store i32 0, i32* %s16p
+  ret i8* %rec
+
+ok:
+  %eok = bitcast i8* %rec to i32*
+  store i32 0, i32* %eok
+  %pid32 = trunc i64 %rc to i32
+  %status = load i32, i32* %statusslot
+  %p8ok = getelementptr i8, i8* %rec, i64 8
+  %p8okp = bitcast i8* %p8ok to i32*
+  store i32 %pid32, i32* %p8okp
+  %s16ok = getelementptr i8, i8* %rec, i64 16
+  %s16okp = bitcast i8* %s16ok to i32*
+  store i32 %status, i32* %s16okp
+  ret i8* %rec
+}
+
+define internal i64 @heme_rt_sys_execve(i8* %path, i8* %argv, i8* %envp) {
+entry:
+  %pathbad = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %pathbad, label %invalid, label %valid
+
+invalid:
+  ret i64 -22
+
+valid:
+  %argvlenp = bitcast i8* %argv to i64*
+  %argc = load i64, i64* %argvlenp
+  %envlenp = bitcast i8* %envp to i64*
+  %envc = load i64, i64* %envlenp
+  %count0 = add i64 %argc, %envc
+  %count = add i64 %count0, 2
+  %bytes = mul i64 %count, 8
+  %vec = call noalias i8* @heme_rt_malloc(i64 %bytes)
+  %vecwords = bitcast i8* %vec to i8**
+  br label %argv_loop
+
+argv_loop:
+  %argi = phi i64 [ 0, %valid ], [ %argnext, %argv_advance ]
+  %argdone = icmp uge i64 %argi, %argc
+  br i1 %argdone, label %argv_done, label %argv_check
+
+argv_check:
+  %argvdata = getelementptr i8, i8* %argv, i64 8
+  %argvwords = bitcast i8* %argvdata to i8**
+  %argstrslot = getelementptr i8*, i8** %argvwords, i64 %argi
+  %argstr = load i8*, i8** %argstrslot
+  %argbad = call i1 @heme_rt_path_has_embedded_nul(i8* %argstr)
+  br i1 %argbad, label %invalid, label %argv_copy
+
+argv_copy:
+  %argcstr = getelementptr i8, i8* %argstr, i64 4
+  %argdest = getelementptr i8*, i8** %vecwords, i64 %argi
+  store i8* %argcstr, i8** %argdest
+  br label %argv_advance
+
+argv_advance:
+  %argnext = add i64 %argi, 1
+  br label %argv_loop
+
+argv_done:
+  %argvnull = getelementptr i8*, i8** %vecwords, i64 %argc
+  store i8* null, i8** %argvnull
+  %envbase = add i64 %argc, 1
+  br label %env_loop
+
+env_loop:
+  %envi = phi i64 [ 0, %argv_done ], [ %envnext, %env_advance ]
+  %envdone = icmp uge i64 %envi, %envc
+  br i1 %envdone, label %env_done, label %env_check
+
+env_check:
+  %envdata = getelementptr i8, i8* %envp, i64 8
+  %envwords = bitcast i8* %envdata to i8**
+  %envstrslot = getelementptr i8*, i8** %envwords, i64 %envi
+  %envstr = load i8*, i8** %envstrslot
+  %envbad = call i1 @heme_rt_path_has_embedded_nul(i8* %envstr)
+  br i1 %envbad, label %invalid, label %env_copy
+
+env_copy:
+  %envcstr = getelementptr i8, i8* %envstr, i64 4
+  %envindex = add i64 %envbase, %envi
+  %envdest = getelementptr i8*, i8** %vecwords, i64 %envindex
+  store i8* %envcstr, i8** %envdest
+  br label %env_advance
+
+env_advance:
+  %envnext = add i64 %envi, 1
+  br label %env_loop
+
+env_done:
+  %envendindex = add i64 %envbase, %envc
+  %envnull = getelementptr i8*, i8** %vecwords, i64 %envendindex
+  store i8* null, i8** %envnull
+  %cpath = getelementptr i8, i8* %path, i64 4
+  %cpathint = ptrtoint i8* %cpath to i64
+  %vecint = ptrtoint i8* %vec to i64
+  %envbyteoffset = mul i64 %envbase, 8
+  %envvec = getelementptr i8, i8* %vec, i64 %envbyteoffset
+  %envvecint = ptrtoint i8* %envvec to i64
+  %rc = call i64 @heme_rt_syscall(i64 59, i64 %cpathint, i64 %vecint, i64 %envvecint, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
 define internal i32 @heme_rt_sys_envp_count() {
 entry:
   %argv = load i8**, i8*** @heme_argv
@@ -5858,7 +5981,7 @@ fn compile_foreign_declarations(module: &ModuleAst) -> Result<String> {
     Ok(out)
 }
 
-pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
+fn compile_llvm_ir_impl(module: &ModuleAst) -> Result<String> {
     let Some(main_function) = module.functions.iter().find(|function| function.name == "main") else {
         return err("llvm backend requires a main function");
     };
@@ -5967,6 +6090,23 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
     out.push_str(LLVM_SYSCALL_RUNTIME_IR);
     out.push_str(MAIN_WRAPPER_IR);
     Ok(out)
+}
+
+pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
+    // Deeply nested Heme control flow is compiled recursively. Run that recursion
+    // on a dedicated large-stack thread instead of depending on the caller's
+    // platform/test-harness stack size.
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("heme-llvm-compiler".to_string())
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || compile_llvm_ir_impl(module))
+            .map_err(|e| CompileError(format!("failed to spawn LLVM compiler thread: {e}")))?;
+        match handle.join() {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
 }
 
 pub fn write_llvm_executable(module: &ModuleAst, output: &Path) -> Result<()> {

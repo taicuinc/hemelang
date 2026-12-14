@@ -24,6 +24,232 @@ fn validate_component(bytes: &[u8]) {
     }
 }
 
+
+fn component_bytes(values: &[u8]) -> wasmtime::component::Val {
+    wasmtime::component::Val::List(
+        values
+            .iter()
+            .map(|value| wasmtime::component::Val::U8(*value))
+            .collect(),
+    )
+}
+
+fn component_bytes_result(value: &wasmtime::component::Val) -> Vec<u8> {
+    let wasmtime::component::Val::List(items) = value else {
+        panic!("expected list result, got {value:?}")
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            wasmtime::component::Val::U8(byte) => *byte,
+            other => panic!("expected u8 list element, got {other:?}"),
+        })
+        .collect()
+}
+
+fn instantiate_component(bytes: &[u8]) -> (wasmtime::Store<()>, wasmtime::component::Instance) {
+    let engine = wasmtime::Engine::default();
+    let component = wasmtime::component::Component::new(&engine, bytes)
+        .unwrap_or_else(|e| panic!("wasmtime rejected component: {e}"));
+    let linker = wasmtime::component::Linker::new(&engine);
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = linker
+        .instantiate(&mut store, &component)
+        .unwrap_or_else(|e| panic!("wasmtime failed to instantiate component: {e}"));
+    (store, instance)
+}
+
+#[test]
+fn byte_list_export_executes_through_canonical_abi_in_wasmtime() {
+    let source = r#"
+fn greet(name: str) -> str {
+  concat("hi ", name)
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+    let (mut store, instance) = instantiate_component(&component);
+    let greet = instance.get_func(&mut store, "greet").unwrap();
+    let input = [0xff, 0, b'z'];
+    let mut results = [component_bytes(&[])];
+    greet
+        .call(&mut store, &[component_bytes(&input)], &mut results)
+        .unwrap();
+    let mut expected = b"hi ".to_vec();
+    expected.extend(input);
+    assert_eq!(component_bytes_result(&results[0]), expected);
+}
+
+#[test]
+fn byte_list_capability_argument_executes_through_canonical_abi_in_wasmtime() {
+    let source = r#"
+fn main() -> i32 with console {
+  print("ready");
+  0
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let engine = wasmtime::Engine::default();
+    let compiled = wasmtime::component::Component::new(&engine, &component).unwrap();
+    let mut linker = wasmtime::component::Linker::new(&engine);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen_in_host = seen.clone();
+    linker
+        .instance("heme:component/console@0.1.0")
+        .unwrap()
+        .func_wrap("print", move |_store, (message,): (Vec<u8>,)| {
+            seen_in_host.lock().unwrap().push(message);
+            Ok::<(), wasmtime::Error>(())
+        })
+        .unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &compiled).unwrap();
+    let main = instance.get_func(&mut store, "main").unwrap();
+    let mut results = [wasmtime::component::Val::S32(0)];
+    main.call(&mut store, &[], &mut results).unwrap();
+    assert!(matches!(results[0], wasmtime::component::Val::S32(0)));
+    assert_eq!(*seen.lock().unwrap(), vec![b"ready".to_vec()]);
+}
+
+#[test]
+fn byte_list_capability_result_executes_through_canonical_abi_in_wasmtime() {
+    let source = r#"
+fn main() -> i32 with fs, console {
+  let contents = read_file("input.bin");
+  print(contents);
+  len(contents)
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let engine = wasmtime::Engine::default();
+    let compiled = wasmtime::component::Component::new(&engine, &component).unwrap();
+    let mut linker = wasmtime::component::Linker::new(&engine);
+    linker
+        .instance("heme:component/fs@0.1.0")
+        .unwrap()
+        .func_wrap("read-file", |_store, (path,): (Vec<u8>,)| {
+            assert_eq!(path, b"input.bin");
+            Ok::<(Vec<u8>,), wasmtime::Error>((vec![0xff, 0, b'a', b'z'],))
+        })
+        .unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen_in_host = seen.clone();
+    linker
+        .instance("heme:component/console@0.1.0")
+        .unwrap()
+        .func_wrap("print", move |_store, (message,): (Vec<u8>,)| {
+            seen_in_host.lock().unwrap().push(message);
+            Ok::<(), wasmtime::Error>(())
+        })
+        .unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &compiled).unwrap();
+    let main = instance.get_func(&mut store, "main").unwrap();
+    let mut results = [wasmtime::component::Val::S32(0)];
+    main.call(&mut store, &[], &mut results).unwrap();
+    assert!(matches!(results[0], wasmtime::component::Val::S32(4)));
+    assert_eq!(*seen.lock().unwrap(), vec![vec![0xff, 0, b'a', b'z']]);
+}
+
+
+#[test]
+fn byte_list_imports_and_exports_share_one_canonical_allocator() {
+    let source = r#"
+fn echo(name: str) -> str with console {
+  print("start");
+  concat(name, "!")
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let engine = wasmtime::Engine::default();
+    let compiled = wasmtime::component::Component::new(&engine, &component).unwrap();
+    let mut linker = wasmtime::component::Linker::new(&engine);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen_in_host = seen.clone();
+    linker
+        .instance("heme:component/console@0.1.0")
+        .unwrap()
+        .func_wrap("print", move |_store, (message,): (Vec<u8>,)| {
+            seen_in_host.lock().unwrap().push(message);
+            Ok::<(), wasmtime::Error>(())
+        })
+        .unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &compiled).unwrap();
+    let echo = instance.get_func(&mut store, "echo").unwrap();
+
+    for input in [b"one".as_slice(), b"".as_slice(), &[0xff, 0, b'z']] {
+        let mut results = [component_bytes(&[])];
+        echo.call(&mut store, &[component_bytes(input)], &mut results)
+            .unwrap();
+        let mut expected = input.to_vec();
+        expected.push(b'!');
+        assert_eq!(component_bytes_result(&results[0]), expected);
+    }
+    assert_eq!(*seen.lock().unwrap(), vec![b"start".to_vec(), b"start".to_vec(), b"start".to_vec()]);
+}
+
+
+#[test]
+fn byte_list_multiple_parameters_preserve_canonical_order_in_wasmtime() {
+    let source = r#"
+fn surround(prefix: str, n: i32, suffix: str) -> str {
+  concat(prefix, concat(byte_string(48 + (n % 10)), suffix))
+}
+
+fn main() -> i32 with fs {
+  write_file("out.bin", "abc");
+  0
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let engine = wasmtime::Engine::default();
+    let compiled = wasmtime::component::Component::new(&engine, &component).unwrap();
+    let mut linker = wasmtime::component::Linker::new(&engine);
+    linker
+        .instance("heme:component/fs@0.1.0")
+        .unwrap()
+        .func_wrap(
+            "write-file",
+            |_store, (path, contents): (Vec<u8>, Vec<u8>)| {
+                assert_eq!(path, b"out.bin");
+                assert_eq!(contents, b"abc");
+                Ok::<(), wasmtime::Error>(())
+            },
+        )
+        .unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let instance = linker.instantiate(&mut store, &compiled).unwrap();
+
+    let surround = instance.get_func(&mut store, "surround").unwrap();
+    let mut surround_results = [component_bytes(&[])];
+    surround
+        .call(
+            &mut store,
+            &[
+                component_bytes(b"<"),
+                wasmtime::component::Val::S32(42),
+                component_bytes(b">"),
+            ],
+            &mut surround_results,
+        )
+        .unwrap();
+    assert_eq!(component_bytes_result(&surround_results[0]), b"<2>");
+
+    let main = instance.get_func(&mut store, "main").unwrap();
+    let mut main_results = [wasmtime::component::Val::S32(0)];
+    main.call(&mut store, &[], &mut main_results).unwrap();
+    assert!(matches!(main_results[0], wasmtime::component::Val::S32(0)));
+}
+
 #[test]
 fn wit_generation_describes_capability_interfaces_and_exports() {
     let source = r#"
@@ -247,6 +473,30 @@ fn main() -> i32 with env, entropy {
 }
 
 #[test]
+fn wit_generation_includes_pipe_and_process_capabilities() {
+    let source = r#"
+fn main() -> i32 with pipe, process {
+  let p = sys_pipe2(0);
+  let argv = ["sh"];
+  let envp = array(0, "");
+  let exec_rc = sys_execve("/bin/sh", argv, envp);
+  let waited = sys_wait4(0, 0);
+  p.errno + i32(sys_dup(0) + sys_dup3(0, 1, 0) + sys_fork() + exec_rc) + waited.errno
+}
+"#;
+    let wit = generate_wit(&checked_module(source)).unwrap();
+    assert!(wit.contains("interface pipe {"), "{wit}");
+    assert!(wit.contains("sys-pipe2: func(pipe-flags: s32)"), "{wit}");
+    assert!(wit.contains("sys-dup3: func(oldfd: s32, newfd: s32, dup-flags: s32) -> s64;"), "{wit}");
+    assert!(wit.contains("interface process {"), "{wit}");
+    assert!(wit.contains("sys-fork: func() -> s64;"), "{wit}");
+    assert!(wit.contains("sys-execve: func(path: list<u8>, argv: list<list<u8>>, envp: list<list<u8>>) -> s64;"), "{wit}");
+    assert!(wit.contains("sys-wait4: func(pid: s32, options: s32)"), "{wit}");
+    let mut resolve = wit_parser::Resolve::new();
+    resolve.push_str("process-pipe-capabilities.wit", &wit).unwrap();
+}
+
+#[test]
 fn scalar_capability_import_is_lowered_into_core_env_instance() {
     let source = r#"
 fn main() -> i32 with args {
@@ -324,30 +574,53 @@ fn main() -> i64 {
 }
 
 #[test]
-fn component_encoder_rejects_non_scalar_boundary_precisely() {
+fn component_encoder_supports_byte_lists_and_rejects_composites_precisely() {
     let source = r#"
 fn greet(name: str) -> str {
   name
 }
 "#;
-    let error = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap_err();
-    assert!(
-        error
-            .0
-            .contains("first component slice supports i32, i64, bool, and unit results")
-    );
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
 
     let source = r#"
 fn main() -> i32 with console {
-  print("not yet");
+  print("ready");
   0
 }
 "#;
-    let error = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap_err();
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let composite_capability = r#"
+fn main() -> i32 with fs {
+  let r = sys_read(0, 1);
+  r.errno
+}
+"#;
+    let error = compile_source_component_with_target(composite_capability, WasmTarget::Wasm32)
+        .unwrap_err();
     assert!(
-        error
-            .0
-            .contains("component capability print is not yet encodable")
+        error.0.contains("record") && error.0.contains("not yet supported"),
+        "{error}"
+    );
+
+    let composite_export = r#"
+fn pair(x: i32) -> (i32, str) {
+  tuple(x, "x")
+}
+"#;
+    let error = compile_source_component_with_target(composite_export, WasmTarget::Wasm32)
+        .unwrap_err();
+    assert!(
+        error.0.contains("tuple") && error.0.contains("not yet supported"),
+        "{error}"
+    );
+
+    let error = compile_source_component_with_target(source, WasmTarget::Wasm64).unwrap_err();
+    assert!(
+        error.0.contains("wasm32 only") && error.0.contains("memory64"),
+        "{error}"
     );
 
     let duplicate_names = r#"
@@ -578,4 +851,34 @@ fn main() -> i32 { add(1, 2) }
     for path in [input, wit_out, component_out] {
         let _ = fs::remove_file(path);
     }
+}
+
+#[test]
+fn component_encoder_honestly_rejects_pipe_process_composite_capabilities() {
+    let pipe_source = r#"
+fn main() -> i32 with pipe {
+  sys_pipe2(0).errno
+}
+"#;
+    let error = compile_source_component_with_target(pipe_source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error.0.contains("component capability sys_pipe2 result:")
+            && error.0.contains("record is not yet supported")
+            && error.0.contains("other composite boundary types are not implemented"),
+        "{error}"
+    );
+
+    let process_source = r#"
+fn main() -> i32 with process {
+  let argv = ["sh"];
+  let envp = array(0, "");
+  i32(sys_execve("/bin/sh", argv, envp))
+}
+"#;
+    let error = compile_source_component_with_target(process_source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error.0.contains("component capability sys_execve parameter argv:")
+            && error.0.contains("other composite boundary types are not implemented"),
+        "{error}"
+    );
 }

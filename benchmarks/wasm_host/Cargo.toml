@@ -1,0 +1,12 @@
+[package]
+name = "wasm_host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wasmtime = "29"
+wasmi = { version = "2", features = ["memory64"] }
+anyhow = "1"
+
+[profile.release]
+lto = true

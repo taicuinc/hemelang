@@ -5,7 +5,7 @@ use std::process::{Command, ExitStatus, Output};
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
-use heme::native::{compile_native_elf, write_native_executable};
+use heme::native::{compile_native_elf, compile_native_elf_with_metadata, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
     run_executable_with_args(path, &[])
@@ -1792,7 +1792,7 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let _ = fs::remove_file(&negative_path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("EXPECTED ").count(), 12);
+    assert_eq!(stdout.matches("EXPECTED ").count(), 13);
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
     assert!(stdout.contains("foreign declarations are not yet supported by the self-hosted parser"));
@@ -3463,6 +3463,110 @@ fn wasm64_bootstrap_and_tir_wasm_full_feature_parity() {
     assert_eq!(par_run, WasmRun::Value(20), "bootstrap wasm64 par_map");
 
     for path in [&tir_stage, &tir_out, &input] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn compile_tir_fixture_with_retry(driver: &PathBuf, input: &PathBuf, output: &PathBuf, wasm64: bool) {
+    let mut attempt = 0;
+    loop {
+        let mut command = Command::new(driver);
+        command.arg(input).arg(output);
+        if wasm64 {
+            command.arg("--wasm64");
+        }
+        match command.output() {
+            Ok(result) => {
+                assert_eq!(
+                    result.status.code(),
+                    Some(0),
+                    "{}: TIR{} compile failed: {}",
+                    input.display(),
+                    if wasm64 { "-wasm64" } else { "-wasm32" },
+                    String::from_utf8_lossy(&result.stdout)
+                );
+                return;
+            }
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("failed to run TIR driver: {error}"),
+        }
+    }
+}
+
+fn run_wasmtime_sparse_main(engine: &wasmtime::Engine, wasm: &[u8]) -> Result<(i64, usize), ()> {
+    use wasmtime::{Instance, Module, Store, Val};
+
+    let module = Module::new(engine, wasm).unwrap();
+    let mut store = Store::new(engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let main = instance.get_func(&mut store, "main").unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let result_ty = main.ty(&store).results().next().unwrap();
+    let mut results = [Val::default_for_ty(&result_ty).unwrap()];
+    match main.call(&mut store, &[], &mut results) {
+        Ok(()) => {
+            let value = if let Some(v) = results[0].i32() {
+                v as i64
+            } else {
+                results[0].unwrap_i64()
+            };
+            Ok((value, memory.data_size(&store)))
+        }
+        Err(_) => Err(()),
+    }
+}
+
+#[test]
+fn tir_wasm64_large_memory_sparse_regressions() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm64-bigmem-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+
+    let mut config = wasmtime::Config::new();
+    config.wasm_memory64(true);
+    // Keep the engine's virtual-memory growth reservation small. The fixtures
+    // grow memory once and then touch only boundary pages, so a passing run
+    // exercises sparse >4 GiB addressing without multi-GiB host RSS.
+    config.memory_reservation_for_growth(1 << 20);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+
+    let fixture_dir = PathBuf::from("selfhost/testdata/tir-wasm64");
+    let wasm32_out = temp_path("tir-wasm64-bigmem-w32.wasm");
+    let wasm64_out = temp_path("tir-wasm64-bigmem-w64.wasm");
+    let compile_pair = |fixture: &str| {
+        let input = fixture_dir.join(fixture);
+        compile_tir_fixture_with_retry(&tir_stage, &input, &wasm32_out, false);
+        compile_tir_fixture_with_retry(&tir_stage, &input, &wasm64_out, true);
+        let wasm32 = fs::read(&wasm32_out).unwrap();
+        let wasm64 = fs::read(&wasm64_out).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm32).unwrap();
+        validate_wasm64(&wasm64);
+        (wasm32, wasm64)
+    };
+
+    let (smoke32, smoke64) = compile_pair("alloc-smoke.heme");
+    assert_eq!(run_wasmtime_sparse_main(&engine, &smoke32).unwrap().0, 80, "alloc smoke wasm32");
+    assert_eq!(run_wasmtime_sparse_main(&engine, &smoke64).unwrap().0, 80, "alloc smoke wasm64");
+
+    for (fixture, expected) in [("bigmem-i32.heme", 10), ("bigmem-i64.heme", 11)] {
+        let (wasm32, wasm64) = compile_pair(fixture);
+        assert!(run_wasmtime_sparse_main(&engine, &wasm32).is_err(), "{fixture}: wasm32 byte-size guard must trap");
+        let (value, memory_len) = run_wasmtime_sparse_main(&engine, &wasm64).unwrap_or_else(|_| panic!("{fixture}: wasm64 sparse run trapped"));
+        assert_eq!(value, expected, "{fixture}: sparse boundary value");
+        assert!(memory_len > 4 * 1024 * 1024 * 1024, "{fixture}: memory length {memory_len} did not cross 4 GiB");
+    }
+
+    for fixture in ["bigmem-oob.heme", "negative-array-len.heme"] {
+        let (wasm32, wasm64) = compile_pair(fixture);
+        assert!(run_wasmtime_sparse_main(&engine, &wasm32).is_err(), "{fixture}: wasm32 must trap");
+        assert!(run_wasmtime_sparse_main(&engine, &wasm64).is_err(), "{fixture}: wasm64 must trap");
+    }
+
+    for path in [&tir_stage, &wasm32_out, &wasm64_out] {
         let _ = fs::remove_file(path);
     }
 }
@@ -6171,6 +6275,198 @@ fn main() -> i32 {
 
 
 #[test]
+fn native_heap_scoped_functions_reset_and_rezero_without_breaking_aliases() {
+    let source = r#"
+enum Box { Wrap([i64]) }
+
+fn fill(n: i32, seed: i32) -> i32 {
+  let zero = 0;
+  let mut a = array(n, zero);
+  let mut b = array(n, 0);
+  let mut f = array(n, 1 == 2);
+  let mut bad = 0;
+  let mut i = 0;
+  while i < n {
+    if a[i] != 0 || b[i] != 0 || f[i] { bad = bad + 1; } else { };
+    a[i] = seed;
+    b[i] = seed + 1;
+    f[i] = true;
+    i = i + 1;
+  }
+  bad
+}
+
+fn grow(n: i32) -> i32 {
+  let mut big = array(n, i64(0));
+  big[n - 1] = 3i64;
+  i32(big[n - 1]) + i32(big[0]) + fill(64, 9)
+}
+
+fn bump(xs: &mut [mut i64], k: i32) -> unit {
+  let mut tmp = array(8, i64(0));
+  tmp[0] = i64(k);
+  xs[0] = xs[0] + tmp[0];
+}
+
+fn depth(k: i32, s: i32) -> i32 {
+  let t = array(4, k + s);
+  if k == 0 { 0 } else { depth(k - 1, s) + fill(16, k) + t[0] - k - s }
+}
+
+fn make(n: i32) -> [i64] { array(n, i64(5)) }
+
+fn wrap(n: i32) -> Box {
+  let items: [i64] = array(n, i64(6));
+  Box::Wrap(items)
+}
+
+fn stash(slots: [mut [mut i64]], n: i32) -> i32 {
+  let mut s = slots;
+  s[0] = array(n, i64(8));
+  n
+}
+
+fn unwrap_first(b: Box) -> i64 {
+  match b { Box::Wrap(items) => { items[0] } }
+}
+
+fn main() -> i32 {
+  let keep = array(100, 7);
+  let mut errors = 0;
+  let mut r = 0;
+  while r < 200 {
+    errors = errors + fill(1000, r + 1);
+    r = r + 1;
+  }
+  let g = grow(300000);
+  errors = errors + fill(5000, 2) + fill(200000, 3);
+  let mut acc = array(1, i64(0));
+  bump(&mut acc, 4);
+  bump(&mut acc, 6);
+  let d = depth(30, 5);
+  let made = make(10);
+  let wrapped = wrap(10);
+  let mut slots = array(1, array(1, i64(0)));
+  let stashed = stash(slots, 12);
+  errors = errors + fill(64, 1) + fill(64, 2);
+  let ok = keep[99] == 7 && made[3] == 5i64 && unwrap_first(wrapped) == 6i64
+    && len(slots[0]) == stashed && slots[0][11] == 8i64 && acc[0] == 10i64;
+  errors + d + g + (if ok { 39 } else { 0 })
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    // mov [0x504020],r15: the dirty high-water update emitted only by scoped epilogues.
+    let reset_store = &[0x4c, 0x89, 0x3c, 0x25, 0x20, 0x40, 0x50, 0x00];
+    let body_has_reset = |name: &str| {
+        let function = meta.functions.iter().find(|function| function.name == name).unwrap();
+        let start = function.file_offset as usize;
+        let end = start + function.used_bytes as usize;
+        elf[start..end]
+            .windows(reset_store.len())
+            .any(|window| window == reset_store)
+    };
+    for scoped in ["fill", "grow", "bump", "depth"] {
+        assert!(body_has_reset(scoped), "{scoped} should have a direct-native scoped heap epilogue");
+    }
+    for escaping in ["make", "wrap", "stash", "unwrap_first", "main"] {
+        assert!(!body_has_reset(escaping), "{escaping} must not be heap-scoped");
+    }
+
+    let path = temp_path("native-heap-scoped-alias");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn native_heap_scoped_reset_rezeroes_straddled_array_reuse_and_early_returns() {
+    let source = r#"
+fn dirty() -> i32 {
+  let mut a = array(4, 9);
+  a[0] + a[3]
+}
+
+fn early(flag: i32) -> i32 {
+  let mut a = array(4, 5);
+  a[0] = 6;
+  if flag == 0 { return 7; } else {};
+  a[0]
+}
+
+fn clean() -> i32 {
+  let a = array(64, 0);
+  let mut i = 0;
+  let mut bad = 0;
+  while i < 64 {
+    if a[i] != 0 { bad = bad + 1; } else { };
+    i = i + 1;
+  }
+  bad
+}
+
+fn main() -> i32 {
+  let d = dirty();
+  let e = early(0);
+  let c = clean();
+  if d == 18 && e == 7 && c == 0 { 42 } else { 1 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let reset_store = &[0x4c, 0x89, 0x3c, 0x25, 0x20, 0x40, 0x50, 0x00];
+    let early = meta.functions.iter().find(|function| function.name == "early").unwrap();
+    let start = early.file_offset as usize;
+    let end = start + early.used_bytes as usize;
+    let reset_count = elf[start..end]
+        .windows(reset_store.len())
+        .filter(|window| *window == reset_store)
+        .count();
+    assert_eq!(reset_count, 2, "both the early return and fallthrough epilogue must reset the heap");
+
+    let path = temp_path("native-heap-scoped-rezero");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn native_heap_scoping_excludes_linear_recursion_memo_cache() {
+    let source = r#"
+fn fib_alloc(n: i32) -> i32 {
+  if n < 2 { array(1, 0)[0] + n } else { fib_alloc(n - 1) + fib_alloc(n - 2) }
+}
+fn main() -> i32 { fib_alloc(8) }
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let reset_store = &[0x4c, 0x89, 0x3c, 0x25, 0x20, 0x40, 0x50, 0x00];
+    let fib = meta.functions.iter().find(|function| function.name == "fib_alloc").unwrap();
+    let start = fib.file_offset as usize;
+    let end = start + fib.used_bytes as usize;
+    assert!(
+        !elf[start..end]
+            .windows(reset_store.len())
+            .any(|window| window == reset_store),
+        "raw memo-cache hit returns cannot run scoped epilogues, so this function must stay unscoped"
+    );
+
+    let path = temp_path("native-heap-scoped-memo-exclusion");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(21));
+}
+
+
+#[test]
 fn llvm_array_noalias_preserves_aliasing_and_promotes_recurrences() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;
@@ -6323,4 +6619,58 @@ fn main() -> i32 with args {
         found_promoted_loop,
         "expected clang -O3 to promote both prev[k-1] and curr[k-1] into i32 PHIs"
     );
+}
+
+#[test]
+fn wasm_zero_init_elision_reads_untouched_elements_as_zero() {
+    use heme::compiler::{compile_source_wasm_with_target, WasmTarget};
+    // Regression coverage for the zero-fill elision: arrays created with
+    // array(n, 0) / array(n, 0i64) / array(n, false) skip the elementwise fill,
+    // so correctness relies on fresh linear memory actually being zero. Read
+    // untouched first/middle/last elements of each numeric/bool element type and
+    // verify they are observed as zero on both wasm32 and wasm64. A nonzero
+    // initializer (array(n, 1)) must still fill elementwise.
+    let source = "fn main() -> i32 {\n\
+        let xs = array(4096, 0);\n\
+        let ys = array(4096, 0i64);\n\
+        let zs = array(4096, false);\n\
+        let ones = array(256, 1);\n\
+        xs[0] + xs[2048] + xs[4095]\n\
+          + i32(ys[0]) + i32(ys[2048]) + i32(ys[4095])\n\
+          + (if zs[0] { 1 } else { 0 }) + (if zs[4095] { 1 } else { 0 })\n\
+          + (ones[0] + ones[255] - 2)\n\
+      }\n";
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_source_wasm_with_target(source, target).unwrap();
+        let (run, _, _) = match target {
+            WasmTarget::Wasm32 => {
+                let r = run_wasm_main(&wasm);
+                (r, Vec::new(), std::collections::HashMap::new())
+            }
+            WasmTarget::Wasm64 => run_wasm64_with_host(&wasm, &[], &[], 1_000_000_000),
+        };
+        assert_eq!(run, WasmRun::Value(0), "zero-init elements must read as zero on {target:?}");
+    }
+}
+
+#[test]
+fn wasm_zero_init_elision_isolated_per_allocation() {
+    use heme::compiler::{compile_source_wasm_with_target, WasmTarget};
+    // Allocations after earlier memory has been dirtied must still observe zeros:
+    // write nonzero data into a first array, then allocate a fresh zero-init
+    // array and confirm none of the dirtied bytes are observed through it.
+    let source = "fn main() -> i32 {\n\
+        let mut dirty = array(4096, 1);\n\
+        let xs = array(4096, 0);\n\
+        let ys = array(4096, 0i64);\n\
+        xs[0] + xs[4095] + i32(ys[0]) + i32(ys[4095])\n\
+      }\n";
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_source_wasm_with_target(source, target).unwrap();
+        let run = match target {
+            WasmTarget::Wasm32 => run_wasm_main(&wasm),
+            WasmTarget::Wasm64 => run_wasm64_with_host(&wasm, &[], &[], 1_000_000_000).0,
+        };
+        assert_eq!(run, WasmRun::Value(0), "fresh zero-init arrays must not observe dirty memory on {target:?}");
+    }
 }

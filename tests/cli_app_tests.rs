@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use heme::compiler::{load_module, typecheck};
-use heme::llvm::write_llvm_executable;
+use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::native::write_native_executable;
 
 fn temp_path(name: &str) -> PathBuf {
@@ -71,6 +71,33 @@ fn run_cli(path: &PathBuf, args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8
         output.stdout,
         output.stderr,
     )
+}
+
+fn run_cli_with_stdout_path(
+    path: &PathBuf,
+    args: &[&str],
+    stdin: &[u8],
+    stdout_path: &str,
+) -> (i32, Vec<u8>) {
+    let stdout = fs::OpenOptions::new()
+        .write(true)
+        .open(stdout_path)
+        .unwrap_or_else(|e| panic!("open {stdout_path}: {e}"));
+    let mut child = Command::new(path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", path.display()));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin)
+        .expect("write child stdin");
+    let output = child.wait_with_output().expect("wait for child");
+    (output.status.code().unwrap_or(-1), output.stderr)
 }
 
 fn assert_case(
@@ -281,6 +308,142 @@ fn cli_apps_compile_and_validate_on_direct_native_and_llvm() {
     let _ = fs::remove_file(&cat_path);
     let _ = fs::remove_file(&cat_extra);
     let _ = fs::remove_file(&wc_path);
+    cleanup_bins(&hcat);
+    cleanup_bins(&hwc);
+    cleanup_bins(&hgrep);
+}
+
+
+#[test]
+fn direct_native_hcat_streaming_rss_is_bounded() {
+    if !PathBuf::from("/usr/bin/time").exists() {
+        eprintln!("skipping direct-native hcat RSS regression: GNU /usr/bin/time is unavailable");
+        return;
+    }
+
+    let source_path = PathBuf::from("examples/hcat.heme");
+    let module = load_module(&source_path).expect("load hcat");
+    typecheck(&module).expect("typecheck hcat");
+    let native = temp_path("hcat-rss-native");
+    write_native_executable(&module, &native).expect("compile direct-native hcat");
+
+    let input = temp_path("hcat-rss-input");
+    {
+        let mut file = fs::File::create(&input).expect("create hcat RSS input");
+        let chunk = vec![0x5au8; 1024 * 1024];
+        for _ in 0..32 {
+            file.write_all(&chunk).expect("write hcat RSS input");
+        }
+    }
+    let time_output = temp_path("hcat-rss-time");
+    let output = Command::new("/usr/bin/time")
+        .args(["-f", "%M", "-o"])
+        .arg(&time_output)
+        .arg(&native)
+        .arg(&input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run hcat under GNU time");
+    assert!(
+        output.status.success(),
+        "hcat RSS run failed with {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rss_kib: u64 = fs::read_to_string(&time_output)
+        .expect("read GNU time output")
+        .trim()
+        .parse()
+        .expect("parse max RSS KiB");
+    assert!(
+        rss_kib <= 8192,
+        "direct-native hcat should stay bounded while streaming 32 MiB, got {rss_kib} KiB"
+    );
+
+    let _ = fs::remove_file(&native);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&time_output);
+}
+
+#[test]
+fn hcat_pump_is_heap_scoped_in_llvm_ir() {
+    let source_path = PathBuf::from("examples/hcat.heme");
+    let module = load_module(&source_path).expect("load hcat");
+    typecheck(&module).expect("typecheck hcat");
+    let ir = compile_llvm_ir(&module).expect("compile hcat llvm ir");
+    assert!(
+        ir.contains("define internal i32 @heme_hcat_pump("),
+        "hcat_pump should keep its public wrapper"
+    );
+    assert!(
+        ir.contains("define internal i32 @heme.scoped.hcat_pump("),
+        "hcat_pump should be emitted as a heap-scoped body"
+    );
+    assert!(
+        ir.contains("call i32 @heme.scoped.hcat_pump(")
+            && ir.contains("call void @heme_rt_heap_reset"),
+        "hcat_pump wrapper should reset the heap after the scoped body"
+    );
+}
+
+#[test]
+fn cli_apps_report_stdout_write_failures() {
+    if !PathBuf::from("/dev/full").exists() {
+        eprintln!("skipping /dev/full write-error test: /dev/full is unavailable");
+        return;
+    }
+
+    let hcat = compile_app("hcat");
+    let hwc = compile_app("hwc");
+    let hgrep = compile_app("hgrep");
+
+    for (backend, bin) in &hcat {
+        let actual = run_cli_with_stdout_path(bin, &["-"], b"abc\n", "/dev/full");
+        assert_eq!(
+            actual,
+            (1, b"hcat: write failed: errno 28\n".to_vec()),
+            "hcat/{backend} did not report stdout write failure"
+        );
+    }
+    let wc_path = temp_path("hwc-full-input");
+    fs::write(&wc_path, b"alpha beta\n").unwrap();
+    let wc_path_str = wc_path.to_string_lossy().to_string();
+    for (backend, bin) in &hwc {
+        let actual = run_cli_with_stdout_path(bin, &[], b"one two\n", "/dev/full");
+        assert_eq!(
+            actual,
+            (1, b"hwc: write failed: errno 28\n".to_vec()),
+            "hwc/{backend} did not report stdin stdout write failure"
+        );
+
+        let actual = run_cli_with_stdout_path(bin, &[&wc_path_str], b"", "/dev/full");
+        assert_eq!(
+            actual,
+            (1, b"hwc: write failed: errno 28\n".to_vec()),
+            "hwc/{backend} did not report per-file stdout write failure"
+        );
+
+        let actual = run_cli_with_stdout_path(bin, &[&wc_path_str, &wc_path_str], b"", "/dev/full");
+        assert_eq!(
+            actual,
+            (
+                1,
+                b"hwc: write failed: errno 28\nhwc: write failed: errno 28\nhwc: write failed: errno 28\n".to_vec()
+            ),
+            "hwc/{backend} did not report per-file and total stdout write failures"
+        );
+    }
+    let _ = fs::remove_file(&wc_path);
+    for (backend, bin) in &hgrep {
+        let actual = run_cli_with_stdout_path(bin, &["alpha", "-"], b"alpha\n", "/dev/full");
+        assert_eq!(
+            actual,
+            (2, b"hgrep: -: errno 28\n".to_vec()),
+            "hgrep/{backend} did not report stdout write failure"
+        );
+    }
+
     cleanup_bins(&hcat);
     cleanup_bins(&hwc);
     cleanup_bins(&hgrep);

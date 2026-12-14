@@ -1,24 +1,39 @@
 import "lib/cli";
 
+# Both LLVM and direct-native heap-scope this scalar helper, reclaiming its
+# per-chunk allocations after every call.
+fn hcat_pump(fd: i32) -> i32 with fs {
+  let chunk = sys_read(fd, 8192);
+  if chunk.errno != 0 {
+    let _ = cli_write_stderr(concat(concat("hcat: read failed: errno ", cli_int_to_string(chunk.errno)), "\n"));
+    1
+  } else {
+    if len(chunk.data) == 0 {
+      0
+    } else {
+      let write_errno = cli_write_stdout(chunk.data);
+      if write_errno != 0 {
+        let _ = cli_write_stderr(concat(concat("hcat: write failed: errno ", cli_int_to_string(write_errno)), "\n"));
+        2
+      } else {
+        3
+      }
+    }
+  }
+}
+
 fn hcat_stream(fd: i32) -> i32 with fs {
   let mut done = false;
   let mut status = 0;
   while !done {
-    let chunk = sys_read(fd, 8192);
-    if chunk.errno != 0 {
-      let _ = cli_write_stderr(concat(concat("hcat: read failed: errno ", cli_int_to_string(chunk.errno)), "\n"));
-      status = 1;
+    let pump_status = hcat_pump(fd);
+    if pump_status == 0 {
       done = true;
     } else {
-      if len(chunk.data) == 0 {
-        done = true;
+      if pump_status == 3 {
       } else {
-        let write_errno = cli_write_stdout(chunk.data);
-        if write_errno != 0 {
-          let _ = cli_write_stderr(concat(concat("hcat: write failed: errno ", cli_int_to_string(write_errno)), "\n"));
-          status = 1;
-          done = true;
-        } else {};
+        status = 1;
+        done = true;
       };
     };
   }

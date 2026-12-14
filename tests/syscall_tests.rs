@@ -29,7 +29,34 @@ fn exec_output_retry(cmd: &mut Command) -> std::process::Output {
     unreachable!()
 }
 
+fn compile_and_run_native(name: &str, source: &str, args: &[&str]) -> std::process::Output {
+    let module = parse(source).expect("parse should succeed");
+    typecheck(&module).expect("typecheck should succeed");
+    let native_path = temp_bin_path(name);
+    let elf = compile_native_elf(&module).expect("native compile should succeed");
+    fs::write(&native_path, &elf).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&native_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&native_path, perms).unwrap();
+    let mut cmd = Command::new(&native_path);
+    cmd.args(args);
+    let output = exec_output_retry(&mut cmd);
+    let _ = fs::remove_file(&native_path);
+    output
+}
+
 fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool) -> (i32, String) {
+    let (code, stdout, _) = run_both_backends_with_signal(name, source, args, piped_stdin);
+    (code, stdout)
+}
+
+fn run_both_backends_with_signal(
+    name: &str,
+    source: &str,
+    args: &[&str],
+    piped_stdin: bool,
+) -> (i32, String, Option<i32>) {
     let module = parse(source).expect("parse should succeed");
     typecheck(&module).expect("typecheck should succeed");
 
@@ -80,7 +107,7 @@ fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool)
         native_stdout, llvm_stdout,
         "stdout mismatch for {name}: native={native_stdout:?}, llvm={llvm_stdout:?}"
     );
-    (native_code, native_stdout)
+    (native_code, native_stdout, native_out.status.signal())
 }
 
 #[test]
@@ -569,6 +596,57 @@ fn main() -> i32 with args, fs {
 }
 
 #[test]
+fn empty_and_logical_nul_path_boundaries_preserve_linux_semantics() {
+    let prefix = temp_bin_path("path-boundary-prefix");
+    fs::write(&prefix, b"original").unwrap();
+    let prefix_str = prefix.to_string_lossy().to_string();
+    let missing_final_nonzero = format!("{prefix_str}x");
+    let _ = fs::remove_file(&missing_final_nonzero);
+
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let prefix = arg(1);
+    let nul_first = concat("\0", prefix);
+    let nul_final = concat(prefix, "\0");
+    let missing_nonzero_final = concat(prefix, "x");
+
+    # Empty logical paths contain no NUL and must keep Linux ENOENT behavior.
+    if sys_openat(0 - 100, "", 0, 0) != 0i64 - 2i64 { return 1; } else {};
+    if sys_openat2(0 - 100, "", 0, 0, 0i64) != 0i64 - 2i64 { return 2; } else {};
+    if sys_mkdirat(0 - 100, "", 493) != 0i64 - 2i64 { return 3; } else {};
+    if sys_unlinkat(0 - 100, "", 0) != 0i64 - 2i64 { return 4; } else {};
+    if sys_renameat2(0 - 100, "", 0 - 100, "", 0) != 0i64 - 2i64 { return 5; } else {};
+    let empty_st = sys_statx(0 - 100, "", 0, 2047);
+    if empty_st.errno != 2 { return 6; } else {};
+
+    # A nonzero final byte is part of the logical path: prefixx must not be
+    # truncated to the existing prefix, while prefix itself still opens.
+    let nonzero_missing = sys_openat(0 - 100, missing_nonzero_final, 0, 0);
+    if nonzero_missing != 0i64 - 2i64 { return 7; } else {};
+    let good_open = sys_openat(0 - 100, prefix, 0, 0);
+    if sys_is_err(good_open) { return 8; } else {};
+    if sys_close(i32(good_open)) != 0i64 { return 9; } else {};
+
+    # A NUL as the first logical byte would otherwise look like an empty path,
+    # and a trailing logical NUL would disappear before the kernel. Both must
+    # be rejected as embedded NULs instead of being truncated.
+    if sys_openat(0 - 100, nul_first, 0, 0) != 0i64 - 22i64 { return 10; } else {};
+    if sys_openat2(0 - 100, nul_first, 0, 0, 0i64) != 0i64 - 22i64 { return 11; } else {};
+    let first_st = sys_statx(0 - 100, nul_first, 0, 2047);
+    if first_st.errno != 22 { return 12; } else {};
+    if sys_openat(0 - 100, nul_final, 0, 0) != 0i64 - 22i64 { return 13; } else {};
+    if sys_openat2(0 - 100, nul_final, 0, 0, 0i64) != 0i64 - 22i64 { return 14; } else {};
+    let final_st = sys_statx(0 - 100, nul_final, 0, 2047);
+    if final_st.errno != 22 { return 15; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("path_nul_boundaries", source, &[&prefix_str], false);
+    let _ = fs::remove_file(&prefix);
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn embedded_nul_read_file_and_write_file_trap_before_truncating() {
     let prefix = temp_bin_path("nul-high-level-prefix");
     fs::write(&prefix, b"original").unwrap();
@@ -585,8 +663,9 @@ fn main() -> i32 with args, fs {
 }
 "#;
     for mode in ["write", "read"] {
-        let (code, stdout) = run_both_backends("embedded_nul_file_api", source, &[&prefix_str, mode], false);
+        let (code, stdout, signal) = run_both_backends_with_signal("embedded_nul_file_api", source, &[&prefix_str, mode], false);
         assert_eq!(code, -1, "{mode} should trap in both backends");
+        assert_eq!(signal, Some(4), "{mode} embedded-NUL trap should be SIGILL in both backends");
         assert_eq!(stdout, "");
         assert_eq!(fs::read(&prefix).unwrap(), b"original");
     }
@@ -636,8 +715,9 @@ fn main() -> i32 with args, env {
 }
 "#;
     for mode in ["negative", "at-count"] {
-        let (code, stdout) = run_both_backends("envp_invalid_index", source, &[mode], false);
+        let (code, stdout, signal) = run_both_backends_with_signal("envp_invalid_index", source, &[mode], false);
         assert_eq!(code, -1, "{mode} should trap in both backends");
+        assert_eq!(signal, Some(4), "{mode} invalid sys_envp index should trap with SIGILL in both backends");
         assert_eq!(stdout, "");
     }
 }
@@ -665,6 +745,51 @@ fn main() -> i32 with entropy {
 }
 
 #[test]
+fn direct_native_read_file_heap_guard_accepts_exact_boundary_and_traps_overflow() {
+    const HEAP_SIZE: u64 = 1024 * 1024 * 1024;
+    const HEAP_METADATA: u64 = 16 + 65536;
+    const PAGE: u64 = 4096;
+    let heap_memsz = (HEAP_SIZE + HEAP_METADATA + PAGE + PAGE - 1) & !(PAGE - 1);
+    let available = heap_memsz - HEAP_METADATA;
+
+    // Dynamic i32 arrays occupy len * 4 + 4 bytes, while high-level read_file
+    // occupies fstat_size + 5. This pair fills the static heap exactly. A
+    // zero-valued array uses the zero-init elision, so the large padding
+    // allocation does not write its element pages.
+    let exact_capacity = 1_048_579u64;
+    let pad_len = (available - exact_capacity - 9) / 4;
+    assert_eq!(pad_len * 4 + 4 + exact_capacity + 5, available);
+    assert!(pad_len <= i32::MAX as u64);
+
+    for (name, capacity, expect_signal) in [
+        ("exact", exact_capacity, None),
+        ("overflow", exact_capacity + 1, Some(4)),
+    ] {
+        let data_path = temp_bin_path(&format!("read-file-heap-{name}"));
+        let data = fs::File::create(&data_path).unwrap();
+        data.set_len(capacity).unwrap();
+        drop(data);
+        let source = format!(
+            r#"fn main() -> i32 with fs {{
+    let pad = array({pad_len}, 0);
+    let data = read_file("{}");
+    if len(pad) != {pad_len} {{ return 1; }} else {{}};
+    if len(data) != {capacity} {{ return 2; }} else {{}};
+    0
+}}
+"#,
+            data_path.to_string_lossy()
+        );
+        let output = compile_and_run_native(&format!("read-file-heap-{name}"), &source, &[]);
+        let _ = fs::remove_file(&data_path);
+        assert_eq!(output.status.signal(), expect_signal, "{name} signal mismatch: {output:?}");
+        if expect_signal.is_none() {
+            assert_eq!(output.status.code(), Some(0), "exact-boundary read_file should succeed: {output:?}");
+        }
+    }
+}
+
+#[test]
 fn write_file_uses_executable_cloexec_creation_mode_consistently() {
     let path = temp_bin_path("write-mode-data");
     let path_str = path.to_string_lossy().to_string();
@@ -684,4 +809,138 @@ fn main() -> i32 with args, fs {
     let (code, _) = run_both_backends("write_mode", source, &[&path_str], false);
     let _ = fs::remove_file(&path);
     assert_eq!(code, 0);
+}
+
+#[test]
+fn pipe_dup_process_roundtrip_and_nonzero_exit_status() {
+    let source = r#"
+fn main() -> i32 with fs, pipe, process {
+    # O_CLOEXEC = 524288. The duplicated stdout endpoint below intentionally
+    # clears CLOEXEC so it survives execve; the original pipe ends do not.
+    let p = sys_pipe2(524288);
+    if p.errno != 0 { return 1; } else {};
+
+    let child_rc = sys_fork();
+    if sys_is_err(child_rc) { return 2; } else {};
+    if child_rc == 0i64 {
+        if sys_close(p.read_fd) != 0i64 { return 20; } else {};
+        if sys_dup3(p.write_fd, 1, 0) != 1i64 { return 21; } else {};
+        if sys_close(p.write_fd) != 0i64 { return 22; } else {};
+        let argv = ["sh", "-c", "printf $HEME_PIPE; exit 7"];
+        let envp = ["HEME_PIPE=pipe-child"];
+        let exec_rc = sys_execve("/bin/sh", argv, envp);
+        if sys_errno(exec_rc) == 0 { return 23; } else {};
+        return 24;
+    } else {};
+
+    if sys_close(p.write_fd) != 0i64 { return 3; } else {};
+    let dup_read = sys_dup(p.read_fd);
+    if sys_is_err(dup_read) { return 4; } else {};
+    # Closing the original pipe fd must not close the independently owned dup.
+    if sys_close(p.read_fd) != 0i64 { return 5; } else {};
+    let r = sys_read(i32(dup_read), 64);
+    if r.errno != 0 { return 6; } else {};
+    if r.data != "pipe-child" { return 7; } else {};
+    if sys_close(i32(dup_read)) != 0i64 { return 8; } else {};
+
+    let w = sys_wait4(i32(child_rc), 0);
+    if w.errno != 0 { return 9; } else {};
+    if w.pid != i32(child_rc) { return 10; } else {};
+    if (w.status & 255) != 0 { return 11; } else {};
+    if ((w.status & 65280) >> 8) != 7 { return 12; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("process_pipe_roundtrip", source, &[], false);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn pipe_process_errno_and_embedded_nul_boundaries() {
+    let source = r#"
+fn execve_error_preserves_unary_param(x: i32) -> i32 with process {
+    let argv = ["sh"];
+    let envp = array(0, "");
+    let rc = sys_execve("/tmp/heme-definitely-missing", argv, envp);
+    if sys_errno(rc) == 2 { x } else { 0 - x }
+}
+
+fn main() -> i32 with fs, pipe, process {
+    let badpipe = sys_pipe2(0 - 1);
+    if badpipe.errno != 22 { return 1; } else {};
+    if badpipe.read_fd != 0 || badpipe.write_fd != 0 { return 2; } else {};
+
+    if sys_errno(sys_dup(9999)) != 9 { return 3; } else {};
+    let p = sys_pipe2(0);
+    if p.errno != 0 { return 4; } else {};
+    if sys_errno(sys_dup3(p.read_fd, p.read_fd, 0)) != 22 { return 5; } else {};
+    if sys_close(p.read_fd) != 0i64 { return 6; } else {};
+    if sys_close(p.write_fd) != 0i64 { return 7; } else {};
+
+    let nochild = sys_wait4(0 - 1, 0);
+    if nochild.errno != 10 { return 8; } else {};
+    if nochild.pid != 0 || nochild.status != 0 { return 9; } else {};
+
+    let argv = ["sh"];
+    let envp = array(0, "");
+    let missing = sys_execve("/tmp/heme-definitely-missing", argv, envp);
+    if sys_errno(missing) != 2 { return 10; } else {};
+    if execve_error_preserves_unary_param(42) != 42 { return 14; } else {};
+
+    let nulargv = [concat("sh\0x", "")];
+    let nulexec = sys_execve("/bin/sh", nulargv, envp);
+    if nulexec != 0i64 - 22i64 { return 11; } else {};
+    let nulenv = array(1, concat("A=B\0x", ""));
+    let nulenvexec = sys_execve("/bin/sh", argv, nulenv);
+    if nulenvexec != 0i64 - 22i64 { return 12; } else {};
+    let nulpath = sys_execve(concat("/bin/sh\0x", ""), argv, envp);
+    if nulpath != 0i64 - 22i64 { return 13; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("process_pipe_errors", source, &[], false);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn pipe_process_builtins_enforce_granular_effects() {
+    for (name, call) in [
+        ("sys_pipe2", "let _ = sys_pipe2(0);"),
+        ("sys_dup", "let _ = sys_dup(0);"),
+        ("sys_dup3", "let _ = sys_dup3(0, 1, 0);"),
+        ("sys_fork", "let _ = sys_fork();"),
+        ("sys_execve", "let argv = [\"sh\"]; let envp = array(0, \"\"); let _ = sys_execve(\"/bin/sh\", argv, envp);"),
+        ("sys_wait4", "let _ = sys_wait4(0, 0);"),
+    ] {
+        let src = format!("fn main() -> i32 {{ {call} 0 }}");
+        let module = parse(&src).expect("parse should succeed");
+        assert!(
+            typecheck(&module).is_err(),
+            "{name} should be rejected when its granular effect is missing"
+        );
+    }
+}
+
+#[test]
+fn pipe_process_imports_validate_in_wasm32_and_wasm64() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+    let source = r#"
+fn main() -> i32 with pipe, process {
+    let p = sys_pipe2(0);
+    let d = sys_dup(0);
+    let d3 = sys_dup3(0, 1, 0);
+    let f = sys_fork();
+    let argv = ["sh"];
+    let envp = array(0, "");
+    let e = sys_execve("/bin/sh", argv, envp);
+    let w = sys_wait4(0, 0);
+    if p.errno == 22 && d == d3 && f == e && w.errno == 10 { 1 } else { 0 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_wasm_with_target(&module, target).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    }
 }
