@@ -4375,7 +4375,7 @@ fn main() -> i32 {
     let ir = compile_llvm_ir(&module).unwrap();
     assert!(ir.contains("tail.loop"), "expected tail-recursion loop label in IR");
     assert!(
-        !ir.contains("heme_sum_tail_inline"),
+        !ir.contains("heme.inline1.sum_tail"),
         "pure tail-recursive function should not emit recursive inline helpers"
     );
     assert!(
@@ -4420,6 +4420,10 @@ fn comb(n: i32, k: i32) -> i32 {
   }
 }
 
+fn comb_inline1() -> i32 {
+  7
+}
+
 fn record_order(n: i32, log: [mut i32], idx: [mut i32]) -> i32 {
   if n <= 0 {
     0
@@ -4441,7 +4445,7 @@ fn main() -> i32 {
   } else {
     0
   };
-  if c != 56 {
+  if c != 56 || comb_inline1() != 7 {
     return 2;
   } else {
     0
@@ -4461,7 +4465,7 @@ fn main() -> i32 {
     typecheck(&module).unwrap();
     let ir = compile_llvm_ir(&module).unwrap();
     assert!(
-        ir.contains("@heme_ack_inline1") && ir.contains("@heme_ack_inline2"),
+        ir.contains("@heme.inline1.ack") && ir.contains("@heme.inline2.ack"),
         "expected bounded 2-level recursive inline helpers for ack"
     );
     assert!(

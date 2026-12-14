@@ -3042,8 +3042,8 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
             let depth = recursive_inline_depth(function);
             let base_symbol = format!("heme_{}", function.name);
             if depth == 2 {
-                let inline1 = format!("{base_symbol}_inline1");
-                let inline2 = format!("{base_symbol}_inline2");
+                let inline1 = format!("heme.inline1.{}", function.name);
+                let inline2 = format!("heme.inline2.{}", function.name);
                 out.push_str(&compile_function(
                     module,
                     function,
@@ -3069,7 +3069,7 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
                     "nounwind",
                 )?);
             } else if depth == 1 {
-                let inline1 = format!("{base_symbol}_inline1");
+                let inline1 = format!("heme.inline1.{}", function.name);
                 out.push_str(&compile_function(
                     module,
                     function,
