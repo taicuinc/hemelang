@@ -6,13 +6,15 @@ probes for the two Heme WebAssembly targets:
 - **Heme wasm32** (`heme compile --target wasm32`)
 - **Heme wasm64** (`heme compile --target wasm64`, memory64 proposal)
 
-> **Scope note (important):** every wasm64 claim in this document applies to the
-> **bootstrap** compiler's WASM emitter (`src/compiler.rs`), which is what
-> `heme compile --target wasm64` produces. The self-hosted TIR-WASM backend
-> (`selfhost/wasm_tir_backend.heme`) still computes runtime allocation sizes and
-> array byte sizes in i32 even in its wasm64 mode, so **TIR wasm64 cannot yet
-> allocate or address arrays spanning more than 4 GiB** — its large-memory
-> capability is unchanged by this work and remains an open task.
+> **Scope note (important):** every benchmark and capability-matrix row in this
+> document measures the **bootstrap** compiler's WASM emitter (`src/compiler.rs`),
+> which is what `heme compile --target wasm64` produces. The self-hosted TIR-WASM backend
+> (`selfhost/wasm_tir_backend.heme`) now uses pointer-width allocation sizes and
+> array byte-size arithmetic in wasm64 mode; executable sparse regressions cover
+> arrays whose storage crosses 4 GiB, follow-on allocations above that boundary,
+> and high-memory string/record access. Those correctness results are not
+> benchmark rows: the matrix still measures bootstrap output, not TIR-WASM
+> performance.
 
 Reference points, where meaningful:
 

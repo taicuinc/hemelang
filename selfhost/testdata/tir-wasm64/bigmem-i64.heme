@@ -1,0 +1,19 @@
+# 2^29 i64 elements occupy exactly 4 GiB of element bytes plus an 8-byte
+# payload offset. This is the regression case for i32 byte-size arithmetic;
+# the small second array, string, and record also verify allocation, nonzero
+# initialization, and indexing above a 4 GiB heap cursor.
+fn main() -> i32 {
+  let n = 536870912;
+  let mut xs = array(n, 0i64);
+  xs[0] = 3i64;
+  xs[n - 1] = 7i64;
+  let mut ys = array(2, 6i64);
+  ys[0] = 5i64;
+  let s = concat("he", "me");
+  let r = { a: 2i64 };
+  if len(s) == 4 && s[0] == 104 && i32(r.a) == 2 {
+    i32(xs[0] + xs[n - 1] + ys[0] + ys[1] - 11i64) + 1
+  } else {
+    0
+  }
+}
