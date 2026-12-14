@@ -1102,6 +1102,22 @@ pub fn sys_statx_result_type() -> Type {
     ])
 }
 
+pub fn sys_pipe_result_type() -> Type {
+    Type::Record(vec![
+        ("errno".to_string(), Type::I32),
+        ("read_fd".to_string(), Type::I32),
+        ("write_fd".to_string(), Type::I32),
+    ])
+}
+
+pub fn sys_wait_result_type() -> Type {
+    Type::Record(vec![
+        ("errno".to_string(), Type::I32),
+        ("pid".to_string(), Type::I32),
+        ("status".to_string(), Type::I32),
+    ])
+}
+
 pub fn insert_host_import_signatures(functions: &mut HashMap<String, Signature>) {
     for spec in all_host_import_specs() {
         functions.insert(spec.name.to_string(), Signature {
@@ -1177,7 +1193,7 @@ impl<'a> TypeChecker<'a> {
         }
         for f in &module.functions {
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "clock" | "console" | "fs" | "env" | "entropy") {
+                if !matches!(effect.as_str(), "args" | "clock" | "console" | "fs" | "env" | "entropy" | "pipe" | "process") {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -2683,7 +2699,7 @@ impl ConstEvaluator {
                 }
             }
             Expr::Call(name, args) => {
-                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "sys_statx" | "sys_openat2" | "sys_mkdirat" | "sys_unlinkat" | "sys_renameat2" | "sys_getdents64" | "sys_ftruncate" | "sys_fsync" | "sys_getrandom" | "sys_envp_count" | "sys_envp" | "sys_auxv" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "sys_statx" | "sys_openat2" | "sys_mkdirat" | "sys_unlinkat" | "sys_renameat2" | "sys_getdents64" | "sys_ftruncate" | "sys_fsync" | "sys_getrandom" | "sys_envp_count" | "sys_envp" | "sys_auxv" | "sys_pipe2" | "sys_dup" | "sys_dup3" | "sys_fork" | "sys_execve" | "sys_wait4" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
                     return Err(());
                 }
                 let mut values = Vec::new();
@@ -4995,6 +5011,34 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         },
         HostImportSpec { name: "sys_ftruncate", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("length", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_fsync", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_pipe2",
+            interface: "pipe",
+            effect: "pipe",
+            params: vec![hp("pipe_flags", Type::I32)],
+            result: sys_pipe_result_type(),
+        },
+        HostImportSpec { name: "sys_dup", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_dup3", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32), hp("newfd", Type::I32), hp("dup_flags", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_fork", interface: "process", effect: "process", params: vec![], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_execve",
+            interface: "process",
+            effect: "process",
+            params: vec![
+                hp("path", Type::Str),
+                hp("argv", Type::Slice(Box::new(Type::Str))),
+                hp("envp", Type::Slice(Box::new(Type::Str))),
+            ],
+            result: Type::I64,
+        },
+        HostImportSpec {
+            name: "sys_wait4",
+            interface: "process",
+            effect: "process",
+            params: vec![hp("pid", Type::I32), hp("options", Type::I32)],
+            result: sys_wait_result_type(),
+        },
         HostImportSpec {
             name: "sys_getrandom",
             interface: "entropy",

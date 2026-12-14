@@ -10,6 +10,11 @@ enum CheckResult {
   CheckError(str)
 }
 
+enum PipeProcessInferResult {
+  PipeProcessInferred(InferResult),
+  PipeProcessNotBuiltin
+}
+
 enum Env {
   Empty,
   Cons({ name: str, typ: TypeNode, mutable: bool, parent: Env })
@@ -263,7 +268,7 @@ fn string_in(xs: [str], value: str) -> bool {
 }
 
 fn effect_known(name: str) -> bool {
-  name == "args" || name == "clock" || name == "console" || name == "fs" || name == "env" || name == "entropy"
+  name == "args" || name == "clock" || name == "console" || name == "fs" || name == "env" || name == "entropy" || name == "pipe" || name == "process"
 }
 
 fn effects_available(available: [str], needed: [str]) -> bool {
@@ -480,6 +485,102 @@ fn ctx_err(ctx: CheckCtx, message: str) -> InferResult {
 
 fn check_err(module: ModuleNode, span: Span, message: str) -> CheckResult {
   CheckResult::CheckError(format_diagnostic(module_origins(module), span, message))
+}
+
+fn type_is_str_vector(t: TypeNode) -> bool {
+  let k = type_kind(t);
+  if k == 6 || k == 7 || k == 8 {
+    type_kind(type_elem(t)) == 3
+  } else {
+    false
+  }
+}
+
+fn valid_execve_types(types: [TypeNode]) -> bool {
+  if len(types) != 3 { return false; } else {};
+  if type_kind(types[0]) != 3 { return false; } else {};
+  if !type_is_str_vector(types[1]) { return false; } else {};
+  type_is_str_vector(types[2])
+}
+
+fn infer_pipe_process_builtin(name: str, types: [TypeNode], ctx: CheckCtx) -> PipeProcessInferResult {
+  if name == "sys_pipe2" {
+    if len(types) != 1 || type_kind(types[0]) != 0 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_pipe2 expects one i32 flags"));
+    } else {
+    };
+    if !string_in(ctx_effects(ctx), "pipe") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_pipe2 requires effect pipe"));
+    } else {
+    };
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(sys_pipe_type_node()));
+  } else {
+  };
+  if name == "sys_dup" {
+    if len(types) != 1 || type_kind(types[0]) != 0 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_dup expects one i32 oldfd"));
+    } else {
+    };
+    if !string_in(ctx_effects(ctx), "pipe") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_dup requires effect pipe"));
+    } else {
+    };
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(TypeNode::TI64));
+  } else {
+  };
+  if name == "sys_dup3" {
+    if len(types) != 3 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_dup3 expects (i32, i32, i32)"));
+    } else {
+    };
+    if type_kind(types[0]) != 0 || type_kind(types[1]) != 0 || type_kind(types[2]) != 0 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_dup3 expects (i32, i32, i32)"));
+    } else {
+    };
+    if !string_in(ctx_effects(ctx), "pipe") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_dup3 requires effect pipe"));
+    } else {
+    };
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(TypeNode::TI64));
+  } else {
+  };
+  if name == "sys_fork" {
+    if len(types) != 0 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_fork expects no arguments"));
+    } else {
+    };
+    if !string_in(ctx_effects(ctx), "process") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_fork requires effect process"));
+    } else {
+    };
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(TypeNode::TI64));
+  } else {
+  };
+  if name == "sys_execve" {
+    if !valid_execve_types(types) {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_execve expects (str, [str], [str])"));
+    } else {
+    };
+    if !string_in(ctx_effects(ctx), "process") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_execve requires effect process"));
+    } else {
+    };
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(TypeNode::TI64));
+  } else {
+  };
+  if name == "sys_wait4" {
+    if len(types) != 2 || type_kind(types[0]) != 0 || type_kind(types[1]) != 0 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_wait4 expects (i32, i32)"));
+    } else {
+    };
+    if !string_in(ctx_effects(ctx), "process") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_wait4 requires effect process"));
+    } else {
+    };
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(sys_wait_type_node()));
+  } else {
+  };
+  PipeProcessInferResult::PipeProcessNotBuiltin
 }
 
 fn infer_arg_types(args: [ExprNode], env: Env, ctx: CheckCtx) -> TypeListResult {
@@ -840,6 +941,10 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         };
       } else {
       };
+      match infer_pipe_process_builtin(name, types, ctx) {
+        PipeProcessInferResult::PipeProcessInferred(result) => { return result; }
+        PipeProcessInferResult::PipeProcessNotBuiltin => { }
+      };
       if name == "sys_getrandom" {
         if len(types) == 1 && type_kind(types[0]) == 0 {
           if string_in(ctx_effects(ctx), "entropy") {
@@ -930,6 +1035,20 @@ fn sys_statx_type_node() -> TypeNode {
   rf[5] = TypeFieldNode::TypeField({ name: "nlink", typ: TypeNode::TI32 });
   rf[6] = TypeFieldNode::TypeField({ name: "size", typ: TypeNode::TI64 });
   rf[7] = TypeFieldNode::TypeField({ name: "uid", typ: TypeNode::TI32 });
+  TypeNode::TRecord(rf)
+}
+
+fn sys_pipe_type_node() -> TypeNode {
+  let mut rf = array(3, TypeFieldNode::TypeField({ name: "errno", typ: TypeNode::TI32 }));
+  rf[1] = TypeFieldNode::TypeField({ name: "read_fd", typ: TypeNode::TI32 });
+  rf[2] = TypeFieldNode::TypeField({ name: "write_fd", typ: TypeNode::TI32 });
+  TypeNode::TRecord(rf)
+}
+
+fn sys_wait_type_node() -> TypeNode {
+  let mut rf = array(3, TypeFieldNode::TypeField({ name: "errno", typ: TypeNode::TI32 }));
+  rf[1] = TypeFieldNode::TypeField({ name: "pid", typ: TypeNode::TI32 });
+  rf[2] = TypeFieldNode::TypeField({ name: "status", typ: TypeNode::TI32 });
   TypeNode::TRecord(rf)
 }
 
