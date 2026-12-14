@@ -345,7 +345,17 @@ fn hdu_enum_single_root(root: str, shared: ptr, stats0: [mut i64], apparent: boo
                       let name = substring(entries.data, pos + 19, actual);
                       let taskpath = hdu_join(dirname, name);
                       if hdu_write_task(shared, tasks, taskpath) != 0 { status = 90; } else { tasks = tasks + 1; };
-                    } else {};
+                    } else {
+                      let overflow_rc = sys_openat2_ptr(childfd, nameptr, 589824, 0, 0i64);
+                      if sys_is_err(overflow_rc) {
+                        stats[5] = stats[5] + 1i64;
+                      } else {
+                        let overflowfd = i32(overflow_rc);
+                        let overflow_errno = hdu_scan_fd(overflowfd, stats, shared, apparent, countlinks, 0, 1, 2, 1);
+                        let _overflowclose = sys_close(overflowfd);
+                        if overflow_errno != 0 { status = overflow_errno; } else {};
+                      };
+                    };
                   } else {
                     hdu_counted_regular(stats, shared, st, kind, apparent, countlinks);
                   };
