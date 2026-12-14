@@ -35,7 +35,12 @@ fn main() -> Result<()> {
     let compile_ms = compile_t0.elapsed().as_secs_f64() * 1000.0;
 
     let clock_base = Instant::now();
-    let devnull = std::fs::File::open("/dev/null")?;
+    let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    {
+        use std::io::Write;
+        let mut probe = &devnull;
+        probe.write_all(b"").and_then(|()| probe.flush()).expect("print sink /dev/null must be writable; otherwise host-call rows measure failed-write error paths");
+    }
     let mut linker = Linker::new(&engine);
     for imp in module.imports() {
         if imp.module() != "env" {
@@ -151,7 +156,7 @@ fn run_wasmi(args: &[String]) -> Result<()> {
                 _ => None,
             }
         }).collect();
-        let devnull_w = std::fs::File::open("/dev/null")?;
+        let devnull_w = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
         for (name, fty) in import_specs {
             if name == "print" {
                 let devnull = devnull_w.try_clone()?;

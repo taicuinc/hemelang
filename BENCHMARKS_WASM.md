@@ -71,19 +71,27 @@ Methodology:
 
 | workload | category | heme wasm32 (wasmtime) | heme wasm64 (wasmtime) | rust wasm32 ref (wasmtime) | heme wasm32 (wasmi) | heme wasm64 (wasmi) | fastest native ref | heme wasm32 bytes | heme wasm64 bytes | rust wasm32 bytes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `exit42` | startup/module-size | 14 µs | 11 µs | - | 24 µs | 28 µs | 0.62 ms (C) | 74 | 74 | - |
-| `fib_argv` | scalar | 5.12 ms | 4.90 ms | 2.66 ms | 24.59 ms | 24.96 ms | 1.76 ms (C) | 277 | 282 | 82175 |
-| `tak_argv` | scalar | 4.96 ms | 10.79 ms | 4.56 ms | 23.07 ms | 23.13 ms | 2.26 ms (C) | 314 | 319 | 82215 |
-| `sum_argv` | scalar | 5.87 ms | 6.02 ms | 11 µs | 62.72 ms | 75.09 ms | 0.83 ms (Rust) | 299 | 304 | 82096 |
-| `lcg_mix_argv` | scalar | 22.76 ms | 24.32 ms | 6.24 ms | 109.75 ms | 112.86 ms | 9.36 ms (Rust) | 332 | 337 | 82280 |
-| `sieve_argv` | memory | 0.79 ms | 1.17 ms | 0.65 ms | 6.59 ms | 6.04 ms | 1.18 ms (C) | 727 | 749 | 106115 |
-| `array_sum_argv` | memory | 9.05 ms | 11.56 ms | 6.56 ms | 55.74 ms | 57.44 ms | 6.35 ms (Rust) | 527 | 549 | 100601 |
-| `str_scan_argv` | string/composite | 4.92 ms | 5.88 ms | - | 36.48 ms | 37.36 ms | 3.91 ms (Rust) | 989 | 1053 | - |
-| `str_concat_argv` | string/composite | 0.37 ms | 0.47 ms | - | 2.08 ms | 2.33 ms | 0.66 ms (C) | 929 | 971 | - |
-| `tree_enum_argv` | string/composite | 6.25 ms | 9.21 ms | 12.35 ms | 22.19 ms | 23.37 ms | 13.70 ms (C) | 621 | 651 | 100565 |
-| `host_print_argv` | host-call | 72.16 ms | 71.04 ms | 77.83 ms | 70.65 ms | 69.10 ms | 58.32 ms (C) | 314 | 319 | 82167 |
-| `host_clock_argv` | host-call | 4.78 ms | 4.76 ms | 4.74 ms | 6.25 ms | 7.94 ms | 3.25 ms (C) | 350 | 355 | 82179 |
-| `bigmem_probe` | large-memory | TRAP | 0.12 ms | - | skipped | skipped | 0.59 ms (C) | 509 | 529 | - |
+| `exit42` | startup/module-size | 11 µs | 10 µs | - | 26 µs | 24 µs | 0.44 ms (C) | 74 | 74 | - |
+| `fib_argv` | scalar | 4.88 ms | 4.79 ms | 2.59 ms | 24.19 ms | 23.58 ms | 1.67 ms (C) | 277 | 282 | 82175 |
+| `tak_argv` | scalar | 4.71 ms | 5.26 ms | 4.41 ms | 23.01 ms | 23.21 ms | 2.26 ms (C) | 314 | 319 | 82215 |
+| `sum_argv` | scalar | 12 µs | 10 µs | 11 µs | 52 µs | 43 µs | 0.66 ms (Rust) | 355 | 360 | 82096 |
+| `lcg_mix_argv` | scalar | 21.32 ms | 21.45 ms | 9.10 ms | 107.58 ms | 114.94 ms | 9.79 ms (Rust) | 332 | 337 | 82280 |
+| `sieve_argv` | memory | 0.79 ms | 1.09 ms | 0.65 ms | 6.61 ms | 6.45 ms | 1.22 ms (C) | 727 | 749 | 106115 |
+| `array_sum_argv` | memory | 9.49 ms | 11.42 ms | 6.47 ms | 62.02 ms | 58.42 ms | 6.10 ms (Rust) | 527 | 549 | 100601 |
+| `str_scan_argv` | string/composite | 4.84 ms | 5.75 ms | - | 38.49 ms | 36.90 ms | 3.88 ms (C) | 989 | 1053 | - |
+| `str_concat_argv` | string/composite | 0.34 ms | 0.44 ms | - | 2.44 ms | 2.35 ms | 0.68 ms (C) | 929 | 971 | - |
+| `tree_enum_argv` | string/composite | 6.11 ms | 10.60 ms | 12.32 ms | 22.71 ms | 25.34 ms | 14.59 ms (C) | 621 | 651 | 100565 |
+| `host_print_argv` | host-call | 74.36 ms | 73.08 ms | 73.00 ms | 72.98 ms | 73.04 ms | 58.80 ms (C) | 314 | 319 | 82167 |
+| `host_clock_argv` | host-call | 4.58 ms | 4.80 ms | 4.55 ms | 6.59 ms | 6.31 ms | 3.19 ms (C) | 350 | 355 | 82179 |
+| `bigmem_probe` | large-memory | TRAP | 0.13 ms | - | skipped | skipped | 0.67 ms (C) | 509 | 529 | - |
+| `bigmem_control` | large-memory | 43 µs | 40 µs | - | skipped | skipped | 0.60 ms (C) | 509 | 529 | - |
+
+*Measurement revision (current numbers):* this table was re-measured on the final
+rebased branch that includes PR #57 (closed-form arithmetic progression loops) —
+`sum_argv` rows dropped from ~5.9 ms to ~12 µs as a result — and with the corrected
+write-access `/dev/null` host-print measurement described below. The `bigmem_control`
+row (2 GiB, fits in wasm32) is now an explicit matrix row rather than a prose
+measurement, encoded as the same fixture with arg 500M.
 
 *Measurement notes:* wasmtime/wasmi host rows are **means** over `--host-reps`
 repetitions (Python-engine rows are medians) measured in a single measurement process
@@ -116,12 +124,12 @@ is a pure Heme module-size probe).
 
 **Honest gaps (Heme WASM loses):**
 
-- **Scalar loops**: `sum_argv` and `lcg_mix_argv` are ~2–3.5× slower than the Rust
-  wasm32 reference in the same engine. Rust/LLVM vectorizes and strength-reduces the
-  loop bodies; the Heme WASM emitter performs no loop optimizations. On `sum_argv`
-  LLVM closes the arithmetic progression entirely (~11 µs), which no scalar loop
-  emitter can match; the honest comparison is `lcg_mix` (non-reducible), where Heme
-  is ~3.5× slower — a real codegen-quality gap.
+- **Scalar loops**: `lcg_mix` (non-reducible) is ~2.4× slower than the Rust wasm32
+  reference in the same engine — a real codegen-quality gap: Rust/LLVM vectorizes
+  and strength-reduces loop bodies while the Heme emitter does not. `sum_argv`
+  previously lost badly here, but since PR #57 the Heme compiler also closes the
+  arithmetic progression at compile time, so `sum_argv` is now at parity (~12 µs
+  vs the Rust reference's ~11 µs, both constant-folded).
 - **Scalar recursion** (`fib`, `tak`): Heme wasm is ~1.5–2× slower than Rust wasm32
   in the same engine. Cause not yet isolated (no tail calls, no cross-function
   optimization); recorded as an open gap.
@@ -129,11 +137,16 @@ is a pure Heme module-size probe).
   Rust wasm32 even after the zero-init elision described below.
 
 **Host-call rows (read carefully):** `host_print` performs 100k real write
-syscalls in every implementation — the Heme WASM rows (~72 ms) are dominated by
+syscalls in every implementation — the Heme WASM rows (~74 ms) are dominated by
 syscall cost, not the wasm→host transition, and sit at parity with the Rust wasm32
-reference (~78 ms) and the native C reference (~58 ms). Per call, the wasm→host
-round trip plus write is ~0.72 µs vs ~0.58 µs for a native write loop — the wasm
-host-call overhead itself is small. `host_clock` rows (~4.8 ms/100k, monotonic
+reference (~73 ms) and the native C reference (~59 ms). Per call, the wasm→host
+round trip plus write is ~0.73 µs vs ~0.58 µs for a native write loop — the wasm
+host-call overhead itself is small. The host shims and native fixtures open
+`/dev/null` with **write access** (`OpenOptions::new().write(true)`); an earlier
+measurement revision of this document used a read-only `File::open`, so every
+write failed with EBADF and the rows measured error paths rather than successful
+output. The corrected numbers are close (both paths are syscall-dominated on
+/dev/null) but these rows now genuinely measure successful byte writes. `host_clock` rows (~4.8 ms/100k, monotonic
 `Instant`-based shim) are at parity with the Rust wasm32 reference and within
 ~1.5× of native `clock_gettime` — the honest cost of crossing the wasm boundary
 per call. The Python-engine host rows remain dominated by the Python FFI
@@ -195,7 +208,7 @@ first and last element:
    bytes, so the element-wise zero-fill loop was always redundant for the numeric/bool
    zero literals (the only literals whose zero bit pattern is a valid value). The fill
    loop is now skipped for `IntLit(0)`/`I64Lit(0)`/`BoolLit(false)` initializers.
-   Effects: `array_sum` (3M elements) ~10% faster end-to-end; a sub-4 GiB control measurement (500M elements, 2 GiB — distinct from the 4.8 GiB `bigmem_probe`) went from ~900 ms to ~0.02 ms because it no longer writes 500 million zeros.
+   Effects: `array_sum` (3M elements) ~10% faster end-to-end; a sub-4 GiB control measurement (500M elements, 2 GiB — now encoded as the `bigmem_control` matrix row) went from ~900 ms to ~0.04 ms because it no longer writes 500 million zeros.
    Non-zero initializers (e.g. the sieve's `array(n, 1)`) are unaffected and still
    fill element-wise.
 
@@ -216,5 +229,7 @@ workload is verified by the matrix itself.
 - Native backend fixed 1 GiB static heap (segfaults beyond it; no growth, no guard) — open.
 - The self-hosted TIR-WASM emitter shares the bootstrap emitter's design; these
   optimizations have not yet been ported to it.
-- `wasmi` host imports are no-op shims except clock/args; sufficient for compute
-  correctness cross-validation, not for I/O behavior testing.
+- `wasmi` host imports perform the same real output work as the wasmtime shims
+  (print reads memory and writes bytes); clock/arg shims are simple stubs.
+  Sufficient for compute correctness cross-validation; the typed sys_* imports
+  remain zero/empty stubs in both engines and are not behavioral validation.

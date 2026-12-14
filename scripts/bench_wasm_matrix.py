@@ -52,6 +52,7 @@ class Workload:
     bigmem: bool = False
     host_call: bool = False
     note: str = ""
+    fixture: str | None = None
 
 
 WORKLOADS: list[Workload] = [
@@ -74,6 +75,8 @@ WORKLOADS: list[Workload] = [
              note="100k clock_monotonic_ns host calls"),
     Workload("bigmem_probe", "large-memory", "1200000000", False, True, bigmem=True,
              note="1.2e9 i32 (4.8 GiB) sparse array; requires >32-bit addressing"),
+    Workload("bigmem_control", "large-memory", "500000000", False, True, bigmem=True,
+             note="control: 500M i32 (2 GiB) sparse array — fits in wasm32; same fixture as bigmem_probe", fixture="bigmem_probe"),
 ]
 
 
@@ -109,7 +112,7 @@ def run_host_once(binary: Path, wasm: Path, arg: str | None) -> dict | None:
 
 
 def run_host_timed(binary: Path, wasm: Path, arg: str | None, reps: int, wasmi: bool = False) -> dict | None:
-    """reps separate fresh store+instance+run cycles in one process; returns medians."""
+    """reps separate fresh store+instance+run cycles in one process; returns mean/min over reps."""
     cmd = [str(binary)] + (["--wasmi"] if wasmi else []) + [str(wasm), arg if arg is not None else "-", str(reps)]
     r = sh(cmd, check=False)
     if r.returncode != 0:
@@ -164,7 +167,7 @@ def run_python_wasm(wasmtime_mod, engine, wasm: Path, arg: str | None, rounds: i
 def compile_native(workdir: Path, wl: Workload) -> dict[str, Path]:
     """Build native reference binaries; returns name -> path."""
     out = {}
-    d = BENCH_DIR / wl.name
+    d = BENCH_DIR / (wl.fixture or wl.name)
     c = d / "bench.c"
     rs = d / "bench.rs"
     if c.exists():
@@ -244,7 +247,7 @@ def main() -> None:
                 continue
             print(f"[{wl.name}]", file=sys.stderr)
             entry: dict = {"category": wl.category, "arg": wl.arg, "note": wl.note, "wasm": {}, "native": {}}
-            src = BENCH_DIR / wl.name / "bench.heme"
+            src = BENCH_DIR / (wl.fixture or wl.name) / "bench.heme"
             # compile heme wasm32/wasm64
             for target in ("wasm32", "wasm64"):
                 out = tmp / f"{wl.name}-{target}.wasm"
