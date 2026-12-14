@@ -1038,7 +1038,7 @@ fn parse_shift(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTab
       let mut expr = first.value;
       let mut pos = first.next;
       let mut c = code_at(tokens, pos);
-      while c == 50 || c == 51 {
+      while c == 50 || c == 51 || c == 56 {
         let op = token_text(tokens[pos]);
         match parse_additive(tokens, pos + 1, file_id, origins) {
           ExprResult::Error(message) => { return ExprResult::Error(message); }

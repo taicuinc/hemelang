@@ -471,6 +471,7 @@ Implemented now:
 - zero-copy worktree metadata;
 - semantic three-way merge at definition granularity plus simple independent statement edits;
 - wrapping fixed-width `i32` arithmetic in the native backend, `i64` literals/arithmetic/comparisons, explicit `i32`/`i64` conversions, and heterogeneous nested tuples plus order-normalized structural records plus recursive nominal enums stored directly in memory, with exhaustive compile-time `match` checking;
+- bit shift operators `<<` (left shift), `>>` (arithmetic/sign-extending right shift), and `>>>` (logical/zero-filling right shift) for matching `i32` or `i64` operands (`(i32, i32) -> i32`, `(i64, i64) -> i64`), left-associative at shift precedence (tighter than `< <= > >=`, looser than `+ -`), with shift counts masked modulo bit width (`rhs & 31` for `i32`, `rhs & 63` for `i64`; never trapping or producing poison) consistently across constant folding, `comptime`, native x86-64, WASM, TIR-WASM, and LLVM backends;
 - relative file imports loaded once with circular-import rejection;
 - tests proving both WASM validation and native execution;
 - native frameless emission for simple functions, linear-tail-recursion reassociation and direct-mapped runtime memoization for qualifying pure integer recurrences, memoized partial evaluation of pure scalar literal calls, and unreachable-function removal;
