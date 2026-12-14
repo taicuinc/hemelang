@@ -313,6 +313,59 @@ fn cli_apps_compile_and_validate_on_direct_native_and_llvm() {
     cleanup_bins(&hgrep);
 }
 
+
+#[test]
+fn direct_native_hcat_streaming_rss_is_bounded() {
+    if !PathBuf::from("/usr/bin/time").exists() {
+        eprintln!("skipping direct-native hcat RSS regression: GNU /usr/bin/time is unavailable");
+        return;
+    }
+
+    let source_path = PathBuf::from("examples/hcat.heme");
+    let module = load_module(&source_path).expect("load hcat");
+    typecheck(&module).expect("typecheck hcat");
+    let native = temp_path("hcat-rss-native");
+    write_native_executable(&module, &native).expect("compile direct-native hcat");
+
+    let input = temp_path("hcat-rss-input");
+    {
+        let mut file = fs::File::create(&input).expect("create hcat RSS input");
+        let chunk = vec![0x5au8; 1024 * 1024];
+        for _ in 0..32 {
+            file.write_all(&chunk).expect("write hcat RSS input");
+        }
+    }
+    let time_output = temp_path("hcat-rss-time");
+    let output = Command::new("/usr/bin/time")
+        .args(["-f", "%M", "-o"])
+        .arg(&time_output)
+        .arg(&native)
+        .arg(&input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run hcat under GNU time");
+    assert!(
+        output.status.success(),
+        "hcat RSS run failed with {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rss_kib: u64 = fs::read_to_string(&time_output)
+        .expect("read GNU time output")
+        .trim()
+        .parse()
+        .expect("parse max RSS KiB");
+    assert!(
+        rss_kib <= 8192,
+        "direct-native hcat should stay bounded while streaming 32 MiB, got {rss_kib} KiB"
+    );
+
+    let _ = fs::remove_file(&native);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&time_output);
+}
+
 #[test]
 fn hcat_pump_is_heap_scoped_in_llvm_ir() {
     let source_path = PathBuf::from("examples/hcat.heme");

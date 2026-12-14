@@ -1,7 +1,7 @@
 import "lib/cli";
 
-# LLVM reclaims this scalar helper's per-chunk allocations after every call.
-# Direct-native lacks scoped heap reset, so hcat remains linear-memory there.
+# Both LLVM and direct-native heap-scope this scalar helper, reclaiming its
+# per-chunk allocations after every call.
 fn hcat_pump(fd: i32) -> i32 with fs {
   let chunk = sys_read(fd, 8192);
   if chunk.errno != 0 {

@@ -5,7 +5,7 @@ use std::process::{Command, ExitStatus, Output};
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
-use heme::native::{compile_native_elf, write_native_executable};
+use heme::native::{compile_native_elf, compile_native_elf_with_metadata, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
     run_executable_with_args(path, &[])
@@ -6268,6 +6268,198 @@ fn main() -> i32 {
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(path.with_extension("ll"));
     assert_eq!(status.code(), Some(42));
+}
+
+
+#[test]
+fn native_heap_scoped_functions_reset_and_rezero_without_breaking_aliases() {
+    let source = r#"
+enum Box { Wrap([i64]) }
+
+fn fill(n: i32, seed: i32) -> i32 {
+  let zero = 0;
+  let mut a = array(n, zero);
+  let mut b = array(n, 0);
+  let mut f = array(n, 1 == 2);
+  let mut bad = 0;
+  let mut i = 0;
+  while i < n {
+    if a[i] != 0 || b[i] != 0 || f[i] { bad = bad + 1; } else { };
+    a[i] = seed;
+    b[i] = seed + 1;
+    f[i] = true;
+    i = i + 1;
+  }
+  bad
+}
+
+fn grow(n: i32) -> i32 {
+  let mut big = array(n, i64(0));
+  big[n - 1] = 3i64;
+  i32(big[n - 1]) + i32(big[0]) + fill(64, 9)
+}
+
+fn bump(xs: &mut [mut i64], k: i32) -> unit {
+  let mut tmp = array(8, i64(0));
+  tmp[0] = i64(k);
+  xs[0] = xs[0] + tmp[0];
+}
+
+fn depth(k: i32, s: i32) -> i32 {
+  let t = array(4, k + s);
+  if k == 0 { 0 } else { depth(k - 1, s) + fill(16, k) + t[0] - k - s }
+}
+
+fn make(n: i32) -> [i64] { array(n, i64(5)) }
+
+fn wrap(n: i32) -> Box {
+  let items: [i64] = array(n, i64(6));
+  Box::Wrap(items)
+}
+
+fn stash(slots: [mut [mut i64]], n: i32) -> i32 {
+  let mut s = slots;
+  s[0] = array(n, i64(8));
+  n
+}
+
+fn unwrap_first(b: Box) -> i64 {
+  match b { Box::Wrap(items) => { items[0] } }
+}
+
+fn main() -> i32 {
+  let keep = array(100, 7);
+  let mut errors = 0;
+  let mut r = 0;
+  while r < 200 {
+    errors = errors + fill(1000, r + 1);
+    r = r + 1;
+  }
+  let g = grow(300000);
+  errors = errors + fill(5000, 2) + fill(200000, 3);
+  let mut acc = array(1, i64(0));
+  bump(&mut acc, 4);
+  bump(&mut acc, 6);
+  let d = depth(30, 5);
+  let made = make(10);
+  let wrapped = wrap(10);
+  let mut slots = array(1, array(1, i64(0)));
+  let stashed = stash(slots, 12);
+  errors = errors + fill(64, 1) + fill(64, 2);
+  let ok = keep[99] == 7 && made[3] == 5i64 && unwrap_first(wrapped) == 6i64
+    && len(slots[0]) == stashed && slots[0][11] == 8i64 && acc[0] == 10i64;
+  errors + d + g + (if ok { 39 } else { 0 })
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    // mov [0x504020],r15: the dirty high-water update emitted only by scoped epilogues.
+    let reset_store = &[0x4c, 0x89, 0x3c, 0x25, 0x20, 0x40, 0x50, 0x00];
+    let body_has_reset = |name: &str| {
+        let function = meta.functions.iter().find(|function| function.name == name).unwrap();
+        let start = function.file_offset as usize;
+        let end = start + function.used_bytes as usize;
+        elf[start..end]
+            .windows(reset_store.len())
+            .any(|window| window == reset_store)
+    };
+    for scoped in ["fill", "grow", "bump", "depth"] {
+        assert!(body_has_reset(scoped), "{scoped} should have a direct-native scoped heap epilogue");
+    }
+    for escaping in ["make", "wrap", "stash", "unwrap_first", "main"] {
+        assert!(!body_has_reset(escaping), "{escaping} must not be heap-scoped");
+    }
+
+    let path = temp_path("native-heap-scoped-alias");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn native_heap_scoped_reset_rezeroes_straddled_array_reuse_and_early_returns() {
+    let source = r#"
+fn dirty() -> i32 {
+  let mut a = array(4, 9);
+  a[0] + a[3]
+}
+
+fn early(flag: i32) -> i32 {
+  let mut a = array(4, 5);
+  a[0] = 6;
+  if flag == 0 { return 7; } else {};
+  a[0]
+}
+
+fn clean() -> i32 {
+  let a = array(64, 0);
+  let mut i = 0;
+  let mut bad = 0;
+  while i < 64 {
+    if a[i] != 0 { bad = bad + 1; } else { };
+    i = i + 1;
+  }
+  bad
+}
+
+fn main() -> i32 {
+  let d = dirty();
+  let e = early(0);
+  let c = clean();
+  if d == 18 && e == 7 && c == 0 { 42 } else { 1 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let reset_store = &[0x4c, 0x89, 0x3c, 0x25, 0x20, 0x40, 0x50, 0x00];
+    let early = meta.functions.iter().find(|function| function.name == "early").unwrap();
+    let start = early.file_offset as usize;
+    let end = start + early.used_bytes as usize;
+    let reset_count = elf[start..end]
+        .windows(reset_store.len())
+        .filter(|window| *window == reset_store)
+        .count();
+    assert_eq!(reset_count, 2, "both the early return and fallthrough epilogue must reset the heap");
+
+    let path = temp_path("native-heap-scoped-rezero");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn native_heap_scoping_excludes_linear_recursion_memo_cache() {
+    let source = r#"
+fn fib_alloc(n: i32) -> i32 {
+  if n < 2 { array(1, 0)[0] + n } else { fib_alloc(n - 1) + fib_alloc(n - 2) }
+}
+fn main() -> i32 { fib_alloc(8) }
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let reset_store = &[0x4c, 0x89, 0x3c, 0x25, 0x20, 0x40, 0x50, 0x00];
+    let fib = meta.functions.iter().find(|function| function.name == "fib_alloc").unwrap();
+    let start = fib.file_offset as usize;
+    let end = start + fib.used_bytes as usize;
+    assert!(
+        !elf[start..end]
+            .windows(reset_store.len())
+            .any(|window| window == reset_store),
+        "raw memo-cache hit returns cannot run scoped epilogues, so this function must stay unscoped"
+    );
+
+    let path = temp_path("native-heap-scoped-memo-exclusion");
+    write_native_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    assert_eq!(status.code(), Some(21));
 }
 
 
