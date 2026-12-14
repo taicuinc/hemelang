@@ -48,6 +48,25 @@ def bench_case(name, commands, cwd, rounds):
     }
 
 
+def ensure_hawk_corpus(path):
+    """Build the deterministic 263 MiB integer CSV corpus used by hawk cases."""
+    p = Path(path)
+    if p.exists() and p.stat().st_size > 250_000_000:
+        return
+    rows = []
+    state = 1
+    with p.open("w") as out:
+        for i in range(16_000_000):
+            state = (state * 1103515245 + 12345) & 0x7fffffff
+            value = (state % 199999) - 99999
+            rows.append(f"{i},{value},{i % 97}x\n")
+            if len(rows) >= 100_000:
+                out.write("".join(rows))
+                rows.clear()
+        if rows:
+            out.write("".join(rows))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heme-bin", default=str(ROOT / "target" / "release" / "heme"))
@@ -58,8 +77,9 @@ def main():
 
     hfd = Path("/tmp/hfd")
     hdu = Path("/tmp/hdu")
+    hawk = Path("/tmp/hawk")
     # Prefer binaries already built by the caller; build missing ones with the Heme compiler.
-    for source, output in [("examples/hfd.heme", hfd), ("examples/hdu.heme", hdu)]:
+    for source, output in [("examples/hfd.heme", hfd), ("examples/hdu.heme", hdu), ("examples/hawk.heme", hawk)]:
         if not output.exists():
             subprocess.run([args.heme_bin, "llvm", str(ROOT / source), "-o", str(output)], check=True)
 
@@ -95,12 +115,33 @@ def main():
         }),
     ]
 
+    hawkbig = "/tmp/hawkbig.csv"
+    ensure_hawk_corpus(hawkbig)
+    sumprog = "{ s += $2 } END { print s }"
+    countprog = "END { print NR }"
+    awk_cases = [
+        ("hawk-big-sum-column", None, {
+            "hawk": [str(hawk), "-F,", sumprog, hawkbig],
+            "bawk": [str(blood / "bawk"), "-F,", sumprog, hawkbig],
+            "mawk": ["mawk", "-F,", sumprog, hawkbig],
+            "gawk": ["gawk", "-F,", sumprog, hawkbig],
+        }),
+        ("hawk-big-count-records", None, {
+            "hawk": [str(hawk), countprog, hawkbig],
+            "bawk": [str(blood / "bawk"), countprog, hawkbig],
+            "mawk": ["mawk", countprog, hawkbig],
+            "gawk": ["gawk", countprog, hawkbig],
+        }),
+    ]
+
     for name, cwd, commands in fd_cases:
         check_case(name, commands, cwd, lines_bytes)
     for name, cwd, commands in du_cases:
         check_case(name, commands, cwd, lambda p: p.stdout.strip())
+    for name, cwd, commands in awk_cases:
+        check_case(name, commands, cwd, lambda p: p.stdout.strip())
 
-    for name, cwd, commands in fd_cases + du_cases:
+    for name, cwd, commands in fd_cases + du_cases + awk_cases:
         cases.append(bench_case(name, commands, cwd, args.rounds))
 
     result = {"rounds": args.rounds, "cases": cases}
