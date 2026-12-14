@@ -610,3 +610,55 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn par_map_deep_recursion_uses_8mib_worker_stacks() {
+    // Non-tail-recursive, non-memoized (2-arg) recursion 60,000 frames deep
+    // across all workers (~2+ MiB stack per worker, exceeding the old 1 MiB stack).
+    let source = r#"
+fn deep(n: i32, salt: i32) -> i32 {
+    if n <= 0 {
+        salt
+    } else {
+        let a = n & 3;
+        let sub = deep(n - 1, salt);
+        ((sub ^ a) + 1) & 1048575
+    }
+}
+
+fn main() -> i32 {
+    let out = par_map i in 0..16 {
+        deep(60000, i)
+    };
+    let mut bad = 0;
+    let mut i = 0;
+    while i < 16 {
+        let mut expected = i;
+        let mut n = 1;
+        while n <= 60000 {
+            expected = ((expected ^ (n & 3)) + 1) & 1048575;
+            n = n + 1;
+        }
+        if out[i] != expected {
+            bad = bad + 1;
+        } else {
+            bad = bad;
+        };
+        i = i + 1;
+    }
+    bad
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("i64 8392704"));
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("par-deep-stack");
+        write_llvm_executable(&module, &bin).unwrap();
+        let code = run_status(&bin, &[]);
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+        assert_eq!(code, 0, "deep recursion inside par_map failed on 8 MiB worker stacks");
+    }
+}

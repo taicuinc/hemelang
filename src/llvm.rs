@@ -3544,12 +3544,13 @@ spawn_loop:
   br i1 %more, label %spawn_one, label %spawn_done
 
 spawn_one:
-  %stack_int = call i64 @heme_rt_syscall(i64 9, i64 0, i64 1048576, i64 3, i64 34, i64 -1, i64 0)
+  %stack_int = call i64 @heme_rt_syscall(i64 9, i64 0, i64 8392704, i64 3, i64 34, i64 -1, i64 0)
   %stack_bad = icmp uge i64 %stack_int, -4095
   br i1 %stack_bad, label %spawn_fail, label %do_clone
 
 do_clone:
-  %stack_top_int = add i64 %stack_int, 1048576
+  %guard = call i64 @heme_rt_syscall(i64 10, i64 %stack_int, i64 4096, i64 0, i64 0, i64 0, i64 0)
+  %stack_top_int = add i64 %stack_int, 8392704
   %stack_top = inttoptr i64 %stack_top_int to i8*
   %worker_slot_idx32 = add i32 %spawned, 1
   %worker_slot_idx = zext i32 %worker_slot_idx32 to i64
@@ -3564,7 +3565,7 @@ spawn_ok:
   br label %spawn_continue
 
 spawn_fail_unmap:
-  %unmap = call i64 @heme_rt_syscall(i64 11, i64 %stack_int, i64 1048576, i64 0, i64 0, i64 0, i64 0)
+  %unmap = call i64 @heme_rt_syscall(i64 11, i64 %stack_int, i64 8392704, i64 0, i64 0, i64 0, i64 0)
   br label %spawn_fail
 
 spawn_fail:
