@@ -1,0 +1,287 @@
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use heme::compiler::{load_module, typecheck};
+use heme::llvm::write_llvm_executable;
+use heme::native::write_native_executable;
+
+fn temp_path(name: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "heme-cli-app-{name}-{}-{ts}-{seq}",
+        std::process::id()
+    ))
+}
+
+fn has_clang() -> bool {
+    Command::new("clang").arg("--version").output().is_ok()
+}
+
+fn compile_app(name: &str) -> Vec<(&'static str, PathBuf)> {
+    let source_path = PathBuf::from("examples").join(format!("{name}.heme"));
+    let module = load_module(&source_path).unwrap_or_else(|e| panic!("load {name}: {e}"));
+    typecheck(&module).unwrap_or_else(|e| panic!("typecheck {name}: {e}"));
+
+    let native = temp_path(&format!("{name}-native"));
+    write_native_executable(&module, &native)
+        .unwrap_or_else(|e| panic!("native compile {name}: {e}"));
+    let mut bins = vec![("direct-native", native)];
+
+    if has_clang() {
+        let llvm = temp_path(&format!("{name}-llvm"));
+        write_llvm_executable(&module, &llvm)
+            .unwrap_or_else(|e| panic!("llvm compile {name}: {e}"));
+        bins.push(("llvm", llvm));
+    }
+    bins
+}
+
+fn cleanup_bins(bins: &[(&str, PathBuf)]) {
+    for (_, path) in bins {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+    }
+}
+
+fn run_cli(path: &PathBuf, args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+    let mut child = Command::new(path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", path.display()));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin)
+        .expect("write child stdin");
+    let output = child.wait_with_output().expect("wait for child");
+    (
+        output.status.code().unwrap_or(-1),
+        output.stdout,
+        output.stderr,
+    )
+}
+
+fn assert_case(
+    backends: &[(&str, PathBuf)],
+    app: &str,
+    args: &[&str],
+    stdin: &[u8],
+    expected: (i32, Vec<u8>, Vec<u8>),
+) {
+    for (backend, bin) in backends {
+        let actual = run_cli(bin, args, stdin);
+        assert_eq!(
+            actual,
+            expected,
+            "{app}/{backend} mismatch for args {args:?}: stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&actual.1),
+            String::from_utf8_lossy(&actual.2)
+        );
+    }
+}
+
+#[test]
+fn cli_apps_compile_and_validate_on_direct_native_and_llvm() {
+    let hcat = compile_app("hcat");
+    let hwc = compile_app("hwc");
+    let hgrep = compile_app("hgrep");
+
+    // hcat: empty stdin, exact streaming of a multi-chunk file, concatenation, and missing files.
+    assert_case(&hcat, "hcat", &["-"], b"", (0, b"".to_vec(), b"".to_vec()));
+
+    let cat_path = temp_path("hcat-input");
+    let mut cat_text = String::new();
+    for i in 0..1500 {
+        cat_text.push_str(&format!("line {i}: alpha beta gamma\n"));
+    }
+    cat_text.push_str("tail-without-newline");
+    fs::write(&cat_path, &cat_text).unwrap();
+    let cat_path_str = cat_path.to_string_lossy().to_string();
+    assert_case(
+        &hcat,
+        "hcat",
+        &[&cat_path_str],
+        b"",
+        (0, cat_text.as_bytes().to_vec(), b"".to_vec()),
+    );
+
+    let cat_extra = temp_path("hcat-extra");
+    fs::write(&cat_extra, b"second\0file\n").unwrap();
+    let cat_extra_str = cat_extra.to_string_lossy().to_string();
+    let mut cat_combined = cat_text.as_bytes().to_vec();
+    cat_combined.extend_from_slice(b"second\0file\n");
+    assert_case(
+        &hcat,
+        "hcat",
+        &[&cat_path_str, &cat_extra_str],
+        b"",
+        (0, cat_combined, b"".to_vec()),
+    );
+
+    let missing = temp_path("missing-input");
+    let missing_str = missing.to_string_lossy().to_string();
+    assert_case(
+        &hcat,
+        "hcat",
+        &[&missing_str],
+        b"",
+        (
+            1,
+            b"".to_vec(),
+            format!("hcat: {missing_str}: errno 2\n").into_bytes(),
+        ),
+    );
+
+    // hwc: empty input, stdin counting, realistic multi-chunk input, file labels, totals, and errors.
+    assert_case(
+        &hwc,
+        "hwc",
+        &[],
+        b"",
+        (0, b"0 0 0\n".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hwc,
+        "hwc",
+        &[],
+        b"one two\nthree\n",
+        (0, b"2 3 14\n".to_vec(), b"".to_vec()),
+    );
+
+    let wc_path = temp_path("hwc-input");
+    let mut wc_text = String::new();
+    for _ in 0..1000 {
+        wc_text.push_str("alpha beta\n");
+    }
+    fs::write(&wc_path, &wc_text).unwrap();
+    let wc_path_str = wc_path.to_string_lossy().to_string();
+    assert_case(
+        &hwc,
+        "hwc",
+        &[&wc_path_str],
+        b"",
+        (
+            0,
+            format!("1000 2000 11000 {wc_path_str}\n").into_bytes(),
+            b"".to_vec(),
+        ),
+    );
+    assert_case(
+        &hwc,
+        "hwc",
+        &[&wc_path_str, &wc_path_str],
+        b"",
+        (
+            0,
+            format!(
+                "1000 2000 11000 {wc_path_str}\n1000 2000 11000 {wc_path_str}\n2000 4000 22000 total\n"
+            )
+            .into_bytes(),
+            b"".to_vec(),
+        ),
+    );
+    assert_case(
+        &hwc,
+        "hwc",
+        &[&missing_str],
+        b"",
+        (
+            1,
+            b"".to_vec(),
+            format!("hwc: {missing_str}: errno 2\n").into_bytes(),
+        ),
+    );
+
+    // hgrep: empty input, literal fixed-string matching, lines crossing the 8192-byte read
+    // chunk boundary, an unterminated final line, empty needles, usage, and missing files.
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["alpha", "-"],
+        b"",
+        (1, b"".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["alpha", "-"],
+        b"alpha\nbeta alpha\ngamma\n",
+        (0, b"alpha\nbeta alpha\n".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["a.p", "-"],
+        b"alpha\naXpha\n",
+        (1, b"".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["", "-"],
+        b"abc\n\nx\n",
+        (0, b"abc\n\nx\n".to_vec(), b"".to_vec()),
+    );
+
+    let long_line = format!("{}needle", "a".repeat(9000));
+    let long_input = format!("before\n{long_line}\nafter needle\n");
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["needle", "-"],
+        long_input.as_bytes(),
+        (
+            0,
+            format!("{long_line}\nafter needle\n").into_bytes(),
+            b"".to_vec(),
+        ),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["alpha", "-"],
+        b"xalpha",
+        (0, b"xalpha\n".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &[],
+        b"",
+        (
+            2,
+            b"".to_vec(),
+            b"usage: hgrep FIXED_STRING [FILE...]\n".to_vec(),
+        ),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["alpha", &missing_str],
+        b"",
+        (
+            2,
+            b"".to_vec(),
+            format!("hgrep: {missing_str}: errno 2\n").into_bytes(),
+        ),
+    );
+
+    let _ = fs::remove_file(&cat_path);
+    let _ = fs::remove_file(&cat_extra);
+    let _ = fs::remove_file(&wc_path);
+    cleanup_bins(&hcat);
+    cleanup_bins(&hwc);
+    cleanup_bins(&hgrep);
+}

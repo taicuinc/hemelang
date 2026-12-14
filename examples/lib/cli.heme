@@ -1,0 +1,63 @@
+# Shared helpers for the small CLI application examples.
+# They intentionally use only the currently implemented primitive syscall surface.
+
+fn cli_int_to_string(n: i32) -> str {
+  if n < 0 {
+    concat("-", cli_int_to_string(0 - n))
+  } else {
+    if n < 10 {
+      byte_string(48 + n)
+    } else {
+      concat(cli_int_to_string(n / 10), byte_string(48 + (n % 10)))
+    }
+  }
+}
+
+fn cli_write_all(fd: i32, data: str) -> i32 with fs {
+  let mut offset = 0;
+  let mut result = 0;
+  while offset < len(data) {
+    let remaining = substring(data, offset, len(data) - offset);
+    let written = sys_write(fd, remaining);
+    if sys_is_err(written) {
+      result = sys_errno(written);
+      offset = len(data);
+    } else {
+      let count = i32(written);
+      if count == 0 {
+        result = 5;
+        offset = len(data);
+      } else {
+        offset = offset + count;
+      }
+    }
+  }
+  result
+}
+
+fn cli_write_stdout(data: str) -> i32 with fs {
+  cli_write_all(1, data)
+}
+
+fn cli_write_stderr(data: str) -> i32 with fs {
+  cli_write_all(2, data)
+}
+
+fn cli_report_error(prefix: str, path: str, errno: i32) -> unit with fs {
+  let message = concat(concat(concat(concat(prefix, ": "), path), ": errno "), concat(cli_int_to_string(errno), "\n"));
+  let _ = cli_write_stderr(message);
+}
+
+fn cli_open_input(path: str) -> i64 with fs {
+  if path == "-" {
+    0i64
+  } else {
+    sys_openat(0 - 100, path, 0, 0)
+  }
+}
+
+fn cli_close_input(fd: i32) -> unit with fs {
+  if fd != 0 {
+    let _ = sys_close(fd);
+  } else {}
+}
