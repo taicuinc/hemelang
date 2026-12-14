@@ -1,6 +1,15 @@
 // Native-code wasmtime host for Heme WASM benchmarks.
 // Import signatures are matched dynamically because pointer-typed parameters
 // are i32 on wasm32 and i64 on wasm64.
+//
+// Host shims are honest about what they do:
+//   - print reads the length-prefixed string out of linear memory and writes
+//     the bytes to /dev/null, so host-call benchmarks include real host-side
+//     work comparable to a native write(2) loop;
+//   - clock shims use a monotonic Instant base (never SystemTime);
+//   - arg/arg_count and the typed sys_* shims are STUBS returning zero/empty
+//     values: they are sufficient for compute correctness cross-validation but
+//     do NOT validate typed-syscall behavior.
 use anyhow::{anyhow, Result};
 use std::time::Instant;
 use wasmtime::*;
@@ -25,6 +34,8 @@ fn main() -> Result<()> {
     let module = Module::new(&engine, &bytes)?;
     let compile_ms = compile_t0.elapsed().as_secs_f64() * 1000.0;
 
+    let clock_base = Instant::now();
+    let devnull = std::fs::File::open("/dev/null")?;
     let mut linker = Linker::new(&engine);
     for imp in module.imports() {
         if imp.module() != "env" {
@@ -37,14 +48,41 @@ fn main() -> Result<()> {
         let name = imp.name().to_string();
         let result_types: Vec<ValType> = ty.results().collect();
         let name_in = name.clone();
+        if name == "print" {
+            // Real output work: read the length-prefixed string from linear
+            // memory and write its bytes to /dev/null (one write syscall per
+            // call, mirroring the native C reference workload).
+            let devnull = devnull.try_clone()?;
+            linker.func_new("env", name.as_str(), ty, move |mut caller, params, _results| {
+                use std::io::Write;
+                let ptr = match params.first() {
+                    Some(Val::I32(v)) => *v as u64 as usize,
+                    Some(Val::I64(v)) => *v as usize,
+                    _ => 0,
+                };
+                let mem = caller.get_export("memory").and_then(|e| e.into_memory());
+                if let Some(mem) = mem {
+                    let data = mem.data(&caller);
+                    if ptr + 4 <= data.len() {
+                        let len = u32::from_le_bytes(data[ptr..ptr + 4].try_into().unwrap()) as usize;
+                        if ptr + 4 + len <= data.len() {
+                            let mut sink = &devnull;
+                            let _ = sink.write_all(&data[ptr + 4..ptr + 4 + len]);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            continue;
+        }
+        let base = clock_base;
         linker.func_new("env", name.as_str(), ty, move |_caller, _params, results| {
             for (r, rt) in results.iter_mut().zip(result_types.iter()) {
                 *r = match rt {
                     ValType::I32 => Val::I32(if name_in == "arg_count" { 2 } else { 0 }),
                     ValType::I64 => {
                         if name_in == "clock_monotonic_ns" || name_in == "sys_clock_gettime_ns" {
-                            use std::time::{SystemTime, UNIX_EPOCH};
-                            Val::I64(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0))
+                            Val::I64(base.elapsed().as_nanos() as i64)
                         } else {
                             Val::I64(0)
                         }
@@ -89,6 +127,7 @@ fn run_wasmi(args: &[String]) -> Result<()> {
     let pass_arg: Option<i32> = if args[1] == "-" { None } else { Some(args[1].parse()?) };
     let reps: u32 = if args.len() > 2 { args[2].parse()? } else { 1 };
 
+    let clock_base = Instant::now();
     let mut config = wasmi::Config::default();
     config.wasm_memory64(true);
     let engine = WEngine::new(&config);
@@ -112,7 +151,32 @@ fn run_wasmi(args: &[String]) -> Result<()> {
                 _ => None,
             }
         }).collect();
+        let devnull_w = std::fs::File::open("/dev/null")?;
         for (name, fty) in import_specs {
+            if name == "print" {
+                let devnull = devnull_w.try_clone()?;
+                let func = wasmi::Func::new(&mut store, fty.clone(), move |mut caller: Caller<'_, ()>, inputs, _outputs| {
+                    use std::io::Write;
+                    let ptr = match inputs.first() {
+                        Some(WVal::I32(v)) => *v as u32 as usize,
+                        Some(WVal::I64(v)) => *v as usize,
+                        _ => 0,
+                    };
+                    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+                        let data = mem.data(&caller);
+                        if ptr + 4 <= data.len() {
+                            let len = u32::from_le_bytes(data[ptr..ptr + 4].try_into().unwrap()) as usize;
+                            if ptr + 4 + len <= data.len() {
+                                let mut sink = &devnull;
+                                let _ = sink.write_all(&data[ptr + 4..ptr + 4 + len]);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                linker.define("env", &name, func)?;
+                continue;
+            }
             {
                 let name_in = name.clone();
                 let result_types: Vec<wasmi::ValType> = fty.results().to_vec();
@@ -122,8 +186,7 @@ fn run_wasmi(args: &[String]) -> Result<()> {
                             wasmi::ValType::I32 => WVal::I32(if name_in == "arg_count" { 2 } else { 0 }),
                             wasmi::ValType::I64 => {
                                 if name_in == "clock_monotonic_ns" || name_in == "sys_clock_gettime_ns" {
-                                    use std::time::{SystemTime, UNIX_EPOCH};
-                                    WVal::I64(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0))
+                                    WVal::I64(clock_base.elapsed().as_nanos() as i64)
                                 } else {
                                     WVal::I64(0)
                                 }

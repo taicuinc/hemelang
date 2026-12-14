@@ -25,6 +25,8 @@ def cell(row: dict | None, engine: str) -> str:
         err = data["error"]
         if "unreachable" in err:
             return "TRAP"
+        if err.startswith("skipped"):
+            return "skipped"
         return "ERR"
     if "compile_error" in row:
         return "compile error"
@@ -46,6 +48,7 @@ def main() -> None:
     out.append("| workload | category | heme wasm32 (wasmtime) | heme wasm64 (wasmtime) | rust wasm32 ref (wasmtime) | heme wasm32 (wasmi) | heme wasm64 (wasmi) | fastest native ref | heme wasm32 bytes | heme wasm64 bytes | rust wasm32 bytes |")
     out.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     inconsistent = []
+    xcons = report.get("consistency", {})
     for name, wl in report["workloads"].items():
         wasm = wl["wasm"]
         h32 = wasm.get("heme wasm32")
@@ -69,7 +72,11 @@ def main() -> None:
         )
     print("\n".join(out))
     print()
-    print(f"cross-target result consistency: {'ALL CONSISTENT' if not inconsistent else 'MISMATCHES: ' + ', '.join(inconsistent)}")
+    if xcons:
+        bad = [n for n, c in xcons.items() if not c["consistent"]]
+        print(f"cross-target + native-exit-code consistency: {'ALL CONSISTENT' if not bad else 'INCONSISTENT: ' + ', '.join(bad)}")
+    else:
+        print(f"cross-target result consistency: {'ALL CONSISTENT' if not inconsistent else 'MISMATCHES: ' + ', '.join(inconsistent)}")
 
 
 if __name__ == "__main__":

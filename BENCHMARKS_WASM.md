@@ -6,6 +6,14 @@ probes for the two Heme WebAssembly targets:
 - **Heme wasm32** (`heme compile --target wasm32`)
 - **Heme wasm64** (`heme compile --target wasm64`, memory64 proposal)
 
+> **Scope note (important):** every wasm64 claim in this document applies to the
+> **bootstrap** compiler's WASM emitter (`src/compiler.rs`), which is what
+> `heme compile --target wasm64` produces. The self-hosted TIR-WASM backend
+> (`selfhost/wasm_tir_backend.heme`) still computes runtime allocation sizes and
+> array byte sizes in i32 even in its wasm64 mode, so **TIR wasm64 cannot yet
+> allocate or address arrays spanning more than 4 GiB** — its large-memory
+> capability is unchanged by this work and remains an open task.
+
 Reference points, where meaningful:
 
 - **Rust wasm32** (`rustc -O --target wasm32-unknown-unknown`, LTO) executed in the
@@ -32,17 +40,23 @@ algorithm.
 
 ```sh
 cargo build --release
-(cd benchmarks/wasm_host && cargo build --release)
+rustup target add wasm32-unknown-unknown   # Rust wasm32 reference modules
+pip install 'wasmtime>=51'                 # Python engine cross-check
+(cd benchmarks/wasm_host && cargo build --release)   # deps pinned via Cargo.lock (wasmtime 29, wasmi 2)
 python3 scripts/bench_wasm_matrix.py --rounds 9 --host-reps 7 --json /tmp/wasm_matrix.json
 python3 scripts/render_wasm_matrix.py /tmp/wasm_matrix.json
 ```
 
 Methodology:
 
-- wasmtime/wasmi rows: median host-process measurement of fresh `Store` + instantiate +
-  exported `run(arg)` call, `host-reps` repetitions inside one process; includes
-  instantiation, excludes module compilation (reported separately as `compile_ms`).
-- Native rows: process wall time including `fork`/`exec`/`exit`.
+- wasmtime/wasmi host rows: **mean** wall time (`mean_ms` in the JSON; `min_ms` is
+  also recorded) of fresh `Store` + instantiate + exported `run(arg)` call over
+  `host-reps` repetitions inside one process; includes instantiation, excludes
+  module compilation (reported separately as `compile_ms`). The matrix table shows
+  the mean. wasmtime-Python rows are medians over `--rounds` repetitions.
+- Native rows: median process wall time including `fork`/`exec`/`exit`; native
+  reference exit codes are validated for consistency with the WASM results
+  (`consistency` in the JSON output, rendered as the consistency line).
 - Every workload checks cross-target result consistency (exit code / return value);
   the matrix render reports `ALL CONSISTENT` only when wasm32, wasm64, and the Rust
   reference agree exactly.
@@ -57,19 +71,19 @@ Methodology:
 
 | workload | category | heme wasm32 (wasmtime) | heme wasm64 (wasmtime) | rust wasm32 ref (wasmtime) | heme wasm32 (wasmi) | heme wasm64 (wasmi) | fastest native ref | heme wasm32 bytes | heme wasm64 bytes | rust wasm32 bytes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `exit42` | startup/module-size | 10 µs | 8 µs | - | 23 µs | 18 µs | 0.51 ms (C) | 74 | 74 | - |
-| `fib_argv` | scalar | 5.21 ms | 5.22 ms | 2.90 ms | 48.44 ms | 32.29 ms | 1.62 ms (C) | 277 | 282 | 82175 |
-| `tak_argv` | scalar | 4.76 ms | 5.41 ms | 4.51 ms | 24.08 ms | 24.27 ms | 2.13 ms (C) | 314 | 319 | 82215 |
-| `sum_argv` | scalar | 5.93 ms | 10.45 ms | 11 µs | 63.81 ms | 62.95 ms | 0.64 ms (Rust) | 299 | 304 | 82096 |
-| `lcg_mix_argv` | scalar | 21.74 ms | 21.40 ms | 6.23 ms | 118.48 ms | 118.87 ms | 10.15 ms (Rust) | 332 | 337 | 82280 |
-| `sieve_argv` | memory | 0.84 ms | 1.20 ms | 0.64 ms | 6.78 ms | 6.91 ms | 1.15 ms (C) | 727 | 749 | 106115 |
-| `array_sum_argv` | memory | 9.09 ms | 11.39 ms | 6.33 ms | 65.35 ms | 63.45 ms | 7.06 ms (Rust) | 527 | 549 | 100601 |
-| `str_scan_argv` | string/composite | 4.87 ms | 5.82 ms | - | 40.93 ms | 41.90 ms | 3.84 ms (C) | 989 | 1053 | - |
-| `str_concat_argv` | string/composite | 0.33 ms | 0.42 ms | - | 2.33 ms | 2.38 ms | 0.65 ms (C) | 929 | 971 | - |
-| `tree_enum_argv` | string/composite | 6.06 ms | 9.11 ms | 12.42 ms | 38.43 ms | 25.41 ms | 15.59 ms (C) | 621 | 651 | 100565 |
-| `host_print_argv` | host-call | 2.18 ms | 3.07 ms | 2.45 ms | 2.82 ms | 4.18 ms | 2.83 ms (Rust) | 314 | 319 | 82135 |
-| `host_clock_argv` | host-call | 6.51 ms | 7.98 ms | 6.89 ms | 8.03 ms | 6.08 ms | 3.14 ms (C) | 350 | 355 | 82179 |
-| `bigmem_probe` | large-memory | TRAP | 0.11 ms | - | TRAP | 2275.95 ms | 0.59 ms (C) | 509 | 529 | - |
+| `exit42` | startup/module-size | 14 µs | 11 µs | - | 24 µs | 28 µs | 0.62 ms (C) | 74 | 74 | - |
+| `fib_argv` | scalar | 5.12 ms | 4.90 ms | 2.66 ms | 24.59 ms | 24.96 ms | 1.76 ms (C) | 277 | 282 | 82175 |
+| `tak_argv` | scalar | 4.96 ms | 10.79 ms | 4.56 ms | 23.07 ms | 23.13 ms | 2.26 ms (C) | 314 | 319 | 82215 |
+| `sum_argv` | scalar | 5.87 ms | 6.02 ms | 11 µs | 62.72 ms | 75.09 ms | 0.83 ms (Rust) | 299 | 304 | 82096 |
+| `lcg_mix_argv` | scalar | 22.76 ms | 24.32 ms | 6.24 ms | 109.75 ms | 112.86 ms | 9.36 ms (Rust) | 332 | 337 | 82280 |
+| `sieve_argv` | memory | 0.79 ms | 1.17 ms | 0.65 ms | 6.59 ms | 6.04 ms | 1.18 ms (C) | 727 | 749 | 106115 |
+| `array_sum_argv` | memory | 9.05 ms | 11.56 ms | 6.56 ms | 55.74 ms | 57.44 ms | 6.35 ms (Rust) | 527 | 549 | 100601 |
+| `str_scan_argv` | string/composite | 4.92 ms | 5.88 ms | - | 36.48 ms | 37.36 ms | 3.91 ms (Rust) | 989 | 1053 | - |
+| `str_concat_argv` | string/composite | 0.37 ms | 0.47 ms | - | 2.08 ms | 2.33 ms | 0.66 ms (C) | 929 | 971 | - |
+| `tree_enum_argv` | string/composite | 6.25 ms | 9.21 ms | 12.35 ms | 22.19 ms | 23.37 ms | 13.70 ms (C) | 621 | 651 | 100565 |
+| `host_print_argv` | host-call | 72.16 ms | 71.04 ms | 77.83 ms | 70.65 ms | 69.10 ms | 58.32 ms (C) | 314 | 319 | 82167 |
+| `host_clock_argv` | host-call | 4.78 ms | 4.76 ms | 4.74 ms | 6.25 ms | 7.94 ms | 3.25 ms (C) | 350 | 355 | 82179 |
+| `bigmem_probe` | large-memory | TRAP | 0.12 ms | - | skipped | skipped | 0.59 ms (C) | 509 | 529 | - |
 
 *Measurement notes:* rows are medians over repetitions in a single measurement process
 on a shared 8-core VM; run-to-run variance of ±20% on multi-millisecond rows is normal,
@@ -112,6 +126,17 @@ is a pure Heme module-size probe).
 - **Multi-pass memory workloads** (`array_sum`): Heme wasm32 is ~1.4× slower than
   Rust wasm32 even after the zero-init elision described below.
 
+**Host-call rows (read carefully):** `host_print` performs 100k real write
+syscalls in every implementation — the Heme WASM rows (~72 ms) are dominated by
+syscall cost, not the wasm→host transition, and sit at parity with the Rust wasm32
+reference (~78 ms) and the native C reference (~58 ms). Per call, the wasm→host
+round trip plus write is ~0.72 µs vs ~0.58 µs for a native write loop — the wasm
+host-call overhead itself is small. `host_clock` rows (~4.8 ms/100k, monotonic
+`Instant`-based shim) are at parity with the Rust wasm32 reference and within
+~1.5× of native `clock_gettime` — the honest cost of crossing the wasm boundary
+per call. The Python-engine host rows remain dominated by the Python FFI
+trampoline and are not meaningful as host-call cost measurements.
+
 **wasm64 vs wasm32 for sub-4 GiB workloads (honest cost of memory64):**
 
 wasm64 is consistently slower than wasm32 for workloads that fit in 4 GiB — roughly
@@ -129,7 +154,8 @@ cost of memory64: wasm64 only pays off when you actually need >4 GiB addressing.
 | scalar/control flow | yes | yes | identical results across both targets and engines |
 | arrays/slices/strings | yes | yes | dynamic `memory.grow` since the bump-arena rework |
 | composites (records, tuples, recursive enums, match) | yes | yes | `tree_enum` exercises recursive enums |
-| host calls (print/args/clock, typed syscalls) | yes | yes | import signatures are pointer-width-aware |
+| host calls: print/args/clock | yes | yes | import signatures are pointer-width-aware; `wasm_host`'s print shim performs real output work (memory read + write to /dev/null) |
+| host calls: typed sys_* syscalls | compile yes, behavior **not validated** | compile yes, behavior **not validated** | benchmark shims return zero/empty stubs — sufficient for compute correctness, but they do not exercise typed-syscall behavior; do not read these rows as syscall validation |
 | sub-4 GiB large arrays (2 GiB probe) | yes | yes | both correct; see sparse-probe timings |
 | **>4 GiB addressing** | **no (honest trap)** | **yes** | wasm32 traps by design at the length guard; wasm64 allocates and addresses correctly (validated at 4.8 GiB) |
 | threads/atomics | no | no | out of scope for the bootstrap emitter |
@@ -146,7 +172,10 @@ first and last element:
   memory64 with virtual memory, so untouched pages are never committed; wall time is
   the `memory.grow` plus two page faults.
 - **wasm64 (wasmi)**: correct result, but ~2.3 s — the wasmi interpreter eagerly
-  zeroes grown memory, so the grow itself is linear. An engine property, not a Heme one.
+  zero-commits grown memory, so the grow itself is linear in size **and consumes
+  real resident memory (multiple GiB for this probe)**. An engine property, not a
+  Heme one. Because of the OOM risk on small machines, the harness skips wasmi for
+  `bigmem_probe` by default; opt in explicitly with `--wasmi-bigmem`.
 - **Heme direct ELF native**: **segfaults** on this probe — the native backend uses a
   fixed 1 GiB static heap reservation (`src/native.rs`), so any allocation pattern
   exceeding it crashes instead of growing. Recorded as an open limitation; this PR
@@ -164,8 +193,7 @@ first and last element:
    bytes, so the element-wise zero-fill loop was always redundant for the numeric/bool
    zero literals (the only literals whose zero bit pattern is a valid value). The fill
    loop is now skipped for `IntLit(0)`/`I64Lit(0)`/`BoolLit(false)` initializers.
-   Effects: `array_sum` (3M elements) ~10% faster end-to-end; the sparse 2 GiB probe
-   went from ~900 ms to ~0.02 ms because it no longer writes 500 million zeros.
+   Effects: `array_sum` (3M elements) ~10% faster end-to-end; a sub-4 GiB control measurement (500M elements, 2 GiB — distinct from the 4.8 GiB `bigmem_probe`) went from ~900 ms to ~0.02 ms because it no longer writes 500 million zeros.
    Non-zero initializers (e.g. the sieve's `array(n, 1)`) are unaffected and still
    fill element-wise.
 

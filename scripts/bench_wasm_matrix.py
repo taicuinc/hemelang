@@ -198,6 +198,8 @@ def main() -> None:
     ap.add_argument("--json", type=str, default=None)
     ap.add_argument("--no-python-engine", action="store_true")
     ap.add_argument("--no-native", action="store_true")
+    ap.add_argument("--wasmi-bigmem", action="store_true",
+                    help="Opt in to running the 4.8 GiB bigmem probe in wasmi. Off by default because wasmi eagerly zero-commits grown memory (multi-GiB RSS + seconds), risking OOM on small machines.")
     args = ap.parse_args()
 
     heme = ROOT / "target" / "release" / "heme"
@@ -256,7 +258,10 @@ def main() -> None:
                 # wasmtime rust host
                 timed = run_host_timed(WASM_HOST, out, wl.arg, 1 if wl.bigmem else args.host_reps)
                 row["wasmtime_rust_host"] = timed
-                row["wasmi_rust_host"] = run_host_timed(WASM_HOST, out, wl.arg, 1 if wl.bigmem or wl.host_call else max(1, args.host_reps // 2), wasmi=True)
+                if wl.bigmem and not args.wasmi_bigmem:
+                    row["wasmi_rust_host"] = {"error": "skipped: wasmi eagerly commits grown memory (multi-GiB RSS); opt in with --wasmi-bigmem"}
+                else:
+                    row["wasmi_rust_host"] = run_host_timed(WASM_HOST, out, wl.arg, 1 if wl.bigmem or wl.host_call else max(1, args.host_reps // 2), wasmi=True)
                 # python engine
                 if wasmtime_mod is not None:
                     row["wasmtime_python"] = run_python_wasm(wasmtime_mod, engine, out, wl.arg, 1 if wl.bigmem else args.rounds)
@@ -286,7 +291,25 @@ def main() -> None:
                     entry["native"]["Heme direct ELF (native process)"] = run_native_timed(heme_native, wl.arg, rounds)
             results[wl.name] = entry
 
-    report = {"environment": env_info, "workloads": results}
+    # cross-target consistency: wasm results must match each other and the
+    # native process exit codes (exit codes are truncated to 8 bits by the OS,
+    # which matches the `& 127` fixture convention).
+    consistency = {}
+    for name, entry in results.items():
+        wasm_results = set()
+        for row in entry["wasm"].values():
+            for eng in ("wasmtime_rust_host", "wasmi_rust_host", "wasmtime_python"):
+                data = row.get(eng)
+                if isinstance(data, dict) and "result" in data:
+                    wasm_results.add(data["result"] & 0xFF)
+        native_exits = {row["exit"] & 0xFF for row in entry.get("native", {}).values() if "exit" in row and row["exit"] is not None and row["exit"] >= 0}
+        ok = len(wasm_results) <= 1 and (not native_exits or wasm_results <= native_exits or not wasm_results)
+        consistency[name] = {
+            "wasm_results": sorted(wasm_results),
+            "native_exit_codes": sorted(native_exits),
+            "consistent": ok,
+        }
+    report = {"environment": env_info, "workloads": results, "consistency": consistency}
     if args.json:
         Path(args.json).write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
