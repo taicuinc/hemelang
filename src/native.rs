@@ -8,7 +8,7 @@ use crate::artifact::{
     canonical_slot_capacity, serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path,
     EmbeddedArtifactMetadata, EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
 };
-use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_statx_result_type, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, heap_scoped_functions, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_statx_result_type, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -31,6 +31,7 @@ enum Reg {
     R12 = 12,
     R13 = 13,
     R14 = 14,
+    R15 = 15,
 }
 
 impl Reg {
@@ -672,6 +673,8 @@ struct FunctionEmitter<'a> {
     frame_patch_pos: usize,
     saved_callee_slots: Vec<(Reg, usize)>,
     frameless: bool,
+    heap_scoped: bool,
+    heap_mark_slot: Option<usize>,
     loop_contexts: Vec<LoopContext>,
     temp_counter: usize,
     checked_bounds: HashSet<(String, CheckedIndex)>,
@@ -792,8 +795,13 @@ fn function_can_be_frameless(f: &Function) -> bool {
 }
 
 impl<'a> FunctionEmitter<'a> {
-    fn new(f: &'a Function, signatures: &'a HashMap<String, Signature>, enums: &'a HashMap<String, EnumDecl>) -> Self {
-        let frameless = function_can_be_frameless(f);
+    fn new(
+        f: &'a Function,
+        signatures: &'a HashMap<String, Signature>,
+        enums: &'a HashMap<String, EnumDecl>,
+        heap_scoped: bool,
+    ) -> Self {
+        let frameless = !heap_scoped && function_can_be_frameless(f);
         let plan = analyze_function_vars(f, frameless);
         Self {
             f,
@@ -809,6 +817,8 @@ impl<'a> FunctionEmitter<'a> {
             frame_patch_pos: 0,
             saved_callee_slots: Vec::new(),
             frameless,
+            heap_scoped,
+            heap_mark_slot: None,
             loop_contexts: Vec::new(),
             temp_counter: 0,
             checked_bounds: HashSet::new(),
@@ -1331,6 +1341,28 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(&i32bytes(value));
     }
 
+    fn emit_heap_scope_prologue(&mut self) {
+        let slot = self.alloc_raw_slot();
+        self.heap_mark_slot = Some(slot);
+        self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::R15, true);
+    }
+
+    /// Updates the arena dirty high-water mark and rolls the bump pointer back
+    /// to the scoped call's entry mark. Clobbers only r10 and flags; rax (the
+    /// scalar result) is preserved.
+    fn emit_heap_scope_epilogue(&mut self) {
+        let slot = self.heap_mark_slot.expect("scoped functions emit a heap mark slot");
+        self.emit(b"\x4c\x8b\x14\x25"); // mov r10,[ABS dirty_highwater]
+        self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
+        self.emit_alu_rr(AluOp::Cmp, Reg::R15, Reg::R10, true);
+        let skip_store = self.emit_jcc32(0x86); // jbe: existing high-water is higher
+        self.emit(b"\x4c\x89\x3c\x25"); // mov [ABS dirty_highwater],r15
+        self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
+        let store_done = self.buf.len();
+        self.patch_rel32(skip_store, store_done);
+        self.emit_mov_r_rbp(Reg::R15, Self::slot_disp(slot), true);
+    }
+
     fn emit_epilogue(&mut self) {
         if self.frameless {
             if self.f.params.first().is_some() {
@@ -1338,6 +1370,9 @@ impl<'a> FunctionEmitter<'a> {
             }
             self.emit(b"\xc3"); // ret
             return;
+        }
+        if self.heap_scoped {
+            self.emit_heap_scope_epilogue();
         }
         for &(reg, slot) in &self.saved_callee_slots.clone() {
             self.emit_mov_r_rbp(reg, Self::slot_disp(slot), true);
@@ -1654,6 +1689,10 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(b"\x48\x81\xec");
             self.frame_patch_pos = self.buf.len();
             self.emit(b"\x00\x00\x00\x00");
+
+            if self.heap_scoped {
+                self.emit_heap_scope_prologue();
+            }
 
             let callee_regs = self.plan.used_callee_saved.clone();
             for reg in callee_regs {
@@ -3965,6 +4004,38 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_pop_reg(Reg::Rbx);
     }
 
+    /// Zeroes the element bytes of a fresh dynamic-array allocation when they
+    /// overlap memory that a scoped reset may previously have handed out.
+    /// Input: r8 = allocation base, r15 = allocation end. Preserves rdi and
+    /// leaves the eventual array result construction to the caller.
+    fn emit_rezero_reused_array_memory(&mut self) {
+        self.emit_push_reg(Reg::Rdi);
+        self.emit(b"\x4c\x8b\x14\x25"); // mov r10,[ABS dirty_highwater]
+        self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
+        self.emit_alu_rr(AluOp::Cmp, Reg::R8, Reg::R10, true);
+        let fresh_patch = self.emit_jcc32(0x83); // jae restore: allocation starts at/above dirty water
+
+        self.emit_mov_rr(Reg::R9, Reg::R15, true);
+        self.emit_alu_rr(AluOp::Cmp, Reg::R9, Reg::R10, true);
+        let end_ready_patch = self.emit_jcc32(0x86); // jbe end_ready: whole allocation is below dirty water
+        self.emit_mov_rr(Reg::R9, Reg::R10, true);
+        let end_ready = self.buf.len();
+        self.patch_rel32(end_ready_patch, end_ready);
+
+        self.emit(b"\x49\x8d\x78\x04"); // lea rdi,[r8+4] (element bytes; header is explicit)
+        self.emit_alu_rr(AluOp::Cmp, Reg::Rdi, Reg::R9, true);
+        let empty_patch = self.emit_jcc32(0x83); // jae restore: no dirty element bytes
+        self.emit_mov_rr(Reg::Rcx, Reg::R9, true);
+        self.emit_alu_rr(AluOp::Sub, Reg::Rcx, Reg::Rdi, true);
+        self.emit(b"\x31\xc0"); // xor eax,eax
+        self.emit(b"\xf3\xaa"); // rep stosb
+
+        let restore = self.buf.len();
+        self.patch_rel32(fresh_patch, restore);
+        self.patch_rel32(empty_patch, restore);
+        self.emit_pop_reg(Reg::Rdi);
+    }
+
     fn emit_dynamic_array_alloc(&mut self, element_type: &Type, zero_initialized: bool) {
         self.emit(b"\x85\xc9"); // test ecx,ecx
         self.emit(b"\x79\x02"); // jns +2
@@ -3998,6 +4069,9 @@ impl<'a> FunctionEmitter<'a> {
             let done = self.buf.len() as i32;
             let rel = done - (done_patch as i32 + 4);
             self.buf[done_patch..done_patch + 4].copy_from_slice(&i32bytes(rel));
+        }
+        if zero_initialized {
+            self.emit_rezero_reused_array_memory();
         }
         self.emit(b"\x4c\x89\xc0"); // mov rax,r8
     }
@@ -5152,6 +5226,9 @@ const PF_R: u32 = 4;
 const DIRECT_NATIVE_HEAP_BASE: u64 = 0x500000;
 const DIRECT_NATIVE_HEAP_SIZE: u64 = 1024 * 1024 * 1024;
 const DIRECT_NATIVE_HEAP_METADATA_BYTES: u64 = 16 + 65536;
+// First free qword after the 1024-entry linear-recursion memo cache
+// (0x500010..0x504010) and the two vDSO cache words at 0x504010/0x504018.
+const DIRECT_NATIVE_HEAP_HIGHWATER_ADDR: u64 = DIRECT_NATIVE_HEAP_BASE + 0x4020;
 const DIRECT_NATIVE_HEAP_MEMSZ: u64 = align_up_const(
     DIRECT_NATIVE_HEAP_SIZE + DIRECT_NATIVE_HEAP_METADATA_BYTES + ELF_PAGE_SIZE,
     ELF_PAGE_SIZE,
@@ -5262,11 +5339,22 @@ pub fn compile_native_elf_with_metadata(
     }
 
     let sigs = signatures(module);
+    // The direct-native backend has no general memoization wrapper. Its only
+    // memoized representation is the specialized linear-recursion cache, whose
+    // fast-hit paths contain raw `ret` instructions that cannot run scoped
+    // epilogues; exclude those functions rather than weakening reset safety.
+    let native_memoized: HashSet<String> = module
+        .functions
+        .iter()
+        .filter(|function| linear_recursion_shape(function).is_some())
+        .map(|function| function.name.clone())
+        .collect();
+    let heap_scoped = heap_scoped_functions(module, &native_memoized);
     let mut bodies = Vec::new();
     let mut patches = Vec::new();
     for f in &module.functions {
         let enums = enum_map(module);
-        let emitter = FunctionEmitter::new(f, &sigs, &enums);
+        let emitter = FunctionEmitter::new(f, &sigs, &enums, heap_scoped.contains(&f.name));
         let (body, fn_patches, string_patches) = emitter.compile()?;
         patches.push((f.name.clone(), fn_patches, string_patches));
         bodies.push((f.name.clone(), body));
