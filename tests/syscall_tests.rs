@@ -29,7 +29,34 @@ fn exec_output_retry(cmd: &mut Command) -> std::process::Output {
     unreachable!()
 }
 
+fn compile_and_run_native(name: &str, source: &str, args: &[&str]) -> std::process::Output {
+    let module = parse(source).expect("parse should succeed");
+    typecheck(&module).expect("typecheck should succeed");
+    let native_path = temp_bin_path(name);
+    let elf = compile_native_elf(&module).expect("native compile should succeed");
+    fs::write(&native_path, &elf).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&native_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&native_path, perms).unwrap();
+    let mut cmd = Command::new(&native_path);
+    cmd.args(args);
+    let output = exec_output_retry(&mut cmd);
+    let _ = fs::remove_file(&native_path);
+    output
+}
+
 fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool) -> (i32, String) {
+    let (code, stdout, _) = run_both_backends_with_signal(name, source, args, piped_stdin);
+    (code, stdout)
+}
+
+fn run_both_backends_with_signal(
+    name: &str,
+    source: &str,
+    args: &[&str],
+    piped_stdin: bool,
+) -> (i32, String, Option<i32>) {
     let module = parse(source).expect("parse should succeed");
     typecheck(&module).expect("typecheck should succeed");
 
@@ -80,7 +107,7 @@ fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool)
         native_stdout, llvm_stdout,
         "stdout mismatch for {name}: native={native_stdout:?}, llvm={llvm_stdout:?}"
     );
-    (native_code, native_stdout)
+    (native_code, native_stdout, native_out.status.signal())
 }
 
 #[test]
@@ -569,6 +596,57 @@ fn main() -> i32 with args, fs {
 }
 
 #[test]
+fn empty_and_logical_nul_path_boundaries_preserve_linux_semantics() {
+    let prefix = temp_bin_path("path-boundary-prefix");
+    fs::write(&prefix, b"original").unwrap();
+    let prefix_str = prefix.to_string_lossy().to_string();
+    let missing_final_nonzero = format!("{prefix_str}x");
+    let _ = fs::remove_file(&missing_final_nonzero);
+
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let prefix = arg(1);
+    let nul_first = concat("\0", prefix);
+    let nul_final = concat(prefix, "\0");
+    let missing_nonzero_final = concat(prefix, "x");
+
+    # Empty logical paths contain no NUL and must keep Linux ENOENT behavior.
+    if sys_openat(0 - 100, "", 0, 0) != 0i64 - 2i64 { return 1; } else {};
+    if sys_openat2(0 - 100, "", 0, 0, 0i64) != 0i64 - 2i64 { return 2; } else {};
+    if sys_mkdirat(0 - 100, "", 493) != 0i64 - 2i64 { return 3; } else {};
+    if sys_unlinkat(0 - 100, "", 0) != 0i64 - 2i64 { return 4; } else {};
+    if sys_renameat2(0 - 100, "", 0 - 100, "", 0) != 0i64 - 2i64 { return 5; } else {};
+    let empty_st = sys_statx(0 - 100, "", 0, 2047);
+    if empty_st.errno != 2 { return 6; } else {};
+
+    # A nonzero final byte is part of the logical path: prefixx must not be
+    # truncated to the existing prefix, while prefix itself still opens.
+    let nonzero_missing = sys_openat(0 - 100, missing_nonzero_final, 0, 0);
+    if nonzero_missing != 0i64 - 2i64 { return 7; } else {};
+    let good_open = sys_openat(0 - 100, prefix, 0, 0);
+    if sys_is_err(good_open) { return 8; } else {};
+    if sys_close(i32(good_open)) != 0i64 { return 9; } else {};
+
+    # A NUL as the first logical byte would otherwise look like an empty path,
+    # and a trailing logical NUL would disappear before the kernel. Both must
+    # be rejected as embedded NULs instead of being truncated.
+    if sys_openat(0 - 100, nul_first, 0, 0) != 0i64 - 22i64 { return 10; } else {};
+    if sys_openat2(0 - 100, nul_first, 0, 0, 0i64) != 0i64 - 22i64 { return 11; } else {};
+    let first_st = sys_statx(0 - 100, nul_first, 0, 2047);
+    if first_st.errno != 22 { return 12; } else {};
+    if sys_openat(0 - 100, nul_final, 0, 0) != 0i64 - 22i64 { return 13; } else {};
+    if sys_openat2(0 - 100, nul_final, 0, 0, 0i64) != 0i64 - 22i64 { return 14; } else {};
+    let final_st = sys_statx(0 - 100, nul_final, 0, 2047);
+    if final_st.errno != 22 { return 15; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("path_nul_boundaries", source, &[&prefix_str], false);
+    let _ = fs::remove_file(&prefix);
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn embedded_nul_read_file_and_write_file_trap_before_truncating() {
     let prefix = temp_bin_path("nul-high-level-prefix");
     fs::write(&prefix, b"original").unwrap();
@@ -585,8 +663,9 @@ fn main() -> i32 with args, fs {
 }
 "#;
     for mode in ["write", "read"] {
-        let (code, stdout) = run_both_backends("embedded_nul_file_api", source, &[&prefix_str, mode], false);
+        let (code, stdout, signal) = run_both_backends_with_signal("embedded_nul_file_api", source, &[&prefix_str, mode], false);
         assert_eq!(code, -1, "{mode} should trap in both backends");
+        assert_eq!(signal, Some(4), "{mode} embedded-NUL trap should be SIGILL in both backends");
         assert_eq!(stdout, "");
         assert_eq!(fs::read(&prefix).unwrap(), b"original");
     }
@@ -636,8 +715,9 @@ fn main() -> i32 with args, env {
 }
 "#;
     for mode in ["negative", "at-count"] {
-        let (code, stdout) = run_both_backends("envp_invalid_index", source, &[mode], false);
+        let (code, stdout, signal) = run_both_backends_with_signal("envp_invalid_index", source, &[mode], false);
         assert_eq!(code, -1, "{mode} should trap in both backends");
+        assert_eq!(signal, Some(4), "{mode} invalid sys_envp index should trap with SIGILL in both backends");
         assert_eq!(stdout, "");
     }
 }
@@ -662,6 +742,51 @@ fn main() -> i32 with entropy {
     let output = exec_output_retry(&mut Command::new(&native_path));
     let _ = fs::remove_file(&native_path);
     assert_eq!(output.status.signal(), Some(4), "oversized direct-native syscall buffer should trap with SIGILL");
+}
+
+#[test]
+fn direct_native_read_file_heap_guard_accepts_exact_boundary_and_traps_overflow() {
+    const HEAP_SIZE: u64 = 1024 * 1024 * 1024;
+    const HEAP_METADATA: u64 = 16 + 65536;
+    const PAGE: u64 = 4096;
+    let heap_memsz = (HEAP_SIZE + HEAP_METADATA + PAGE + PAGE - 1) & !(PAGE - 1);
+    let available = heap_memsz - HEAP_METADATA;
+
+    // Dynamic i32 arrays occupy len * 4 + 4 bytes, while high-level read_file
+    // occupies fstat_size + 5. This pair fills the static heap exactly. A
+    // zero-valued array uses the zero-init elision, so the large padding
+    // allocation does not write its element pages.
+    let exact_capacity = 1_048_579u64;
+    let pad_len = (available - exact_capacity - 9) / 4;
+    assert_eq!(pad_len * 4 + 4 + exact_capacity + 5, available);
+    assert!(pad_len <= i32::MAX as u64);
+
+    for (name, capacity, expect_signal) in [
+        ("exact", exact_capacity, None),
+        ("overflow", exact_capacity + 1, Some(4)),
+    ] {
+        let data_path = temp_bin_path(&format!("read-file-heap-{name}"));
+        let data = fs::File::create(&data_path).unwrap();
+        data.set_len(capacity).unwrap();
+        drop(data);
+        let source = format!(
+            r#"fn main() -> i32 with fs {{
+    let pad = array({pad_len}, 0);
+    let data = read_file("{}");
+    if len(pad) != {pad_len} {{ return 1; }} else {{}};
+    if len(data) != {capacity} {{ return 2; }} else {{}};
+    0
+}}
+"#,
+            data_path.to_string_lossy()
+        );
+        let output = compile_and_run_native(&format!("read-file-heap-{name}"), &source, &[]);
+        let _ = fs::remove_file(&data_path);
+        assert_eq!(output.status.signal(), expect_signal, "{name} signal mismatch: {output:?}");
+        if expect_signal.is_none() {
+            assert_eq!(output.status.code(), Some(0), "exact-boundary read_file should succeed: {output:?}");
+        }
+    }
 }
 
 #[test]

@@ -2649,6 +2649,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (capacity)
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15 (output string)
         self.emit(b"\x48\x83\xc0\x05"); // add rax,5 (header + NUL)
+        self.emit_static_heap_allocation_guard();
         self.emit(b"\x49\x01\xc7"); // add r15,rax
         self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes read)
