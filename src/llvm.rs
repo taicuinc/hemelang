@@ -285,7 +285,7 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "i32" {
                     return Ok(Type::I32);
                 }
-                if name == "i64" {
+                if name == "i64" || name == "clock_monotonic_ns" {
                     return Ok(Type::I64);
                 }
                 if name == "len" || name == "arg_count" {
@@ -1042,6 +1042,14 @@ impl<'m> FunctionCompiler<'m> {
                         let temp = self.fresh_temp();
                         self.emit(format!("{temp} = call i32 @heme_rt_arg_count()"));
                         return Ok((temp, Type::I32));
+                    }
+                    "clock_monotonic_ns" => {
+                        if !args.is_empty() {
+                            return err("clock_monotonic_ns expects no arguments");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_clock_monotonic_ns()"));
+                        return Ok((temp, Type::I64));
                     }
                     "arg" => {
                         if args.len() != 1 {
@@ -2202,6 +2210,7 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "len"
             | "arg_count"
             | "arg"
+            | "clock_monotonic_ns"
             | "print"
             | "concat"
             | "substring"
@@ -2737,6 +2746,29 @@ define internal i32 @heme_rt_arg_count() {
 entry:
   %count = load i32, i32* @heme_argc
   ret i32 %count
+}
+
+define internal i64 @heme_rt_clock_monotonic_ns() {
+entry:
+  %ts = alloca [2 x i64], align 8
+  %tsptr = bitcast [2 x i64]* %ts to i8*
+  %tsint = ptrtoint i8* %tsptr to i64
+  %rc = call i64 @heme_rt_syscall(i64 228, i64 1, i64 %tsint, i64 0, i64 0, i64 0, i64 0)
+  %failed = icmp ne i64 %rc, 0
+  br i1 %failed, label %fail, label %ok
+
+fail:
+  call void @abort()
+  unreachable
+
+ok:
+  %secptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 0
+  %nsecptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 1
+  %sec = load i64, i64* %secptr, align 8
+  %nsec = load i64, i64* %nsecptr, align 8
+  %sec_ns = mul i64 %sec, 1000000000
+  %total = add i64 %sec_ns, %nsec
+  ret i64 %total
 }
 
 define internal i8* @heme_rt_arg(i32 %index) {
