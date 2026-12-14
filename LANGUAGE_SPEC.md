@@ -399,6 +399,16 @@ Initial target: static x86-64 Linux ELF without libc. Production targets:
 - embedded/freestanding profiles;
 - optional GPU offload through Vulkan/Metal/CUDA-level backends where available.
 
+### Foreign code boundary
+
+Foreign machine code is never implicitly linked or hidden. The implemented first slice uses explicit declarations:
+
+```heme
+foreign "C" fn heme_add(a: i32, b: i32) -> i32;
+```
+
+Every foreign call carries the `ffi` effect, so pure and non-`ffi` functions cannot invoke foreign code. The initial LLVM-backend implementation supports x86-64 SysV C calls with `i32`, `i64`, opaque `ptr`, and `str` parameters plus `i32`/`i64`/`ptr`/`unit` returns. Heme strings are copied into checked NUL-terminated temporary C strings; embedded NUL bytes trap. Foreign functions must not free or retain Heme memory. This boundary is an audit capability, not a safety proof: foreign code can violate memory safety unless separately verified or sandboxed.
+
 ### WebAssembly
 
 WASM is a first-class backend, not a JavaScript wrapper.
@@ -459,12 +469,13 @@ Methodology: fixed machine metadata, warm/cold cache separation, interleaved ABB
 Implemented now:
 
 - lexer/parser for `import` declarations, functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions, array literals, tuple construction and numeric field access, record literals and named field access, enum construction, exhaustive `match` expressions, indexing, and index assignment;
-- type checker for fixed-width signed `i32`/`i64`, `bool`, length-prefixed `str`, homogeneous fixed-size `[T; N]` arrays, read-only `[T]` slices, allocated mutable `[mut T]` slices, structural tuple and record types, recursive nominal enum types, and `unit`;
+- type checker for fixed-width signed `i32`/`i64`, `bool`, length-prefixed `str`, homogeneous fixed-size `[T; N]` arrays, read-only `[T]` slices, allocated mutable `[mut T]` slices, structural tuple and record types, recursive nominal enum types, opaque foreign `ptr` values, and `unit`;
 - direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
 - type-polymorphic homogeneous arrays and read-only slice parameters plus primitive `len` and runtime-sized `array(len, initial)` allocation;
 - string length, byte indexing, deep equality, `concat`, `byte_string`, binary byte-vector packing through `bytepack`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
-- effect annotations enforced across function calls, including primitive `print` requiring `console`, native filesystem syscalls requiring `fs`, environment vector/auxv access requiring `env`, `getrandom` requiring `entropy`, and native `arg_count`/`arg` requiring `args` (general operations/handlers are not implemented yet);
+- effect annotations enforced across function calls, including primitive `print` requiring `console`, native filesystem syscalls requiring `fs`, environment vector/auxv access requiring `env`, `getrandom` requiring `entropy`, native `arg_count`/`arg` requiring `args`, and foreign calls requiring `ffi` (general operations/handlers are not implemented yet);
 - Linux syscall boundary rules in the native backends: path-carrying `str` values are scanned before use as C strings, embedded NUL bytes yield `-EINVAL`/record `errno = 22` in non-trapping syscalls (never silent truncation), legacy `read_file`/`write_file` and out-of-range `sys_envp` indexes trap, and `sys_getdents64` forwards Linux `EINVAL` for zero or too-small positive counts;
+- explicit `foreign "C"` declarations for the LLVM backend, including scalar integers, opaque pointer pass-through, checked string marshaling, and static object/archive linking;
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission, including direct open/read/write/close syscalls for file effects (bootstrap `read_file` reads at most 1MiB);
 - exported WASM functions validated as well-formed MVP modules;
@@ -494,7 +505,7 @@ Not implemented yet:
 
 - additional integer widths, generalized patterns, string formatting utilities;
 - ownership/freeing, aliasing control, and memory import/export in WASM;
-- object-file/native linking;
+- richer object-file/native linking: symbol renaming, more ABI types, direct-native FFI, WASM host imports, header/model binding generation, and foreign artifact provenance;
 - formatter, LSP-friendly lossless syntax tree;
 - structured error codes.
 

@@ -5255,6 +5255,9 @@ pub fn compile_native_elf_with_metadata(
     source_module: &ModuleAst,
     source_path: Option<&str>,
 ) -> Result<(Vec<u8>, EmbeddedArtifactMetadata)> {
+    if !source_module.foreigns.is_empty() {
+        return err("direct native backend does not yet support foreign function declarations; use the llvm backend");
+    }
     let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
     let module = &folded_module;
     if !module.functions.iter().any(|f| f.name == "main") {

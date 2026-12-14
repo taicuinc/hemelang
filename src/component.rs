@@ -185,6 +185,9 @@ impl<'a> WitTypeRenderer<'a> {
             }
             Type::Record(fields) => self.render_record(fields),
             Type::Enum(name) => self.render_enum(name),
+            Type::Ptr => Err(cerr(
+                "WIT boundary type error: opaque foreign pointers cannot cross a component boundary",
+            )),
             Type::MutSlice(_) => Err(cerr(
                 "WIT boundary type error: mutable slices cannot cross a component boundary",
             )),
@@ -421,6 +424,11 @@ fn scalar_valtype(typ: &Type) -> Option<PrimitiveValType> {
 }
 
 fn component_scalar_type(typ: &Type) -> Result<ComponentValType> {
+    if matches!(typ, Type::Ptr) {
+        return Err(cerr(
+            "component encoder boundary type error: opaque foreign pointers cannot cross a component boundary",
+        ));
+    }
     scalar_valtype(typ)
         .map(ComponentValType::Primitive)
         .ok_or_else(|| {
