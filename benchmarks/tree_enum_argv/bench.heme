@@ -1,0 +1,37 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn build(depth: i32) -> Tree {
+  if depth == 0 {
+    Tree::Leaf(1)
+  } else {
+    Tree::Node({ left: build(depth - 1), right: build(depth - 1) })
+  }
+}
+
+fn sum_tree(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { sum_tree(n.left) + sum_tree(n.right) }
+  }
+}
+
+fn run(n: i32) -> i32 {
+  sum_tree(build(n)) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}

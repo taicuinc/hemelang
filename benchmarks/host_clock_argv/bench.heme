@@ -1,0 +1,35 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+# Counts iterations where the clock is non-decreasing (always n for a correct clock),
+# so exit codes are deterministic across targets while still performing n host calls.
+fn work(n: i32) -> i32 with clock {
+  let mut i = 0;
+  let mut prev = 0i64;
+  let mut ok = 0;
+  while i < n {
+    let cur = clock_monotonic_ns();
+    if cur >= prev {
+      ok = ok + 1;
+    } else {
+    };
+    prev = cur;
+    i = i + 1;
+  }
+  ok & 127
+}
+
+fn run(n: i32) -> i32 with clock {
+  work(n)
+}
+
+fn main() -> i32 with args, clock {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}

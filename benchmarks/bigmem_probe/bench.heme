@@ -1,0 +1,24 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+# Sparse large-memory addressing probe: allocate n i32 elements, touch only the
+# first and last element. With n = 1,200,000,000 the array spans 4.8 GiB, which
+# requires >32-bit effective addressing; pages stay uncommitted except the two
+# touched, so resident memory stays small.
+fn run(n: i32) -> i32 {
+  let mut xs = array(n, 0);
+  xs[0] = 7;
+  xs[n - 1] = 9;
+  xs[0] + xs[n - 1]
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}
