@@ -359,7 +359,7 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "sys_wait4" {
                     return Ok(sys_wait_result_type());
                 }
-                if name == "sys_atomic_add" || name == "sys_write_ptr" || name == "sys_ptr_read_i64" {
+                if name == "sys_atomic_add" || name == "sys_atomic_add_at" || name == "sys_write_ptr" || name == "sys_ptr_read_i64" {
                     return Ok(Type::I64);
                 }
                 if name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_str_range" || name == "sys_ptr_write_i64" {
@@ -1768,6 +1768,18 @@ impl<'m> FunctionCompiler<'m> {
                         let delta = self.compile_conversion(delta, &Type::I64)?;
                         let temp = self.fresh_temp();
                         self.emit(format!("{temp} = call i64 @heme_rt_sys_atomic_add(i8* {}, i64 {})", address.0, delta.0));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_atomic_add_at" => {
+                        if args.len() != 3 { return err("sys_atomic_add_at expects (address, offset, delta)"); }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr { return err("sys_atomic_add_at address must be ptr"); }
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let delta = self.compile_expr(&args[2])?;
+                        let delta = self.compile_conversion(delta, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_atomic_add_at(i8* {}, i64 {}, i64 {})", address.0, offset.0, delta.0));
                         return Ok((temp, Type::I64));
                     }
                     "sys_sched_yield" => {
@@ -6327,17 +6339,17 @@ valid_path:
 have_result:
   %rc = phi i64 [ -22, %invalid_path ], [ %sysrc, %valid_path ]
   %failed = icmp uge i64 %rc, -4095
-  %rec = call noalias i8* @heme_rt_malloc(i64 64)
+  %rec = call noalias i8* @heme_rt_malloc(i64 72)
   br i1 %failed, label %err, label %ok
 
 err:
   %neg = sub i64 0, %rc
   %errno = trunc i64 %neg to i32
-  %e0 = bitcast i8* %rec to i32*
-  store i32 %errno, i32* %e0
-  %z8 = getelementptr i8, i8* %rec, i64 8
-  %z8p = bitcast i8* %z8 to i64*
-  store i64 0, i64* %z8p
+  %e8 = getelementptr i8, i8* %rec, i64 8
+  %e8p = bitcast i8* %e8 to i32*
+  store i32 %errno, i32* %e8p
+  %z0 = bitcast i8* %rec to i64*
+  store i64 0, i64* %z0
   %z16 = getelementptr i8, i8* %rec, i64 16
   %z16p = bitcast i8* %z16 to i64*
   store i64 0, i64* %z16p
@@ -6356,10 +6368,14 @@ err:
   %z56 = getelementptr i8, i8* %rec, i64 56
   %z56p = bitcast i8* %z56 to i64*
   store i64 0, i64* %z56p
+  %z64 = getelementptr i8, i8* %rec, i64 64
+  %z64p = bitcast i8* %z64 to i64*
+  store i64 0, i64* %z64p
   ret i8* %rec
 
 ok:
-  %eok = bitcast i8* %rec to i32*
+  %e8ok = getelementptr i8, i8* %rec, i64 8
+  %eok = bitcast i8* %e8ok to i32*
   store i32 0, i32* %eok
   %nlinkb = getelementptr i8, i8* %straw, i64 16
   %nlinkp = bitcast i8* %nlinkb to i32*
@@ -6390,25 +6406,30 @@ ok:
   %mtsecns = mul i64 %mtsec, 1000000000
   %mtns = add i64 %mtsecns, %mtnsec
 
-  %g8 = getelementptr i8, i8* %rec, i64 8
+  %blocksb = getelementptr i8, i8* %straw, i64 48
+  %blocksp = bitcast i8* %blocksb to i64*
+  %blocks = load i64, i64* %blocksp
+  %b0 = bitcast i8* %rec to i64*
+  store i64 %blocks, i64* %b0
+  %g8 = getelementptr i8, i8* %rec, i64 16
   %g8p = bitcast i8* %g8 to i32*
   store i32 %gid, i32* %g8p
-  %i16 = getelementptr i8, i8* %rec, i64 16
+  %i16 = getelementptr i8, i8* %rec, i64 24
   %i16p = bitcast i8* %i16 to i64*
   store i64 %ino, i64* %i16p
-  %m24 = getelementptr i8, i8* %rec, i64 24
+  %m24 = getelementptr i8, i8* %rec, i64 32
   %m24p = bitcast i8* %m24 to i32*
   store i32 %mode, i32* %m24p
-  %t32 = getelementptr i8, i8* %rec, i64 32
+  %t32 = getelementptr i8, i8* %rec, i64 40
   %t32p = bitcast i8* %t32 to i64*
   store i64 %mtns, i64* %t32p
-  %n40 = getelementptr i8, i8* %rec, i64 40
+  %n40 = getelementptr i8, i8* %rec, i64 48
   %n40p = bitcast i8* %n40 to i32*
   store i32 %nlink, i32* %n40p
-  %s48 = getelementptr i8, i8* %rec, i64 48
+  %s48 = getelementptr i8, i8* %rec, i64 56
   %s48p = bitcast i8* %s48 to i64*
   store i64 %size, i64* %s48p
-  %u56 = getelementptr i8, i8* %rec, i64 56
+  %u56 = getelementptr i8, i8* %rec, i64 64
   %u56p = bitcast i8* %u56 to i32*
   store i32 %uid, i32* %u56p
   ret i8* %rec
@@ -6725,6 +6746,14 @@ ret:
 define internal i64 @heme_rt_sys_atomic_add(i8* %address, i64 %delta) {
 entry:
   %cell = bitcast i8* %address to i64*
+  %old = atomicrmw add i64* %cell, i64 %delta seq_cst
+  ret i64 %old
+}
+
+define internal i64 @heme_rt_sys_atomic_add_at(i8* %address, i64 %offset, i64 %delta) {
+entry:
+  %base = getelementptr i8, i8* %address, i64 %offset
+  %cell = bitcast i8* %base to i64*
   %old = atomicrmw add i64* %cell, i64 %delta seq_cst
   ret i64 %old
 }

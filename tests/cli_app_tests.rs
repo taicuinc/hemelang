@@ -498,3 +498,59 @@ fn cli_apps_report_stdout_write_failures() {
     cleanup_bins(&hwc);
     cleanup_bins(&hgrep);
 }
+
+#[test]
+fn filesystem_tools_compile_and_validate_on_direct_native_and_llvm() {
+    let hfd = compile_app("hfd");
+    let hdu = compile_app("hdu");
+    let root = temp_path("tree-root");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("a.rs"), vec![b'x'; 4096]).unwrap();
+    fs::write(root.join("sub").join("b.txt"), b"hello").unwrap();
+    fs::hard_link(root.join("a.rs"), root.join("alink.rs")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a.rs", root.join("link")).unwrap();
+    let root_str = root.to_string_lossy().to_string();
+
+    for (backend, bin) in &hfd {
+        let (code, stdout, stderr) = run_cli(bin, &["-H", "-I", "", &root_str], b"");
+        assert_eq!(code, 0, "hfd/{backend} stderr={:?}", String::from_utf8_lossy(&stderr));
+        let mut lines = stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(|line| String::from_utf8_lossy(line).into_owned()).collect::<Vec<_>>();
+        lines.sort();
+        let mut expected = vec![
+            format!("{root_str}/a.rs"),
+            format!("{root_str}/alink.rs"),
+            format!("{root_str}/link"),
+            format!("{root_str}/sub/"),
+            format!("{root_str}/sub/b.txt"),
+        ];
+        expected.sort();
+        assert_eq!(lines, expected, "hfd/{backend}");
+
+        let (code, stdout, _) = run_cli(bin, &["-H", "-I", "-e", "rs", "", &root_str], b"");
+        assert_eq!(code, 0);
+        let mut lines = stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(|line| String::from_utf8_lossy(line).into_owned()).collect::<Vec<_>>();
+        lines.sort();
+        assert_eq!(lines, vec![format!("{root_str}/a.rs"), format!("{root_str}/alink.rs")], "hfd/{backend} extension filter");
+    }
+
+    #[cfg(unix)]
+    for (backend, bin) in &hdu {
+        use std::os::unix::fs::MetadataExt;
+        let root_blocks = fs::metadata(&root).unwrap().blocks();
+        let file_blocks = fs::metadata(root.join("a.rs")).unwrap().blocks();
+        let sub_blocks = fs::metadata(root.join("sub")).unwrap().blocks();
+        // The tiny .txt file may share a sparse/zero block state depending on filesystem;
+        // compare against GNU du for the complete tree instead of reconstructing filesystem heuristics.
+        let du = Command::new("du").args(["-sk", &root_str]).output().expect("run du");
+        assert!(du.status.success());
+        let (code, stdout, stderr) = run_cli(bin, &["-s", "-k", &root_str], b"");
+        assert_eq!(code, 0, "hdu/{backend} stderr={:?}", String::from_utf8_lossy(&stderr));
+        assert_eq!(stdout, du.stdout, "hdu/{backend} total mismatch (blocks root={root_blocks} file={file_blocks} sub={sub_blocks})");
+    }
+
+    cleanup_bins(&hfd);
+    cleanup_bins(&hdu);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1,0 +1,329 @@
+import "lib/cli";
+
+# hdu: parallel disk-usage scanner written in Heme.
+# Benchmarked core: recursive statx traversal, hardlink-aware disk accounting,
+# apparent-size mode, and static shallow-directory partitioning.
+
+fn hdu_i64_to_string(n: i64) -> str {
+  if n < 10i64 {
+    byte_string(48 + i32(n))
+  } else {
+    concat(hdu_i64_to_string(n / 10i64), byte_string(48 + i32(n % 10i64)))
+  }
+}
+
+fn hdu_write_line(text: str) -> i32 with fs {
+  let errno = cli_write_stdout(text);
+  if errno == 0 { cli_write_stdout("\n") } else { errno }
+}
+
+fn hdu_lock(shared: ptr) -> unit with memory, process {
+  let mut spinning = true;
+  while spinning {
+    let old = sys_atomic_add_at(shared, 64i64, 1i64);
+    if old == 0i64 {
+      spinning = false;
+    } else {
+      let _ = sys_atomic_add_at(shared, 64i64, 0i64 - 1i64);
+      sys_sched_yield();
+    };
+  }
+}
+
+fn hdu_unlock(shared: ptr) -> unit with memory {
+  let _ = sys_atomic_add_at(shared, 64i64, 0i64 - 1i64);
+}
+
+fn hdu_inode_seen(shared: ptr, ino: i64) -> bool with memory, process {
+  let slots = 1048576i64;
+  let mut slot = ino % slots;
+  if slot < 0i64 { slot = slot + slots; } else {};
+  let mut duplicate = false;
+  let mut searching = true;
+  hdu_lock(shared);
+  while searching {
+    let pos = 128i64 + slot * 8i64;
+    let value = sys_ptr_read_i64(shared, pos);
+    if value == ino {
+      duplicate = true;
+      searching = false;
+    } else {
+      if value == 0i64 {
+        sys_ptr_write_i64(shared, pos, ino);
+        searching = false;
+      } else {
+        slot = slot + 1i64;
+        if slot >= slots { slot = 0i64; } else {};
+      };
+    };
+  }
+  hdu_unlock(shared);
+  duplicate
+}
+
+fn hdu_count_entry(stats0: [mut i64], st: { blocks: i64, errno: i32, gid: i32, ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 }, kind: i32, apparent: bool) -> unit {
+  let mut stats = stats0;
+  let disk = if apparent { st.size } else { (st.blocks + 1i64) / 2i64 };
+  stats[0] = stats[0] + disk;
+  stats[1] = stats[1] + st.size;
+  if kind == 16384 {
+    stats[3] = stats[3] + 1i64;
+  } else {
+    if kind == 40960 {
+      stats[4] = stats[4] + 1i64;
+    } else {
+      stats[2] = stats[2] + 1i64;
+    };
+  };
+}
+
+fn hdu_scan_fd(dirfd: i32, stats0: [mut i64], shared: ptr, apparent: bool, countlinks: bool, worker: i32, workers: i32, depth: i32, splitdepth: i32) -> i32 with fs, memory, process {
+  let mut stats = stats0;
+  let mut done = false;
+  let mut status = 0;
+  let mut entry_index = 0;
+  let mut dir_index = 0;
+  while !done {
+    let entries = sys_getdents64(dirfd, 32768);
+    if entries.errno != 0 {
+      status = entries.errno;
+      done = true;
+    } else {
+      if len(entries.data) == 0 {
+        done = true;
+      } else {
+        let mut pos = 0;
+        while pos < len(entries.data) {
+          let reclen = entries.data[pos + 16] + entries.data[pos + 17] * 256;
+          let dtype = entries.data[pos + 18];
+          let namelen = reclen - 19;
+          let mut actual = 0;
+          while actual < namelen && entries.data[pos + 19 + actual] != 0 {
+            actual = actual + 1;
+          }
+          let name = substring(entries.data, pos + 19, actual);
+          if name == "." || name == ".." {
+          } else {
+            let dtype_isdir = dtype == 4;
+            let pre_slot = if dtype_isdir { dir_index } else { entry_index };
+            let pre_emit = if depth <= splitdepth { pre_slot % workers == worker } else { true };
+            let pre_recurse = if depth < splitdepth {
+              dtype_isdir
+            } else {
+              if depth == splitdepth { dtype_isdir && dir_index % workers == worker } else { dtype_isdir }
+            };
+            if depth <= splitdepth && !pre_emit && dtype != 0 {
+              if pre_recurse {
+                let childdir_rc = sys_openat2(dirfd, name, 589824, 0, 0i64);
+                if sys_is_err(childdir_rc) {
+                  stats[5] = stats[5] + 1i64;
+                } else {
+                  let childfd = i32(childdir_rc);
+                  let child_errno = hdu_scan_fd(childfd, stats, shared, apparent, countlinks, worker, workers, depth + 1, splitdepth);
+                  let _ = sys_close(childfd);
+                  if child_errno != 0 { status = child_errno; } else {};
+                };
+              } else {};
+            } else {
+              let st = sys_statx(dirfd, name, 256, 4095);
+              if st.errno != 0 {
+                stats[5] = stats[5] + 1i64;
+              } else {
+                let kind = st.mode & 61440;
+                let isdir = kind == 16384;
+                let slot = if isdir { dir_index } else { entry_index };
+                let emit = if depth <= splitdepth { slot % workers == worker } else { true };
+                let recurse = if depth < splitdepth {
+                  isdir
+                } else {
+                  if depth == splitdepth { isdir && dir_index % workers == worker } else { isdir }
+                };
+                let regular = kind == 32768;
+                let mut countthis = true;
+                if emit && regular && st.nlink > 1 && !countlinks {
+                  if st.ino == stats[6] {
+                    countthis = false;
+                  } else {
+                    countthis = !hdu_inode_seen(shared, st.ino);
+                    stats[6] = st.ino;
+                  };
+                } else {};
+                if emit && countthis {
+                  hdu_count_entry(stats, st, kind, apparent);
+                } else {};
+                if recurse {
+                  let childdir_rc = sys_openat2(dirfd, name, 589824, 0, 0i64);
+                  if sys_is_err(childdir_rc) {
+                    stats[5] = stats[5] + 1i64;
+                  } else {
+                    let childfd = i32(childdir_rc);
+                    let child_errno = hdu_scan_fd(childfd, stats, shared, apparent, countlinks, worker, workers, depth + 1, splitdepth);
+                    let _ = sys_close(childfd);
+                    if child_errno != 0 { status = child_errno; } else {};
+                  };
+                } else {};
+              };
+            };
+          };
+          entry_index = entry_index + 1;
+          if dtype == 4 { dir_index = dir_index + 1; } else {};
+          pos = pos + reclen;
+        }
+      };
+    };
+  }
+  status
+}
+
+fn hdu_root_dir_count(root: str) -> i32 with fs {
+  let dir_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+  if sys_is_err(dir_rc) {
+    0
+  } else {
+    let dirfd = i32(dir_rc);
+    let mut dirs = 0;
+    let mut done = false;
+    while !done {
+      let entries = sys_getdents64(dirfd, 32768);
+      if entries.errno != 0 || len(entries.data) == 0 {
+        done = true;
+      } else {
+        let mut pos = 0;
+        while pos < len(entries.data) {
+          let reclen = entries.data[pos + 16] + entries.data[pos + 17] * 256;
+          let dtype = entries.data[pos + 18];
+          let namelen = reclen - 19;
+          let mut actual = 0;
+          while actual < namelen && entries.data[pos + 19 + actual] != 0 {
+            actual = actual + 1;
+          }
+          let name = substring(entries.data, pos + 19, actual);
+          if name != "." && name != ".." && dtype == 4 { dirs = dirs + 1; } else {};
+          pos = pos + reclen;
+        }
+      };
+    }
+    let _ = sys_close(dirfd);
+    dirs
+  }
+}
+
+fn hdu_store_stats(shared: ptr, worker: i32, stats: [mut i64]) -> unit with memory {
+  let base = 1024i64 + i64(worker) * 64i64;
+  let mut index = 0;
+  while index < 6 {
+    sys_ptr_write_i64(shared, base + i64(index * 8), stats[index]);
+    index = index + 1;
+  }
+}
+
+fn hdu_worker(root: str, shared: ptr, apparent: bool, countlinks: bool, worker: i32, workers: i32, splitdepth: i32) -> i32 with fs, memory, process {
+  let mut stats = array(7, 0i64);
+  let dir_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+  let errno = if sys_is_err(dir_rc) {
+    sys_errno(dir_rc)
+  } else {
+    let dirfd = i32(dir_rc);
+    let scan_errno = hdu_scan_fd(dirfd, stats, shared, apparent, countlinks, worker, workers, 0, splitdepth);
+    let _ = sys_close(dirfd);
+    scan_errno
+  };
+  hdu_store_stats(shared, worker, stats);
+  errno
+}
+
+fn hdu_wait_status_code(status: i32) -> i32 {
+  if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
+}
+
+fn hdu_parallel_scan(root: str, apparent: bool, countlinks: bool) -> i32 with fs, memory, process {
+  let shared = sys_mmap_shared(10485760i64);
+  let workers = 8;
+  let splitdepth = if hdu_root_dir_count(root) >= workers { 0 } else { 1 };
+  let mut worker = 1;
+  let mut spawn_failed = false;
+  while worker < workers && !spawn_failed {
+    let pid = sys_fork();
+    if sys_is_err(pid) {
+      spawn_failed = true;
+    } else {
+      if pid == 0i64 {
+        let errno = hdu_worker(root, shared, apparent, countlinks, worker, workers, splitdepth);
+        sys_exit(if errno != 0 { 2 } else { 0 });
+      } else {};
+    };
+    worker = worker + 1;
+  }
+  let errno = hdu_worker(root, shared, apparent, countlinks, 0, workers, splitdepth);
+  let mut code = if errno != 0 { 2 } else { 0 };
+  let mut waits = 1;
+  while waits < worker {
+    let w = sys_wait4(0 - 1, 0);
+    if w.errno == 0 {
+      if hdu_wait_status_code(w.status) != 0 { code = 2; } else {};
+    } else {};
+    waits = waits + 1;
+  }
+  if code == 0 {
+    let rootst = sys_statx(0 - 100, if len(root) == 0 { "." } else { root }, 256, 4095);
+    let mut totals = array(7, 0i64);
+    let mut wi = 0;
+    while wi < workers {
+      let base = 1024i64 + i64(wi) * 64i64;
+      let mut index = 0;
+      while index < 6 {
+        totals[index] = totals[index] + sys_ptr_read_i64(shared, base + i64(index * 8));
+        index = index + 1;
+      }
+      wi = wi + 1;
+    }
+    if rootst.errno == 0 {
+      totals[0] = totals[0] + if apparent { rootst.size } else { (rootst.blocks + 1i64) / 2i64 };
+      totals[1] = totals[1] + rootst.size;
+      totals[3] = totals[3] + 1i64;
+    } else {};
+    let amount = if apparent { totals[1] } else { totals[0] };
+    let line = concat(hdu_i64_to_string(amount), concat("\t", if len(root) == 0 { "." } else { root }));
+    if hdu_write_line(line) != 0 { 2 } else { 0 }
+  } else {
+    code
+  }
+}
+
+fn main() -> i32 with args, fs, memory, process {
+  let mut root = "";
+  let mut apparent = false;
+  let mut countlinks = false;
+  let mut index = 1;
+  let mut bad = false;
+  while index < arg_count() && !bad {
+    let a = arg(index);
+    if a == "-a" || a == "--apparent" || a == "-b" {
+      apparent = true;
+    } else {
+      if a == "-l" || a == "--count-links" {
+        countlinks = true;
+      } else {
+        if a == "-s" || a == "--summarize" || a == "-k" || a == "--si" || a == "-c" || a == "--total" {
+        } else {
+          if a == "-j" || a == "--threads" {
+            index = index + 1;
+            if index >= arg_count() { bad = true; } else {};
+          } else {
+            if len(a) > 0 && a[0] == 45 {
+            } else {
+              if len(root) == 0 { root = a; } else { bad = true; };
+            };
+          };
+        };
+      };
+    };
+    index = index + 1;
+  }
+  if bad {
+    let _ = cli_write_stderr("usage: hdu [-s] [-k|-b|-a] [-l] [-j N] [PATH]\n");
+    2
+  } else {
+    hdu_parallel_scan(root, apparent, countlinks)
+  }
+}
