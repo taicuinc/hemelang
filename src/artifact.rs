@@ -923,15 +923,10 @@ pub fn observe_elf_bytes_with_sidecar(
                             parsed_embedded = Some(m);
                         }
                     } else {
-                        metadata.metadata_present = true;
-                        metadata.metadata_source = Some("sidecar_manifest".to_string());
-                        metadata.embedded_schema = Some(m.schema.clone());
-                        metadata.target = Some(m.target.clone());
-                        metadata.backend = Some(m.backend.clone());
-                        metadata.abi = Some(m.abi.clone());
-                        metadata.source_path = m.source_path.clone();
-                        metadata.function_count = Some(m.functions.len());
-                        parsed_embedded = Some(m);
+                        diagnostics.push(diag_error(
+                            "sidecar-digest-missing",
+                            "sidecar manifest must specify a non-null artifact_digest bound to the ELF",
+                        ));
                     }
                 }
                 Err(err) => {
