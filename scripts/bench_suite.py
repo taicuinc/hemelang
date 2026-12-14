@@ -99,11 +99,19 @@ WORKLOADS: list[Workload] = [
         description="Runtime argv 20,000,000-step LCG + XOR/shift mix (non-reducible data-dependent integer loop).",
     ),
     Workload(
+        name="levenshtein_argv",
+        category="dynamic programming",
+        arg="4096",
+        wasm_supported=True,
+        wasm_note="in-process instantiation + run(4096)",
+        description="Runtime argv Levenshtein edit distance over two deterministic 4096-byte strings using rolling rows.",
+    ),
+    Workload(
         name="sieve_argv",
         category="arrays",
         arg="200000",
         wasm_supported=True,
-        wasm_note="in-process instantiation + run(200000) (800 KB array fits in 2 MiB WASM heap)",
+        wasm_note="in-process instantiation + run(200000) (800 KB array)",
         description="Runtime argv Sieve of Eratosthenes up to 200,000 (mutable i32 array, indexed reads/writes, bounds checks).",
     ),
     Workload(
