@@ -2235,7 +2235,7 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(status.code(), Some(0));
     let emitted = run_executable(&output);
     assert_eq!(emitted.code(), Some(42));
-    assert_eq!(fs::metadata(&output).unwrap().len(), 179);
+    assert_eq!(fs::metadata(&output).unwrap().len(), 291);
 
     for (source, expected) in [
         ("fn main() -> i32 { 40 + 2 }\n", 42),
@@ -2334,6 +2334,203 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
     let _ = fs::remove_file(&output);
+}
+
+#[test]
+fn self_hosted_native_backend_emits_wx_elf_segments_and_fixed_point() {
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
+
+    fn assert_wx_elf_layout(elf: &[u8], expect_rodata: bool, expected_rodata_needle: Option<&[u8]>) {
+        let (e_entry, phdrs) = parse_elf64_phdrs(elf);
+        for p in &phdrs {
+            assert_ne!(
+                p.p_flags & (PF_W | PF_X),
+                PF_W | PF_X,
+                "W^X violated: p_type=0x{:x} p_flags=0x{:x}",
+                p.p_type,
+                p.p_flags
+            );
+        }
+        let gnu_stack = phdrs
+            .iter()
+            .find(|p| p.p_type == PT_GNU_STACK)
+            .expect("expected PT_GNU_STACK program header");
+        assert_eq!(gnu_stack.p_flags, PF_R | PF_W, "PT_GNU_STACK must be non-executable RW");
+
+        let loads: Vec<&Elf64Phdr> = phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
+        if expect_rodata {
+            assert_eq!(loads.len(), 3, "expected RX text, R rodata, and RW data/heap PT_LOAD segments");
+            assert_eq!(loads[0].p_flags, PF_R | PF_X);
+            assert_eq!(loads[1].p_flags, PF_R);
+            assert_eq!(loads[2].p_flags, PF_R | PF_W);
+            assert_eq!(loads[1].p_vaddr, 0x00e0_0000);
+            assert!(loads[1].p_filesz > 0 && loads[1].p_filesz == loads[1].p_memsz);
+            if let Some(needle) = expected_rodata_needle {
+                let start = loads[1].p_offset as usize;
+                let end = (loads[1].p_offset + loads[1].p_filesz) as usize;
+                assert!(
+                    elf[start..end].windows(needle.len()).any(|w| w == needle),
+                    "expected string literal in R rodata PT_LOAD segment"
+                );
+            }
+        } else {
+            assert_eq!(loads.len(), 2, "program without strings should omit empty rodata segment");
+            assert_eq!(loads[0].p_flags, PF_R | PF_X);
+            assert_eq!(loads[1].p_flags, PF_R | PF_W);
+        }
+
+        let text_load = loads[0];
+        let rw_load = loads[loads.len() - 1];
+        assert_eq!(text_load.p_offset, 0);
+        assert_eq!(text_load.p_vaddr, 0x0040_0000);
+        assert_eq!(text_load.p_filesz, text_load.p_memsz);
+        assert!(
+            e_entry >= text_load.p_vaddr && e_entry < text_load.p_vaddr + text_load.p_memsz,
+            "entry point 0x{e_entry:x} outside RX text segment"
+        );
+        assert_eq!(rw_load.p_vaddr, 0x0100_0000, "runtime data/heap base must remain 0x01000000");
+        assert_eq!(rw_load.p_filesz, 0, "RW data/heap segment must be zero-filled");
+        assert!(rw_load.p_memsz >= 1024 * 1024 * 1024, "RW data/heap segment must reserve >= 1 GiB");
+
+        let mut prev_end_page = 0u64;
+        for load in &loads {
+            assert_eq!(load.p_align, 0x1000);
+            assert_eq!(load.p_offset % load.p_align, load.p_vaddr % load.p_align);
+            assert!(load.p_vaddr >= prev_end_page, "PT_LOAD segments must not overlap pages");
+            prev_end_page = (load.p_vaddr + load.p_memsz + 0xfff) & !0xfff;
+        }
+    }
+
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&driver).unwrap();
+    let stage1 = temp_path("selfhost-wx-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+
+    let stage2 = temp_path("selfhost-wx-stage2");
+    assert_eq!(
+        run_executable_with_args(
+            &stage1,
+            &[
+                std::ffi::OsStr::new("selfhost/compiler_driver.heme"),
+                stage2.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+    let stage3 = temp_path("selfhost-wx-stage3");
+    assert_eq!(
+        run_executable_with_args(
+            &stage2,
+            &[
+                std::ffi::OsStr::new("selfhost/compiler_driver.heme"),
+                stage3.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+
+    let stage2_bytes = fs::read(&stage2).unwrap();
+    let stage3_bytes = fs::read(&stage3).unwrap();
+    assert_eq!(stage2_bytes, stage3_bytes, "W^X stage2 and stage3 must be byte-identical");
+    assert_wx_elf_layout(&stage2_bytes, true, Some(b"usage: heme-stage1"));
+
+    if let Ok(readelf) = Command::new("readelf").arg("-lW").arg(&stage2).output() {
+        assert!(readelf.status.success());
+        let text = String::from_utf8_lossy(&readelf.stdout);
+        assert!(!text.contains("RWE"), "readelf reported RWX segment in stage2:\n{text}");
+        let load_lines: Vec<&str> = text.lines().filter(|l| l.trim_start().starts_with("LOAD")).collect();
+        assert_eq!(load_lines.len(), 3, "unexpected readelf LOAD lines for stage2:\n{text}");
+        assert!(load_lines[0].contains(" R E "), "expected RX text segment:\n{text}");
+        assert!(load_lines[1].contains(" R   "), "expected R rodata segment:\n{text}");
+        assert!(load_lines[2].contains(" RW  "), "expected RW data/heap segment:\n{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("GNU_STACK") && l.contains(" RW ")),
+            "expected non-executable GNU_STACK in stage2:\n{text}"
+        );
+    }
+
+    let io_src = temp_path("selfhost-wx-io.heme");
+    let io_bin = temp_path("selfhost-wx-io-bin");
+    let io_file = temp_path("selfhost-wx-io-out.txt");
+    let io_program = format!(
+        r#"
+enum Boxed {{
+  Empty,
+  Pair({{ tag: str, total: i32 }})
+}}
+
+fn fib(n: i32) -> i32 {{
+  if n < 2 {{ n }} else {{ fib(n - 1) + fib(n - 2) }}
+}}
+
+fn main() -> i32 with console, args, fs {{
+  let mut xs = array(3, 10);
+  xs[2] = fib(7);
+  let b = Boxed::Pair({{ tag: concat("selfhost-rodata-", arg(1)), total: xs[0] + xs[1] + xs[2] }});
+  let out_msg = match b {{
+    Boxed::Empty => {{ "empty" }}
+    Boxed::Pair(p) => {{ p.tag }}
+  }};
+  let score = match b {{
+    Boxed::Empty => {{ 0 }}
+    Boxed::Pair(p) => {{ p.total }}
+  }};
+  write_file("{}", out_msg);
+  print(read_file("{}"));
+  print("\n");
+  print(read_file("/proc/self/maps"));
+  score
+}}
+"#,
+        io_file.display(),
+        io_file.display()
+    );
+    fs::write(&io_src, io_program).unwrap();
+    assert_eq!(
+        run_executable_with_args(&stage3, &[io_src.as_os_str(), io_bin.as_os_str()]).code(),
+        Some(0)
+    );
+    let io_bytes = fs::read(&io_bin).unwrap();
+    assert_wx_elf_layout(&io_bytes, true, Some(b"selfhost-rodata-"));
+
+    let io_exec = Command::new(&io_bin).arg("wx-ok").output().unwrap();
+    assert_eq!(io_exec.status.code(), Some(33));
+    let io_stdout = String::from_utf8_lossy(&io_exec.stdout);
+    assert!(io_stdout.starts_with("selfhost-rodata-wx-ok\n"), "unexpected stdout: {io_stdout}");
+    assert!(io_stdout.contains("00400000-") && io_stdout.contains(" r-xp "), "expected r-xp text VMA:\n{io_stdout}");
+    assert!(io_stdout.contains("00e00000-") && io_stdout.contains(" r--p "), "expected r--p rodata VMA:\n{io_stdout}");
+    assert!(io_stdout.contains("01000000-") && io_stdout.contains(" rw-p "), "expected rw-p data/heap VMA:\n{io_stdout}");
+    assert!(!io_stdout.contains("rwxp"), "process had an rwxp VMA:\n{io_stdout}");
+
+    let pure_src = temp_path("selfhost-wx-pure.heme");
+    let pure_bin = temp_path("selfhost-wx-pure-bin");
+    fs::write(
+        &pure_src,
+        "fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { fib(10) }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_executable_with_args(&stage3, &[pure_src.as_os_str(), pure_bin.as_os_str()]).code(),
+        Some(0)
+    );
+    let pure_bytes = fs::read(&pure_bin).unwrap();
+    assert_wx_elf_layout(&pure_bytes, false, None);
+    assert_eq!(run_executable(&pure_bin).code(), Some(55));
+
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage2);
+    let _ = fs::remove_file(&stage3);
+    let _ = fs::remove_file(&io_src);
+    let _ = fs::remove_file(&io_bin);
+    let _ = fs::remove_file(&io_file);
+    let _ = fs::remove_file(&pure_src);
+    let _ = fs::remove_file(&pure_bin);
 }
 
 #[test]
