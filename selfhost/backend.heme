@@ -181,7 +181,8 @@ fn stmt_as_final_int(stmt: StmtNode) -> IntExprResult {
 enum BackendEnv {
   BEmpty,
   BCons({ name: str, slot: i32, aux: i32, typ: TypeNode, parent: BackendEnv }),
-  BStr({ value: str, addr: i32, parent: BackendEnv })
+  BStr({ value: str, addr: i32, parent: BackendEnv }),
+  BStrTable({ buckets: [mut BackendEnv], parent: BackendEnv })
 }
 
 enum SlotResult {
@@ -212,6 +213,32 @@ fn backend_env_lookup(env: BackendEnv, name: str) -> SlotResult {
       }
     }
     BackendEnv::BStr(s) => { backend_env_lookup(s.parent, name) }
+    BackendEnv::BStrTable(t) => { backend_env_lookup(t.parent, name) }
+  }
+}
+
+fn string_hash(value: str) -> i32 {
+  let mut h = 5381 & 1023;
+  let mut i = 0;
+  while i < len(value) {
+    h = ((h * 33) + value[i]) & 1023;
+    i = i + 1;
+  }
+  h & 1023
+}
+
+fn string_bucket_lookup(bucket: BackendEnv, value: str) -> SlotResult {
+  match bucket {
+    BackendEnv::BEmpty => { SlotResult::SlotMissing }
+    BackendEnv::BCons(x) => { string_bucket_lookup(x.parent, value) }
+    BackendEnv::BStr(s) => {
+      if s.value == value {
+        SlotResult::SlotFound(s.addr)
+      } else {
+        string_bucket_lookup(s.parent, value)
+      }
+    }
+    BackendEnv::BStrTable(t) => { string_bucket_lookup(t.parent, value) }
   }
 }
 
@@ -224,6 +251,12 @@ fn string_env_lookup(env: BackendEnv, value: str) -> SlotResult {
         SlotResult::SlotFound(s.addr)
       } else {
         string_env_lookup(s.parent, value)
+      }
+    }
+    BackendEnv::BStrTable(t) => {
+      match string_bucket_lookup(t.buckets[string_hash(value)], value) {
+        SlotResult::SlotFound(addr) => { SlotResult::SlotFound(addr) }
+        SlotResult::SlotMissing => { string_env_lookup(t.parent, value) }
       }
     }
   }
@@ -249,6 +282,7 @@ fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
       }
     }
     BackendEnv::BStr(s) => { function_env_lookup(s.parent, name) }
+    BackendEnv::BStrTable(t) => { function_env_lookup(t.parent, name) }
   }
 }
 
@@ -557,6 +591,7 @@ fn backend_env_type(env: BackendEnv, name: str) -> i32 {
       }
     }
     BackendEnv::BStr(s) => { backend_env_type(s.parent, name) }
+    BackendEnv::BStrTable(t) => { backend_env_type(t.parent, name) }
   }
 }
 
@@ -594,6 +629,7 @@ fn backend_env_exact_type(env: BackendEnv, name: str) -> ExactTypeResult {
       }
     }
     BackendEnv::BStr(s) => { backend_env_exact_type(s.parent, name) }
+    BackendEnv::BStrTable(t) => { backend_env_exact_type(t.parent, name) }
   }
 }
 
@@ -902,6 +938,13 @@ fn emit_string_literal(buf: { data: [mut i32], len: i32 }, value: str) -> { data
   buf_push(out, 0)
 }
 
+fn emit_rodata_or_string_literal(buf: { data: [mut i32], len: i32 }, value: str, fns: BackendEnv) -> { data: [mut i32], len: i32 } {
+  match string_env_lookup(fns, value) {
+    SlotResult::SlotFound(addr) => { emit_mov_i32(buf, addr) }
+    SlotResult::SlotMissing => { emit_string_literal(buf, value) }
+  }
+}
+
 fn emit_concat_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
   let mut out = emit3(buf, 72, 137, 249);
   out = emit3(out, 72, 137, 240);
@@ -1040,7 +1083,7 @@ fn emit_record_items(buf: { data: [mut i32], len: i32 }, fields: [mut RecordFiel
     match fields[index] {
       RecordFieldNode::RecordField(field) => {
         let saved_name = emit2(buf, 65, 85);
-        let name_done = emit_string_literal(saved_name, field.name);
+        let name_done = emit_rodata_or_string_literal(saved_name, field.name, fns);
         let restored_name = emit2(name_done, 65, 93);
         let stored_name = emit_store_record_part(restored_name, index * 16 + 4);
         let saved_value = emit2(stored_name, 65, 85);
@@ -1198,12 +1241,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
         EmitResult::EmitOk(emit_mov_i32(buf, 0))
       }
     }
-    ExprNode::EString(x) => {
-      match string_env_lookup(fns, x) {
-        SlotResult::SlotFound(addr) => { EmitResult::EmitOk(emit_mov_i32(buf, addr)) }
-        SlotResult::SlotMissing => { EmitResult::EmitOk(emit_string_literal(buf, x)) }
-      }
-    }
+    ExprNode::EString(x) => { EmitResult::EmitOk(emit_rodata_or_string_literal(buf, x, fns)) }
     ExprNode::EVar(x) => {
       match backend_env_lookup(env, x) {
         SlotResult::SlotMissing => { emit_error("backend unknown variable") }
@@ -1506,7 +1544,7 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
         EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
         EmitResult::EmitOk(target_done) => {
           let pushed = buf_push(target_done, 80);
-          let name_done = emit_string_literal(pushed, x.name);
+          let name_done = emit_rodata_or_string_literal(pushed, x.name, fns);
           let popped = buf_push(name_done, 89);
           EmitResult::EmitOk(emit_record_field_runtime(popped))
         }
@@ -1558,8 +1596,9 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
 }
 
 
-fn add_rodata_string(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, value: str) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
-  match string_env_lookup(state.env, value) {
+fn add_rodata_string(state: { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] }, value: str) -> { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] } {
+  let h = string_hash(value);
+  match string_bucket_lookup(state.buckets[h], value) {
     SlotResult::SlotFound(addr) => { state }
     SlotResult::SlotMissing => {
       let mut r = state.rodata;
@@ -1574,12 +1613,13 @@ fn add_rodata_string(state: { rodata: { data: [mut i32], len: i32 }, env: Backen
         i = i + 1;
       }
       r = buf_push(r, 0);
-      { rodata: r, env: BackendEnv::BStr({ value: value, addr: addr, parent: state.env }) }
+      state.buckets[h] = BackendEnv::BStr({ value: value, addr: addr, parent: state.buckets[h] });
+      { rodata: r, buckets: state.buckets }
     }
   }
 }
 
-fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, expr: ExprNode) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] }, expr: ExprNode) -> { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] } {
   match expr {
     ExprNode::EInt(x) => { state }
     ExprNode::EI64(x) => { state }
@@ -1619,6 +1659,7 @@ fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, env: Back
       while i < len(xs) {
         match xs[i] {
           RecordFieldNode::RecordField(f) => {
+            out = add_rodata_string(out, f.name);
             out = collect_rodata_expr(out, f.value);
           }
         };
@@ -1626,7 +1667,7 @@ fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, env: Back
       }
       out
     }
-    ExprNode::EField(x) => { collect_rodata_expr(state, x.target) }
+    ExprNode::EField(x) => { add_rodata_string(collect_rodata_expr(state, x.target), x.name) }
     ExprNode::EEnumConstruct(x) => {
       if x.has_payload { collect_rodata_expr(state, x.payload) } else { state }
     }
@@ -1647,7 +1688,7 @@ fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, env: Back
   }
 }
 
-fn collect_rodata_stmt(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, stmt: StmtNode) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+fn collect_rodata_stmt(state: { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] }, stmt: StmtNode) -> { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] } {
   match stmt {
     StmtNode::SLet(x) => { collect_rodata_expr(state, x.value) }
     StmtNode::SExpr(x) => { collect_rodata_expr(state, x) }
@@ -1668,7 +1709,7 @@ fn collect_rodata_stmt(state: { rodata: { data: [mut i32], len: i32 }, env: Back
   }
 }
 
-fn collect_rodata_stmts(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, body: [mut StmtNode]) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+fn collect_rodata_stmts(state: { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] }, body: [mut StmtNode]) -> { rodata: { data: [mut i32], len: i32 }, buckets: [mut BackendEnv] } {
   let mut out = state;
   let mut i = 0;
   while i < len(body) {
@@ -1679,7 +1720,7 @@ fn collect_rodata_stmts(state: { rodata: { data: [mut i32], len: i32 }, env: Bac
 }
 
 fn collect_module_rodata(functions: [mut FunctionNode]) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
-  let mut out = { rodata: buf_new(256), env: BackendEnv::BEmpty };
+  let mut out = { rodata: buf_new(256), buckets: array(1024, BackendEnv::BEmpty) };
   let mut i = 0;
   while i < len(functions) {
     match functions[i] {
@@ -1689,7 +1730,12 @@ fn collect_module_rodata(functions: [mut FunctionNode]) -> { rodata: { data: [mu
     };
     i = i + 1;
   }
-  out
+  let env = if buf_len(out.rodata) > 0 {
+    BackendEnv::BStrTable({ buckets: out.buckets, parent: BackendEnv::BEmpty })
+  } else {
+    BackendEnv::BEmpty
+  };
+  { rodata: out.rodata, env: env }
 }
 
 fn emit_elf_header(has_rodata: bool, rodata_len: i32) -> { data: [mut i32], len: i32 } {
