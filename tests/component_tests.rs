@@ -84,6 +84,31 @@ fn invert(x: bool) -> bool {
 }
 
 #[test]
+fn component_uses_wit_normalized_parameter_names() {
+    let source = r#"
+fn echo(first_value: i32) -> i32 {
+  first_value
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    let wit_parser::decoding::DecodedWasm::Component(resolve, world_id) =
+        wit_parser::decoding::decode(&component).unwrap()
+    else {
+        panic!("expected concrete component decoding")
+    };
+    let world = &resolve.worlds[world_id];
+    let function = world
+        .exports
+        .values()
+        .find_map(|item| match item {
+            wit_parser::WorldItem::Function(function) if function.name == "echo" => Some(function),
+            _ => None,
+        })
+        .expect("echo export");
+    assert_eq!(function.params[0].name, "first-value");
+}
+
+#[test]
 fn scalar_capability_import_is_lowered_into_core_env_instance() {
     let source = r#"
 fn main() -> i32 with args {
@@ -185,6 +210,20 @@ fn main() -> i32 with console {
         error
             .0
             .contains("component capability print is not yet encodable")
+    );
+
+    let duplicate_names = r#"
+fn f(foo_bar: i32, fooBar: i32) -> i32 {
+  foo_bar + fooBar
+}
+"#;
+    let error =
+        compile_source_component_with_target(duplicate_names, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("parameters normalize to duplicate name foo-bar"),
+        "{error}"
     );
 }
 

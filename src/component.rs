@@ -411,7 +411,15 @@ fn validate_component_function_boundary(module: &ModuleAst) -> Result<()> {
                 "component encoder boundary error: exported functions normalize to duplicate name {export_name}"
             )));
         }
+        let mut seen_params = HashSet::new();
         for param in &function.params {
+            let param_name = wit_ident(&param.name);
+            if !seen_params.insert(param_name.clone()) {
+                return Err(cerr(format!(
+                    "component encoder boundary error in {}: parameters normalize to duplicate name {param_name}",
+                    function.name
+                )));
+            }
             component_scalar_type(&param.typ).map_err(|e| {
                 cerr(format!(
                     "component export {} parameter {}: {}",
@@ -457,14 +465,14 @@ fn validate_component_imports(imports: &[HostImportSpec]) -> Result<()> {
 fn encode_function_type(
     builder: &mut ComponentBuilder,
     debug_name: Option<&str>,
-    params: &[(&str, Type)],
+    params: &[(String, Type)],
     result: &Type,
 ) -> Result<u32> {
     let (type_index, encoder) = builder.ty(debug_name);
     let mut function = encoder.function();
     let mut rendered_params = Vec::new();
     for (name, typ) in params {
-        rendered_params.push((*name, component_scalar_type(typ)?));
+        rendered_params.push((name.as_str(), component_scalar_type(typ)?));
     }
     function.params(rendered_params);
     if *result == Type::Unit {
@@ -475,14 +483,8 @@ fn encode_function_type(
     Ok(type_index)
 }
 
-fn signature_key(params: &[(&str, Type)], result: &Type) -> (Vec<(String, Type)>, Type) {
-    (
-        params
-            .iter()
-            .map(|(name, typ)| ((*name).to_string(), typ.clone()))
-            .collect(),
-        result.clone(),
-    )
+fn signature_key(params: &[(String, Type)], result: &Type) -> (Vec<(String, Type)>, Type) {
+    (params.to_vec(), result.clone())
 }
 
 /// Encode a minimal WebAssembly component around a Heme core module.
@@ -570,7 +572,7 @@ pub fn compile_component_with_target(module: &ModuleAst, target: WasmTarget) -> 
         let params = function
             .params
             .iter()
-            .map(|param| (param.name.as_str(), param.typ.clone()))
+            .map(|param| (wit_ident(&param.name), param.typ.clone()))
             .collect::<Vec<_>>();
         let key = signature_key(&params, &function.return_type);
         let type_index = if let Some(index) = type_indices.get(&key) {
