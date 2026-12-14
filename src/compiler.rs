@@ -1140,6 +1140,7 @@ pub fn sys_bytes_result_type() -> Type {
 
 pub fn sys_statx_result_type() -> Type {
     Type::Record(vec![
+        ("blocks".to_string(), Type::I64),
         ("errno".to_string(), Type::I32),
         ("gid".to_string(), Type::I32),
         ("ino".to_string(), Type::I64),
@@ -5207,6 +5208,7 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "sys_memory_str", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::Str },
         HostImportSpec { name: "sys_str_ptr", interface: "memory", effect: "memory", params: vec![hp("text", Type::Str), hp("offset", Type::I32)], result: Type::Ptr },
         HostImportSpec { name: "sys_atomic_add", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("delta", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_atomic_add_at", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("delta", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_ptr_write_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("byte", Type::I32)], result: Type::Unit },
         HostImportSpec { name: "sys_ptr_read_i64", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_ptr_read_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::I32 },

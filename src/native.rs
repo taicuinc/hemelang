@@ -1751,6 +1751,7 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_fork"
                 || name == "sys_execve"
                 || name == "sys_atomic_add"
+                || name == "sys_atomic_add_at"
                 || name == "sys_write_ptr"
                 || name == "sys_ptr_read_i64"
             {
@@ -4669,6 +4670,13 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xf0\x48\x0f\xc1\x02"); // lock xadd [rdx],rax
     }
 
+    fn emit_sys_atomic_add_at(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // offset
+        self.emit_pop_reg(Reg::Rcx); // address
+        self.emit(b"\x48\x01\xd1"); // add rcx,rdx
+        self.emit(b"\xf0\x48\x0f\xc1\x01"); // lock xadd [rcx],rax
+    }
+
     fn emit_sys_exit(&mut self) {
         // rax = status; use exit_group so the whole forked worker image exits.
         self.emit_movsxd_rr(Reg::Rdi, Reg::Rax);
@@ -4861,6 +4869,8 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_store_mem(Reg::Rbx, field_offset("mode"), Reg::Rax, false);
         copy_i32(self, 16, "nlink");
         copy_i32(self, 20, "uid");
+        self.emit_load_mem(Reg::Rax, Reg::Rsp, 48, true); // stx_blocks
+        self.emit_store_mem(Reg::Rbx, field_offset("blocks"), Reg::Rax, true);
         self.emit_load_mem(Reg::Rax, Reg::Rsp, 32, true); // stx_ino
         self.emit_store_mem(Reg::Rbx, field_offset("ino"), Reg::Rax, true);
         self.emit_load_mem(Reg::Rax, Reg::Rsp, 40, true); // stx_size
@@ -6483,6 +6493,16 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
                     self.emit_sys_atomic_add();
+                    return Ok(());
+                }
+                if name == "sys_atomic_add_at" {
+                    if args.len() != 3 { return err("native sys_atomic_add_at expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_atomic_add_at();
                     return Ok(());
                 }
                 if name == "sys_ptr_read_byte" {
