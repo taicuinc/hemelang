@@ -986,6 +986,101 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    fn const_masked_bits(value: ConstVal, width: u32) -> Option<u64> {
+        let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+        match value {
+            ConstVal::I32(v) => Some((v as u32 as u64) & mask),
+            ConstVal::I64(v) => Some((v as u64) & mask),
+            ConstVal::Bool(_) => None,
+        }
+    }
+
+    fn masked_shift_simplification<'x>(&self, left: &'x Expr, right: &'x Expr) -> Option<(&'x Expr, u8, bool)> {
+        self.match_masked_shift(left, right)
+            .or_else(|| self.match_masked_shift(right, left))
+    }
+
+    // `(x >> k) & mask` and `(x >>> k) & mask` are exactly `x >>> k`
+    // when mask covers every low bit that remains after the shift. This also
+    // holds for arithmetic `>>`: the sign-extension bits that distinguish it
+    // from logical shift are precisely the bits removed by that mask.
+    fn match_masked_shift<'x>(&self, shift_expr: &'x Expr, mask_expr: &Expr) -> Option<(&'x Expr, u8, bool)> {
+        let Expr::Binary(op, value, amount_expr) = shift_expr else {
+            return None;
+        };
+        if op != ">>" && op != ">>>" {
+            return None;
+        }
+        let amount = self.eval_const(amount_expr)?;
+        let mask = self.eval_const(mask_expr)?;
+        let wide = self.infer_expr_type(value) == Type::I64;
+        let width = if wide { 64 } else { 32 };
+        let amount_bits = Self::const_masked_bits(amount, width)?;
+        let amt = (amount_bits & (width as u64 - 1)) as u8;
+        let expected = if amt == 0 {
+            if width == 64 { u64::MAX } else { (1u64 << width) - 1 }
+        } else {
+            (1u64 << (width - amt as u32)) - 1
+        };
+        if Self::const_masked_bits(mask, width)? == expected {
+            Some((value, amt, wide))
+        } else {
+            None
+        }
+    }
+
+    // Emits `rax = rax * imm` using shift/add/sub strength reduction for
+    // power-of-two-adjacent positive constants. Multiplication is exact modulo
+    // the type width in Heme, so these bit-level identities hold for negative
+    // inputs and overflowing products as well.
+    fn emit_mul_imm_strength_reduced(&mut self, imm: i32, wide: bool) -> bool {
+        if imm == 0 {
+            self.mov_rax_imm(0);
+            return true;
+        }
+        if imm == 1 {
+            return true;
+        }
+        if imm == -1 {
+            self.emit_neg_r(Reg::Rax, wide);
+            return true;
+        }
+        if imm < 0 {
+            return false;
+        }
+        let value = imm as u64;
+        let width = if wide { 64 } else { 32 };
+        let shift = move |emitter: &mut Self, amount: u8| {
+            emitter.emit_shift_r_imm(ShiftOp::Shl, Reg::Rax, amount, wide);
+        };
+        if value.is_power_of_two() {
+            let amount = value.trailing_zeros() as u8;
+            if amount < width as u8 {
+                shift(self, amount);
+                return true;
+            }
+        }
+        if value > 2 && (value - 1).is_power_of_two() {
+            let amount = (value - 1).trailing_zeros() as u8;
+            if amount < width as u8 {
+                self.emit_mov_rr(Reg::Rdx, Reg::Rax, wide);
+                shift(self, amount);
+                self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::Rdx, wide);
+                return true;
+            }
+        }
+        if value > 1 && (value + 1).is_power_of_two() {
+            let amount = (value + 1).trailing_zeros() as u8;
+            if amount < width as u8 {
+                self.emit_mov_rr(Reg::Rdx, Reg::Rax, wide);
+                shift(self, amount);
+                self.emit_alu_rr(AluOp::Sub, Reg::Rax, Reg::Rdx, wide);
+                return true;
+            }
+        }
+        false
+    }
+
     fn emit_push_reg(&mut self, reg: Reg) {
         if reg.is_ext() {
             self.buf.push(0x41);
@@ -4973,6 +5068,41 @@ impl<'a> FunctionEmitter<'a> {
                     }
                 }
 
+                if op == "&" {
+                    if let Some((value, amt, shift_wide)) = self.masked_shift_simplification(left, right) {
+                        self.encode_expr(value)?;
+                        if amt != 0 {
+                            self.emit_shift_r_imm(ShiftOp::Shr, Reg::Rax, amt, shift_wide);
+                        }
+                        return Ok(());
+                    }
+
+                    let and_width = if wide { 64 } else { 32 };
+                    let all_bits = if wide { u64::MAX } else { (1u64 << 32) - 1 };
+                    let right_bits = self.eval_const(right).and_then(|value| Self::const_masked_bits(value, and_width));
+                    if right_bits == Some(all_bits) {
+                        self.encode_expr(left)?;
+                        return Ok(());
+                    }
+                    if right_bits == Some(0) {
+                        // Preserve strict evaluation: indexing and arithmetic
+                        // subexpressions may trap even though the final result is zero.
+                        self.encode_expr(left)?;
+                        self.mov_rax_imm(0);
+                        return Ok(());
+                    }
+                    let left_bits = self.eval_const(left).and_then(|value| Self::const_masked_bits(value, and_width));
+                    if left_bits == Some(all_bits) {
+                        self.encode_expr(right)?;
+                        return Ok(());
+                    }
+                    if left_bits == Some(0) {
+                        self.encode_expr(right)?;
+                        self.mov_rax_imm(0);
+                        return Ok(());
+                    }
+                }
+
                 // Immediate shift counts: `x << k`, `x >> k`, `x >>> k` -> `shl/sar/shr rax, imm8`.
                 if let Some(shift_op) = match op.as_str() {
                     "<<" => Some(ShiftOp::Shl),
@@ -5049,7 +5179,9 @@ impl<'a> FunctionEmitter<'a> {
                             }
                             "*" => {
                                 self.encode_expr(left)?;
-                                self.emit_alu_r_imm(AluOp::Imul, Reg::Rax, imm, wide);
+                                if !self.emit_mul_imm_strength_reduced(imm, wide) {
+                                    self.emit_alu_r_imm(AluOp::Imul, Reg::Rax, imm, wide);
+                                }
                                 return Ok(());
                             }
                             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
@@ -5095,7 +5227,9 @@ impl<'a> FunctionEmitter<'a> {
                             }
                             "*" => {
                                 self.encode_expr(right)?;
-                                self.emit_alu_r_imm(AluOp::Imul, Reg::Rax, imm, wide);
+                                if !self.emit_mul_imm_strength_reduced(imm, wide) {
+                                    self.emit_alu_r_imm(AluOp::Imul, Reg::Rax, imm, wide);
+                                }
                                 return Ok(());
                             }
                             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
@@ -5113,6 +5247,27 @@ impl<'a> FunctionEmitter<'a> {
                                 return Ok(());
                             }
                             _ => {}
+                        }
+                    }
+                }
+
+                // Keep a completed left operand in R11 while loading a simple
+                // register-indexed array/string element. R11 is never assigned to
+                // user variables, and this direct index lowering does not use it,
+                // so this avoids a store-forwarding round trip through the stack
+                // without changing strict left-to-right evaluation.
+                if op == "+" && !matches!(left.as_ref(), Expr::Var(_)) {
+                    if let Expr::Index(array, index) = right.as_ref() {
+                        if let (Expr::Var(aname), Expr::Var(iname)) = (array.as_ref(), index.as_ref()) {
+                            let ainfo = self.lookup(aname)?;
+                            let iinfo = self.lookup(iname)?;
+                            if matches!(ainfo.loc, VarLoc::Reg(_)) && matches!(iinfo.loc, VarLoc::Reg(_)) {
+                                self.encode_expr(left)?;
+                                self.emit_mov_rr(Reg::R11, Reg::Rax, true);
+                                self.encode_expr(right)?;
+                                self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::R11, wide);
+                                return Ok(());
+                            }
                         }
                     }
                 }

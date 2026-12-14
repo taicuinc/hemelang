@@ -4884,6 +4884,161 @@ fn main() -> i32 with args {
 }
 
 #[test]
+fn native_masked_shift_and_bitwise_identities_preserve_semantics() {
+    let source = "\
+fn main() -> i32 {
+  let mut x = -123456789;
+  let mut y = 2023406814;
+  let a = (x >> 16) & 65535;
+  let b = (x >>> 16) & 65535;
+  let c = (x >> 31) & 1;
+  let d = (x >> 0) & -1;
+  let e = (y >> 8) & 16777215;
+  let f = (x >> 48) & 65535;
+  let g = x & -1;
+  let z = x & 0;
+  if a == 63652 && b == a && c == 1 && d == x && e == 7903932 && f == a && g == x && z == 0 { 1 } else { 0 }
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-masked-shift-identities");
+    write_native_executable(&module, &native_bin).unwrap();
+    let status = run_executable(&native_bin);
+    assert_eq!(status.code(), Some(1));
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
+fn native_array_operand_addition_avoiding_stack_preserves_semantics() {
+    let source = r#"
+fn main() -> i32 {
+  let mut xs = array(8, 0);
+  let mut i = 0;
+  while i < 8 {
+    xs[i] = i * 7 + 1;
+    i = i + 1;
+  }
+  let mut acc = 1;
+  i = 0;
+  while i < 8 {
+    acc = acc * 31 + xs[i];
+    i = i + 1;
+  }
+  acc & 127
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-array-add-r11");
+    write_native_executable(&module, &native_bin).unwrap();
+    let mut acc = 1i32;
+    for i in 0..8i32 {
+        acc = acc.wrapping_mul(31).wrapping_add(i.wrapping_mul(7).wrapping_add(1));
+    }
+    assert_eq!(run_executable(&native_bin).code(), Some(acc & 127));
+    let _ = fs::remove_file(&native_bin);
+
+    let trap_source = r#"
+fn main() -> i32 {
+  let xs = array(1, 1);
+  let mut i = 0;
+  let mut acc = 1;
+  while i < 2 {
+    acc = acc * 31 + xs[i];
+    i = i + 1;
+  }
+  acc
+}
+"#;
+    let module = parse(trap_source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-array-add-r11-trap");
+    write_native_executable(&module, &native_bin).unwrap();
+    let status = run_executable(&native_bin);
+    let _ = fs::remove_file(&native_bin);
+    assert_eq!(status.code(), None, "expected bounds trap (signal), got {status:?}");
+}
+
+#[test]
+fn native_bitwise_zero_identity_preserves_strict_evaluation() {
+    for (idx, source) in [
+        r#"
+fn main() -> i32 {
+  let a = array(1, 1);
+  a[2] & 0
+}
+"#,
+        r#"
+fn main() -> i32 {
+  let a = array(1, 1);
+  0 & a[2]
+}
+"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let native_bin = temp_path(&format!("native-bitzero-strict-{idx}"));
+        write_native_executable(&module, &native_bin).unwrap();
+        let status = run_executable(&native_bin);
+        let _ = fs::remove_file(&native_bin);
+        assert_eq!(status.code(), None, "expected bounds trap (signal) for case {idx}, got {status:?}");
+    }
+}
+
+#[test]
+fn native_multiply_strength_reduction_preserves_wrapping_semantics() {
+    let source = "\
+fn parse_i32(s: str) -> i32 {
+  let n = len(s);
+  let mut i = 0;
+  let mut neg = false;
+  if n > 0 && s[0] == 45 {
+    neg = true;
+    i = 1;
+  } else {
+    neg = false;
+  };
+  let mut acc = 0;
+  while i < n {
+    acc = acc * 10 + (s[i] - 48);
+    i = i + 1;
+  }
+  if neg { 0 - acc } else { acc }
+}
+
+fn multipliers(x: i32) -> i32 {
+  (x * 0) ^ (x * 1) ^ (x * -1) ^ (x * 2) ^ (x * 3) ^ (x * 5) ^ (x * 7) ^ (x * 9) ^ (x * 15) ^ (x * 17) ^ (x * 31) ^ (x * 33) ^ (x * 63) ^ (x * 65) ^ (x * 127)
+}
+
+fn main() -> i32 with args {
+  multipliers(parse_i32(arg(1))) & 127
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-multiply-strength");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    let reference = |x: i32| -> i32 {
+        let mut out = 0i32;
+        for multiplier in [0, 1, -1, 2, 3, 5, 7, 9, 15, 17, 31, 33, 63, 65, 127] {
+            out ^= x.wrapping_mul(multiplier);
+        }
+        out & 127
+    };
+    for value in [0, 1, -1, 7, -123456789, i32::MAX, i32::MIN + 1] {
+        let arg = value.to_string();
+        let status = run_executable_with_args(&native_bin, &[std::ffi::OsStr::new(&arg)]);
+        assert_eq!(status.code(), Some(reference(value)), "x={value}");
+    }
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
 fn self_hosted_native_memoization_handles_nested_and_colliding_calls() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&module).unwrap();
