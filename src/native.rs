@@ -1432,6 +1432,18 @@ impl<'a> FunctionEmitter<'a> {
         self.buf.push(0);
     }
 
+    fn emit_sib_store_imm32(&mut self, base: Reg, idx: Reg, imm: i32, elem_type: &Type) {
+        debug_assert!(idx != Reg::Rsp);
+        let wide = *elem_type == Type::I64;
+        let scale_bits = if type_width(elem_type) == 8 { 3 } else { 2 };
+        self.emit_rex(wide, false, idx.is_ext(), base.is_ext());
+        self.buf.push(0xc7);
+        self.buf.push(modrm(1, 0, 4));
+        self.buf.push(sib(scale_bits, idx.low3(), base.low3()));
+        self.buf.push(4);
+        self.emit(&i32bytes(imm));
+    }
+
     fn emit_store_zero_u64_indexed(&mut self, base: Reg, idx: Reg) {
         debug_assert!(idx != Reg::Rsp);
         self.emit_rex(true, false, idx.is_ext(), base.is_ext());
@@ -2076,21 +2088,53 @@ impl<'a> FunctionEmitter<'a> {
             }
             Stmt::Assign { name, expr } => {
                 let info = self.lookup(name)?;
-                // Fast in-place increment/decrement for register-allocated i32/i64: x = x + imm / x - imm
+                // Fast in-place arithmetic for register-allocated i32/i64:
+                // x = x op imm and x = x op y, where both operands are already
+                // available without effects. This avoids a round trip through rax
+                // in hot loop updates such as `m = m + p`.
                 if let VarLoc::Reg(reg) = info.loc {
-                    let wide = is_wide_type(&info.typ);
-                    if let Expr::Binary(op, l, r) = expr {
-                        if matches!(op.as_str(), "+" | "-") {
+                    if matches!(info.typ, Type::I32 | Type::I64) {
+                        let wide = is_wide_type(&info.typ);
+                        if let Expr::Binary(op, l, r) = expr {
                             if let Expr::Var(lname) = l.as_ref() {
                                 if lname == name {
-                                    if let Some(rc) = self.eval_const(r) {
-                                        if let Some(imm) = rc.as_i32_exact() {
-                                            if imm != 0 {
-                                                let alu = if op == "+" { AluOp::Add } else { AluOp::Sub };
-                                                self.emit_alu_r_imm(alu, reg, imm, wide);
+                                    if matches!(op.as_str(), "+" | "-") {
+                                        if let Some(rc) = self.eval_const(r) {
+                                            if let Some(imm) = rc.as_i32_exact() {
+                                                if imm != 0 {
+                                                    let alu = if op == "+" { AluOp::Add } else { AluOp::Sub };
+                                                    self.emit_alu_r_imm(alu, reg, imm, wide);
+                                                }
+                                                self.invalidate_checked_var(name);
+                                                return Ok(());
                                             }
-                                            self.invalidate_checked_var(name);
-                                            return Ok(());
+                                        }
+                                    }
+                                    let alu = match op.as_str() {
+                                        "+" => Some(AluOp::Add),
+                                        "-" => Some(AluOp::Sub),
+                                        "*" => Some(AluOp::Imul),
+                                        "&" => Some(AluOp::And),
+                                        "|" => Some(AluOp::Or),
+                                        "^" => Some(AluOp::Xor),
+                                        _ => None,
+                                    };
+                                    if let Some(alu) = alu {
+                                        if let Expr::Var(rname) = r.as_ref() {
+                                            let rinfo = self.lookup(rname)?;
+                                            match rinfo.loc {
+                                                VarLoc::Reg(rreg) => {
+                                                    self.emit_alu_rr(alu, reg, rreg, wide);
+                                                    self.invalidate_checked_var(name);
+                                                    return Ok(());
+                                                }
+                                                VarLoc::Slot(slot) => {
+                                                    self.emit_alu_r_rbp(alu, reg, -(slot as i32 * 8), wide);
+                                                    self.invalidate_checked_var(name);
+                                                    return Ok(());
+                                                }
+                                                VarLoc::Const(_) => {}
+                                            }
                                         }
                                     }
                                 }
@@ -2125,7 +2169,10 @@ impl<'a> FunctionEmitter<'a> {
                 let unchecked = self.is_bounds_unchecked(array, index);
                 if let (Expr::Var(arr_name), true) = (array, expr_is_pure_no_assign(index) && expr_is_pure_no_assign(expr)) {
                     let arr_info = self.lookup(arr_name)?;
-                    self.encode_expr(expr)?;
+                    let imm = self.eval_const(expr).and_then(|value| value.as_i32_exact());
+                    if imm.is_none() {
+                        self.encode_expr(expr)?;
+                    }
                     let base_reg = match arr_info.loc {
                         VarLoc::Reg(r) => r,
                         _ => {
@@ -2153,7 +2200,11 @@ impl<'a> FunctionEmitter<'a> {
                         self.emit_bounds_check_reg(idx_reg, base_reg);
                         self.record_checked_bound(array, index);
                     }
-                    self.emit_sib_store(base_reg, idx_reg, Reg::Rax, &element_type);
+                    if let Some(imm) = imm {
+                        self.emit_sib_store_imm32(base_reg, idx_reg, imm, &element_type);
+                    } else {
+                        self.emit_sib_store(base_reg, idx_reg, Reg::Rax, &element_type);
+                    }
                 } else {
                     self.encode_expr(array)?;
                     self.emit_push_reg(Reg::Rax); // push array
