@@ -5000,6 +5000,46 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_recursive_inlining_preserves_unary_and_nested_call_semantics() {
+    let source = r#"
+fn incdeep(n: i32) -> i32 {
+  if n <= 0 { 0 } else { 1 + incdeep(n - 1) }
+}
+
+fn tak(x: i32, y: i32, z: i32) -> i32 {
+  if y < x {
+    tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y))
+  } else {
+    z
+  }
+}
+
+fn main() -> i32 {
+  let mut depth = 137;
+  (incdeep(depth) + tak(9, 6, 3)) & 127
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-recursive-inline-oracle");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    fn tak_ref(x: i32, y: i32, z: i32) -> i32 {
+        if y < x {
+            tak_ref(
+                tak_ref(x - 1, y, z),
+                tak_ref(y - 1, z, x),
+                tak_ref(z - 1, x, y),
+            )
+        } else {
+            z
+        }
+    }
+    assert_eq!(run_executable(&native_bin).code(), Some((137 + tak_ref(9, 6, 3)) & 127));
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
 fn native_recursive_multi_param_register_allocation_preserves_semantics() {
     let source = r#"
 fn branchy(x: i32, y: i32, z: i32) -> i32 {
