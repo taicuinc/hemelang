@@ -4842,7 +4842,7 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 }
 
-fn wasm_expr_reads_var(expr: &Expr, target: &str) -> bool {
+pub(crate) fn wasm_expr_reads_var(expr: &Expr, target: &str) -> bool {
     match expr {
         Expr::Var(name) => name == target,
         Expr::Unary(_, inner) => wasm_expr_reads_var(inner, target),
@@ -4879,7 +4879,7 @@ fn wasm_match_var_mul_const(expr: &Expr, var: &str) -> Option<i32> {
     None
 }
 
-fn wasm_match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
+pub(crate) fn wasm_match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
     let (a, b) = if let Some(a) = wasm_match_var_mul_const(expr, var) {
         (a, 0)
     } else if let Expr::Binary(op, left, right) = expr {
@@ -4920,7 +4920,7 @@ fn wasm_match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
     Some((a, b))
 }
 
-fn wasm_match_increment_by_one(expr: &Expr, var: &str) -> bool {
+pub(crate) fn wasm_match_increment_by_one(expr: &Expr, var: &str) -> bool {
     let Expr::Binary(op, left, right) = expr else {
         return false;
     };

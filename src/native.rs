@@ -8,7 +8,7 @@ use crate::artifact::{
     canonical_slot_capacity, serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path,
     EmbeddedArtifactMetadata, EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
 };
-use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, heap_scoped_functions, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, heap_scoped_functions, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, tuple_layout, type_width, wasm_expr_reads_var, wasm_match_affine_i32_step, wasm_match_increment_by_one, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -794,6 +794,28 @@ fn function_can_be_frameless(f: &Function) -> bool {
     f.params.len() <= 1 && block_is_frameless(&f.body)
 }
 
+fn native_match_accumulate_step<'x>(expr: &'x Expr, var: &str) -> Option<(AluOp, &'x Expr)> {
+    let Expr::Binary(op, left, right) = expr else {
+        return None;
+    };
+    let alu = match op.as_str() {
+        "+" => AluOp::Add,
+        "^" => AluOp::Xor,
+        _ => return None,
+    };
+    if matches!(left.as_ref(), Expr::Var(name) if name == var)
+        && !matches!(right.as_ref(), Expr::Var(name) if name == var)
+    {
+        return Some((alu, right));
+    }
+    if matches!(right.as_ref(), Expr::Var(name) if name == var)
+        && !matches!(left.as_ref(), Expr::Var(name) if name == var)
+    {
+        return Some((alu, left));
+    }
+    None
+}
+
 impl<'a> FunctionEmitter<'a> {
     fn new(
         f: &'a Function,
@@ -1124,6 +1146,13 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_rex(wide, src.is_ext(), false, dst.is_ext());
         self.buf.push(opcode);
         self.buf.push(modrm(3, src.low3(), dst.low3()));
+    }
+
+    fn emit_imul_r_imm(&mut self, dst: Reg, src: Reg, value: i32, wide: bool) {
+        self.emit_rex(wide, dst.is_ext(), false, src.is_ext());
+        self.buf.push(0x69);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+        self.emit(&i32bytes(value));
     }
 
     fn emit_alu_r_rbp(&mut self, op: AluOp, dst: Reg, disp: i32, wide: bool) {
@@ -2052,31 +2081,15 @@ impl<'a> FunctionEmitter<'a> {
                     self.checked_bounds.clear();
                     return Ok(());
                 }
+                if self.try_emit_unrolled_affine_while(cond, body)? {
+                    self.checked_bounds.clear();
+                    return Ok(());
+                }
                 if self.try_emit_bce_versioned_while(cond, body)? {
                     self.checked_bounds.clear();
                     return Ok(());
                 }
-                // Rotate simple while loops: initial check -> bottom-tested body!
-                let exit_patch = self.encode_false_jump(cond)?;
-                let body_start = self.buf.len();
-                self.loop_contexts.push(LoopContext {
-                    continue_target: None,
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                });
-                self.encode_block(body)?;
-                let cond_start = self.buf.len();
-                let ctx = self.loop_contexts.pop().unwrap();
-                for patch in ctx.continue_patches {
-                    self.patch_rel32(patch, cond_start);
-                }
-                self.encode_true_jump(cond, body_start)?;
-                let exit_target = self.buf.len();
-                self.patch_rel32(exit_patch, exit_target);
-                for patch in ctx.break_patches {
-                    self.patch_rel32(patch, exit_target);
-                }
-                self.checked_bounds.clear();
+                self.encode_normal_while_loop(cond, body)?;
             }
             Stmt::Break => {
                 if self.loop_contexts.is_empty() {
@@ -2103,6 +2116,402 @@ impl<'a> FunctionEmitter<'a> {
             }
         }
         Ok(())
+    }
+
+    fn encode_normal_while_loop(&mut self, cond: &Expr, body: &Block) -> Result<()> {
+        // Rotate simple while loops: initial check -> bottom-tested body.
+        let exit_patch = self.encode_false_jump(cond)?;
+        let body_start = self.buf.len();
+        self.loop_contexts.push(LoopContext {
+            continue_target: None,
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+        });
+        self.encode_block(body)?;
+        let cond_start = self.buf.len();
+        let ctx = self.loop_contexts.pop().unwrap();
+        for patch in ctx.continue_patches {
+            self.patch_rel32(patch, cond_start);
+        }
+        self.encode_true_jump(cond, body_start)?;
+        let exit_target = self.buf.len();
+        self.patch_rel32(exit_patch, exit_target);
+        for patch in ctx.break_patches {
+            self.patch_rel32(patch, exit_target);
+        }
+        self.checked_bounds.clear();
+        Ok(())
+    }
+
+    fn native_expr_is_pure_scalar_no_trap(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+            Expr::Var(name) => self
+                .lookup(name)
+                .map(|info| matches!(info.typ, Type::I32 | Type::I64 | Type::Bool))
+                .unwrap_or(false),
+            Expr::Unary(_, inner) => self.native_expr_is_pure_scalar_no_trap(inner),
+            Expr::Binary(op, left, right) => {
+                op != "/"
+                    && op != "%"
+                    && op != "&&"
+                    && op != "||"
+                    && self.native_expr_is_pure_scalar_no_trap(left)
+                    && self.native_expr_is_pure_scalar_no_trap(right)
+            }
+            _ => false,
+        }
+    }
+
+    // Exact affine-recurrence-aware unrolling for canonical scalar loops. The
+    // accepted shape intentionally matches the WASM optimizer: straight-line
+    // pure assignments, a final `i = i + 1`, and literal coefficients in
+    // `x = x*A + C`. Each chunk computes eight independent wrapping-i32
+    // recurrence values from the chunk base, breaking the loop-carried multiply
+    // latency chain while leaving all other assignments in source order.
+    fn try_emit_unrolled_affine_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
+        const UNROLL: usize = 8;
+
+        if self.frameless || body.len() < 2 || body.len() > 12 {
+            return Ok(false);
+        }
+        let Expr::Binary(op, left, right) = cond else {
+            return Ok(false);
+        };
+        if op != "<" {
+            return Ok(false);
+        }
+        let Expr::Var(counter) = left.as_ref() else {
+            return Ok(false);
+        };
+        let counter_info = self.lookup(counter)?;
+        if counter_info.typ != Type::I32 {
+            return Ok(false);
+        }
+
+        enum Limit {
+            Var(String, VarInfo),
+            Const(i32),
+        }
+        let limit = match right.as_ref() {
+            Expr::Var(limit_name) => {
+                if limit_name == counter {
+                    return Ok(false);
+                }
+                let info = self.lookup(limit_name)?;
+                if info.typ != Type::I32 {
+                    return Ok(false);
+                }
+                Limit::Var(limit_name.clone(), info)
+            }
+            Expr::IntLit(value) => Limit::Const(*value),
+            _ => return Ok(false),
+        };
+
+        let Stmt::Assign { name: last_name, expr: last_expr } = &body[body.len() - 1] else {
+            return Ok(false);
+        };
+        if last_name != counter || !wasm_match_increment_by_one(last_expr, counter) {
+            return Ok(false);
+        }
+
+        let inner = &body[..body.len() - 1];
+        for stmt in inner {
+            let Stmt::Assign { name, expr } = stmt else {
+                return Ok(false);
+            };
+            if name == counter || !self.native_expr_is_pure_scalar_no_trap(expr) {
+                return Ok(false);
+            }
+            if let Limit::Var(limit_name, _) = &limit {
+                if name == limit_name {
+                    return Ok(false);
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum BaseLoc {
+            Reg(Reg),
+            Slot(usize),
+        }
+
+        struct Recurrence {
+            stmt_index: usize,
+            info: VarInfo,
+            base: BaseLoc,
+            coeffs: [(i32, i32); UNROLL],
+        }
+
+        struct Reduction<'x> {
+            stmt_index: usize,
+            name: String,
+            info: VarInfo,
+            op: AluOp,
+            contribution: &'x Expr,
+            accumulator: Option<Reg>,
+            slots: Vec<usize>,
+        }
+
+        let mut recurrences = Vec::new();
+        for (idx, stmt) in inner.iter().enumerate() {
+            let Stmt::Assign { name, expr } = stmt else {
+                continue;
+            };
+            let info = self.lookup(name)?;
+            if info.typ != Type::I32 {
+                continue;
+            }
+            let Some((a, b)) = wasm_match_affine_i32_step(expr, name) else {
+                continue;
+            };
+            let used_before = inner[..idx].iter().any(|prev| {
+                let Stmt::Assign { name: prev_name, expr: prev_expr } = prev else {
+                    return true;
+                };
+                prev_name == name || wasm_expr_reads_var(prev_expr, name)
+            });
+            let written_after = inner[idx + 1..]
+                .iter()
+                .any(|next| matches!(next, Stmt::Assign { name: next_name, .. } if next_name == name));
+            if used_before || written_after {
+                continue;
+            }
+
+            let mut coeffs = [(0i32, 0i32); UNROLL];
+            let mut ak = a;
+            let mut bk = b;
+            for slot in &mut coeffs {
+                *slot = (ak, bk);
+                ak = ak.wrapping_mul(a);
+                bk = bk.wrapping_mul(a).wrapping_add(b);
+            }
+            recurrences.push(Recurrence {
+                stmt_index: idx,
+                info,
+                base: BaseLoc::Slot(usize::MAX),
+                coeffs,
+            });
+        }
+        if recurrences.is_empty() {
+            return Ok(false);
+        }
+
+        let mut available_base_regs: Vec<Reg> = [Reg::Rbx, Reg::R12, Reg::R13, Reg::R14]
+            .into_iter()
+            .filter(|reg| !self.plan.used_callee_saved.contains(reg))
+            .collect();
+        let mut used_base_regs = Vec::new();
+        for rec in &mut recurrences {
+            if let Some(reg) = available_base_regs.pop() {
+                rec.base = BaseLoc::Reg(reg);
+                used_base_regs.push(reg);
+            } else {
+                rec.base = BaseLoc::Slot(self.alloc_raw_slot());
+            }
+        }
+
+        // Reassociate simple wrapping-i32 `acc = acc + contribution` and
+        // bitwise `acc = acc ^ contribution` reductions within each chunk.
+        // Both operations are associative and commutative in Heme's exact
+        // fixed-width semantics. This is only applied when the accumulator is
+        // not otherwise read or written in the iteration, so delaying the
+        // accumulator update to the end of the chunk is unobservable.
+        let mut reduction_candidates = Vec::new();
+        for (idx, stmt) in inner.iter().enumerate() {
+            let Stmt::Assign { name, expr } = stmt else {
+                continue;
+            };
+            let info = self.lookup(name)?;
+            if info.typ != Type::I32 {
+                continue;
+            }
+            if let Some((op, contribution)) = native_match_accumulate_step(expr, name) {
+                reduction_candidates.push((idx, name.clone(), info, op, contribution));
+            }
+        }
+        let candidate_names: HashSet<String> = reduction_candidates
+            .iter()
+            .map(|(_, name, _, _, _)| name.clone())
+            .collect();
+        let mut reductions: Vec<Reduction> = Vec::new();
+        'candidates: for (idx, name, info, op, contribution) in reduction_candidates {
+            if candidate_names
+                .iter()
+                .any(|candidate| wasm_expr_reads_var(contribution, candidate.as_str()))
+            {
+                continue;
+            }
+            for (other_idx, other_stmt) in inner.iter().enumerate() {
+                if other_idx == idx {
+                    continue;
+                }
+                let Stmt::Assign { name: other_name, expr: other_expr } = other_stmt else {
+                    continue 'candidates;
+                };
+                if other_name == &name || wasm_expr_reads_var(other_expr, &name) {
+                    continue 'candidates;
+                }
+            }
+            let accumulator = if let Some(reg) = available_base_regs.pop() {
+                used_base_regs.push(reg);
+                Some(reg)
+            } else {
+                None
+            };
+            let slots = if accumulator.is_some() {
+                Vec::new()
+            } else {
+                (0..UNROLL).map(|_| self.alloc_raw_slot()).collect()
+            };
+            reductions.push(Reduction {
+                stmt_index: idx,
+                name,
+                info,
+                op,
+                contribution,
+                accumulator,
+                slots,
+            });
+        }
+
+        let counter_read_in_inner = inner.iter().enumerate().any(|(idx, stmt)| {
+            if recurrences.iter().any(|rec| rec.stmt_index == idx) {
+                return false;
+            }
+            matches!(stmt, Stmt::Assign { expr, .. } if wasm_expr_reads_var(expr, counter))
+        });
+
+        let cur_slot = self.alloc_raw_slot();
+        let limit_minus_slot = self.alloc_raw_slot();
+        let cur_disp = Self::slot_disp(cur_slot);
+        let limit_minus_disp = Self::slot_disp(limit_minus_slot);
+
+        // These callee-saved registers are not assigned to variables by the
+        // register plan. Preserve the caller's values across the optimized
+        // loop, then use them as chunk-invariant recurrence bases and
+        // reduction accumulators.
+        for reg in &used_base_regs {
+            self.emit_push_reg(*reg);
+        }
+
+        // Signed 64-bit loop control mirrors the WASM implementation. The
+        // endpoints are exact sign extensions of i32 values, so `limit - 8`
+        // cannot overflow here even when the i32 loop itself wraps.
+        self.load_var_to_reg(&counter_info, Reg::Rax);
+        self.emit_movsxd_rr(Reg::Rax, Reg::Rax);
+        self.emit_mov_rbp_r(cur_disp, Reg::Rax, true);
+        match &limit {
+            Limit::Var(_, info) => self.load_var_to_reg(info, Reg::Rax),
+            Limit::Const(value) => self.mov_rax_imm(*value),
+        }
+        self.emit_movsxd_rr(Reg::Rax, Reg::Rax);
+        self.emit_mov_r_imm(Reg::Rdx, UNROLL as i64, true);
+        self.emit_alu_rr(AluOp::Sub, Reg::Rax, Reg::Rdx, true);
+        self.emit_mov_rbp_r(limit_minus_disp, Reg::Rax, true);
+
+        self.emit_mov_r_rbp(Reg::Rax, cur_disp, true);
+        self.emit_mov_r_rbp(Reg::Rdx, limit_minus_disp, true);
+        self.emit_alu_rr(AluOp::Cmp, Reg::Rax, Reg::Rdx, true);
+        let skip_unrolled_patch = self.emit_jcc32(0x8f); // jg: fewer than UNROLL signed iterations remain
+        let unrolled_start = self.buf.len();
+
+        for rec in &recurrences {
+            self.load_var_to_reg(&rec.info, Reg::Rax);
+            match rec.base {
+                BaseLoc::Reg(reg) => self.emit_mov_rr(reg, Reg::Rax, false),
+                BaseLoc::Slot(slot) => self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true),
+            }
+        }
+        for red in &reductions {
+            if let Some(reg) = red.accumulator {
+                self.emit_mov_r_imm(reg, 0, false);
+            }
+        }
+
+        for step in 0..UNROLL {
+            if counter_read_in_inner {
+                self.emit_mov_r_rbp(Reg::Rax, cur_disp, true);
+                if step != 0 {
+                    self.emit_alu_r_imm(AluOp::Add, Reg::Rax, step as i32, false);
+                }
+                self.store_reg_to_var(&counter_info, Reg::Rax);
+            }
+            for (idx, stmt) in inner.iter().enumerate() {
+                if let Some(red) = reductions.iter().find(|red| red.stmt_index == idx) {
+                    self.encode_expr(red.contribution)?;
+                    if let Some(reg) = red.accumulator {
+                        self.emit_alu_rr(red.op, reg, Reg::Rax, false);
+                    } else {
+                        self.emit_mov_rbp_r(Self::slot_disp(red.slots[step]), Reg::Rax, true);
+                    }
+                } else if let Some(rec) = recurrences.iter().find(|rec| rec.stmt_index == idx) {
+                    let (ak, bk) = rec.coeffs[step];
+                    if let VarLoc::Reg(target) = rec.info.loc {
+                        match rec.base {
+                            BaseLoc::Reg(reg) => self.emit_imul_r_imm(target, reg, ak, false),
+                            BaseLoc::Slot(slot) => {
+                                self.emit_mov_r_rbp(target, Self::slot_disp(slot), true);
+                                self.emit_imul_r_imm(target, target, ak, false);
+                            }
+                        }
+                        if bk != 0 {
+                            self.emit_alu_r_imm(AluOp::Add, target, bk, false);
+                        }
+                    } else {
+                        match rec.base {
+                            BaseLoc::Reg(reg) => self.emit_imul_r_imm(Reg::Rax, reg, ak, false),
+                            BaseLoc::Slot(slot) => {
+                                self.emit_mov_r_rbp(Reg::Rax, Self::slot_disp(slot), true);
+                                self.emit_imul_r_imm(Reg::Rax, Reg::Rax, ak, false);
+                            }
+                        }
+                        if bk != 0 {
+                            self.emit_alu_r_imm(AluOp::Add, Reg::Rax, bk, false);
+                        }
+                        self.store_reg_to_var(&rec.info, Reg::Rax);
+                    }
+                } else {
+                    self.encode_stmt(stmt)?;
+                }
+            }
+        }
+
+        for red in &reductions {
+            if let Some(reg) = red.accumulator {
+                self.load_var_to_reg(&red.info, Reg::Rax);
+                self.emit_alu_rr(red.op, Reg::Rax, reg, false);
+            } else {
+                self.emit_mov_r_rbp(Reg::Rax, Self::slot_disp(red.slots[0]), true);
+                for slot in &red.slots[1..] {
+                    self.emit_alu_r_rbp(red.op, Reg::Rax, Self::slot_disp(*slot), false);
+                }
+                self.load_var_to_reg(&red.info, Reg::Rdx);
+                self.emit_alu_rr(red.op, Reg::Rax, Reg::Rdx, false);
+            }
+            self.store_reg_to_var(&red.info, Reg::Rax);
+            self.invalidate_checked_var(&red.name);
+        }
+
+        self.emit_mov_r_rbp(Reg::Rax, cur_disp, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, UNROLL as i32, true);
+        self.emit_mov_rbp_r(cur_disp, Reg::Rax, true);
+        self.emit_mov_r_rbp(Reg::Rdx, limit_minus_disp, true);
+        self.emit_alu_rr(AluOp::Cmp, Reg::Rax, Reg::Rdx, true);
+        self.emit(&[0x0f, 0x8e]); // jle unrolled_start
+        let back = unrolled_start as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(back));
+
+        let unrolled_done = self.buf.len();
+        self.patch_rel32(skip_unrolled_patch, unrolled_done);
+        for reg in used_base_regs.iter().rev() {
+            self.emit_pop_reg(*reg);
+        }
+        self.emit_mov_r_rbp(Reg::Rax, cur_disp, true);
+        self.store_reg_to_var(&counter_info, Reg::Rax);
+
+        self.encode_normal_while_loop(cond, body)?;
+        Ok(true)
     }
 
     fn try_emit_bce_versioned_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
