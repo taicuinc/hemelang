@@ -4961,6 +4961,118 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_immediate_indexed_stores_preserve_semantics_and_bounds() {
+    let source = r#"
+fn main() -> i32 {
+  let mut xs = array(4, 0);
+  let mut ys = array(2, 0i64);
+  xs[0] = -17;
+  xs[1] = 31;
+  xs[2] = 123456;
+  ys[0] = -17i64;
+  ys[1] = 123456789i64;
+  (xs[0] + xs[1] + xs[2] + i32(ys[0] + ys[1])) & 127
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-immediate-indexed-stores");
+    write_native_executable(&module, &native_bin).unwrap();
+    let expected = (-17i32).wrapping_add(31).wrapping_add(123456).wrapping_add((-17i64).wrapping_add(123456789) as i32) & 127;
+    assert_eq!(run_executable(&native_bin).code(), Some(expected));
+    let _ = fs::remove_file(&native_bin);
+
+    let trap_source = r#"
+fn main() -> i32 {
+  let mut xs = array(1, 0);
+  xs[2] = 0;
+  0
+}
+"#;
+    let module = parse(trap_source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-immediate-indexed-store-trap");
+    write_native_executable(&module, &native_bin).unwrap();
+    let status = run_executable(&native_bin);
+    let _ = fs::remove_file(&native_bin);
+    assert_eq!(status.code(), None, "expected bounds trap (signal), got {status:?}");
+}
+
+#[test]
+fn native_inplace_variable_arithmetic_preserves_wrapping_semantics() {
+    let source = "\
+fn parse_i32(s: str) -> i32 {
+  let n = len(s);
+  let mut i = 0;
+  let mut neg = false;
+  if n > 0 && s[0] == 45 { neg = true; i = 1; } else { neg = false; };
+  let mut acc = 0;
+  while i < n { acc = acc * 10 + (s[i] - 48); i = i + 1; }
+  if neg { 0 - acc } else { acc }
+}
+
+fn calc(a: i32, b: i32, n: i32) -> i32 {
+  let mut x = a;
+  let mut x64 = i64(a) + 1099511627776i64;
+  let y64 = i64(b) - 1099511627776i64;
+  let mut i = 0;
+  while i < n {
+    x = x + b;
+    x = x * b;
+    x = x ^ b;
+    x = x - b;
+    x = x | b;
+    x64 = x64 + y64;
+    x64 = x64 * y64;
+    x64 = x64 ^ y64;
+    x64 = x64 - y64;
+    x64 = x64 | y64;
+    i = i + 1;
+  }
+  (x ^ i32(x64)) & 127
+}
+
+fn main() -> i32 with args {
+  calc(parse_i32(arg(1)), parse_i32(arg(2)), parse_i32(arg(3)))
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-inplace-variable-arithmetic");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    let reference = |a: i32, b: i32, n: i32| -> i32 {
+        let mut x = a;
+        let mut x64 = (a as i64).wrapping_add(1099511627776);
+        let y64 = (b as i64).wrapping_sub(1099511627776);
+        for _ in 0..n.max(0) {
+            x = x.wrapping_add(b);
+            x = x.wrapping_mul(b);
+            x ^= b;
+            x = x.wrapping_sub(b);
+            x |= b;
+            x64 = x64.wrapping_add(y64);
+            x64 = x64.wrapping_mul(y64);
+            x64 ^= y64;
+            x64 = x64.wrapping_sub(y64);
+            x64 |= y64;
+        }
+        (x ^ (x64 as i32)) & 127
+    };
+    for (a, b, n) in [(0, 1, 0), (3, 5, 4), (-123456789, 65537, 5), (i32::MAX, -17, 3), (i32::MIN + 1, 31, 2)] {
+        let aa = a.to_string();
+        let bb = b.to_string();
+        let nn = n.to_string();
+        let status = run_executable_with_args(
+            &native_bin,
+            &[std::ffi::OsStr::new(&aa), std::ffi::OsStr::new(&bb), std::ffi::OsStr::new(&nn)],
+        );
+        assert_eq!(status.code(), Some(reference(a, b, n)), "a={a} b={b} n={n}");
+    }
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
 fn native_bitwise_zero_identity_preserves_strict_evaluation() {
     for (idx, source) in [
         r#"
