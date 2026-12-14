@@ -3008,6 +3008,12 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn i64_const(value: i64) -> Vec<u8> {
+        let mut out = vec![0x42];
+        out.extend(sleb(value));
+        out
+    }
+
     fn i32_load(offset: u32) -> Vec<u8> {
         let mut out = vec![0x28];
         out.extend(uleb(0));
@@ -4075,6 +4081,163 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    // Exact wrapping-i32 closed form for the canonical loop
+    // `while i < limit { acc = acc + i; i = i + 1; }`.
+    // The signed 64-bit recurrence count is exact for every wrapping start/limit
+    // pair (at most 2^32 - 1 iterations), and multiplication modulo 2^32 makes the
+    // low 32 bits of the closed form identical to the loop's wrapping sum.
+    fn try_encode_arithmetic_progression_while(&mut self, cond: &Expr, body: &Block) -> Option<Vec<u8>> {
+        if body.len() != 2 {
+            return None;
+        }
+        let Expr::Binary(op, left, right) = cond else {
+            return None;
+        };
+        if op != "<" {
+            return None;
+        }
+        let Expr::Var(counter) = left.as_ref() else {
+            return None;
+        };
+        let (counter_index, counter_type, _) = self.lookup(counter);
+        if counter_type != Type::I32 {
+            return None;
+        }
+
+        enum Limit {
+            Var(String, usize),
+            Const(i32),
+        }
+        let limit = match right.as_ref() {
+            Expr::Var(limit_name) => {
+                if limit_name == counter {
+                    return None;
+                }
+                let (index, typ, _) = self.lookup(limit_name);
+                if typ != Type::I32 {
+                    return None;
+                }
+                Limit::Var(limit_name.clone(), index)
+            }
+            Expr::IntLit(value) => Limit::Const(*value),
+            _ => return None,
+        };
+
+        let Stmt::Assign { name: acc_name, expr: acc_expr } = &body[0] else {
+            return None;
+        };
+        let Stmt::Assign { name: inc_name, expr: inc_expr } = &body[1] else {
+            return None;
+        };
+        if inc_name != counter || acc_name == counter {
+            return None;
+        }
+        if let Limit::Var(limit_name, _) = &limit {
+            if acc_name == limit_name {
+                return None;
+            }
+        }
+        let (acc_index, acc_type, _) = self.lookup(acc_name);
+        if acc_type != Type::I32 {
+            return None;
+        }
+
+        let acc_matches = matches!(
+            acc_expr,
+            Expr::Binary(op, lhs, rhs)
+                if op == "+"
+                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == acc_name)
+                        && matches!(rhs.as_ref(), Expr::Var(b) if b == counter))
+                        || (matches!(lhs.as_ref(), Expr::Var(b) if b == counter)
+                            && matches!(rhs.as_ref(), Expr::Var(a) if a == acc_name)))
+        );
+        let inc_matches = matches!(
+            inc_expr,
+            Expr::Binary(op, lhs, rhs)
+                if op == "+"
+                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == counter)
+                        && matches!(rhs.as_ref(), Expr::IntLit(1)))
+                        || (matches!(lhs.as_ref(), Expr::IntLit(1))
+                            && matches!(rhs.as_ref(), Expr::Var(a) if a == counter)))
+        );
+        if !acc_matches || !inc_matches {
+            return None;
+        }
+
+        let i64_temp = self.alloc_typed_temp(&Type::I64);
+        let limit64_temp = self.alloc_typed_temp(&Type::I64);
+        let count_temp = self.alloc_typed_temp(&Type::I64);
+        let sum_temp = self.alloc_typed_temp(&Type::I64);
+        let triangular_temp = self.alloc_typed_temp(&Type::I64);
+
+        let mut out = vec![0x02, 0x40]; // block void
+        out.extend(self.encode_expr(cond));
+        out.extend([0x45, 0x0d, 0x00]); // i32.eqz; br_if done
+
+        out.extend(Self::local_get(counter_index));
+        out.push(0xac); // i64.extend_i32_s
+        out.extend(Self::local_set(i64_temp));
+        match &limit {
+            Limit::Var(_, index) => out.extend(Self::local_get(*index)),
+            Limit::Const(value) => out.extend(Self::i32_const(*value)),
+        }
+        out.push(0xac); // i64.extend_i32_s
+        out.extend(Self::local_set(limit64_temp));
+
+        // count = limit - i (exact in signed i64 for every i32 pair)
+        out.extend(Self::local_get(limit64_temp));
+        out.extend(Self::local_get(i64_temp));
+        out.push(0x7d); // i64.sub
+        out.extend(Self::local_set(count_temp));
+
+        // sum = count * i (low bits are correct modulo 2^32)
+        out.extend(Self::local_get(count_temp));
+        out.extend(Self::local_get(i64_temp));
+        out.push(0x7e); // i64.mul
+        out.extend(Self::local_set(sum_temp));
+
+        // triangular = count * (count - 1) / 2, divided before multiplication so
+        // the mathematical quotient is exact; low bits remain correct modulo 2^32.
+        out.extend(Self::local_get(count_temp));
+        out.extend(Self::i64_const(1));
+        out.push(0x83); // i64.and
+        out.push(0x50); // i64.eqz (even)
+        out.extend([0x04, 0x7e]); // if (result i64)
+        out.extend(Self::local_get(count_temp));
+        out.extend(Self::i64_const(1));
+        out.push(0x88); // i64.shr_u
+        out.extend(Self::local_get(count_temp));
+        out.extend(Self::i64_const(1));
+        out.push(0x7d); // i64.sub
+        out.push(0x7e); // i64.mul
+        out.push(0x05); // else
+        out.extend(Self::local_get(count_temp));
+        out.extend(Self::local_get(count_temp));
+        out.extend(Self::i64_const(1));
+        out.push(0x7d); // i64.sub
+        out.extend(Self::i64_const(1));
+        out.push(0x88); // i64.shr_u
+        out.push(0x7e); // i64.mul
+        out.push(0x0b); // end if
+        out.extend(Self::local_set(triangular_temp));
+
+        out.extend(Self::local_get(sum_temp));
+        out.extend(Self::local_get(triangular_temp));
+        out.push(0x7c); // i64.add
+        out.push(0xa7); // i32.wrap_i64
+        out.extend(Self::local_get(acc_index));
+        out.push(0x6a); // i32.add (wrapping)
+        out.extend(Self::local_set(acc_index));
+
+        match &limit {
+            Limit::Var(_, index) => out.extend(Self::local_get(*index)),
+            Limit::Const(value) => out.extend(Self::i32_const(*value)),
+        }
+        out.extend(Self::local_set(counter_index));
+        out.push(0x0b); // end block
+        Some(out)
+    }
+
     fn encode_stmt(&mut self, stmt: &Stmt) -> Vec<u8> {
         match stmt {
             Stmt::Let { name, expr, mutable, .. } => {
@@ -4132,6 +4295,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Stmt::While { cond, body } => {
+                if let Some(fast) = self.try_encode_arithmetic_progression_while(cond, body) {
+                    return fast;
+                }
                 let mut out = vec![0x02, 0x40, 0x03, 0x40];
                 out.extend(self.encode_expr(cond));
                 out.extend([0x45, 0x0d, 0x01]);
