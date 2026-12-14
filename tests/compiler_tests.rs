@@ -3251,6 +3251,163 @@ fn main() -> i32 with args, fs, console {
     let _ = fs::remove_file(&parity_bin);
 }
 
+#[test]
+fn self_hosted_native_memoization_handles_nested_and_colliding_calls() {
+    let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&module).unwrap();
+    let stage1 = temp_path("heme-memo-stage1");
+    write_native_executable(&module, &stage1).unwrap();
+
+    let stage2 = temp_path("heme-memo-stage2");
+    assert_eq!(
+        run_executable_with_args(
+            &stage1,
+            &[
+                std::ffi::OsStr::new("selfhost/compiler_driver.heme"),
+                stage2.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+
+    let input = temp_path("memo-nested-input.heme");
+    let output = temp_path("memo-nested-output");
+
+    let cases = [
+        (
+            "nested_same_arg_i32",
+            "fn g(x: i32) -> i32 { x + 10 }\n\
+             fn f(x: i32) -> i32 { g(x) + 1 }\n\
+             fn main() -> i32 {\n\
+               let a = f(5);\n\
+               let b = g(5);\n\
+               let c = f(5);\n\
+               if a == 16 && b == 15 && c == 16 { 42 } else { b }\n\
+             }\n",
+            42,
+        ),
+        (
+            "nested_three_level_same_arg_i32",
+            "fn h(x: i32) -> i32 { x * 2 }\n\
+             fn g(x: i32) -> i32 { h(x) + 3 }\n\
+             fn f(x: i32) -> i32 { g(x) + 5 }\n\
+             fn main() -> i32 {\n\
+               let a = f(7);\n\
+               let b = h(7);\n\
+               let c = g(7);\n\
+               let d = f(7);\n\
+               if a == 22 && b == 14 && c == 17 && d == 22 { 42 } else { 1 }\n\
+             }\n",
+            42,
+        ),
+        (
+            "same_function_slot_collision_mod_1024",
+            "fn f(x: i32) -> i32 {\n\
+               if x < 1024 { x + 1 } else { f(x - 1024) + 10 }\n\
+             }\n\
+             fn main() -> i32 {\n\
+               let a = f(1029);\n\
+               let b = f(5);\n\
+               let c = f(1029);\n\
+               if a == 16 && b == 6 && c == 16 { 42 } else { b }\n\
+             }\n",
+            42,
+        ),
+        (
+            "cross_function_pigeonhole_slot_collision",
+            "fn g(y: i32) -> i32 { y * 3 + 1 }\n\
+             fn f(x: i32) -> i32 {\n\
+               let mut acc = 0;\n\
+               let mut i = 0;\n\
+               while i < 1024 {\n\
+                 acc = acc + g(i);\n\
+                 i = i + 1;\n\
+               }\n\
+               acc + x\n\
+             }\n\
+             fn main() -> i32 {\n\
+               let a = f(7);\n\
+               let mut ok = 1;\n\
+               let mut i = 0;\n\
+               while i < 1024 {\n\
+                 if g(i) != i * 3 + 1 { ok = 0; } else { };\n\
+                 i = i + 1;\n\
+               }\n\
+               if ok == 1 && a == f(7) { 42 } else { 1 }\n\
+             }\n",
+            42,
+        ),
+        (
+            "nested_same_arg_and_colliding_i64",
+            "fn g64(x: i64) -> i64 { x + 100i64 }\n\
+             fn f64(x: i64) -> i64 { g64(x) + 1i64 }\n\
+             fn step64(x: i64) -> i64 {\n\
+               if x < 1024i64 { x + 2i64 } else { step64(x - 1024i64) + 10i64 }\n\
+             }\n\
+             fn main() -> i32 {\n\
+               let key = 4294967301i64;\n\
+               let a = f64(key);\n\
+               let b = g64(key);\n\
+               let c = step64(1029i64);\n\
+               let d = step64(5i64);\n\
+               if a == 4294967402i64 && b == 4294967401i64 && c == 17i64 && d == 7i64 { 42 } else { 1 }\n\
+             }\n",
+            42,
+        ),
+        (
+            "nested_same_arg_bool",
+            "fn gb(x: bool) -> bool { !x }\n\
+             fn fb(x: bool) -> bool { !gb(x) }\n\
+             fn main() -> i32 {\n\
+               let a = fb(true);\n\
+               let b = gb(true);\n\
+               let c = fb(false);\n\
+               let d = gb(false);\n\
+               if a && !b && !c && d { 42 } else { 1 }\n\
+             }\n",
+            42,
+        ),
+        (
+            "nested_wrapping_i32",
+            "fn gw(x: i32) -> i32 { x + 1 }\n\
+             fn fw(x: i32) -> i32 { gw(x) + 1 }\n\
+             fn main() -> i32 {\n\
+               let a = fw(2147483647);\n\
+               let b = gw(2147483647);\n\
+               if a == -2147483647 && b == -2147483648 { 42 } else { 1 }\n\
+             }\n",
+            42,
+        ),
+        (
+            "nested_memoized_recursive_fib",
+            "fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\
+             fn fib_plus(n: i32) -> i32 { fib(n) + 1 }\n\
+             fn main() -> i32 {\n\
+               let a = fib_plus(40);\n\
+               let b = fib(40);\n\
+               if a == 102334156 && b == 102334155 { 42 } else { 1 }\n\
+             }\n",
+            42,
+        ),
+    ];
+
+    for (compiler_name, compiler) in [("stage1", &stage1), ("stage2", &stage2)] {
+        for (name, source, expected) in cases {
+            fs::write(&input, source).unwrap();
+            let status = run_executable_with_args(compiler, &[input.as_os_str(), output.as_os_str()]);
+            assert_eq!(status.code(), Some(0), "{compiler_name} failed to compile {name}");
+            let actual = run_executable(&output).code();
+            assert_eq!(actual, Some(expected), "{compiler_name} miscompiled {name}");
+        }
+    }
+
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage2);
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&output);
+}
+
 fn run_command_output(path: &PathBuf, args: &[&str]) -> Output {
     for attempt in 0..50 {
         match Command::new(path).args(args).output() {
