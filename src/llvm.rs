@@ -2179,8 +2179,29 @@ fn block_has_tail_self_call(block: &Block, fn_name: &str, arity: usize, in_tail:
     false
 }
 
+fn is_llvm_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i32"
+            | "i64"
+            | "tuple"
+            | "array"
+            | "byte_string"
+            | "bytepack"
+            | "read_file"
+            | "write_file"
+            | "len"
+            | "arg_count"
+            | "arg"
+            | "print"
+            | "concat"
+            | "substring"
+    )
+}
+
 fn tail_recursion_candidate(function: &Function) -> bool {
     function.name != "main"
+        && !is_llvm_builtin_name(&function.name)
         && !function
             .params
             .iter()
@@ -2289,6 +2310,7 @@ fn scan_block_recursion(
 
 fn recursive_inline_depth(function: &Function) -> usize {
     if function.name == "main"
+        || is_llvm_builtin_name(&function.name)
         || function
             .params
             .iter()

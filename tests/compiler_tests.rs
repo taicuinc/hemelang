@@ -4353,6 +4353,14 @@ fn find_tail(n: i32, target: i32) -> i32 {
   }
 }
 
+fn len(x: i32) -> i32 {
+  if x == 0 {
+    len(\"abc\")
+  } else {
+    x
+  }
+}
+
 fn main() -> i32 {
   let s = sum_tail(200000, 0);
   let g = gcd_swap(1071, 462);
