@@ -1,0 +1,462 @@
+import "lib/cli";
+
+# hjq: streaming NDJSON select/project subset written in Heme.
+# Supported benchmark core:
+#   select(.FIELD >= INT) | {key: .nested.field, shorthand, ...}
+# Input is valid compact or whitespace-containing NDJSON. Full jq grammar,
+# floating-point normalization, escaped key decoding, arrays, and Unicode string
+# canonicalization are outside this first slice.
+
+fn hjq_is_ws(ch: i32) -> bool {
+  ch == 32 || ch == 9 || ch == 13 || ch == 10
+}
+
+fn hjq_trim(text: str) -> str {
+  let mut start = 0;
+  let mut finish = len(text);
+  while start < finish && hjq_is_ws(text[start]) { start = start + 1; }
+  while finish > start && hjq_is_ws(text[finish - 1]) { finish = finish - 1; }
+  substring(text, start, finish - start)
+}
+
+fn hjq_parse_i64(text: str) -> i64 {
+  let mut index = 0;
+  let mut sign = 1i64;
+  let mut value = 0i64;
+  if len(text) > 0 && text[0] == 45 {
+    sign = 0i64 - 1i64;
+    index = 1;
+  } else {};
+  while index < len(text) && text[index] >= 48 && text[index] <= 57 {
+    value = value * 10i64 + i64(text[index] - 48);
+    index = index + 1;
+  }
+  sign * value
+}
+
+fn hjq_skip_ws(data: str, start: i32, end: i32) -> i32 {
+  let mut pos = start;
+  while pos < end && hjq_is_ws(data[pos]) { pos = pos + 1; }
+  pos
+}
+
+fn hjq_scan_string(data: str, start: i32, end: i32) -> i32 {
+  let mut pos = start + 1;
+  let mut escaped = false;
+  let mut result = 0 - 1;
+  while result < 0 && pos < end {
+    let ch = data[pos];
+    if escaped {
+      escaped = false;
+    } else {
+      if ch == 92 { escaped = true; } else {
+        if ch == 34 { result = pos + 1; } else {};
+      };
+    };
+    pos = pos + 1;
+  }
+  result
+}
+
+fn hjq_skip_value(data: str, start: i32, end: i32) -> i32 {
+  let pos0 = hjq_skip_ws(data, start, end);
+  if pos0 >= end {
+    end
+  } else {
+    let ch = data[pos0];
+    if ch == 34 {
+      let scanned = hjq_scan_string(data, pos0, end);
+      if scanned < 0 { end } else { scanned }
+    } else {
+      if ch == 123 || ch == 91 {
+        let mut depth = 0;
+        let mut pos = pos0;
+        let mut done = false;
+        while !done && pos < end {
+          let c = data[pos];
+          if c == 34 {
+            let scanned = hjq_scan_string(data, pos, end);
+            pos = if scanned < 0 { end } else { scanned };
+          } else {
+            if c == 123 || c == 91 { depth = depth + 1; } else {
+              if c == 125 || c == 93 {
+                depth = depth - 1;
+                if depth == 0 {
+                  done = true;
+                  pos = pos + 1;
+                } else {};
+              } else {};
+            };
+            if !done { pos = pos + 1; } else {};
+          };
+        }
+        pos
+      } else {
+        let mut pos = pos0;
+        while pos < end && data[pos] != 44 && data[pos] != 125 && data[pos] != 93 && !hjq_is_ws(data[pos]) {
+          pos = pos + 1;
+        }
+        pos
+      }
+    }
+  }
+}
+
+fn hjq_range_equals(data: str, start: i32, finish: i32, text: str) -> bool {
+  if finish - start != len(text) {
+    false
+  } else {
+    let mut index = 0;
+    let mut same = true;
+    while same && index < len(text) {
+      if data[start + index] != text[index] { same = false; } else {};
+      index = index + 1;
+    }
+    same
+  }
+}
+
+fn hjq_pack_range(start: i32, finish: i32) -> i64 {
+  i64(start) + i64(finish) * 4294967296i64
+}
+
+fn hjq_unpack_start(packed: i64) -> i32 {
+  i32(packed % 4294967296i64)
+}
+
+fn hjq_unpack_end(packed: i64) -> i32 {
+  i32(packed / 4294967296i64)
+}
+
+fn hjq_find_key(data: str, objstart: i32, objend: i32, key: str) -> i64 {
+  let mut pos = hjq_skip_ws(data, objstart, objend);
+  if pos >= objend || data[pos] != 123 {
+    0i64 - 1i64
+  } else {
+    pos = pos + 1;
+    let mut depth = 1;
+    let mut result = 0i64 - 1i64;
+    while result < 0i64 && depth > 0 && pos < objend {
+      let ch = data[pos];
+      if ch == 34 {
+        let keyend = hjq_scan_string(data, pos, objend);
+        if keyend < 0 {
+          pos = objend;
+        } else {
+          if depth == 1 {
+            let after = hjq_skip_ws(data, keyend, objend);
+            if after < objend && data[after] == 58 {
+              let vstart = hjq_skip_ws(data, after + 1, objend);
+              let vend = hjq_skip_value(data, vstart, objend);
+              if hjq_range_equals(data, pos + 1, keyend - 1, key) {
+                result = hjq_pack_range(vstart, vend);
+              } else {};
+              pos = vend;
+            } else {
+              pos = keyend;
+            };
+          } else {
+            pos = keyend;
+          };
+        };
+      } else {
+        if ch == 123 || ch == 91 { depth = depth + 1; } else {
+          if ch == 125 || ch == 93 { depth = depth - 1; } else {};
+        };
+        pos = pos + 1;
+      };
+    }
+    result
+  }
+}
+
+fn hjq_resolve(data: str, start: i32, finish: i32, key1: str, key2: str) -> i64 {
+  let first = hjq_find_key(data, start, finish, key1);
+  if first < 0i64 {
+    first
+  } else {
+    if len(key2) == 0 {
+      first
+    } else {
+      hjq_find_key(data, hjq_unpack_start(first), hjq_unpack_end(first), key2)
+    }
+  }
+}
+
+fn hjq_json_int(data: str, packed: i64) -> i64 {
+  if packed < 0i64 {
+    0i64
+  } else {
+    let start = hjq_unpack_start(packed);
+    let finish = hjq_unpack_end(packed);
+    let mut pos = start;
+    let mut sign = 1i64;
+    let mut value = 0i64;
+    if pos < finish && data[pos] == 45 {
+      sign = 0i64 - 1i64;
+      pos = pos + 1;
+    } else {};
+    while pos < finish && data[pos] >= 48 && data[pos] <= 57 {
+      value = value * 10i64 + i64(data[pos] - 48);
+      pos = pos + 1;
+    }
+    sign * value
+  }
+}
+
+fn hjq_parse_select(program: str, field: [mut str]) -> i64 {
+  let prefix = str_find(program, "select(.", 0);
+  let ge = str_find(program, ">=", 0);
+  if prefix < 0 || ge < 0 {
+    0i64 - 1i64
+  } else {
+    let close = str_find(program, ")", ge);
+    if close < 0 {
+      0i64 - 1i64
+    } else {
+      let mut f = field;
+      f[0] = hjq_trim(substring(program, prefix + 8, ge - prefix - 8));
+      hjq_parse_i64(hjq_trim(substring(program, ge + 2, close - ge - 2)))
+    }
+  }
+}
+
+fn hjq_split_path(path: str, first: [mut str], second: [mut str], index: i32) -> unit {
+  let mut f = first;
+  let mut s = second;
+  let dot = str_find(path, ".", 0);
+  if dot < 0 {
+    f[index] = path;
+    s[index] = "";
+  } else {
+    f[index] = substring(path, 0, dot);
+    s[index] = substring(path, dot + 1, len(path) - dot - 1);
+  };
+}
+
+fn hjq_parse_projection(program: str, keys: [mut str], firsts: [mut str], seconds: [mut str]) -> i32 {
+  let open = str_find(program, "{", 0);
+  let close = str_find(program, "}", open);
+  if open < 0 || close < 0 {
+    0
+  } else {
+    let content = substring(program, open + 1, close - open - 1);
+    let mut k = keys;
+    let mut f = firsts;
+    let mut s = seconds;
+    let mut count = 0;
+    let mut start = 0;
+    let mut done = false;
+    while !done && count < 16 {
+      let mut finish = start;
+      while finish < len(content) && content[finish] != 44 { finish = finish + 1; }
+      let item = hjq_trim(substring(content, start, finish - start));
+      if len(item) > 0 {
+        let colon = str_find(item, ":", 0);
+        if colon >= 0 {
+          k[count] = hjq_trim(substring(item, 0, colon));
+          let source0 = hjq_trim(substring(item, colon + 1, len(item) - colon - 1));
+          let source = if len(source0) > 0 && source0[0] == 46 { substring(source0, 1, len(source0) - 1) } else { source0 };
+          hjq_split_path(source, f, s, count);
+        } else {
+          k[count] = item;
+          hjq_split_path(item, f, s, count);
+        };
+        count = count + 1;
+      } else {};
+      if finish >= len(content) { done = true; } else { start = finish + 1; };
+    }
+    count
+  }
+}
+
+fn hjq_out_byte(shared: ptr, base: i64, pos: i64, limit: i64, byte: i32) -> i32 with memory {
+  if pos >= limit {
+    90
+  } else {
+    sys_ptr_write_byte(shared, base + pos, byte);
+    0
+  }
+}
+
+fn hjq_out_str(shared: ptr, base: i64, pos: i64, limit: i64, text: str, start: i32, count: i32) -> i32 with memory {
+  if pos + i64(count) > limit {
+    90
+  } else {
+    sys_ptr_write_str_range(shared, base + pos, text, start, count);
+    0
+  }
+}
+
+fn hjq_process_line(data: str, start: i32, finish: i32, selkey: str, threshold: i64, keys: [str], firsts: [str], seconds: [str], projections: i32, shared: ptr, base: i64, outpos: i64, limit: i64) -> i64 with memory {
+  let selected = hjq_find_key(data, start, finish, selkey);
+  if selected < 0i64 || hjq_json_int(data, selected) < threshold {
+    outpos
+  } else {
+    let mut pos = outpos;
+    let mut errno = hjq_out_byte(shared, base, pos, limit, 123);
+    if errno == 0 { pos = pos + 1i64; } else {};
+    let mut index = 0;
+    while errno == 0 && index < projections {
+      if index > 0 {
+        errno = hjq_out_byte(shared, base, pos, limit, 44);
+        if errno == 0 { pos = pos + 1i64; } else {};
+      } else {};
+      if errno == 0 { errno = hjq_out_byte(shared, base, pos, limit, 34); } else {};
+      if errno == 0 { pos = pos + 1i64; } else {};
+      if errno == 0 { errno = hjq_out_str(shared, base, pos, limit, keys[index], 0, len(keys[index])); } else {};
+      if errno == 0 { pos = pos + i64(len(keys[index])); } else {};
+      if errno == 0 { errno = hjq_out_byte(shared, base, pos, limit, 34); } else {};
+      if errno == 0 { pos = pos + 1i64; } else {};
+      if errno == 0 { errno = hjq_out_byte(shared, base, pos, limit, 58); } else {};
+      if errno == 0 { pos = pos + 1i64; } else {};
+      if errno == 0 {
+        let value = hjq_resolve(data, start, finish, firsts[index], seconds[index]);
+        if value < 0i64 {
+          errno = hjq_out_str(shared, base, pos, limit, "null", 0, 4);
+          if errno == 0 { pos = pos + 4i64; } else {};
+        } else {
+          let vs = hjq_unpack_start(value);
+          let ve = hjq_unpack_end(value);
+          errno = hjq_out_str(shared, base, pos, limit, data, vs, ve - vs);
+          if errno == 0 { pos = pos + i64(ve - vs); } else {};
+        };
+      } else {};
+      index = index + 1;
+    }
+    if errno == 0 { errno = hjq_out_byte(shared, base, pos, limit, 125); } else {};
+    if errno == 0 { pos = pos + 1i64; } else {};
+    if errno == 0 { errno = hjq_out_byte(shared, base, pos, limit, 10); } else {};
+    if errno == 0 { pos = pos + 1i64; } else {};
+    if errno == 0 { pos } else { 0i64 - i64(errno) }
+  }
+}
+
+fn hjq_scan_range(data: str, start: i64, end: i64, selkey: str, threshold: i64, keys: [str], firsts: [str], seconds: [str], projections: i32, shared: ptr, worker: i32, region: i64) -> i32 with memory {
+  let size = i64(len(data));
+  let mut linestart = start;
+  if start > 0i64 {
+    if data[i32(start - 1i64)] == 10 {
+    } else {
+      let nl = str_find_byte(data, 10, i32(start));
+      linestart = if nl < 0 { size } else { i64(nl + 1) };
+    };
+  } else {};
+  let base = 4096i64 + i64(worker) * region;
+  let mut pos = linestart;
+  let mut outpos = 0i64;
+  let mut errno = 0;
+  while errno == 0 && pos < end && pos < size {
+    let nl = str_find_byte(data, 10, i32(pos));
+    let finish = if nl < 0 { i32(size) } else { nl };
+    let result = hjq_process_line(data, i32(pos), finish, selkey, threshold, keys, firsts, seconds, projections, shared, base, outpos, region);
+    if result < 0i64 { errno = i32(0i64 - result); } else { outpos = result; };
+    pos = i64(finish + 1);
+  }
+  sys_ptr_write_i64(shared, i64(worker * 16), outpos);
+  sys_ptr_write_i64(shared, i64(worker * 16 + 8), i64(errno));
+  errno
+}
+
+fn hjq_wait_status_code(status: i32) -> i32 {
+  if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
+}
+
+fn hjq_flush_shared(shared: ptr, worker: i32, region: i64) -> i32 with fs, memory {
+  let count = sys_ptr_read_i64(shared, i64(worker * 16));
+  let base = 4096i64 + i64(worker) * region;
+  let mut offset = 0i64;
+  let mut errno = 0;
+  while errno == 0 && offset < count {
+    let written = sys_write_ptr(1, shared, base + offset, count - offset);
+    if sys_is_err(written) {
+      errno = sys_errno(written);
+    } else {
+      if written <= 0i64 { errno = 5; } else { offset = offset + written; };
+    };
+  }
+  errno
+}
+
+fn hjq_run(path: str, program: str) -> i32 with fs, memory, process {
+  let mut selarr = array(1, "");
+  let threshold = hjq_parse_select(program, selarr);
+  let mut keys = array(16, "");
+  let mut firsts = array(16, "");
+  let mut seconds = array(16, "");
+  let projections = hjq_parse_projection(program, keys, firsts, seconds);
+  if threshold < 0i64 || len(selarr[0]) == 0 || projections == 0 {
+    let _usage = cli_write_stderr("usage: hjq -c 'select(.FIELD >= INT) | {key: .path, field}' FILE\n");
+    2
+  } else {
+    let data = read_file(path);
+    if len(data) == 0 {
+      let _emptyerr = cli_write_stderr(concat(concat("hjq: ", path), ": empty or unreadable input\n"));
+      2
+    } else {
+      let workers = 8;
+      let size = i64(len(data));
+      let region = (size + 8192i64) / i64(workers);
+      let shared = sys_mmap_shared(4096i64 + region * i64(workers) + 4096i64);
+      let mut worker = 1;
+      let mut spawn_failed = false;
+      while worker < workers && !spawn_failed {
+        let pid = sys_fork();
+        if sys_is_err(pid) {
+          spawn_failed = true;
+        } else {
+          if pid == 0i64 {
+            let start = size * i64(worker) / i64(workers);
+            let end = size * i64(worker + 1) / i64(workers);
+            let errno = hjq_scan_range(data, start, end, selarr[0], threshold, keys, firsts, seconds, projections, shared, worker, region);
+            sys_exit(if errno == 0 { 0 } else { 2 });
+          } else {};
+        };
+        worker = worker + 1;
+      }
+      let errno0 = hjq_scan_range(data, 0i64, size / i64(workers), selarr[0], threshold, keys, firsts, seconds, projections, shared, 0, region);
+      let mut code = if errno0 == 0 && !spawn_failed { 0 } else { 2 };
+      let mut waits = 1;
+      while waits < worker {
+        let w = sys_wait4(0 - 1, 0);
+        if w.errno == 0 {
+          if hjq_wait_status_code(w.status) != 0 { code = 2; } else {};
+        } else {};
+        waits = waits + 1;
+      }
+      if code != 0 {
+        let _werr = cli_write_stderr("hjq: worker or output-buffer failure\n");
+        2
+      } else {
+        let mut outi = 0;
+        let mut flush_errno = 0;
+        while flush_errno == 0 && outi < workers {
+          flush_errno = hjq_flush_shared(shared, outi, region);
+          outi = outi + 1;
+        }
+        if flush_errno == 0 { 0 } else { 2 }
+      }
+    }
+  }
+}
+
+fn main() -> i32 with args, fs, memory, process {
+  let mut program = "";
+  let mut path = "";
+  let mut index = 1;
+  while index < arg_count() {
+    let a = arg(index);
+    if a != "-c" && a != "--compact-output" {
+      if len(program) == 0 { program = a; } else {
+        if len(path) == 0 { path = a; } else {};
+      };
+    } else {};
+    index = index + 1;
+  }
+  if len(program) == 0 || len(path) == 0 {
+    let _usage = cli_write_stderr("usage: hjq -c 'select(.FIELD >= INT) | {key: .path, field}' FILE\n");
+    2
+  } else {
+    hjq_run(path, program)
+  }
+}

@@ -570,3 +570,25 @@ fn hawk_subset_compile_and_validate_on_direct_native_and_llvm() {
     cleanup_bins(&hawk);
     let _ = fs::remove_file(&input);
 }
+
+#[test]
+fn hjq_subset_compile_and_validate_on_direct_native_and_llvm() {
+    let hjq = compile_app("hjq");
+    let input = temp_path("hjq-input");
+    fs::write(&input, br#"{"id":1,"user":{"id":7},"path":"/a","status":500,"ms":3}
+{"id":2,"user":{"id":8},"path":"/b","status":200,"ms":4}
+{"id":3,"user":{"id":9},"path":"/c","status":404,"ms":5}
+"#).unwrap();
+    let input_str = input.to_string_lossy().to_string();
+    let query = "select(.status >= 400) | {id: .user.id, path, ms}";
+    for (backend, bin) in &hjq {
+        let (code, stdout, stderr) = run_cli(bin, &["-c", query, &input_str], b"");
+        assert_eq!(
+            (code, stdout, stderr),
+            (0, b"{\"id\":7,\"path\":\"/a\",\"ms\":3}\n{\"id\":9,\"path\":\"/c\",\"ms\":5}\n".to_vec(), b"".to_vec()),
+            "hjq select-project/{backend}"
+        );
+    }
+    cleanup_bins(&hjq);
+    let _ = fs::remove_file(&input);
+}
