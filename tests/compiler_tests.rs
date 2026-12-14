@@ -8,15 +8,7 @@ use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, l
 use heme::native::{compile_native_elf, write_native_executable};
 
 fn run_executable(path: &PathBuf) -> ExitStatus {
-    for attempt in 0..50 {
-        match Command::new(path).status() {
-            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            result => return result.unwrap(),
-        }
-    }
-    unreachable!()
+    run_executable_with_args(path, &[])
 }
 
 fn run_executable_output(path: &PathBuf) -> Output {
@@ -3249,6 +3241,317 @@ fn main() -> i32 with args, fs, console {
     let _ = fs::remove_file(&fixture_path);
     let _ = fs::remove_file(&db);
     let _ = fs::remove_file(&parity_bin);
+}
+
+#[test]
+fn zero_initialized_dynamic_arrays_preserve_semantics_in_native_and_llvm() {
+    let source = "\
+fn main() -> i32 {
+  let a = array(64, 0);
+  let b = array(16, 0i64);
+  let c = array(16, false);
+  let d = array(8, 7);
+  let e = array(4, true);
+  let mut i = 0;
+  let mut bad = 0;
+  while i < 64 {
+    if a[i] != 0 { bad = bad + 1; } else { bad = bad; };
+    i = i + 1;
+  }
+  let mut j = 0;
+  while j < 16 {
+    if b[j] != 0i64 { bad = bad + 10; } else { bad = bad; };
+    if c[j] { bad = bad + 20; } else { bad = bad; };
+    j = j + 1;
+  }
+  let mut k = 0;
+  while k < 8 {
+    if d[k] != 7 { bad = bad + 30; } else { bad = bad; };
+    k = k + 1;
+  }
+  if !e[0] || !e[3] { bad = bad + 40; } else { bad = bad; };
+  bad
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    let native_bin = temp_path("zero-init-array-native");
+    write_native_executable(&module, &native_bin).unwrap();
+    let native_status = run_executable(&native_bin);
+    assert_eq!(native_status.code(), Some(0));
+    let _ = fs::remove_file(&native_bin);
+
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(!ir.contains("array.init.cond0"), "zero-literal arrays should skip init loop");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let llvm_bin = temp_path("zero-init-array-llvm");
+        write_llvm_executable(&module, &llvm_bin).unwrap();
+        let llvm_status = run_executable(&llvm_bin);
+        assert_eq!(llvm_status.code(), Some(0));
+        let _ = fs::remove_file(&llvm_bin);
+        let _ = fs::remove_file(llvm_bin.with_extension("ll"));
+    }
+
+    // Negative length (including zero-extended wrapping i32) must still trap on both backends.
+    let neg_source = "fn main() -> i32 { let n = 2147483647 + 1; let a = array(n, 0); 0 }";
+    let neg_mod = parse(neg_source).unwrap();
+    typecheck(&neg_mod).unwrap();
+
+    let neg_native = temp_path("zero-init-neg-native");
+    write_native_executable(&neg_mod, &neg_native).unwrap();
+    let neg_native_status = run_executable(&neg_native);
+    assert!(!neg_native_status.success());
+    let _ = fs::remove_file(&neg_native);
+
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let neg_llvm = temp_path("zero-init-neg-llvm");
+        write_llvm_executable(&neg_mod, &neg_llvm).unwrap();
+        let neg_llvm_status = run_executable(&neg_llvm);
+        assert!(!neg_llvm_status.success());
+        let _ = fs::remove_file(&neg_llvm);
+        let _ = fs::remove_file(neg_llvm.with_extension("ll"));
+    }
+}
+
+#[test]
+fn llvm_affine_recurrence_unrolling_preserves_wrapping_semantics() {
+    let source = "\
+fn parse_i32(s: str) -> i32 {
+  let n = len(s);
+  let mut i = 0;
+  let mut neg = false;
+  if n > 0 && s[0] == 45 {
+    neg = true;
+    i = 1;
+  } else {
+    neg = false;
+  };
+  let mut acc = 0;
+  while i < n {
+    acc = acc * 10 + (s[i] - 48);
+    i = i + 1;
+  }
+  if neg { 0 - acc } else { acc }
+}
+
+fn mix_general(start: i32, limit: i32) -> i32 {
+  let mut i = start;
+  let mut x = 17;
+  let mut y = -23;
+  let mut acc = 0;
+  while i < limit {
+    x = x * 1103515245 + 12345;
+    y = y * -7 - 11;
+    acc = acc ^ (x + y + i);
+    i = i + 1;
+  }
+  (acc + i) & 127
+}
+
+fn main() -> i32 with args {
+  let start = parse_i32(arg(1));
+  let limit = parse_i32(arg(2));
+  mix_general(start, limit)
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("while.unroll.body"));
+
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let llvm_bin = temp_path("affine-unroll-llvm");
+    write_llvm_executable(&module, &llvm_bin).unwrap();
+
+    let reference = |start: i32, limit: i32| -> i32 {
+        let mut i = start;
+        let mut x: i32 = 17;
+        let mut y: i32 = -23;
+        let mut acc: i32 = 0;
+        while i < limit {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            y = y.wrapping_mul(-7).wrapping_sub(11);
+            acc ^= x.wrapping_add(y).wrapping_add(i);
+            i = i.wrapping_add(1);
+        }
+        acc.wrapping_add(i) & 127
+    };
+
+    let cases = [
+        (0, 0),
+        (5, 2),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 7),
+        (0, 8),
+        (0, 9),
+        (0, 15),
+        (0, 16),
+        (0, 17),
+        (-5, 6),
+        (-20, -3),
+        (0, 100),
+    ];
+    for (start, limit) in cases {
+        let start_arg = start.to_string();
+        let limit_arg = limit.to_string();
+        let status = run_executable_with_args(
+            &llvm_bin,
+            &[std::ffi::OsStr::new(&start_arg), std::ffi::OsStr::new(&limit_arg)],
+        );
+        assert_eq!(
+            status.code(),
+            Some(reference(start, limit)),
+            "mismatch for start={start}, limit={limit}"
+        );
+    }
+    let _ = fs::remove_file(&llvm_bin);
+    let _ = fs::remove_file(llvm_bin.with_extension("ll"));
+
+    // Affine loop with short-circuit boolean op must fall back cleanly to valid IR.
+    let sc_source = "\
+fn main() -> i32 {
+  let mut i = 0;
+  let mut x = 3;
+  let mut flag = false;
+  while i < 12 {
+    x = x * 5 + 1;
+    flag = flag || (x == 16);
+    i = i + 1;
+  }
+  if flag { 1 } else { 0 }
+}
+";
+    let sc_mod = parse(sc_source).unwrap();
+    typecheck(&sc_mod).unwrap();
+    let sc_bin = temp_path("affine-shortcircuit-llvm");
+    write_llvm_executable(&sc_mod, &sc_bin).unwrap();
+    let sc_status = run_executable(&sc_bin);
+    assert_eq!(sc_status.code(), Some(1));
+    let _ = fs::remove_file(&sc_bin);
+    let _ = fs::remove_file(sc_bin.with_extension("ll"));
+}
+
+#[test]
+fn native_arithmetic_progression_reduction_preserves_wrapping_semantics() {
+    let source = "\
+fn parse_i32(s: str) -> i32 {
+  let n = len(s);
+  let mut i = 0;
+  let mut neg = false;
+  if n > 0 && s[0] == 45 {
+    neg = true;
+    i = 1;
+  } else {
+    neg = false;
+  };
+  let mut acc = 0;
+  while i < n {
+    acc = acc * 10 + (s[i] - 48);
+    i = i + 1;
+  }
+  if neg { 0 - acc } else { acc }
+}
+
+fn sum_to_param(n: i32) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < n {
+    acc = acc + i;
+    i = i + 1;
+  }
+  acc & 127
+}
+
+fn sum_range(start: i32, limit: i32) -> i32 {
+  let mut i = start;
+  let mut acc = 13;
+  while i < limit {
+    acc = acc + i;
+    i = i + 1;
+  }
+  let p = sum_to_param(limit);
+  (acc + i + p) & 127
+}
+
+fn main() -> i32 with args {
+  let start = parse_i32(arg(1));
+  let limit = parse_i32(arg(2));
+  sum_range(start, limit)
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("arith-prog-native");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    let reference = |start: i32, limit: i32| -> i32 {
+        let mut i = start;
+        let mut acc: i32 = 13;
+        while i < limit {
+            acc = acc.wrapping_add(i);
+            i = i.wrapping_add(1);
+        }
+        let mut pi = 0;
+        let mut pacc: i32 = 0;
+        while pi < limit {
+            pacc = pacc.wrapping_add(pi);
+            pi = pi.wrapping_add(1);
+        }
+        acc.wrapping_add(i).wrapping_add(pacc & 127) & 127
+    };
+
+    let cases = [
+        (0, 0),
+        (5, 2),
+        (0, 1),
+        (0, 100),
+        (0, 101),
+        (-10, 15),
+        (-25, -4),
+        (0, 100_000),
+        (0, 20_000_000),
+    ];
+    for (start, limit) in cases {
+        let start_arg = start.to_string();
+        let limit_arg = limit.to_string();
+        let status = run_executable_with_args(
+            &native_bin,
+            &[std::ffi::OsStr::new(&start_arg), std::ffi::OsStr::new(&limit_arg)],
+        );
+        assert_eq!(
+            status.code(),
+            Some(reference(start, limit)),
+            "mismatch for start={start}, limit={limit}"
+        );
+    }
+    let _ = fs::remove_file(&native_bin);
+
+    // Negative reduced sum must compare equal to a scalar-added negative i32.
+    let neg_sum_source = "\
+fn main() -> i32 {
+  let mut i = -10;
+  let mut acc = 0;
+  while i < 0 {
+    acc = acc + i;
+    i = i + 1;
+  }
+  let z = 0;
+  let expected = z + (-55);
+  if acc == expected { 1 } else { 0 }
+}
+";
+    let neg_sum_mod = parse(neg_sum_source).unwrap();
+    typecheck(&neg_sum_mod).unwrap();
+    let neg_sum_bin = temp_path("arith-prog-neg-cmp-native");
+    write_native_executable(&neg_sum_mod, &neg_sum_bin).unwrap();
+    let neg_sum_status = run_executable(&neg_sum_bin);
+    assert_eq!(neg_sum_status.code(), Some(1));
+    let _ = fs::remove_file(&neg_sum_bin);
 }
 
 #[test]

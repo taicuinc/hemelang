@@ -869,15 +869,16 @@ impl<'m> FunctionCompiler<'m> {
                         }
                         let len_value = self.compile_expr(&args[0])?;
                         let len_value = self.compile_conversion(len_value, &Type::I32)?;
+                        let zero_initial = matches!(
+                            &args[1],
+                            Expr::IntLit(0) | Expr::I64Lit(0) | Expr::BoolLit(false)
+                        );
                         let initial = self.compile_expr(&args[1])?;
                         let element = initial.1.clone();
                         let stride = element_stride(&element)?;
                         let nonnegative = self.fresh_temp();
                         let valid_label = self.fresh_label("array.alloc.valid");
                         let invalid_label = self.fresh_label("array.alloc.invalid");
-                        let cond_label = self.fresh_label("array.init.cond");
-                        let body_label = self.fresh_label("array.init.body");
-                        let end_label = self.fresh_label("array.init.end");
                         self.emit(format!(
                             "{nonnegative} = icmp sge i32 {}, 0",
                             len_value.0
@@ -903,29 +904,34 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {size})"));
                         self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
                         self.emit(format!("store i64 {lenwide}, i64* {lenptr}"));
-                        self.emit(format!("br label %{cond_label}"));
-                        self.terminated = true;
+                        if !zero_initial {
+                            let cond_label = self.fresh_label("array.init.cond");
+                            let body_label = self.fresh_label("array.init.body");
+                            let end_label = self.fresh_label("array.init.end");
+                            self.emit(format!("br label %{cond_label}"));
+                            self.terminated = true;
 
-                        self.emit_label(&cond_label);
-                        let index = self.fresh_temp();
-                        let done = self.fresh_temp();
-                        let next = self.fresh_temp();
-                        self.emit(format!(
-                            "{index} = phi i64 [ 0, %{valid_label} ], [ {next}, %{body_label} ]"
-                        ));
-                        self.emit(format!("{done} = icmp uge i64 {index}, {lenwide}"));
-                        self.emit(format!(
-                            "br i1 {done}, label %{end_label}, label %{body_label}"
-                        ));
-                        self.terminated = true;
+                            self.emit_label(&cond_label);
+                            let index = self.fresh_temp();
+                            let done = self.fresh_temp();
+                            let next = self.fresh_temp();
+                            self.emit(format!(
+                                "{index} = phi i64 [ 0, %{valid_label} ], [ {next}, %{body_label} ]"
+                            ));
+                            self.emit(format!("{done} = icmp uge i64 {index}, {lenwide}"));
+                            self.emit(format!(
+                                "br i1 {done}, label %{end_label}, label %{body_label}"
+                            ));
+                            self.terminated = true;
 
-                        self.emit_label(&body_label);
-                        self.compile_array_store(&raw, &index, &element, &initial.0)?;
-                        self.emit(format!("{next} = add i64 {index}, 1"));
-                        self.emit(format!("br label %{cond_label}"));
-                        self.terminated = true;
+                            self.emit_label(&body_label);
+                            self.compile_array_store(&raw, &index, &element, &initial.0)?;
+                            self.emit(format!("{next} = add i64 {index}, 1"));
+                            self.emit(format!("br label %{cond_label}"));
+                            self.terminated = true;
 
-                        self.emit_label(&end_label);
+                            self.emit_label(&end_label);
+                        }
                         return Ok((raw, Type::MutSlice(Box::new(element))));
                     }
                     "byte_string" => {
@@ -1504,12 +1510,251 @@ impl<'m> FunctionCompiler<'m> {
         }
     }
 
+    fn try_compile_unrolled_affine_while(
+        &mut self,
+        cond: &Expr,
+        body: &Block,
+        remainder_cond_label: &str,
+    ) -> Result<bool> {
+        let Expr::Binary(op, left, right) = cond else {
+            return Ok(false);
+        };
+        if op != "<" {
+            return Ok(false);
+        }
+        let Expr::Var(counter) = left.as_ref() else {
+            return Ok(false);
+        };
+        let counter_binding = self.lookup(counter)?;
+        if counter_binding.typ != Type::I32 {
+            return Ok(false);
+        }
+        enum LoopLimit {
+            Var(String, String),
+            Const(i32),
+        }
+        let limit = match right.as_ref() {
+            Expr::Var(limit_name) => {
+                if limit_name == counter {
+                    return Ok(false);
+                }
+                let limit_binding = self.lookup(limit_name)?;
+                if limit_binding.typ != Type::I32 {
+                    return Ok(false);
+                }
+                LoopLimit::Var(limit_name.clone(), limit_binding.ptr)
+            }
+            _ => match match_i32_const(right) {
+                Some(value) => LoopLimit::Const(value),
+                None => return Ok(false),
+            },
+        };
+
+        if body.len() < 2 || body.len() > 12 {
+            return Ok(false);
+        }
+        let last = &body[body.len() - 1];
+        let Stmt::Assign {
+            name: last_name,
+            expr: last_expr,
+        } = last
+        else {
+            return Ok(false);
+        };
+        if last_name != counter || !match_increment_by_one(last_expr, counter) {
+            return Ok(false);
+        }
+
+        let inner = &body[..body.len() - 1];
+        for stmt in inner {
+            let Stmt::Assign { name, expr } = stmt else {
+                return Ok(false);
+            };
+            if name == counter || !expr_is_pure_scalar_no_trap(expr) {
+                return Ok(false);
+            }
+            if let LoopLimit::Var(limit_name, _) = &limit {
+                if name == limit_name {
+                    return Ok(false);
+                }
+            }
+        }
+
+        const UNROLL: usize = 8;
+        struct AffineRecurrence {
+            stmt_index: usize,
+            ptr: String,
+            coeffs: [(i32, i32); UNROLL],
+        }
+        let mut recurrences = Vec::new();
+        for (idx, stmt) in inner.iter().enumerate() {
+            let Stmt::Assign { name, expr } = stmt else {
+                continue;
+            };
+            let binding = self.lookup(name)?;
+            if binding.typ != Type::I32 {
+                continue;
+            }
+            let Some((a, b)) = match_affine_i32_step(expr, name) else {
+                continue;
+            };
+            let used_before = inner[..idx].iter().any(|prev| {
+                let Stmt::Assign {
+                    name: prev_name,
+                    expr: prev_expr,
+                } = prev
+                else {
+                    return true;
+                };
+                prev_name == name || expr_reads_var(prev_expr, name)
+            });
+            let written_after = inner[idx + 1..].iter().any(|next| {
+                matches!(next, Stmt::Assign { name: next_name, .. } if next_name == name)
+            });
+            if used_before || written_after {
+                continue;
+            }
+            let mut coeffs = [(0i32, 0i32); UNROLL];
+            let mut ak = a;
+            let mut bk = b;
+            for slot in &mut coeffs {
+                *slot = (ak, bk);
+                ak = ak.wrapping_mul(a);
+                bk = bk.wrapping_mul(a).wrapping_add(b);
+            }
+            recurrences.push(AffineRecurrence {
+                stmt_index: idx,
+                ptr: binding.ptr,
+                coeffs,
+            });
+        }
+        if recurrences.is_empty() {
+            return Ok(false);
+        }
+
+        let counter_read_in_inner = inner.iter().enumerate().any(|(idx, stmt)| {
+            if recurrences.iter().any(|r| r.stmt_index == idx) {
+                return false;
+            }
+            matches!(stmt, Stmt::Assign { expr, .. } if expr_reads_var(expr, counter))
+        });
+
+        let limit_val = match &limit {
+            LoopLimit::Var(_, ptr) => {
+                let temp = self.fresh_temp();
+                self.emit(format!("{temp} = load i32, i32* {ptr}"));
+                temp
+            }
+            LoopLimit::Const(value) => value.to_string(),
+        };
+        let i_init = self.fresh_temp();
+        let i_init64 = self.fresh_temp();
+        let limit64 = self.fresh_temp();
+        let limit_m = self.fresh_temp();
+        self.emit(format!("{i_init} = load i32, i32* {}", counter_binding.ptr));
+        self.emit(format!("{i_init64} = sext i32 {i_init} to i64"));
+        self.emit(format!("{limit64} = sext i32 {limit_val} to i64"));
+        self.emit(format!("{limit_m} = sub nsw i64 {limit64}, {UNROLL}"));
+
+        let entry_check = self.fresh_temp();
+        let unroll_body = self.fresh_label("while.unroll.body");
+        let unroll_exit = self.fresh_label("while.unroll.exit");
+        self.emit(format!("{entry_check} = icmp sle i64 {i_init64}, {limit_m}"));
+        let preheader_label = self.fresh_label("while.unroll.pre");
+        self.emit(format!(
+            "br i1 {entry_check}, label %{preheader_label}, label %{remainder_cond_label}"
+        ));
+        self.terminated = true;
+
+        self.emit_label(&preheader_label);
+        self.emit(format!("br label %{unroll_body}"));
+        self.terminated = true;
+
+        self.emit_label(&unroll_body);
+        let i64_phi = self.fresh_temp();
+        let i64_next = self.fresh_temp();
+        self.emit(format!(
+            "{i64_phi} = phi i64 [ {i_init64}, %{preheader_label} ], [ {i64_next}, %{unroll_body} ]"
+        ));
+
+        let mut step_values: Vec<(usize, String, Vec<String>)> =
+            Vec::with_capacity(recurrences.len());
+        for rec in &recurrences {
+            let x0 = self.fresh_temp();
+            self.emit(format!("{x0} = load i32, i32* {}", rec.ptr));
+            let mut vals = Vec::with_capacity(UNROLL);
+            for (ak, bk) in &rec.coeffs {
+                let prod = self.fresh_temp();
+                self.emit(format!("{prod} = mul i32 {x0}, {ak}"));
+                if *bk == 0 {
+                    vals.push(prod);
+                } else {
+                    let sum = self.fresh_temp();
+                    self.emit(format!("{sum} = add i32 {prod}, {bk}"));
+                    vals.push(sum);
+                }
+            }
+            step_values.push((rec.stmt_index, rec.ptr.clone(), vals));
+        }
+
+        let i32_base = if counter_read_in_inner {
+            let t = self.fresh_temp();
+            self.emit(format!("{t} = trunc i64 {i64_phi} to i32"));
+            Some(t)
+        } else {
+            None
+        };
+
+        for step in 0..UNROLL {
+            if let Some(base) = &i32_base {
+                let ik = if step == 0 {
+                    base.clone()
+                } else {
+                    let t = self.fresh_temp();
+                    self.emit(format!("{t} = add i32 {base}, {step}"));
+                    t
+                };
+                self.emit(format!("store i32 {ik}, i32* {}", counter_binding.ptr));
+            }
+            for (idx, stmt) in inner.iter().enumerate() {
+                if let Some((_, ptr, vals)) = step_values.iter().find(|(sidx, _, _)| *sidx == idx) {
+                    self.emit(format!("store i32 {}, i32* {ptr}", vals[step]));
+                } else if let Stmt::Assign { name, expr } = stmt {
+                    let binding = self.lookup(name)?;
+                    let value = self.compile_expr(expr)?;
+                    let value = self.compile_conversion(value, &binding.typ)?;
+                    let llvm = llvm_type(&binding.typ)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {}", value.0, binding.ptr));
+                }
+            }
+        }
+
+        self.emit(format!("{i64_next} = add nsw i64 {i64_phi}, {UNROLL}"));
+        let cont = self.fresh_temp();
+        self.emit(format!("{cont} = icmp sle i64 {i64_next}, {limit_m}"));
+        self.emit(format!(
+            "br i1 {cont}, label %{unroll_body}, label %{unroll_exit}"
+        ));
+        self.terminated = true;
+
+        self.emit_label(&unroll_exit);
+        let i_final = self.fresh_temp();
+        self.emit(format!("{i_final} = trunc i64 {i64_next} to i32"));
+        self.emit(format!("store i32 {i_final}, i32* {}", counter_binding.ptr));
+        self.emit(format!("br label %{remainder_cond_label}"));
+        self.terminated = true;
+        Ok(true)
+    }
+
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
         let cond_label = self.fresh_label("while.cond");
         let body_label = self.fresh_label("while.body");
         let end_label = self.fresh_label("while.end");
-        self.emit(format!("br label %{cond_label}"));
-        self.terminated = true;
+        let emitted_unroll = self.try_compile_unrolled_affine_while(cond, body, &cond_label)?;
+        if !emitted_unroll {
+            self.emit(format!("br label %{cond_label}"));
+            self.terminated = true;
+        }
         self.emit_label(&cond_label);
         let cond_value = self.compile_expr(cond)?;
         let cond_value = self.compile_conversion(cond_value, &Type::Bool)?;
@@ -1529,6 +1774,105 @@ impl<'m> FunctionCompiler<'m> {
         self.emit_label(&end_label);
         Ok(())
     }
+}
+
+fn expr_is_pure_scalar_no_trap(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => true,
+        Expr::Unary(_, inner) => expr_is_pure_scalar_no_trap(inner),
+        Expr::Binary(op, left, right) => {
+            op != "/"
+                && op != "%"
+                && op != "&&"
+                && op != "||"
+                && expr_is_pure_scalar_no_trap(left)
+                && expr_is_pure_scalar_no_trap(right)
+        }
+        _ => false,
+    }
+}
+
+fn expr_reads_var(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Var(name) => name == target,
+        Expr::Unary(_, inner) => expr_reads_var(inner, target),
+        Expr::Binary(_, left, right) => {
+            expr_reads_var(left, target) || expr_reads_var(right, target)
+        }
+        _ => false,
+    }
+}
+
+fn match_i32_const(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::IntLit(v) => Some(*v),
+        Expr::Unary(op, inner) if op == "-" => match_i32_const(inner).map(|v| v.wrapping_neg()),
+        _ => None,
+    }
+}
+
+fn match_var_mul_const(expr: &Expr, var: &str) -> Option<i32> {
+    let Expr::Binary(op, left, right) = expr else {
+        return None;
+    };
+    if op != "*" {
+        return None;
+    }
+    if matches!(left.as_ref(), Expr::Var(name) if name == var) {
+        return match_i32_const(right);
+    }
+    if matches!(right.as_ref(), Expr::Var(name) if name == var) {
+        return match_i32_const(left);
+    }
+    None
+}
+
+fn match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
+    let (a, b) = if let Some(a) = match_var_mul_const(expr, var) {
+        (a, 0)
+    } else if let Expr::Binary(op, left, right) = expr {
+        match op.as_str() {
+            "+" => {
+                if let (Some(a), Some(b)) = (match_var_mul_const(left, var), match_i32_const(right))
+                {
+                    (a, b)
+                } else if let (Some(b), Some(a)) =
+                    (match_i32_const(left), match_var_mul_const(right, var))
+                {
+                    (a, b)
+                } else {
+                    return None;
+                }
+            }
+            "-" => {
+                if let (Some(a), Some(b)) = (match_var_mul_const(left, var), match_i32_const(right))
+                {
+                    (a, b.wrapping_neg())
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if a == 0 || a == 1 {
+        return None;
+    }
+    Some((a, b))
+}
+
+fn match_increment_by_one(expr: &Expr, var: &str) -> bool {
+    let Expr::Binary(op, left, right) = expr else {
+        return false;
+    };
+    if op != "+" {
+        return false;
+    }
+    (matches!(left.as_ref(), Expr::Var(name) if name == var) && match_i32_const(right) == Some(1))
+        || (match_i32_const(left) == Some(1)
+            && matches!(right.as_ref(), Expr::Var(name) if name == var))
 }
 
 fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlobals, symbol_override: Option<&str>) -> Result<String> {
