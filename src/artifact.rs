@@ -1028,23 +1028,11 @@ pub fn observe_elf_bytes_with_sidecar(
             .max();
         let mut observed_extents: Vec<(u64, u64, &str)> = Vec::new();
 
-        if embedded.slotted && !embedded.functions.is_empty() {
-            if embedded.envelope.entry_length != DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN {
+        if embedded.backend == "direct-native" {
+            if embedded.envelope.entry_length == 0 {
                 diagnostics.push(diag_error(
-                    "noncanonical-slot-layout",
-                    format!(
-                        "slotted artifacts require the fixed {DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN}-byte _start trampoline, found entry_length {}",
-                        embedded.envelope.entry_length
-                    ),
-                ));
-            }
-            if entry_file_offset != Some(embedded.envelope.entry_offset) {
-                diagnostics.push(diag_error(
-                    "noncanonical-slot-layout",
-                    format!(
-                        "metadata entry_offset {} does not match the ELF entry file offset {:?}",
-                        embedded.envelope.entry_offset, entry_file_offset
-                    ),
+                    "noncanonical-location-metadata",
+                    "metadata envelope.entry_length must be non-zero",
                 ));
             }
             match embedded
@@ -1052,38 +1040,181 @@ pub fn observe_elf_bytes_with_sidecar(
                 .entry_offset
                 .checked_add(embedded.envelope.entry_length)
             {
-                Some(expected_first) => {
-                    let first = &embedded.functions[0];
-                    if first.file_offset != expected_first {
+                Some(end) if embedded.envelope.file_offset <= end && end <= file_size => {}
+                Some(end) => diagnostics.push(diag_error(
+                    "noncanonical-location-metadata",
+                    format!(
+                        "metadata envelope span [{}..{}) is outside the artifact file size {}",
+                        embedded.envelope.file_offset, end, file_size
+                    ),
+                )),
+                None => diagnostics.push(diag_error(
+                    "noncanonical-location-metadata",
+                    "metadata envelope entry offset plus entry length overflows u64",
+                )),
+            }
+            if let Some(entry_off) = entry_file_offset {
+                let entry_range = executable_ranges.iter().find(|er| {
+                    entry_off >= er.segment_file_offset
+                        && entry_off < er.segment_file_offset + er.segment_size
+                });
+                if let Some(er) = entry_range {
+                    if embedded.envelope.file_offset != er.segment_file_offset {
+                        diagnostics.push(diag_error(
+                            "noncanonical-location-metadata",
+                            format!(
+                                "metadata envelope.file_offset {} does not match the executable PT_LOAD file offset {}",
+                                embedded.envelope.file_offset, er.segment_file_offset
+                            ),
+                        ));
+                    }
+                    if embedded.envelope.code_offset != er.code_file_offset {
+                        diagnostics.push(diag_error(
+                            "noncanonical-location-metadata",
+                            format!(
+                                "metadata envelope.code_offset {} does not match the executable code file offset {}",
+                                embedded.envelope.code_offset, er.code_file_offset
+                            ),
+                        ));
+                    }
+                    match er.segment_vaddr.checked_sub(er.segment_file_offset) {
+                        Some(expected_base) if expected_base == embedded.base_vaddr => {}
+                        Some(expected_base) => diagnostics.push(diag_error(
+                            "noncanonical-location-metadata",
+                            format!(
+                                "metadata base_vaddr 0x{:x} does not match ELF executable-layout base 0x{expected_base:x}",
+                                embedded.base_vaddr
+                            ),
+                        )),
+                        None => diagnostics.push(diag_error(
+                            "noncanonical-location-metadata",
+                            format!(
+                                "executable PT_LOAD vaddr 0x{:x} cannot represent a non-negative image base for file offset {}",
+                                er.segment_vaddr, er.segment_file_offset
+                            ),
+                        )),
+                    }
+                    if let Some(entry_end) = embedded
+                        .envelope
+                        .entry_offset
+                        .checked_add(embedded.envelope.entry_length)
+                    {
+                        let segment_end = er.segment_file_offset + er.segment_size;
+                        if entry_end > segment_end {
+                            diagnostics.push(diag_error(
+                                "noncanonical-location-metadata",
+                                format!(
+                                    "metadata envelope entry end {entry_end} exceeds executable PT_LOAD end {segment_end}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if embedded.envelope.entry_offset != entry_off {
+                    diagnostics.push(diag_error(
+                        "noncanonical-location-metadata",
+                        format!(
+                            "metadata envelope.entry_offset {} does not match the ELF entry file offset {}",
+                            embedded.envelope.entry_offset, entry_off
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if embedded.backend == "direct-native" {
+            if embedded.functions.is_empty() {
+                diagnostics.push(diag_error(
+                    "incomplete-function-table",
+                    "direct-native artifacts require a non-empty canonical function table",
+                ));
+            } else {
+                if embedded.envelope.entry_length != DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN {
+                    diagnostics.push(diag_error(
+                        "noncanonical-slot-layout",
+                        format!(
+                            "direct-native artifacts require the fixed {DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN}-byte _start trampoline, found entry_length {}",
+                            embedded.envelope.entry_length
+                        ),
+                    ));
+                }
+                if entry_file_offset != Some(embedded.envelope.entry_offset) {
+                    diagnostics.push(diag_error(
+                        "noncanonical-slot-layout",
+                        format!(
+                            "metadata entry_offset {} does not match the ELF entry file offset {:?}",
+                            embedded.envelope.entry_offset, entry_file_offset
+                        ),
+                    ));
+                }
+                match embedded
+                    .envelope
+                    .entry_offset
+                    .checked_add(embedded.envelope.entry_length)
+                {
+                    Some(expected_first) => {
+                        let first = &embedded.functions[0];
+                        if first.file_offset != expected_first {
+                            diagnostics.push(diag_error(
+                                "noncanonical-slot-layout",
+                                format!(
+                                    "first function range {} starts at {}, not immediately after _start at {}",
+                                    first.range_id, first.file_offset, expected_first
+                                ),
+                            ));
+                        }
+                    }
+                    None => diagnostics.push(diag_error(
+                        "noncanonical-slot-layout",
+                        "entry offset plus entry length overflows u64",
+                    )),
+                }
+                for pair in embedded.functions.windows(2) {
+                    let previous = &pair[0];
+                    let next = &pair[1];
+                    let previous_len = if embedded.slotted {
+                        previous.capacity_bytes
+                    } else {
+                        Some(previous.used_bytes)
+                    };
+                    let contiguous = previous_len
+                        .and_then(|len| previous.file_offset.checked_add(len))
+                        .map_or(false, |end| next.file_offset == end);
+                    if !contiguous {
                         diagnostics.push(diag_error(
                             "noncanonical-slot-layout",
                             format!(
-                                "first function slot {} starts at {}, not immediately after _start at {}",
-                                first.range_id, first.file_offset, expected_first
+                                "function ranges {} and {} are not contiguous in metadata emission order",
+                                previous.range_id, next.range_id
                             ),
                         ));
                     }
                 }
-                None => diagnostics.push(diag_error(
-                    "noncanonical-slot-layout",
-                    "entry offset plus entry length overflows u64",
-                )),
-            }
-            for pair in embedded.functions.windows(2) {
-                let previous = &pair[0];
-                let next = &pair[1];
-                let contiguous = previous
-                    .capacity_bytes
-                    .and_then(|capacity| previous.file_offset.checked_add(capacity))
-                    .map_or(false, |end| next.file_offset == end);
-                if !contiguous {
-                    diagnostics.push(diag_error(
-                        "noncanonical-slot-layout",
+                let last = embedded.functions.last().expect("non-empty function table");
+                let last_len = if embedded.slotted {
+                    last.capacity_bytes
+                } else {
+                    Some(last.used_bytes)
+                };
+                match last_len.and_then(|len| last.file_offset.checked_add(len)) {
+                    Some(chain_end) => {
+                        if Some(chain_end) != executable_end {
+                            diagnostics.push(diag_error(
+                                "incomplete-function-table",
+                                format!(
+                                    "canonical function range chain ends at {chain_end}, but executable text ends at {:?}",
+                                    executable_end
+                                ),
+                            ));
+                        }
+                    }
+                    None => diagnostics.push(diag_error(
+                        "incomplete-function-table",
                         format!(
-                            "function slots {} and {} are not contiguous in metadata emission order",
-                            previous.range_id, next.range_id
+                            "final function range {} does not have a checked end",
+                            last.range_id
                         ),
-                    ));
+                    )),
                 }
             }
         }
@@ -1094,7 +1225,7 @@ pub fn observe_elf_bytes_with_sidecar(
                     canonical_slot_capacity(f.used_bytes) == Some(cap)
                 })
             } else {
-                f.capacity_bytes.map_or(true, |cap| cap >= f.used_bytes)
+                f.capacity_bytes.is_none()
             };
             if !capacity_valid {
                 diagnostics.push(diag_error(
@@ -1112,14 +1243,16 @@ pub fn observe_elf_bytes_with_sidecar(
                 f.used_bytes
             };
             let span_end = f.file_offset.checked_add(observed_len);
-            let in_exec = span_end.map_or(false, |end| {
-                end <= file_size
-                    && executable_ranges.iter().any(|er| {
-                        f.file_offset >= er.segment_file_offset
-                            && end <= er.segment_file_offset + er.segment_size
-                    })
+            let containing_range = span_end.and_then(|end| {
+                if end > file_size {
+                    return None;
+                }
+                executable_ranges.iter().find(|er| {
+                    f.file_offset >= er.segment_file_offset
+                        && end <= er.segment_file_offset + er.segment_size
+                })
             });
-            if !in_exec {
+            let Some(er) = containing_range else {
                 diagnostics.push(diag_error(
                     "metadata-range-out-of-bounds",
                     format!(
@@ -1128,6 +1261,48 @@ pub fn observe_elf_bytes_with_sidecar(
                     ),
                 ));
                 continue;
+            };
+            if embedded.backend == "direct-native" {
+                let expected_vaddr = f
+                    .file_offset
+                    .checked_sub(er.segment_file_offset)
+                    .and_then(|relative| er.segment_vaddr.checked_add(relative));
+                match expected_vaddr {
+                    Some(expected) if expected == f.vaddr => {}
+                    Some(expected) => diagnostics.push(diag_error(
+                        "noncanonical-location-metadata",
+                        format!(
+                            "metadata range {} vaddr 0x{:x} does not match executable PT_LOAD file/vaddr mapping 0x{expected:x}",
+                            f.range_id, f.vaddr
+                        ),
+                    )),
+                    None => diagnostics.push(diag_error(
+                        "noncanonical-location-metadata",
+                        format!(
+                            "metadata range {} file offset {} cannot be represented in its executable PT_LOAD vaddr mapping",
+                            f.range_id, f.file_offset
+                        ),
+                    )),
+                }
+                if let Some(expected) = expected_vaddr {
+                    match expected.checked_sub(embedded.base_vaddr) {
+                        Some(expected_relative) if expected_relative == f.image_relative_va => {}
+                        Some(expected_relative) => diagnostics.push(diag_error(
+                            "noncanonical-location-metadata",
+                            format!(
+                                "metadata range {} image_relative_va 0x{:x} does not match vaddr-base_vaddr 0x{expected_relative:x}",
+                                f.range_id, f.image_relative_va
+                            ),
+                        )),
+                        None => diagnostics.push(diag_error(
+                            "noncanonical-location-metadata",
+                            format!(
+                                "metadata range {} vaddr 0x{expected:x} is below metadata base_vaddr 0x{:x}",
+                                f.range_id, embedded.base_vaddr
+                            ),
+                        )),
+                    }
+                }
             }
             if let Some(end) = span_end {
                 observed_extents.push((f.file_offset, end, f.range_id.as_str()));
