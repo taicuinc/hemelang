@@ -4781,6 +4781,109 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_affine_recurrence_unrolling_preserves_wrapping_semantics() {
+    let source = "\
+fn parse_i32(s: str) -> i32 {
+  let n = len(s);
+  let mut i = 0;
+  let mut neg = false;
+  if n > 0 && s[0] == 45 {
+    neg = true;
+    i = 1;
+  } else {
+    neg = false;
+  };
+  let mut acc = 0;
+  while i < n {
+    acc = acc * 10 + (s[i] - 48);
+    i = i + 1;
+  }
+  if neg { 0 - acc } else { acc }
+}
+
+fn mix_general(start: i32, limit: i32) -> i32 {
+  let mut i = start;
+  let mut x = 17;
+  let mut y = -23;
+  let mut acc = 0;
+  while i < limit {
+    x = x * 1103515245 + 12345;
+    y = y * -7 - 11;
+    acc = acc ^ (x + y + i);
+    i = i + 1;
+  }
+  (acc + i) & 127
+}
+
+fn main() -> i32 with args {
+  let start = parse_i32(arg(1));
+  let limit = parse_i32(arg(2));
+  mix_general(start, limit)
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-affine-unroll");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    let bytes = fs::read(&native_bin).unwrap();
+    let mut ak = 1103515245i32;
+    let mut bk = 12345i32;
+    for _ in 1..8 {
+        ak = ak.wrapping_mul(1103515245);
+        bk = bk.wrapping_mul(1103515245).wrapping_add(12345);
+    }
+    assert!(
+        bytes.windows(4).any(|window| window == ak.to_le_bytes()),
+        "composed direct-native affine coefficient missing"
+    );
+
+    let reference = |start: i32, limit: i32| -> i32 {
+        let mut i = start;
+        let mut x: i32 = 17;
+        let mut y: i32 = -23;
+        let mut acc: i32 = 0;
+        while i < limit {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            y = y.wrapping_mul(-7).wrapping_sub(11);
+            acc ^= x.wrapping_add(y).wrapping_add(i);
+            i = i.wrapping_add(1);
+        }
+        acc.wrapping_add(i) & 127
+    };
+
+    for (start, limit) in [
+        (0, 0),
+        (5, 2),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 7),
+        (0, 8),
+        (0, 9),
+        (0, 15),
+        (0, 16),
+        (0, 17),
+        (-5, 6),
+        (-20, -3),
+        (0, 100),
+    ] {
+        let start_arg = start.to_string();
+        let limit_arg = limit.to_string();
+        let status = run_executable_with_args(
+            &native_bin,
+            &[std::ffi::OsStr::new(&start_arg), std::ffi::OsStr::new(&limit_arg)],
+        );
+        assert_eq!(
+            status.code(),
+            Some(reference(start, limit)),
+            "mismatch for start={start}, limit={limit}"
+        );
+    }
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
 fn self_hosted_native_memoization_handles_nested_and_colliding_calls() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&module).unwrap();
