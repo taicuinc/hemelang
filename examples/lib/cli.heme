@@ -14,25 +14,12 @@ fn cli_int_to_string(n: i32) -> str {
 }
 
 fn cli_write_all(fd: i32, data: str) -> i32 with fs {
-  let mut offset = 0;
-  let mut result = 0;
-  while offset < len(data) {
-    let remaining = substring(data, offset, len(data) - offset);
-    let written = sys_write(fd, remaining);
-    if sys_is_err(written) {
-      result = sys_errno(written);
-      offset = len(data);
-    } else {
-      let count = i32(written);
-      if count == 0 {
-        result = 5;
-        offset = len(data);
-      } else {
-        offset = offset + count;
-      }
-    }
+  let written = sys_write(fd, data);
+  if sys_is_err(written) {
+    sys_errno(written)
+  } else {
+    if i32(written) == len(data) { 0 } else { 5 }
   }
-  result
 }
 
 fn cli_write_stdout(data: str) -> i32 with fs {

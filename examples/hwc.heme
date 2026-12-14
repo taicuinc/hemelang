@@ -43,7 +43,7 @@ fn hwc_count_fd(fd: i32) -> { bytes: i32, errno: i32, lines: i32, status: i32, w
   { bytes: bytes, errno: errno, lines: lines, status: if errno == 0 { 0 } else { 1 }, words: words }
 }
 
-fn hwc_print(counts: { bytes: i32, errno: i32, lines: i32, status: i32, words: i32 }, path: str) -> unit with fs {
+fn hwc_print(counts: { bytes: i32, errno: i32, lines: i32, status: i32, words: i32 }, path: str) -> i32 with fs {
   let mut line = concat(cli_int_to_string(counts.lines), " ");
   line = concat(line, cli_int_to_string(counts.words));
   line = concat(line, " ");
@@ -52,7 +52,13 @@ fn hwc_print(counts: { bytes: i32, errno: i32, lines: i32, status: i32, words: i
     line = concat(concat(line, " "), path);
   } else {};
   line = concat(line, "\n");
-  let _ = cli_write_stdout(line);
+  let write_errno = cli_write_stdout(line);
+  if write_errno != 0 {
+    let _ = cli_write_stderr(concat(concat("hwc: write failed: errno ", cli_int_to_string(write_errno)), "\n"));
+    1
+  } else {
+    0
+  }
 }
 
 fn hwc_file(path: str) -> { bytes: i32, errno: i32, lines: i32, status: i32, words: i32 } with fs {
@@ -75,9 +81,10 @@ fn main() -> i32 with args, fs {
   if arg_count() < 2 {
     let counts = hwc_file("-");
     if counts.status == 0 {
-      hwc_print(counts, "");
-    } else {};
-    counts.status
+      hwc_print(counts, "")
+    } else {
+      counts.status
+    }
   } else {
     let mut status = 0;
     let mut total_bytes = 0;
@@ -90,7 +97,9 @@ fn main() -> i32 with args, fs {
       if counts.status != 0 {
         status = 1;
       } else {
-        hwc_print(counts, path);
+        if hwc_print(counts, path) != 0 {
+          status = 1;
+        } else {};
         total_bytes = total_bytes + counts.bytes;
         total_lines = total_lines + counts.lines;
         total_words = total_words + counts.words;
@@ -98,7 +107,9 @@ fn main() -> i32 with args, fs {
       index = index + 1;
     }
     if arg_count() > 2 {
-      hwc_print({ bytes: total_bytes, errno: 0, lines: total_lines, status: 0, words: total_words }, "total");
+      if hwc_print({ bytes: total_bytes, errno: 0, lines: total_lines, status: 0, words: total_words }, "total") != 0 {
+        status = 1;
+      } else {};
     } else {};
     status
   }
