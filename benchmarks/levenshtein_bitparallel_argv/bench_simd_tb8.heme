@@ -20,6 +20,11 @@ fn shift_carry3(v: i64x4, prev: i64x4) -> i64x4 {
   i64x4_shuffle(v, prev, 7, 0, 1, 2)
 }
 
+# Contract: returns the exact Levenshtein distance between the length-n
+# prefixes a[0..n] and b[0..n]. Bytes after n are intentionally ignored, so
+# callers that need whole-string distance must pass n = len(a) = len(b).
+# For example, levenshtein_myers_tb8("a", "", 0) is 0 because both compared
+# prefixes are empty; inputs must also satisfy len(a) >= n and len(b) >= n.
 fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
   if n <= 0 {
     return 0;

@@ -211,6 +211,93 @@ fn helper(s: [i64]) -> unit {
 fn main() -> i32 { 0 }
 "#;
     assert!(typecheck(&parse(immut_store).unwrap()).is_err());
+
+    let immutable_local_store = r#"
+fn main() -> i32 {
+  let buf = array(8, 0i64);
+  i64x4_store(buf, 0, i64x4_splat(1i64));
+  0
+}
+"#;
+    let err = typecheck(&parse(immutable_local_store).unwrap()).unwrap_err().to_string();
+    assert!(err.contains("cannot mutate elements of immutable array buf"), "{err}");
+
+    let immutable_mut_slice_param_store = r#"
+fn helper(s: [mut i64]) -> unit {
+  i64x4_store(s, 0, i64x4_splat(1i64));
+}
+fn main() -> i32 { 0 }
+"#;
+    let err = typecheck(&parse(immutable_mut_slice_param_store).unwrap()).unwrap_err().to_string();
+    assert!(err.contains("cannot mutate elements of immutable array s"), "{err}");
+
+    let copied_mut_slice_param_store = r#"
+fn helper(s: [mut i64]) -> unit {
+  let mut writable = s;
+  i64x4_store(writable, 0, i64x4_splat(1i64));
+}
+fn main() -> i32 { 0 }
+"#;
+    typecheck(&parse(copied_mut_slice_param_store).unwrap()).unwrap();
+
+    let mut_borrowed_store = r#"
+fn main() -> i32 {
+  let mut buf = array(8, 0i64);
+  let writable = &mut buf;
+  i64x4_store(writable, 0, i64x4_splat(1i64));
+  0
+}
+"#;
+    typecheck(&parse(mut_borrowed_store).unwrap()).unwrap();
+
+    let shared_borrow_conflict_store = r#"
+fn main() -> i32 {
+  let mut buf = array(8, 0i64);
+  let shared = &buf;
+  i64x4_store(buf, 0, i64x4_splat(1i64));
+  i32(shared[0])
+}
+"#;
+    assert!(typecheck(&parse(shared_borrow_conflict_store).unwrap()).is_err());
+}
+
+#[test]
+fn i64x4_vector_containing_composites_are_rejected() {
+    let tuple_source = r#"
+fn main() -> i32 {
+  let pair = tuple(i64x4_splat(1i64), 2);
+  pair.1
+}
+"#;
+    let err = typecheck(&parse(tuple_source).unwrap()).unwrap_err().to_string();
+    assert!(err.contains("composite vector layout is not implemented"), "{err}");
+
+    let record_source = r#"
+fn main() -> i32 {
+  let rec = { lane: i64x4_splat(1i64), tag: 2 };
+  rec.tag
+}
+"#;
+    let err = typecheck(&parse(record_source).unwrap()).unwrap_err().to_string();
+    assert!(err.contains("composite vector layout is not implemented"), "{err}");
+
+    let enum_source = r#"
+enum V {
+  Vec(i64x4)
+}
+fn main() -> i32 { 0 }
+"#;
+    let err = typecheck(&parse(enum_source).unwrap()).unwrap_err().to_string();
+    assert!(err.contains("composite vector layout is not implemented"), "{err}");
+
+    let array_of_vectors = r#"
+fn main() -> i32 {
+  let mut vecs = array(1, i64x4_splat(1i64));
+  vecs[0] = i64x4_splat(2i64);
+  i32(i64x4_extract(vecs[0], 0))
+}
+"#;
+    typecheck(&parse(array_of_vectors).unwrap()).unwrap();
 }
 
 fn classical_dp(a: &[u8], b: &[u8], n: usize) -> i32 {
@@ -327,6 +414,9 @@ fn heme_simd_tb8_myers_matches_classical_dp_oracle() {
             100 + idx
         ));
     }
+    // Contract regression: n selects compared prefixes; trailing bytes are outside the kernel input.
+    harness.push_str("  if levenshtein_myers_tb8(\"a\", \"\", 0) != 0 { return 200; } else { 0 };\n");
+    harness.push_str("  if levenshtein_myers_tb8(\"aX\", \"aY\", 1) != 0 { return 201; } else { 0 };\n");
     harness.push_str("  0\n}\n");
 
     let module = parse(&harness).expect("parse tb8 oracle harness");
@@ -347,6 +437,97 @@ fn heme_simd_tb8_myers_matches_classical_dp_oracle() {
     let _ = fs::remove_file(&bin_native);
     let _ = fs::remove_file(bin_native.with_extension("ll"));
     assert_eq!(out_native.status.code(), Some(0), "TB8 native AVX2 oracle mismatch: {:?}", out_native.status.code());
+}
+
+#[test]
+fn range_versioning_recovers_checked_trap_when_index_array_is_mutated_through_alias() {
+    let direct_alias = r#"
+fn main() -> i32 {
+  let mut tbl = array(16, 0i64);
+  let mut idx = array(4, 0);
+  let mut alias = idx;
+  let mut i = 0;
+  while i < 4 {
+    if i == 1 {
+      alias[1] = 18;
+    } else { };
+    tbl[idx[i]] = 99i64;
+    i = i + 1;
+  }
+  0
+}
+"#;
+    let aliasing_helper_call = r#"
+fn write_idx(xs: [mut i32]) -> unit {
+  let mut writable = xs;
+  writable[1] = 18;
+}
+fn main() -> i32 {
+  let mut tbl = array(16, 0i64);
+  let mut idx = array(4, 0);
+  let mut alias = idx;
+  let mut i = 0;
+  while i < 4 {
+    if i == 1 {
+      write_idx(alias);
+    } else { };
+    tbl[idx[i]] = 99i64;
+    i = i + 1;
+  }
+  0
+}
+"#;
+    let match_shadowing_helper_call = r#"
+fn write_idx(xs: [mut i32]) -> unit {
+  let mut writable = xs;
+  writable[1] = 18;
+}
+enum IdxBox {
+  Arr([mut i32])
+}
+fn main() -> i32 {
+  let mut tbl = array(16, 0i64);
+  let victim = array(4, 0i64);
+  let mut idx = array(4, 0);
+  let boxed = IdxBox::Arr(idx);
+  let alias = 0;
+  let mut i = 0;
+  while i < 4 {
+    match boxed {
+      IdxBox::Arr(alias) => {
+        if i == 1 {
+          write_idx(alias);
+        } else { };
+      }
+    };
+    tbl[idx[i]] = 99i64;
+    i = i + 1;
+  }
+  if victim[0] == 99i64 { 99 } else { 0 }
+}
+"#;
+
+    for (name, src) in [
+        ("direct", direct_alias),
+        ("helper-call", aliasing_helper_call),
+        ("match-shadow", match_shadowing_helper_call),
+    ] {
+        let module = parse(src).expect("parse alias repro");
+        typecheck(&module).expect("typecheck alias repro");
+        for cpu in [None, Some("native")] {
+            let bin = temp_path(&format!("rv-alias-{name}-{}", if cpu.is_some() { "native" } else { "base" }));
+            write_llvm_executable_with_cpu(&module, &bin, cpu).expect("compile alias repro");
+            let out = run_bin(&bin);
+            let _ = fs::remove_file(&bin);
+            let _ = fs::remove_file(bin.with_extension("ll"));
+            assert_eq!(
+                out.status.code(),
+                Some(134),
+                "aliased idx mutation ({name}) must preserve the checked tbl[18] abort for cpu={cpu:?}, got {:?}",
+                out.status
+            );
+        }
+    }
 }
 
 #[test]
