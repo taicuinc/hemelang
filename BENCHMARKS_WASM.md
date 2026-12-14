@@ -85,11 +85,13 @@ Methodology:
 | `host_clock_argv` | host-call | 4.78 ms | 4.76 ms | 4.74 ms | 6.25 ms | 7.94 ms | 3.25 ms (C) | 350 | 355 | 82179 |
 | `bigmem_probe` | large-memory | TRAP | 0.12 ms | - | skipped | skipped | 0.59 ms (C) | 509 | 529 | - |
 
-*Measurement notes:* rows are medians over repetitions in a single measurement process
+*Measurement notes:* wasmtime/wasmi host rows are **means** over `--host-reps`
+repetitions (Python-engine rows are medians) measured in a single measurement process
 on a shared 8-core VM; run-to-run variance of ±20% on multi-millisecond rows is normal,
 and the wasmi interpreter rows in particular vary with cache state. Treat small deltas
 (<15%) as noise. `bigmem_probe` wasm rows are single-shot capability probes, not
-benchmarks. Native columns are process wall times (include fork/exec) and are **not**
+benchmarks; its wasmi cells show `skipped` by default because wasmi eagerly
+zero-commits grown memory (multi-GiB RSS — opt in with `--wasmi-bigmem`). Native columns are process wall times (include fork/exec) and are **not**
 apples-to-apples with in-process WASM rows — they are reference points only.
 `TRAP` for wasm32 `bigmem_probe` is the intended, correct outcome (see capability matrix).
 Rust wasm32 reference modules for `str_scan`/`str_concat`/`exit42` are not included
