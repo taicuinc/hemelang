@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use heme::artifact;
 use heme::codebase;
 use heme::compiler::{self, compile_wasm_with_target, load_module, typecheck, WasmTarget};
+use heme::component::{compile_component_with_target, generate_wit};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::native::write_native_executable_with_manifest;
 
@@ -14,6 +15,8 @@ fn usage() {
     eprintln!("usage:");
     eprintln!("  heme check <input.heme>");
     eprintln!("  heme compile <input.heme> [-o output.wasm] [--target wasm32|wasm64]");
+    eprintln!("  heme component <input.heme> [-o output.component.wasm] [--target wasm32|wasm64]");
+    eprintln!("  heme wit <input.heme> [-o output.wit]");
     eprintln!("  heme native <input.heme> [-o output]");
     eprintln!("  heme llvm <input.heme> [-o output]");
     eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
@@ -48,6 +51,14 @@ fn flag_value(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn wasm_target_arg(args: &[String]) -> Result<WasmTarget, (u8, String)> {
+    match flag_value(args, "--target", "wasm32").as_str() {
+        "wasm32" => Ok(WasmTarget::Wasm32),
+        "wasm64" => Ok(WasmTarget::Wasm64),
+        other => Err((1, format!("unknown wasm target \"{other}\" (expected wasm32 or wasm64)"))),
+    }
+}
+
 fn run() -> Result<u8, (u8, String)> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() < 2 {
@@ -68,17 +79,30 @@ fn run() -> Result<u8, (u8, String)> {
             println!("ok: {} function(s)", module.functions.len());
         }
         "compile" => {
-            let target = match flag_value(&args, "--target", "wasm32").as_str() {
-                "wasm32" => WasmTarget::Wasm32,
-                "wasm64" => WasmTarget::Wasm64,
-                other => return Err((1, format!("unknown wasm target \"{other}\" (expected wasm32 or wasm64)"))),
-            };
+            let target = wasm_target_arg(&args)?;
             let module = parse_checked(input).map_err(|e| (1, e))?;
             let wasm = compile_wasm_with_target(&module, target).map_err(|e| (1, e.to_string()))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension("wasm"));
             fs::write(&out, &wasm)
                 .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
             println!("wrote {} ({} bytes)", out.display(), wasm.len());
+        }
+        "component" => {
+            let target = wasm_target_arg(&args)?;
+            let module = parse_checked(input).map_err(|e| (1, e))?;
+            let component = compile_component_with_target(&module, target).map_err(|e| (1, e.to_string()))?;
+            let out = output_arg(&args, PathBuf::from(input).with_extension("component.wasm"));
+            fs::write(&out, &component)
+                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
+            println!("wrote {} ({} bytes)", out.display(), component.len());
+        }
+        "wit" => {
+            let module = parse_checked(input).map_err(|e| (1, e))?;
+            let wit = generate_wit(&module).map_err(|e| (1, e.to_string()))?;
+            let out = output_arg(&args, PathBuf::from(input).with_extension("wit"));
+            fs::write(&out, &wit)
+                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
+            println!("wrote {} ({} bytes)", out.display(), wit.len());
         }
         "native" => {
             let module = parse_checked(input).map_err(|e| (1, e))?;

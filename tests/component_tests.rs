@@ -1,0 +1,384 @@
+use heme::compiler::{WasmTarget, compile_source_wasm_with_target, parse, typecheck};
+use heme::component::{compile_source_component_with_target, generate_wit};
+use std::fs;
+use std::process::Command;
+
+fn checked_module(source: &str) -> heme::compiler::ModuleAst {
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    module
+}
+
+fn validate_component(bytes: &[u8]) {
+    let mut validator = wasmparser::Validator::new_with_features(
+        wasmparser::WasmFeatures::WASM3 | wasmparser::WasmFeatures::COMPONENT_MODEL,
+    );
+    validator
+        .validate_all(bytes)
+        .unwrap_or_else(|e| panic!("invalid component: {e}"));
+    match wit_parser::decoding::decode(bytes)
+        .unwrap_or_else(|e| panic!("component did not decode as canonical interface types: {e}"))
+    {
+        wit_parser::decoding::DecodedWasm::Component(_, _) => {}
+        _ => panic!("expected concrete component decoding"),
+    }
+}
+
+#[test]
+fn wit_generation_describes_capability_interfaces_and_exports() {
+    let source = r#"
+fn main() -> i32 with args, console {
+  print("ready");
+  arg_count()
+}
+"#;
+    let module = checked_module(source);
+    let wit = generate_wit(&module).unwrap();
+    assert!(wit.contains("package heme:component@0.1.0;"));
+    assert!(wit.contains("interface console {"));
+    assert!(wit.contains("print: func(message: string);"));
+    assert!(wit.contains("interface args {"));
+    assert!(wit.contains("arg-count: func() -> s32;"));
+    assert!(wit.contains("import console;"));
+    assert!(wit.contains("import args;"));
+    assert!(wit.contains("export main: func() -> s32;"));
+
+    let mut resolve = wit_parser::Resolve::new();
+    resolve
+        .push_str("heme-component.wit", &wit)
+        .unwrap_or_else(|e| panic!("generated WIT did not parse: {e}\n{wit}"));
+}
+
+#[test]
+fn scalar_component_validates_and_exports_canonical_functions() {
+    let source = r#"
+fn add(a: i32, b: i32) -> i32 {
+  a + b
+}
+
+fn main() -> i32 {
+  add(19, 23)
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    assert_eq!(&component[..8], b"\0asm\x0d\0\x01\0");
+    validate_component(&component);
+    let core = compile_source_wasm_with_target(source, WasmTarget::Wasm32).unwrap();
+    assert!(
+        component.len() - core.len() <= 128,
+        "scalar component wrapper should stay minimal: core={} component={}",
+        core.len(),
+        component.len()
+    );
+}
+
+#[test]
+fn component_supports_bool_parameters_and_results() {
+    let source = r#"
+fn invert(x: bool) -> bool {
+  !x
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+}
+
+#[test]
+fn scalar_capability_import_is_lowered_into_core_env_instance() {
+    let source = r#"
+fn main() -> i32 with args {
+  arg_count() + 1
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let mut saw_core_module = false;
+    let mut lowered = 0usize;
+    let mut lifted = 0usize;
+    let mut import_names = Vec::new();
+    let mut export_names = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&component) {
+        match payload.unwrap() {
+            wasmparser::Payload::ModuleSection { .. } => saw_core_module = true,
+            wasmparser::Payload::ComponentCanonicalSection(reader) => {
+                for function in reader {
+                    match function.unwrap() {
+                        wasmparser::CanonicalFunction::Lower { options, .. } => {
+                            assert!(options.is_empty());
+                            lowered += 1;
+                        }
+                        wasmparser::CanonicalFunction::Lift { options, .. } => {
+                            assert!(options.is_empty());
+                            lifted += 1;
+                        }
+                        other => panic!("unexpected canonical function: {other:?}"),
+                    }
+                }
+            }
+            wasmparser::Payload::ComponentImportSection(reader) => {
+                import_names.extend(
+                    reader
+                        .into_iter()
+                        .map(|import| import.unwrap().name.name.to_string()),
+                );
+            }
+            wasmparser::Payload::ComponentExportSection(reader) => {
+                export_names.extend(
+                    reader
+                        .into_iter()
+                        .map(|export| export.unwrap().name.name.to_string()),
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_core_module);
+    assert_eq!(lowered, 1, "arg-count must be canonically lowered");
+    assert_eq!(lifted, 1, "main must be canonically lifted");
+    assert_eq!(import_names, vec!["heme:component/args@0.1.0"]);
+    assert_eq!(export_names, vec!["main"]);
+}
+
+#[test]
+fn scalar_component_supports_opt_in_wasm64_core() {
+    let source = r#"
+fn main() -> i64 {
+  42i64
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm64).unwrap();
+    validate_component(&component);
+    let mut saw_memory64 = false;
+    for payload in wasmparser::Parser::new(0).parse_all(&component) {
+        if let wasmparser::Payload::MemorySection(reader) = payload.unwrap() {
+            for memory in reader {
+                saw_memory64 |= memory.unwrap().memory64;
+            }
+        }
+    }
+    assert!(saw_memory64, "embedded wasm64 core must use memory64");
+}
+
+#[test]
+fn component_encoder_rejects_non_scalar_boundary_precisely() {
+    let source = r#"
+fn greet(name: str) -> str {
+  name
+}
+"#;
+    let error = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("first component slice supports i32, i64, bool, and unit results")
+    );
+
+    let source = r#"
+fn main() -> i32 with console {
+  print("not yet");
+  0
+}
+"#;
+    let error = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("component capability print is not yet encodable")
+    );
+}
+
+#[test]
+fn wit_generation_supports_records_lists_tuples_and_variants() {
+    let source = r#"
+enum Choice {
+  Empty,
+  Value(i32),
+}
+
+fn choose(x: i32) -> Choice {
+  Choice::Value(x)
+}
+
+fn pair(x: i32) -> (i32, str) {
+  tuple(x, "x")
+}
+
+fn main() -> i32 with fs {
+  let r = sys_read(0, 1);
+  r.errno
+}
+"#;
+    let module = checked_module(source);
+    let wit = generate_wit(&module).unwrap();
+    assert!(wit.contains("record heme-record-1"));
+    assert!(wit.contains("data: string,"));
+    assert!(wit.contains("errno: s32,"));
+    assert!(wit.contains("variant choice"));
+    assert!(wit.contains("empty,"));
+    assert!(wit.contains("value(s32),"));
+    assert!(wit.contains("export pair: func(x: s32) -> tuple<s32, string>;"));
+
+    let mut resolve = wit_parser::Resolve::new();
+    resolve
+        .push_str("heme-component.wit", &wit)
+        .unwrap_or_else(|e| {
+            panic!(
+                "generated composite WIT did not parse: {e}
+{wit}"
+            )
+        });
+}
+
+#[test]
+fn wit_generation_preserves_fixed_array_lengths() {
+    let source = r#"
+fn takes_fixed(xs: [i32; 3]) -> i32 {
+  xs[0] + xs[1] + xs[2]
+}
+"#;
+    let module = checked_module(source);
+    let wit = generate_wit(&module).unwrap();
+    assert!(wit.contains("export takes-fixed: func(xs: list<s32, 3>) -> s32;"));
+    let mut resolve = wit_parser::Resolve::new();
+    resolve.push_str("fixed-array.wit", &wit).unwrap();
+}
+
+#[test]
+fn wit_generation_rejects_recursive_boundary_types_without_overflowing() {
+    let source = r#"
+enum Tree {
+  Leaf(i32),
+  Node({ left: Tree, right: Tree })
+}
+
+fn sum_tree(t: Tree) -> i32 {
+  match t {
+    Tree::Leaf(x) => { x }
+    Tree::Node(n) => { sum_tree(n.left) + sum_tree(n.right) }
+  }
+}
+"#;
+    let module = checked_module(source);
+    let error = generate_wit(&module).unwrap_err();
+    assert!(error.0.contains("recursive enum type Tree"));
+}
+
+#[test]
+fn same_shaped_exports_keep_distinct_parameter_names() {
+    let source = r#"
+fn add(left: i32, right: i32) -> i32 { left + right }
+fn sub(x: i32, y: i32) -> i32 { x - y }
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+    let text = String::from_utf8_lossy(&component);
+    for name in ["left", "right", "x", "y"] {
+        assert!(text.contains(name), "missing parameter name {name}");
+    }
+}
+
+#[test]
+fn component_supports_multiple_scalar_capability_interfaces() {
+    let source = r#"
+fn main() -> i64 with args, fs, clock {
+  let argc = arg_count();
+  let close_rc = sys_close(9999);
+  let now = clock_monotonic_ns();
+  close_rc + now + i64(argc)
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+    let text = String::from_utf8_lossy(&component);
+    for interface in [
+        "heme:component/args@0.1.0",
+        "heme:component/fs@0.1.0",
+        "heme:component/clock@0.1.0",
+    ] {
+        assert!(text.contains(interface), "missing {interface}");
+    }
+}
+
+#[test]
+fn component_scalar_boundary_may_use_composites_internally() {
+    let source = r#"
+fn main() -> i32 {
+  let pair = tuple("ab", [1, 2, 3]);
+  len(pair.0) + len(pair.1)
+}
+"#;
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+}
+
+#[test]
+fn wit_and_component_reject_export_name_collisions() {
+    let source = r#"
+fn foo_bar() -> i32 { 1 }
+fn fooBar() -> i32 { 2 }
+"#;
+    let module = checked_module(source);
+    assert!(
+        generate_wit(&module)
+            .unwrap_err()
+            .0
+            .contains("duplicate name foo-bar")
+    );
+    assert!(
+        compile_source_component_with_target(source, WasmTarget::Wasm32)
+            .unwrap_err()
+            .0
+            .contains("duplicate name foo-bar")
+    );
+}
+
+#[test]
+fn cli_emits_wit_and_valid_component() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base =
+        std::env::temp_dir().join(format!("heme-component-cli-{}-{nonce}", std::process::id()));
+    let input = base.with_extension("heme");
+    let wit_out = base.with_extension("wit");
+    let component_out = base.with_extension("component.wasm");
+    fs::write(
+        &input,
+        "fn add(a: i32, b: i32) -> i32 { a + b }
+fn main() -> i32 { add(1, 2) }
+",
+    )
+    .unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_heme"))
+        .args([
+            "wit",
+            input.to_str().unwrap(),
+            "-o",
+            wit_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let wit = fs::read_to_string(&wit_out).unwrap();
+    let mut resolve = wit_parser::Resolve::new();
+    resolve.push_str("cli.wit", &wit).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_heme"))
+        .args([
+            "component",
+            input.to_str().unwrap(),
+            "-o",
+            component_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    validate_component(&fs::read(&component_out).unwrap());
+
+    for path in [input, wit_out, component_out] {
+        let _ = fs::remove_file(path);
+    }
+}

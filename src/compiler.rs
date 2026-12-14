@@ -1102,68 +1102,14 @@ pub fn sys_statx_result_type() -> Type {
     ])
 }
 
-pub fn insert_modern_syscall_signatures(functions: &mut HashMap<String, Signature>) {
-    let fs = || vec!["fs".to_string()];
-    functions.insert("sys_statx".to_string(), Signature {
-        params: vec![Type::I32, Type::Str, Type::I32, Type::I32],
-        result: sys_statx_result_type(),
-        effects: fs(),
-    });
-    functions.insert("sys_openat2".to_string(), Signature {
-        params: vec![Type::I32, Type::Str, Type::I32, Type::I32, Type::I64],
-        result: Type::I64,
-        effects: fs(),
-    });
-    functions.insert("sys_mkdirat".to_string(), Signature {
-        params: vec![Type::I32, Type::Str, Type::I32],
-        result: Type::I64,
-        effects: fs(),
-    });
-    functions.insert("sys_unlinkat".to_string(), Signature {
-        params: vec![Type::I32, Type::Str, Type::I32],
-        result: Type::I64,
-        effects: fs(),
-    });
-    functions.insert("sys_renameat2".to_string(), Signature {
-        params: vec![Type::I32, Type::Str, Type::I32, Type::Str, Type::I32],
-        result: Type::I64,
-        effects: fs(),
-    });
-    functions.insert("sys_getdents64".to_string(), Signature {
-        params: vec![Type::I32, Type::I32],
-        result: sys_bytes_result_type(),
-        effects: fs(),
-    });
-    functions.insert("sys_ftruncate".to_string(), Signature {
-        params: vec![Type::I32, Type::I64],
-        result: Type::I64,
-        effects: fs(),
-    });
-    functions.insert("sys_fsync".to_string(), Signature {
-        params: vec![Type::I32],
-        result: Type::I64,
-        effects: fs(),
-    });
-    functions.insert("sys_getrandom".to_string(), Signature {
-        params: vec![Type::I32],
-        result: sys_bytes_result_type(),
-        effects: vec!["entropy".to_string()],
-    });
-    functions.insert("sys_envp_count".to_string(), Signature {
-        params: vec![],
-        result: Type::I32,
-        effects: vec!["env".to_string()],
-    });
-    functions.insert("sys_envp".to_string(), Signature {
-        params: vec![Type::I32],
-        result: Type::Str,
-        effects: vec!["env".to_string()],
-    });
-    functions.insert("sys_auxv".to_string(), Signature {
-        params: vec![Type::I64],
-        result: Type::I64,
-        effects: vec!["env".to_string()],
-    });
+pub fn insert_host_import_signatures(functions: &mut HashMap<String, Signature>) {
+    for spec in all_host_import_specs() {
+        functions.insert(spec.name.to_string(), Signature {
+            params: spec.params.iter().map(|param| param.typ.clone()).collect(),
+            result: spec.result,
+            effects: vec![spec.effect.to_string()],
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1196,36 +1142,7 @@ pub struct TypeChecker<'a> {
 impl<'a> TypeChecker<'a> {
     pub fn new(module: &'a ModuleAst) -> Result<Self> {
         let mut functions = HashMap::new();
-        functions.insert("print".to_string(), Signature {
-            params: vec![Type::Str],
-            result: Type::Unit,
-            effects: vec!["console".to_string()],
-        });
-        functions.insert("read_file".to_string(), Signature {
-            params: vec![Type::Str],
-            result: Type::Str,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("write_file".to_string(), Signature {
-            params: vec![Type::Str, Type::Str],
-            result: Type::Unit,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("arg_count".to_string(), Signature {
-            params: vec![],
-            result: Type::I32,
-            effects: vec!["args".to_string()],
-        });
-        functions.insert("arg".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::Str,
-            effects: vec!["args".to_string()],
-        });
-        functions.insert("clock_monotonic_ns".to_string(), Signature {
-            params: vec![],
-            result: Type::I64,
-            effects: vec!["clock".to_string()],
-        });
+        insert_host_import_signatures(&mut functions);
         functions.insert("sys_is_err".to_string(), Signature {
             params: vec![Type::I64],
             result: Type::Bool,
@@ -1236,45 +1153,6 @@ impl<'a> TypeChecker<'a> {
             result: Type::I32,
             effects: vec![],
         });
-        functions.insert("sys_openat".to_string(), Signature {
-            params: vec![Type::I32, Type::Str, Type::I32, Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("sys_close".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("sys_read".to_string(), Signature {
-            params: vec![Type::I32, Type::I32],
-            result: Type::Record(vec![
-                ("data".to_string(), Type::Str),
-                ("errno".to_string(), Type::I32),
-            ]),
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("sys_write".to_string(), Signature {
-            params: vec![Type::I32, Type::Str],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("sys_lseek".to_string(), Signature {
-            params: vec![Type::I32, Type::I64, Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("sys_fstat_size".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-        functions.insert("sys_clock_gettime_ns".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::I64,
-            effects: vec!["clock".to_string()],
-        });
-        insert_modern_syscall_signatures(&mut functions);
         let mut enums = HashMap::new();
         for declaration in &module.enums {
             if declaration.variants.is_empty() {
@@ -2842,85 +2720,17 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
         f.name.clone(),
         Signature { params: f.params.iter().map(|p| p.typ.clone()).collect(), result: f.return_type.clone(), effects: f.effects.clone() },
     )).collect();
-    out.insert("print".to_string(), Signature {
-        params: vec![Type::Str],
-        result: Type::Unit,
-        effects: vec!["console".to_string()],
-    });
-    out.insert("read_file".to_string(), Signature {
-        params: vec![Type::Str],
-        result: Type::Str,
-        effects: vec!["fs".to_string()],
-    });
-    out.insert("write_file".to_string(), Signature {
-        params: vec![Type::Str, Type::Str],
-        result: Type::Unit,
-        effects: vec!["fs".to_string()],
-    });
-    out.insert("arg_count".to_string(), Signature {
-            params: vec![],
-            result: Type::I32,
-            effects: vec!["args".to_string()],
-        });
-    out.insert("arg".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::Str,
-            effects: vec!["args".to_string()],
-        });
-    out.insert("clock_monotonic_ns".to_string(), Signature {
-            params: vec![],
-            result: Type::I64,
-            effects: vec!["clock".to_string()],
-        });
+    insert_host_import_signatures(&mut out);
     out.insert("sys_is_err".to_string(), Signature {
-            params: vec![Type::I64],
-            result: Type::Bool,
-            effects: vec![],
-        });
+        params: vec![Type::I64],
+        result: Type::Bool,
+        effects: vec![],
+    });
     out.insert("sys_errno".to_string(), Signature {
-            params: vec![Type::I64],
-            result: Type::I32,
-            effects: vec![],
-        });
-    out.insert("sys_openat".to_string(), Signature {
-            params: vec![Type::I32, Type::Str, Type::I32, Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-    out.insert("sys_close".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-    out.insert("sys_read".to_string(), Signature {
-            params: vec![Type::I32, Type::I32],
-            result: Type::Record(vec![
-                ("data".to_string(), Type::Str),
-                ("errno".to_string(), Type::I32),
-            ]),
-            effects: vec!["fs".to_string()],
-        });
-    out.insert("sys_write".to_string(), Signature {
-            params: vec![Type::I32, Type::Str],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-    out.insert("sys_lseek".to_string(), Signature {
-            params: vec![Type::I32, Type::I64, Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-    out.insert("sys_fstat_size".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::I64,
-            effects: vec!["fs".to_string()],
-        });
-    out.insert("sys_clock_gettime_ns".to_string(), Signature {
-            params: vec![Type::I32],
-            result: Type::I64,
-            effects: vec!["clock".to_string()],
-        });
-    insert_modern_syscall_signatures(&mut out);
+        params: vec![Type::I64],
+        result: Type::I32,
+        effects: vec![],
+    });
     out
 }
 
@@ -4409,94 +4219,99 @@ fn wasm_type_entry_for(params: &[Type], result: Type, target: WasmTarget) -> Vec
     entry
 }
 
+#[derive(Clone, Debug)]
+pub struct HostParam {
+    pub name: &'static str,
+    pub typ: Type,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostImportSpec {
+    pub name: &'static str,
+    pub interface: &'static str,
+    pub effect: &'static str,
+    pub params: Vec<HostParam>,
+    pub result: Type,
+}
+
+fn hp(name: &'static str, typ: Type) -> HostParam {
+    HostParam { name, typ }
+}
+
+pub fn all_host_import_specs() -> Vec<HostImportSpec> {
+    vec![
+        HostImportSpec { name: "print", interface: "console", effect: "console", params: vec![hp("message", Type::Str)], result: Type::Unit },
+        HostImportSpec { name: "read_file", interface: "fs", effect: "fs", params: vec![hp("path", Type::Str)], result: Type::Str },
+        HostImportSpec { name: "write_file", interface: "fs", effect: "fs", params: vec![hp("path", Type::Str), hp("contents", Type::Str)], result: Type::Unit },
+        HostImportSpec { name: "arg_count", interface: "args", effect: "args", params: vec![], result: Type::I32 },
+        HostImportSpec { name: "arg", interface: "args", effect: "args", params: vec![hp("index", Type::I32)], result: Type::Str },
+        HostImportSpec { name: "clock_monotonic_ns", interface: "clock", effect: "clock", params: vec![], result: Type::I64 },
+        HostImportSpec { name: "sys_openat", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Str), hp("flags", Type::I32), hp("mode", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_close", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_read",
+            interface: "fs",
+            effect: "fs",
+            params: vec![hp("fd", Type::I32), hp("count", Type::I32)],
+            result: Type::Record(vec![("data".to_string(), Type::Str), ("errno".to_string(), Type::I32)]),
+        },
+        HostImportSpec { name: "sys_write", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("data", Type::Str)], result: Type::I64 },
+        HostImportSpec { name: "sys_lseek", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("offset", Type::I64), hp("whence", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_fstat_size", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_clock_gettime_ns", interface: "clock", effect: "clock", params: vec![hp("clock_id", Type::I32)], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_statx",
+            interface: "fs",
+            effect: "fs",
+            params: vec![hp("dirfd", Type::I32), hp("path", Type::Str), hp("flags", Type::I32), hp("mask", Type::I32)],
+            result: sys_statx_result_type(),
+        },
+        HostImportSpec { name: "sys_openat2", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Str), hp("flags", Type::I32), hp("mode", Type::I32), hp("resolve", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_mkdirat", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Str), hp("mode", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_unlinkat", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Str), hp("flags", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_renameat2", interface: "fs", effect: "fs", params: vec![hp("olddirfd", Type::I32), hp("oldpath", Type::Str), hp("newdirfd", Type::I32), hp("newpath", Type::Str), hp("flags", Type::I32)], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_getdents64",
+            interface: "fs",
+            effect: "fs",
+            params: vec![hp("fd", Type::I32), hp("count", Type::I32)],
+            result: sys_bytes_result_type(),
+        },
+        HostImportSpec { name: "sys_ftruncate", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("length", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_fsync", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
+        HostImportSpec {
+            name: "sys_getrandom",
+            interface: "entropy",
+            effect: "entropy",
+            params: vec![hp("count", Type::I32)],
+            result: sys_bytes_result_type(),
+        },
+        HostImportSpec { name: "sys_envp_count", interface: "env", effect: "env", params: vec![], result: Type::I32 },
+        HostImportSpec { name: "sys_envp", interface: "env", effect: "env", params: vec![hp("index", Type::I32)], result: Type::Str },
+        HostImportSpec { name: "sys_auxv", interface: "env", effect: "env", params: vec![hp("key", Type::I64)], result: Type::I64 },
+    ]
+}
+
+pub fn host_imports_used(module: &ModuleAst) -> Vec<HostImportSpec> {
+    all_host_import_specs()
+        .into_iter()
+        .filter(|spec| module_uses_function(module, spec.name))
+        .collect()
+}
+
 pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     compile_wasm_with_target(module, WasmTarget::Wasm32)
 }
 
 pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Result<Vec<u8>> {
-    let mut import_specs: Vec<(&str, Vec<Type>, Type)> = Vec::new();
-    if module_uses_function(module, "print") {
-        import_specs.push(("print", vec![Type::Str], Type::Unit));
-    }
-    if module_uses_function(module, "read_file") {
-        import_specs.push(("read_file", vec![Type::Str], Type::Str));
-    }
-    if module_uses_function(module, "write_file") {
-        import_specs.push(("write_file", vec![Type::Str, Type::Str], Type::Unit));
-    }
-    if module_uses_function(module, "arg_count") {
-        import_specs.push(("arg_count", vec![], Type::I32));
-    }
-    if module_uses_function(module, "arg") {
-        import_specs.push(("arg", vec![Type::I32], Type::Str));
-    }
-    if module_uses_function(module, "clock_monotonic_ns") {
-        import_specs.push(("clock_monotonic_ns", vec![], Type::I64));
-    }
-    if module_uses_function(module, "sys_openat") {
-        import_specs.push(("sys_openat", vec![Type::I32, Type::Str, Type::I32, Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_close") {
-        import_specs.push(("sys_close", vec![Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_read") {
-        import_specs.push((
-            "sys_read",
-            vec![Type::I32, Type::I32],
-            Type::Record(vec![
-                ("data".to_string(), Type::Str),
-                ("errno".to_string(), Type::I32),
-            ]),
-        ));
-    }
-    if module_uses_function(module, "sys_write") {
-        import_specs.push(("sys_write", vec![Type::I32, Type::Str], Type::I64));
-    }
-    if module_uses_function(module, "sys_lseek") {
-        import_specs.push(("sys_lseek", vec![Type::I32, Type::I64, Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_fstat_size") {
-        import_specs.push(("sys_fstat_size", vec![Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_clock_gettime_ns") {
-        import_specs.push(("sys_clock_gettime_ns", vec![Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_statx") {
-        import_specs.push(("sys_statx", vec![Type::I32, Type::Str, Type::I32, Type::I32], sys_statx_result_type()));
-    }
-    if module_uses_function(module, "sys_openat2") {
-        import_specs.push(("sys_openat2", vec![Type::I32, Type::Str, Type::I32, Type::I32, Type::I64], Type::I64));
-    }
-    if module_uses_function(module, "sys_mkdirat") {
-        import_specs.push(("sys_mkdirat", vec![Type::I32, Type::Str, Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_unlinkat") {
-        import_specs.push(("sys_unlinkat", vec![Type::I32, Type::Str, Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_renameat2") {
-        import_specs.push(("sys_renameat2", vec![Type::I32, Type::Str, Type::I32, Type::Str, Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_getdents64") {
-        import_specs.push(("sys_getdents64", vec![Type::I32, Type::I32], sys_bytes_result_type()));
-    }
-    if module_uses_function(module, "sys_ftruncate") {
-        import_specs.push(("sys_ftruncate", vec![Type::I32, Type::I64], Type::I64));
-    }
-    if module_uses_function(module, "sys_fsync") {
-        import_specs.push(("sys_fsync", vec![Type::I32], Type::I64));
-    }
-    if module_uses_function(module, "sys_getrandom") {
-        import_specs.push(("sys_getrandom", vec![Type::I32], sys_bytes_result_type()));
-    }
-    if module_uses_function(module, "sys_envp_count") {
-        import_specs.push(("sys_envp_count", vec![], Type::I32));
-    }
-    if module_uses_function(module, "sys_envp") {
-        import_specs.push(("sys_envp", vec![Type::I32], Type::Str));
-    }
-    if module_uses_function(module, "sys_auxv") {
-        import_specs.push(("sys_auxv", vec![Type::I64], Type::I64));
-    }
+    let import_specs = host_imports_used(module)
+        .into_iter()
+        .map(|spec| (
+            spec.name,
+            spec.params.iter().map(|param| param.typ.clone()).collect::<Vec<_>>(),
+            spec.result,
+        ))
+        .collect::<Vec<_>>();
     let imported_functions = import_specs.len();
     let mut function_indices: HashMap<String, usize> = HashMap::new();
     for (index, (name, _, _)) in import_specs.iter().enumerate() {
