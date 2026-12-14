@@ -842,7 +842,9 @@ fn main() -> i32 with pipe {
 "#;
     let error = compile_source_component_with_target(pipe_source, WasmTarget::Wasm32).unwrap_err();
     assert!(
-        error.0.contains("component capability sys_pipe2 is not yet encodable because result type"),
+        error.0.contains("component capability sys_pipe2 result:")
+            && error.0.contains("record is not yet supported")
+            && error.0.contains("other composite boundary types are not implemented"),
         "{error}"
     );
 
@@ -853,9 +855,10 @@ fn main() -> i32 with process {
   i32(sys_execve("/bin/sh", argv, envp))
 }
 "#;
-    let error = compile_source_component_with_target(process_source, WasmTarget::Wasm64).unwrap_err();
+    let error = compile_source_component_with_target(process_source, WasmTarget::Wasm32).unwrap_err();
     assert!(
-        error.0.contains("component capability sys_execve is not yet encodable because parameter path has type"),
+        error.0.contains("component capability sys_execve parameter argv:")
+            && error.0.contains("other composite boundary types are not implemented"),
         "{error}"
     );
 }
