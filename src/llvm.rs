@@ -275,7 +275,7 @@ impl<'m> FunctionCompiler<'m> {
                 }
             }
             Expr::Binary(op, left, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                     self.infer_expr(left)
                 }
                 "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ok(Type::Bool),
@@ -810,7 +810,7 @@ impl<'m> FunctionCompiler<'m> {
                 let rhs = self.compile_conversion(rhs, &lhs.1)?;
                 let temp = self.fresh_temp();
                 match op.as_str() {
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                         signedness(&lhs.1)?;
                         let instruction = match op.as_str() {
                             "+" => "add",
@@ -823,12 +823,21 @@ impl<'m> FunctionCompiler<'m> {
                             "^" => "xor",
                             "<<" => "shl",
                             ">>" => "ashr",
+                            ">>>" => "lshr",
                             _ => unreachable!(),
                         };
                         let llvm = llvm_type(&lhs.1)?;
+                        let rhs_operand = if matches!(op.as_str(), "<<" | ">>" | ">>>") {
+                            let mask = if lhs.1 == Type::I64 { 63 } else { 31 };
+                            let masked = self.fresh_temp();
+                            self.emit(format!("{masked} = and {llvm} {}, {mask}", rhs.0));
+                            masked
+                        } else {
+                            rhs.0
+                        };
                         self.emit(format!(
-                            "{temp} = {instruction} {llvm} {}, {}",
-                            lhs.0, rhs.0
+                            "{temp} = {instruction} {llvm} {}, {rhs_operand}",
+                            lhs.0
                         ));
                         Ok((temp, lhs.1))
                     }
