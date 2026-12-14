@@ -1286,13 +1286,14 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut
           }
         } else {
           if x.op == "-" {
-            let mut buf = sb_push4(inner.buf, "  ", temp, " = sub i32 0, ", inner.value);
-            buf = sb_push(buf, "\n");
+            let ty = llvm_type_name(inner.typ);
+            let mut buf = sb_push4(inner.buf, "  ", temp, " = sub ", ty);
+            buf = sb_push3(buf, " 0, ", inner.value, "\n");
             {
               buf: buf,
               next: inner.next + 1,
               value: temp,
-              typ: 1,
+              typ: inner.typ,
               err: "",
               failed: false,
               terminated: false

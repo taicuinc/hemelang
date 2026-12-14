@@ -4597,6 +4597,7 @@ fn main() -> i32 {
     assert!(sh_ir.contains("lshr i64"), "selfhost LLVM IR missing lshr i64");
     assert!(sh_ir.contains("and i32") && sh_ir.contains(", 31"), "selfhost LLVM IR missing i32 shift mask");
     assert!(sh_ir.contains("and i64") && sh_ir.contains(", 63"), "selfhost LLVM IR missing i64 shift mask");
+    assert!(sh_ir.contains("sub i64 0, 1"), "selfhost LLVM IR must lower negated i64 operands as i64: {sh_ir}");
     if Command::new("clang").arg("--version").output().is_ok() {
         let sh_llvm_bin = temp_path("ushr-sh-llvm-bin");
         compile_selfhosted_llvm_nolibc(&sh_ir_path, &sh_llvm_bin);
