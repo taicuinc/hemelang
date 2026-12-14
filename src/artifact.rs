@@ -665,7 +665,15 @@ pub fn observe_elf_bytes_with_sidecar(
                     }
                 }
             }
-            if seg.p_align > 0 && seg.p_align.is_power_of_two() {
+            if (seg.p_offset & 0xfff) != (seg.p_vaddr & 0xfff) {
+                diagnostics.push(diag_error(
+                    "segment-misaligned",
+                    format!(
+                        "PT_LOAD segment {} has p_offset % 0x1000 != p_vaddr % 0x1000",
+                        seg.index
+                    ),
+                ));
+            } else if seg.p_align > 0x1000 && seg.p_align.is_power_of_two() {
                 if seg.p_offset % seg.p_align != seg.p_vaddr % seg.p_align {
                     diagnostics.push(diag_error(
                         "segment-misaligned",
@@ -679,9 +687,25 @@ pub fn observe_elf_bytes_with_sidecar(
 
             if seg.p_memsz > 0 {
                 let page_start = seg.p_vaddr & !0xfffu64;
-                if let Some(end) = seg.p_vaddr.checked_add(seg.p_memsz) {
-                    let page_end = (end.saturating_add(0xfff)) & !0xfffu64;
-                    load_page_ranges.push((seg.index, page_start, page_end));
+                match seg
+                    .p_vaddr
+                    .checked_add(seg.p_memsz)
+                    .and_then(|end| end.checked_add(0xfff))
+                {
+                    Some(rounded_end) => {
+                        let page_end = rounded_end & !0xfffu64;
+                        load_page_ranges.push((seg.index, page_start, page_end));
+                    }
+                    None => {
+                        diagnostics.push(diag_error(
+                            "segment-vaddr-overflow",
+                            format!(
+                                "PT_LOAD segment {} virtual range [0x{:x}..+{}) overflows u64",
+                                seg.index, seg.p_vaddr, seg.p_memsz
+                            ),
+                        ));
+                        seg_valid = false;
+                    }
                 }
             }
 
