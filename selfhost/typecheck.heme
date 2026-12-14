@@ -263,7 +263,7 @@ fn string_in(xs: [str], value: str) -> bool {
 }
 
 fn effect_known(name: str) -> bool {
-  name == "args" || name == "console" || name == "fs"
+  name == "args" || name == "clock" || name == "console" || name == "fs"
 }
 
 fn effects_available(available: [str], needed: [str]) -> bool {
@@ -627,6 +627,18 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
           };
         } else {
           return ctx_err(ctx, "arg expects one i32 index");
+        };
+      } else {
+      };
+      if name == "clock_monotonic_ns" {
+        if len(types) == 0 {
+          if string_in(ctx_effects(ctx), "clock") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "clock_monotonic_ns requires effect clock");
+          };
+        } else {
+          return ctx_err(ctx, "clock_monotonic_ns expects no arguments");
         };
       } else {
       };

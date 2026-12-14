@@ -5164,6 +5164,102 @@ fn main() -> i32 {
 
 
 #[test]
+
+fn clock_monotonic_ns_requires_clock_effect_and_zero_args() {
+    let missing_effect = parse(r#"
+fn main() -> i32 {
+  let t = clock_monotonic_ns();
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    let err = typecheck(&missing_effect).unwrap_err().0;
+    assert!(err.contains("clock"), "expected clock effect error, got: {err}");
+
+    let wrong_arity = parse(r#"
+fn main() -> i32 with clock {
+  let t = clock_monotonic_ns(1);
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    assert!(typecheck(&wrong_arity).is_err());
+
+    let transitive_missing = parse(r#"
+fn now() -> i64 with clock {
+  clock_monotonic_ns()
+}
+fn main() -> i32 {
+  if now() > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    let err = typecheck(&transitive_missing).unwrap_err().0;
+    assert!(err.contains("clock"), "expected transitive clock effect error, got: {err}");
+
+    let valid = parse(r#"
+fn main() -> i32 with clock {
+  let t = clock_monotonic_ns();
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    typecheck(&valid).unwrap();
+    let wasm = compile_wasm(&valid).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+}
+
+#[test]
+fn clock_monotonic_ns_executes_in_direct_native_and_llvm_backends() {
+    let source = r#"
+fn frameless_clock(offset: i32) -> i64 with clock {
+  clock_monotonic_ns() + i64(offset) - clock_monotonic_ns()
+}
+
+fn busy_work(n: i32) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < n {
+    acc = acc + (i % 7);
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 with clock {
+  let t0 = clock_monotonic_ns();
+  let sink = busy_work(200000);
+  let t1 = clock_monotonic_ns();
+  let t2 = clock_monotonic_ns();
+  let delta = frameless_clock(100000000);
+  let mut code = 0;
+  if t0 <= 0i64 { code = code + 1; } else { };
+  if t1 < t0 { code = code + 2; } else { };
+  if t1 - t0 <= 0i64 { code = code + 4; } else { };
+  if t2 < t1 { code = code + 8; } else { };
+  if delta <= 0i64 { code = code + 16; } else { };
+  if sink == 0 { code = code + 32; } else { };
+  code
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    // Direct-native x86-64 ELF backend
+    let native_path = temp_path("native-clock-monotonic-ns");
+    write_native_executable(&module, &native_path).unwrap();
+    let native_status = run_executable(&native_path);
+    assert_eq!(native_status.code(), Some(0), "direct-native clock_monotonic_ns failed with code {:?}", native_status.code());
+    let _ = fs::remove_file(&native_path);
+
+    // LLVM backend
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let llvm_path = temp_path("llvm-clock-monotonic-ns");
+        write_llvm_executable(&module, &llvm_path).unwrap();
+        let llvm_status = run_executable(&llvm_path);
+        assert_eq!(llvm_status.code(), Some(0), "LLVM clock_monotonic_ns failed with code {:?}", llvm_status.code());
+        let _ = fs::remove_file(&llvm_path);
+        let _ = fs::remove_file(llvm_path.with_extension("ll"));
+    }
+}
+
+#[test]
 fn native_regalloc_bce_not_and_shifts_preserve_exact_semantics() {
     // Verify bitwise NOT lowering, variable & immediate shifts, wrapping i32/i64 arithmetic,
     // array aliasing inside BCE-versioned loops, and break/continue inside versioned loops.

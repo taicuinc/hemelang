@@ -266,7 +266,7 @@ fn ct_str_in_list(xs: [mut str], name: str) -> bool {
 }
 
 fn ct_is_effectful_builtin(name: str) -> bool {
-  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count"
+  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count" || name == "clock_monotonic_ns"
 }
 
 fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
