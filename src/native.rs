@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -13,6 +13,129 @@ use crate::compiler::{array_element_type, canonical_function, collect_string_lit
 type Result<T> = std::result::Result<T, CompileError>;
 
 const ARG_REGS: &[&str] = &["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+const ARG_REG_ENUMS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Reg {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+}
+
+impl Reg {
+    fn low3(self) -> u8 { (self as u8) & 7 }
+    fn is_ext(self) -> bool { (self as u8) >= 8 }
+}
+
+const TIER1_REGS: &[Reg] = &[Reg::R12, Reg::R13, Reg::R14, Reg::Rbx];
+const TIER2_REGS: &[Reg] = &[Reg::R10, Reg::R8, Reg::R9, Reg::Rsi, Reg::Rdi];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AluOp {
+    Add,
+    Or,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+    Imul,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftOp {
+    Shl,
+    Shr,
+    Sar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstVal {
+    I32(i32),
+    I64(i64),
+    Bool(bool),
+}
+
+impl ConstVal {
+    fn as_i64(self) -> i64 {
+        match self {
+            ConstVal::I32(v) => v as i64,
+            ConstVal::I64(v) => v,
+            ConstVal::Bool(b) => if b { 1 } else { 0 },
+        }
+    }
+
+    fn as_i32_exact(self) -> Option<i32> {
+        let v = self.as_i64();
+        i32::try_from(v).ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VarLoc {
+    Const(ConstVal),
+    Reg(Reg),
+    Slot(usize),
+}
+
+#[derive(Clone, Debug)]
+struct VarInfo {
+    loc: VarLoc,
+    mutable: bool,
+    typ: Type,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedIndex {
+    Var(String),
+    AddVar(String, String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BceCandidate {
+    Direct(String),
+    Offset(String, String),
+}
+
+#[derive(Clone, Debug)]
+enum PlanLoc {
+    Const(ConstVal),
+    Reg(Reg),
+    Slot(usize), // var_id key for lazy unique slot allocation
+}
+
+struct VarPlan {
+    param_locs: Vec<PlanLoc>,
+    let_locs: HashMap<usize, PlanLoc>,
+    used_callee_saved: Vec<Reg>,
+    used_array_clobbered: Vec<Reg>,
+}
+
+fn is_wide_type(typ: &Type) -> bool {
+    !matches!(crate::compiler::peel_borrow(typ), Type::I32 | Type::Bool | Type::Unit)
+}
+
+fn rex_byte(w: bool, r: bool, x: bool, b: bool) -> u8 {
+    0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | (b as u8)
+}
+
+fn modrm(mod_bits: u8, reg: u8, rm: u8) -> u8 {
+    ((mod_bits & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+fn sib(scale_bits: u8, index: u8, base: u8) -> u8 {
+    ((scale_bits & 3) << 6) | ((index & 7) << 3) | (base & 7)
+}
 
 fn i32bytes(value: i32) -> [u8; 4] { value.to_le_bytes() }
 
@@ -30,18 +153,6 @@ fn pop_reg(reg: &str) -> &'static [u8] {
     }
 }
 
-fn mov_rax_from(reg: &str) -> &'static [u8] {
-    match reg {
-        "rdi" => b"\x48\x89\xf8",
-        "rsi" => b"\x48\x89\xf0",
-        "rdx" => b"\x48\x89\xd0",
-        "rcx" => b"\x48\x89\xc8",
-        "r8" => b"\x4c\x89\xc0",
-        "r9" => b"\x4c\x89\xc8",
-        _ => unreachable!(),
-    }
-}
-
 fn setcc(op: &str) -> u8 {
     match op {
         "==" => 0x94,
@@ -54,20 +165,511 @@ fn setcc(op: &str) -> u8 {
     }
 }
 
+fn eval_const_expr(expr: &Expr, const_scopes: &[HashMap<String, Option<ConstVal>>]) -> Option<ConstVal> {
+    match expr {
+        Expr::IntLit(v) => Some(ConstVal::I32(*v)),
+        Expr::I64Lit(v) => Some(ConstVal::I64(*v)),
+        Expr::BoolLit(b) => Some(ConstVal::Bool(*b)),
+        Expr::Var(name) => {
+            for scope in const_scopes.iter().rev() {
+                if let Some(entry) = scope.get(name) {
+                    return *entry;
+                }
+            }
+            None
+        }
+        Expr::Call(name, args) if args.len() == 1 && (name == "i64" || name == "i32") => {
+            let v = eval_const_expr(&args[0], const_scopes)?;
+            if name == "i64" {
+                match v {
+                    ConstVal::I32(x) => Some(ConstVal::I64(x as i64)),
+                    ConstVal::I64(x) => Some(ConstVal::I64(x)),
+                    ConstVal::Bool(_) => None,
+                }
+            } else {
+                match v {
+                    ConstVal::I32(x) => Some(ConstVal::I32(x)),
+                    ConstVal::I64(x) => Some(ConstVal::I32(x as i32)),
+                    ConstVal::Bool(_) => None,
+                }
+            }
+        }
+        Expr::Unary(op, inner) => {
+            let v = eval_const_expr(inner, const_scopes)?;
+            match (op.as_str(), v) {
+                ("-", ConstVal::I32(x)) => Some(ConstVal::I32(x.wrapping_neg())),
+                ("-", ConstVal::I64(x)) => Some(ConstVal::I64(x.wrapping_neg())),
+                ("!", ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+                _ => None,
+            }
+        }
+        Expr::Binary(op, left, right) => {
+            let l = eval_const_expr(left, const_scopes)?;
+            let r = eval_const_expr(right, const_scopes)?;
+            match (l, r) {
+                (ConstVal::I32(a), ConstVal::I32(b)) => Some(match op.as_str() {
+                    "+" => ConstVal::I32(a.wrapping_add(b)),
+                    "-" => ConstVal::I32(a.wrapping_sub(b)),
+                    "*" => ConstVal::I32(a.wrapping_mul(b)),
+                    "&" => ConstVal::I32(a & b),
+                    "|" => ConstVal::I32(a | b),
+                    "^" => ConstVal::I32(a ^ b),
+                    "<<" => ConstVal::I32(a.wrapping_shl(b as u32)),
+                    ">>" => ConstVal::I32(a.wrapping_shr(b as u32)),
+                    ">>>" => ConstVal::I32((a as u32).wrapping_shr(b as u32) as i32),
+                    "==" => ConstVal::Bool(a == b),
+                    "!=" => ConstVal::Bool(a != b),
+                    "<" => ConstVal::Bool(a < b),
+                    "<=" => ConstVal::Bool(a <= b),
+                    ">" => ConstVal::Bool(a > b),
+                    ">=" => ConstVal::Bool(a >= b),
+                    _ => return None,
+                }),
+                (ConstVal::I64(a), ConstVal::I64(b)) => Some(match op.as_str() {
+                    "+" => ConstVal::I64(a.wrapping_add(b)),
+                    "-" => ConstVal::I64(a.wrapping_sub(b)),
+                    "*" => ConstVal::I64(a.wrapping_mul(b)),
+                    "&" => ConstVal::I64(a & b),
+                    "|" => ConstVal::I64(a | b),
+                    "^" => ConstVal::I64(a ^ b),
+                    "<<" => ConstVal::I64(a.wrapping_shl(b as u32)),
+                    ">>" => ConstVal::I64(a.wrapping_shr(b as u32)),
+                    ">>>" => ConstVal::I64((a as u64).wrapping_shr(b as u32) as i64),
+                    "==" => ConstVal::Bool(a == b),
+                    "!=" => ConstVal::Bool(a != b),
+                    "<" => ConstVal::Bool(a < b),
+                    "<=" => ConstVal::Bool(a <= b),
+                    ">" => ConstVal::Bool(a > b),
+                    ">=" => ConstVal::Bool(a >= b),
+                    _ => return None,
+                }),
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(match op.as_str() {
+                    "&&" => ConstVal::Bool(a && b),
+                    "||" => ConstVal::Bool(a || b),
+                    "==" => ConstVal::Bool(a == b),
+                    "!=" => ConstVal::Bool(a != b),
+                    _ => return None,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expr_clobbers_caller_saved(expr: &Expr) -> bool {
+    match expr {
+        Expr::Unary(_, inner) => expr_clobbers_caller_saved(inner),
+        Expr::Binary(op, left, right) => {
+            // String == / != uses r8; conservatively treat any ==/!= as safe unless string,
+            // or check conservatively: wait, string_eq uses r8, so check if either side could be str
+            // by checking StringLit/concat/substring/arg/byte_string/bytepack or any Call.
+            let _ = op;
+            expr_clobbers_caller_saved(left) || expr_clobbers_caller_saved(right)
+        }
+        Expr::Call(name, args) => {
+            let safe_builtin = matches!(name.as_str(), "i32" | "i64" | "len" | "array" | "arg_count" | "byte_string" | "tuple");
+            !safe_builtin || args.iter().any(expr_clobbers_caller_saved)
+        }
+        Expr::If(cond, then_block, else_block) => {
+            expr_clobbers_caller_saved(cond) || block_clobbers_caller_saved(then_block) || block_clobbers_caller_saved(else_block)
+        }
+        Expr::ArrayLit(items) => items.iter().any(expr_clobbers_caller_saved),
+        Expr::Index(target, index) => expr_clobbers_caller_saved(target) || expr_clobbers_caller_saved(index),
+        Expr::TupleIndex(target, _) | Expr::Field(target, _) | Expr::Borrow { target, .. } => expr_clobbers_caller_saved(target),
+        Expr::RecordLit(fields) => fields.iter().any(|(_, v)| expr_clobbers_caller_saved(v)),
+        Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|v| expr_clobbers_caller_saved(v)).unwrap_or(false),
+        Expr::Match(scrutinee, arms) => {
+            expr_clobbers_caller_saved(scrutinee) || arms.iter().any(|a| block_clobbers_caller_saved(&a.body))
+        }
+        Expr::ParMap { .. } => true,
+        _ => false,
+    }
+}
+
+fn block_clobbers_caller_saved(block: &Block) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+            expr_clobbers_caller_saved(expr)
+        }
+        Stmt::IndexAssign { array, index, expr } => {
+            expr_clobbers_caller_saved(array) || expr_clobbers_caller_saved(index) || expr_clobbers_caller_saved(expr)
+        }
+        Stmt::While { cond, body } => expr_clobbers_caller_saved(cond) || block_clobbers_caller_saved(body),
+        Stmt::Break | Stmt::Continue => false,
+    })
+}
+
+fn block_has_str_eq_candidate(block: &Block) -> bool {
+    fn expr_has(expr: &Expr) -> bool {
+        match expr {
+            Expr::Unary(_, inner) => expr_has(inner),
+            Expr::Binary(op, l, r) => {
+                (matches!(op.as_str(), "==" | "!=") && (matches!(l.as_ref(), Expr::StringLit(_)) || matches!(r.as_ref(), Expr::StringLit(_))))
+                    || expr_has(l) || expr_has(r)
+            }
+            Expr::Call(_, args) => args.iter().any(expr_has),
+            Expr::If(c, t, e) => expr_has(c) || block_has_str_eq_candidate(t) || block_has_str_eq_candidate(e),
+            Expr::ArrayLit(items) => items.iter().any(expr_has),
+            Expr::Index(a, i) => expr_has(a) || expr_has(i),
+            Expr::TupleIndex(t, _) | Expr::Field(t, _) | Expr::Borrow { target: t, .. } => expr_has(t),
+            Expr::RecordLit(fs) => fs.iter().any(|(_, v)| expr_has(v)),
+            Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|v| expr_has(v)).unwrap_or(false),
+            Expr::Match(s, arms) => expr_has(s) || arms.iter().any(|a| block_has_str_eq_candidate(&a.body)),
+            _ => false,
+        }
+    }
+    block.iter().any(|stmt| match stmt {
+        Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => expr_has(expr),
+        Stmt::IndexAssign { array, index, expr } => expr_has(array) || expr_has(index) || expr_has(expr),
+        Stmt::While { cond, body } => expr_has(cond) || block_has_str_eq_candidate(body),
+        Stmt::Break | Stmt::Continue => false,
+    })
+}
+
+fn expr_is_pure_no_assign(expr: &Expr) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => true,
+        Expr::Unary(_, inner) => expr_is_pure_no_assign(inner),
+        Expr::Binary(_, l, r) => expr_is_pure_no_assign(l) && expr_is_pure_no_assign(r),
+        Expr::Index(a, i) => expr_is_pure_no_assign(a) && expr_is_pure_no_assign(i),
+        Expr::TupleIndex(t, _) | Expr::Field(t, _) | Expr::Borrow { target: t, .. } => expr_is_pure_no_assign(t),
+        Expr::Call(name, args) => {
+            matches!(name.as_str(), "i32" | "i64" | "len") && args.iter().all(expr_is_pure_no_assign)
+        }
+        _ => false,
+    }
+}
+
+struct VarAnalysisEntry {
+    def_pos: usize,
+    last_use_pos: usize,
+    weight: u64,
+    is_param: Option<usize>,
+    let_ptr: Option<usize>,
+}
+
+fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
+    if frameless {
+        let mut param_locs = Vec::new();
+        if !f.params.is_empty() {
+            param_locs.push(PlanLoc::Reg(Reg::R12));
+        }
+        return VarPlan {
+            param_locs,
+            let_locs: HashMap::new(),
+            used_callee_saved: if f.params.is_empty() { Vec::new() } else { vec![Reg::R12] },
+            used_array_clobbered: Vec::new(),
+        };
+    }
+
+    let can_use_tier2 = !block_clobbers_caller_saved(&f.body) && !block_has_str_eq_candidate(&f.body);
+    let mut vars: Vec<VarAnalysisEntry> = Vec::new();
+    let mut let_consts: HashMap<usize, ConstVal> = HashMap::new();
+    let mut id_scopes: Vec<HashMap<String, Option<usize>>> = vec![HashMap::new()];
+    let mut const_scopes: Vec<HashMap<String, Option<ConstVal>>> = vec![HashMap::new()];
+    let mut pos: usize = 0;
+
+    for (idx, param) in f.params.iter().enumerate() {
+        let id = vars.len();
+        vars.push(VarAnalysisEntry {
+            def_pos: pos,
+            last_use_pos: pos,
+            weight: 1,
+            is_param: Some(idx),
+            let_ptr: None,
+        });
+        id_scopes[0].insert(param.name.clone(), Some(id));
+        const_scopes[0].insert(param.name.clone(), None);
+        pos += 1;
+    }
+
+    fn loop_weight(depth: u32) -> u64 {
+        match depth {
+            0 => 1,
+            1 => 10,
+            2 => 100,
+            3 => 1_000,
+            _ => 10_000,
+        }
+    }
+
+    fn record_use(
+        name: &str,
+        pos: usize,
+        weight: u64,
+        id_scopes: &[HashMap<String, Option<usize>>],
+        vars: &mut [VarAnalysisEntry],
+    ) {
+        for scope in id_scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                if let Some(id) = *entry {
+                    if pos > vars[id].last_use_pos {
+                        vars[id].last_use_pos = pos;
+                    }
+                    vars[id].weight = vars[id].weight.saturating_add(weight);
+                }
+                return;
+            }
+        }
+    }
+
+    fn visit_expr(
+        expr: &Expr,
+        depth: u32,
+        pos: &mut usize,
+        id_scopes: &mut Vec<HashMap<String, Option<usize>>>,
+        const_scopes: &mut Vec<HashMap<String, Option<ConstVal>>>,
+        vars: &mut Vec<VarAnalysisEntry>,
+        let_consts: &mut HashMap<usize, ConstVal>,
+    ) {
+        let w = loop_weight(depth);
+        match expr {
+            Expr::Var(name) => record_use(name, *pos, w, id_scopes, vars),
+            Expr::Unary(_, inner) => visit_expr(inner, depth, pos, id_scopes, const_scopes, vars, let_consts),
+            Expr::Binary(_, l, r) => {
+                visit_expr(l, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                visit_expr(r, depth, pos, id_scopes, const_scopes, vars, let_consts);
+            }
+            Expr::Call(_, args) | Expr::ArrayLit(args) => {
+                for a in args {
+                    visit_expr(a, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                }
+            }
+            Expr::Index(a, i) => {
+                visit_expr(a, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                visit_expr(i, depth, pos, id_scopes, const_scopes, vars, let_consts);
+            }
+            Expr::TupleIndex(t, _) | Expr::Field(t, _) | Expr::Borrow { target: t, .. } => {
+                visit_expr(t, depth, pos, id_scopes, const_scopes, vars, let_consts);
+            }
+            Expr::RecordLit(fields) => {
+                for (_, v) in fields {
+                    visit_expr(v, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                }
+            }
+            Expr::EnumConstruct { payload, .. } => {
+                if let Some(v) = payload {
+                    visit_expr(v, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                }
+            }
+            Expr::If(cond, then_block, else_block) => {
+                visit_expr(cond, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                *pos += 1;
+                visit_block(then_block, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                visit_block(else_block, depth, pos, id_scopes, const_scopes, vars, let_consts);
+            }
+            Expr::Match(scrutinee, arms) => {
+                visit_expr(scrutinee, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                *pos += 1;
+                for arm in arms {
+                    id_scopes.push(HashMap::new());
+                    const_scopes.push(HashMap::new());
+                    if let Some(binding) = &arm.binding {
+                        id_scopes.last_mut().unwrap().insert(binding.clone(), None);
+                        const_scopes.last_mut().unwrap().insert(binding.clone(), None);
+                    }
+                    visit_block(&arm.body, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    id_scopes.pop();
+                    const_scopes.pop();
+                }
+            }
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) => {}
+            Expr::ParMap { var, start, end, body } => {
+                visit_expr(start, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                visit_expr(end, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                *pos += 1;
+                let loop_start_pos = *pos;
+                id_scopes.push(HashMap::new());
+                const_scopes.push(HashMap::new());
+                id_scopes.last_mut().unwrap().insert(var.clone(), None);
+                const_scopes.last_mut().unwrap().insert(var.clone(), None);
+                visit_block(body, depth + 1, pos, id_scopes, const_scopes, vars, let_consts);
+                id_scopes.pop();
+                const_scopes.pop();
+                let loop_end_pos = *pos;
+                for v in vars.iter_mut() {
+                    if v.def_pos < loop_start_pos
+                        && v.last_use_pos >= loop_start_pos
+                        && v.last_use_pos < loop_end_pos
+                    {
+                        v.last_use_pos = loop_end_pos;
+                    }
+                }
+                *pos += 1;
+            }
+        }
+    }
+
+    fn visit_block(
+        block: &Block,
+        depth: u32,
+        pos: &mut usize,
+        id_scopes: &mut Vec<HashMap<String, Option<usize>>>,
+        const_scopes: &mut Vec<HashMap<String, Option<ConstVal>>>,
+        vars: &mut Vec<VarAnalysisEntry>,
+        let_consts: &mut HashMap<usize, ConstVal>,
+    ) {
+        id_scopes.push(HashMap::new());
+        const_scopes.push(HashMap::new());
+        let w = loop_weight(depth);
+        for stmt in block {
+            match stmt {
+                Stmt::Let { name, expr, mutable, .. } => {
+                    let stmt_ptr = stmt as *const Stmt as usize;
+                    if !mutable {
+                        if let Some(c) = eval_const_expr(expr, const_scopes) {
+                            let_consts.insert(stmt_ptr, c);
+                            id_scopes.last_mut().unwrap().insert(name.clone(), None);
+                            const_scopes.last_mut().unwrap().insert(name.clone(), Some(c));
+                            *pos += 1;
+                            continue;
+                        }
+                    }
+                    visit_expr(expr, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    *pos += 1;
+                    let id = vars.len();
+                    vars.push(VarAnalysisEntry {
+                        def_pos: *pos,
+                        last_use_pos: *pos,
+                        weight: w,
+                        is_param: None,
+                        let_ptr: Some(stmt_ptr),
+                    });
+                    id_scopes.last_mut().unwrap().insert(name.clone(), Some(id));
+                    const_scopes.last_mut().unwrap().insert(name.clone(), None);
+                }
+                Stmt::Assign { name, expr } => {
+                    visit_expr(expr, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    *pos += 1;
+                    record_use(name, *pos, w, id_scopes, vars);
+                }
+                Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                    visit_expr(expr, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    *pos += 1;
+                }
+                Stmt::IndexAssign { array, index, expr } => {
+                    visit_expr(array, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    visit_expr(index, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    visit_expr(expr, depth, pos, id_scopes, const_scopes, vars, let_consts);
+                    *pos += 1;
+                }
+                Stmt::While { cond, body } => {
+                    let loop_start_pos = *pos;
+                    visit_expr(cond, depth + 1, pos, id_scopes, const_scopes, vars, let_consts);
+                    *pos += 1;
+                    visit_block(body, depth + 1, pos, id_scopes, const_scopes, vars, let_consts);
+                    let loop_end_pos = *pos;
+                    // Any variable defined before this loop and used inside it must remain live through loop_end_pos.
+                    for v in vars.iter_mut() {
+                        if v.def_pos < loop_start_pos && v.last_use_pos >= loop_start_pos && v.last_use_pos < loop_end_pos {
+                            v.last_use_pos = loop_end_pos;
+                        }
+                    }
+                    *pos += 1;
+                }
+                Stmt::Break | Stmt::Continue => {
+                    *pos += 1;
+                }
+            }
+        }
+        id_scopes.pop();
+        const_scopes.pop();
+    }
+
+    visit_block(&f.body, 0, &mut pos, &mut id_scopes, &mut const_scopes, &mut vars, &mut let_consts);
+
+    let mut pool: Vec<Reg> = Vec::new();
+    if can_use_tier2 {
+        pool.extend_from_slice(TIER2_REGS);
+    }
+    pool.extend_from_slice(TIER1_REGS);
+
+    let mut order: Vec<usize> = (0..vars.len()).collect();
+    order.sort_by(|&a, &b| {
+        vars[b].weight.cmp(&vars[a].weight)
+            .then_with(|| vars[a].def_pos.cmp(&vars[b].def_pos))
+    });
+
+    let mut reg_intervals: HashMap<Reg, Vec<(usize, usize)>> = HashMap::new();
+    let mut assigned: Vec<PlanLoc> = (0..vars.len()).map(PlanLoc::Slot).collect();
+    let mut used_callee_saved_set: HashSet<Reg> = HashSet::new();
+    let mut used_array_clobbered_set: HashSet<Reg> = HashSet::new();
+
+    for id in order {
+        let start = vars[id].def_pos;
+        let end = vars[id].last_use_pos;
+        // In functions with calls, saving/restoring a callee-saved register in prologue/epilogue
+        // only pays off for loop-hot variables or the primary parameter.
+        if !can_use_tier2 && vars[id].weight < 10 && vars[id].is_param != Some(0) {
+            continue;
+        }
+        for &reg in &pool {
+            let intervals = reg_intervals.entry(reg).or_default();
+            let overlaps = intervals.iter().any(|&(s, e)| start <= e && s <= end);
+            if !overlaps {
+                intervals.push((start, end));
+                assigned[id] = PlanLoc::Reg(reg);
+                if TIER1_REGS.contains(&reg) {
+                    used_callee_saved_set.insert(reg);
+                }
+                if matches!(reg, Reg::R8 | Reg::R9 | Reg::R10) {
+                    used_array_clobbered_set.insert(reg);
+                }
+                break;
+            }
+        }
+    }
+
+    let mut param_locs = vec![PlanLoc::Slot(0); f.params.len()];
+    let mut let_locs: HashMap<usize, PlanLoc> = HashMap::new();
+    for (stmt_ptr, c) in let_consts {
+        let_locs.insert(stmt_ptr, PlanLoc::Const(c));
+    }
+    for (id, v) in vars.iter().enumerate() {
+        if let Some(pidx) = v.is_param {
+            param_locs[pidx] = assigned[id].clone();
+        }
+        if let Some(lptr) = v.let_ptr {
+            let_locs.insert(lptr, assigned[id].clone());
+        }
+    }
+
+    let used_callee_saved = TIER1_REGS.iter().copied().filter(|r| used_callee_saved_set.contains(r)).collect();
+    let used_array_clobbered = [Reg::R8, Reg::R9, Reg::R10].iter().copied().filter(|r| used_array_clobbered_set.contains(r)).collect();
+
+    VarPlan {
+        param_locs,
+        let_locs,
+        used_callee_saved,
+        used_array_clobbered,
+    }
+}
+
+struct LoopContext {
+    continue_target: Option<usize>,
+    continue_patches: Vec<usize>,
+    break_patches: Vec<usize>,
+}
+
 struct FunctionEmitter<'a> {
     f: &'a Function,
     signatures: &'a HashMap<String, Signature>,
     enums: &'a HashMap<String, EnumDecl>,
     buf: Vec<u8>,
-    scopes: Vec<HashMap<String, (usize, bool, Type)>>,
+    scopes: Vec<HashMap<String, VarInfo>>,
     next_slot: usize,
+    var_slots: HashMap<usize, usize>,
+    plan: VarPlan,
     call_patches: Vec<(usize, String)>,
     string_patches: Vec<(usize, String)>,
     frame_patch_pos: usize,
-    saved_r12_slot: Option<usize>,
+    saved_callee_slots: Vec<(Reg, usize)>,
     frameless: bool,
-    loop_contexts: Vec<(usize, Vec<usize>)>,
+    loop_contexts: Vec<LoopContext>,
     temp_counter: usize,
+    checked_bounds: HashSet<(String, CheckedIndex)>,
+    unchecked_loop_bounds: Vec<(String, BceCandidate)>,
 }
 
 #[derive(Clone)]
@@ -185,6 +787,8 @@ fn function_can_be_frameless(f: &Function) -> bool {
 
 impl<'a> FunctionEmitter<'a> {
     fn new(f: &'a Function, signatures: &'a HashMap<String, Signature>, enums: &'a HashMap<String, EnumDecl>) -> Self {
+        let frameless = function_can_be_frameless(f);
+        let plan = analyze_function_vars(f, frameless);
         Self {
             f,
             signatures,
@@ -192,41 +796,459 @@ impl<'a> FunctionEmitter<'a> {
             buf: Vec::new(),
             scopes: vec![HashMap::new()],
             next_slot: 0,
+            var_slots: HashMap::new(),
+            plan,
             call_patches: Vec::new(),
             string_patches: Vec::new(),
             frame_patch_pos: 0,
-            saved_r12_slot: None,
-            frameless: function_can_be_frameless(f),
+            saved_callee_slots: Vec::new(),
+            frameless,
             loop_contexts: Vec::new(),
             temp_counter: 0,
+            checked_bounds: HashSet::new(),
+            unchecked_loop_bounds: Vec::new(),
         }
     }
 
     fn emit(&mut self, data: &[u8]) { self.buf.extend_from_slice(data); }
 
-    fn allocate(&mut self, name: &str, typ: Type, mutable: bool) -> usize {
+    fn emit_rex(&mut self, w: bool, r: bool, x: bool, b: bool) {
+        if w || r || x || b {
+            self.buf.push(rex_byte(w, r, x, b));
+        }
+    }
+
+    fn alloc_raw_slot(&mut self) -> usize {
         self.next_slot += 1;
-        self.scopes.last_mut().unwrap().insert(name.to_string(), (self.next_slot, mutable, typ));
         self.next_slot
     }
 
-    fn lookup(&self, name: &str) -> Result<(usize, bool, Type)> {
+    fn slot_disp(slot: usize) -> i32 {
+        -(slot as i32) * 8
+    }
+
+    fn resolve_plan_loc(&mut self, ploc: &PlanLoc) -> VarLoc {
+        match *ploc {
+            PlanLoc::Const(c) => VarLoc::Const(c),
+            PlanLoc::Reg(r) => VarLoc::Reg(r),
+            PlanLoc::Slot(var_id) => {
+                if let Some(&slot) = self.var_slots.get(&var_id) {
+                    VarLoc::Slot(slot)
+                } else {
+                    let slot = self.alloc_raw_slot();
+                    self.var_slots.insert(var_id, slot);
+                    VarLoc::Slot(slot)
+                }
+            }
+        }
+    }
+
+    fn bind_var(&mut self, name: &str, loc: VarLoc, typ: Type, mutable: bool) {
+        self.scopes.last_mut().unwrap().insert(name.to_string(), VarInfo { loc, mutable, typ });
+    }
+
+    fn lookup(&self, name: &str) -> Result<VarInfo> {
         for scope in self.scopes.iter().rev() {
-            if let Some((slot, mutable, typ)) = scope.get(name) {
-                return Ok((*slot, *mutable, crate::compiler::peel_borrow(typ).clone()));
+            if let Some(info) = scope.get(name) {
+                return Ok(VarInfo {
+                    loc: info.loc,
+                    mutable: info.mutable,
+                    typ: crate::compiler::peel_borrow(&info.typ).clone(),
+                });
             }
         }
         err(format!("internal native backend error: unbound variable {name}"))
     }
 
+    fn eval_const(&self, expr: &Expr) -> Option<ConstVal> {
+        match expr {
+            Expr::IntLit(v) => Some(ConstVal::I32(*v)),
+            Expr::I64Lit(v) => Some(ConstVal::I64(*v)),
+            Expr::BoolLit(b) => Some(ConstVal::Bool(*b)),
+            Expr::Var(name) => match self.lookup(name).ok()?.loc {
+                VarLoc::Const(c) => Some(c),
+                _ => None,
+            },
+            Expr::Call(name, args) if args.len() == 1 && (name == "i64" || name == "i32") => {
+                let v = self.eval_const(&args[0])?;
+                if name == "i64" {
+                    match v {
+                        ConstVal::I32(x) => Some(ConstVal::I64(x as i64)),
+                        ConstVal::I64(x) => Some(ConstVal::I64(x)),
+                        ConstVal::Bool(_) => None,
+                    }
+                } else {
+                    match v {
+                        ConstVal::I32(x) => Some(ConstVal::I32(x)),
+                        ConstVal::I64(x) => Some(ConstVal::I32(x as i32)),
+                        ConstVal::Bool(_) => None,
+                    }
+                }
+            }
+            Expr::Unary(op, inner) => {
+                let v = self.eval_const(inner)?;
+                match (op.as_str(), v) {
+                    ("-", ConstVal::I32(x)) => Some(ConstVal::I32(x.wrapping_neg())),
+                    ("-", ConstVal::I64(x)) => Some(ConstVal::I64(x.wrapping_neg())),
+                    ("!", ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+                    _ => None,
+                }
+            }
+            Expr::Binary(op, left, right) => {
+                let l = self.eval_const(left)?;
+                let r = self.eval_const(right)?;
+                match (l, r) {
+                    (ConstVal::I32(a), ConstVal::I32(b)) => Some(match op.as_str() {
+                        "+" => ConstVal::I32(a.wrapping_add(b)),
+                        "-" => ConstVal::I32(a.wrapping_sub(b)),
+                        "*" => ConstVal::I32(a.wrapping_mul(b)),
+                        "&" => ConstVal::I32(a & b),
+                        "|" => ConstVal::I32(a | b),
+                        "^" => ConstVal::I32(a ^ b),
+                        "<<" => ConstVal::I32(a.wrapping_shl(b as u32)),
+                        ">>" => ConstVal::I32(a.wrapping_shr(b as u32)),
+                        ">>>" => ConstVal::I32((a as u32).wrapping_shr(b as u32) as i32),
+                        "==" => ConstVal::Bool(a == b),
+                        "!=" => ConstVal::Bool(a != b),
+                        "<" => ConstVal::Bool(a < b),
+                        "<=" => ConstVal::Bool(a <= b),
+                        ">" => ConstVal::Bool(a > b),
+                        ">=" => ConstVal::Bool(a >= b),
+                        _ => return None,
+                    }),
+                    (ConstVal::I64(a), ConstVal::I64(b)) => Some(match op.as_str() {
+                        "+" => ConstVal::I64(a.wrapping_add(b)),
+                        "-" => ConstVal::I64(a.wrapping_sub(b)),
+                        "*" => ConstVal::I64(a.wrapping_mul(b)),
+                        "&" => ConstVal::I64(a & b),
+                        "|" => ConstVal::I64(a | b),
+                        "^" => ConstVal::I64(a ^ b),
+                        "<<" => ConstVal::I64(a.wrapping_shl(b as u32)),
+                        ">>" => ConstVal::I64(a.wrapping_shr(b as u32)),
+                        ">>>" => ConstVal::I64((a as u64).wrapping_shr(b as u32) as i64),
+                        "==" => ConstVal::Bool(a == b),
+                        "!=" => ConstVal::Bool(a != b),
+                        "<" => ConstVal::Bool(a < b),
+                        "<=" => ConstVal::Bool(a <= b),
+                        ">" => ConstVal::Bool(a > b),
+                        ">=" => ConstVal::Bool(a >= b),
+                        _ => return None,
+                    }),
+                    (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(match op.as_str() {
+                        "&&" => ConstVal::Bool(a && b),
+                        "||" => ConstVal::Bool(a || b),
+                        "==" => ConstVal::Bool(a == b),
+                        "!=" => ConstVal::Bool(a != b),
+                        _ => return None,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_push_reg(&mut self, reg: Reg) {
+        if reg.is_ext() {
+            self.buf.push(0x41);
+        }
+        self.buf.push(0x50 + reg.low3());
+    }
+
+    fn emit_pop_reg(&mut self, reg: Reg) {
+        if reg.is_ext() {
+            self.buf.push(0x41);
+        }
+        self.buf.push(0x58 + reg.low3());
+    }
+
+    fn emit_mov_rr(&mut self, dst: Reg, src: Reg, wide: bool) {
+        if dst == src && wide {
+            return;
+        }
+        self.emit_rex(wide, src.is_ext(), false, dst.is_ext());
+        self.buf.push(0x89);
+        self.buf.push(modrm(3, src.low3(), dst.low3()));
+    }
+
+    fn emit_movsxd_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext());
+        self.buf.push(0x63);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    fn emit_rbp_disp(&mut self, reg: Reg, disp: i32) {
+        if (-128..=127).contains(&disp) {
+            self.buf.push(modrm(1, reg.low3(), 5));
+            self.buf.push(disp as u8);
+        } else {
+            self.buf.push(modrm(2, reg.low3(), 5));
+            self.emit(&i32bytes(disp));
+        }
+    }
+
+    fn emit_mov_r_rbp(&mut self, dst: Reg, disp: i32, wide: bool) {
+        self.emit_rex(wide, dst.is_ext(), false, false);
+        self.buf.push(0x8b);
+        self.emit_rbp_disp(dst, disp);
+    }
+
+    fn emit_movsxd_r_rbp(&mut self, dst: Reg, disp: i32) {
+        self.emit_rex(true, dst.is_ext(), false, false);
+        self.buf.push(0x63);
+        self.emit_rbp_disp(dst, disp);
+    }
+
+    fn emit_mov_rbp_r(&mut self, disp: i32, src: Reg, wide: bool) {
+        self.emit_rex(wide, src.is_ext(), false, false);
+        self.buf.push(0x89);
+        self.emit_rbp_disp(src, disp);
+    }
+
+    fn emit_mov_r_imm(&mut self, dst: Reg, value: i64, wide: bool) {
+        if value == 0 {
+            self.emit_rex(false, dst.is_ext(), false, dst.is_ext());
+            self.buf.push(0x31);
+            self.buf.push(modrm(3, dst.low3(), dst.low3()));
+        } else if value > 0 && value <= i32::MAX as i64 {
+            self.emit_rex(false, false, false, dst.is_ext());
+            self.buf.push(0xb8 + dst.low3());
+            self.emit(&i32bytes(value as i32));
+        } else if !wide {
+            self.emit_rex(false, false, false, dst.is_ext());
+            self.buf.push(0xb8 + dst.low3());
+            self.emit(&i32bytes(value as i32));
+        } else if let Ok(v32) = i32::try_from(value) {
+            self.emit_rex(true, false, false, dst.is_ext());
+            self.buf.push(0xc7);
+            self.buf.push(modrm(3, 0, dst.low3()));
+            self.emit(&i32bytes(v32));
+        } else {
+            self.emit_rex(true, false, false, dst.is_ext());
+            self.buf.push(0xb8 + dst.low3());
+            self.emit(&value.to_le_bytes());
+        }
+    }
+
+    fn emit_alu_rr(&mut self, op: AluOp, dst: Reg, src: Reg, wide: bool) {
+        if op == AluOp::Imul {
+            self.emit_rex(wide, dst.is_ext(), false, src.is_ext());
+            self.buf.push(0x0f);
+            self.buf.push(0xaf);
+            self.buf.push(modrm(3, dst.low3(), src.low3()));
+            return;
+        }
+        let opcode = match op {
+            AluOp::Add => 0x01,
+            AluOp::Or => 0x09,
+            AluOp::And => 0x21,
+            AluOp::Sub => 0x29,
+            AluOp::Xor => 0x31,
+            AluOp::Cmp => 0x39,
+            AluOp::Imul => unreachable!(),
+        };
+        self.emit_rex(wide, src.is_ext(), false, dst.is_ext());
+        self.buf.push(opcode);
+        self.buf.push(modrm(3, src.low3(), dst.low3()));
+    }
+
+    fn emit_alu_r_rbp(&mut self, op: AluOp, dst: Reg, disp: i32, wide: bool) {
+        if op == AluOp::Imul {
+            self.emit_rex(wide, dst.is_ext(), false, false);
+            self.buf.push(0x0f);
+            self.buf.push(0xaf);
+            self.emit_rbp_disp(dst, disp);
+            return;
+        }
+        let opcode = match op {
+            AluOp::Add => 0x03,
+            AluOp::Or => 0x0b,
+            AluOp::And => 0x23,
+            AluOp::Sub => 0x2b,
+            AluOp::Xor => 0x33,
+            AluOp::Cmp => 0x3b,
+            AluOp::Imul => unreachable!(),
+        };
+        self.emit_rex(wide, dst.is_ext(), false, false);
+        self.buf.push(opcode);
+        self.emit_rbp_disp(dst, disp);
+    }
+
+    fn emit_alu_r_imm(&mut self, op: AluOp, dst: Reg, imm: i32, wide: bool) {
+        if op == AluOp::Imul {
+            self.emit_rex(wide, dst.is_ext(), false, dst.is_ext());
+            if (-128..=127).contains(&imm) {
+                self.buf.push(0x6b);
+                self.buf.push(modrm(3, dst.low3(), dst.low3()));
+                self.buf.push(imm as u8);
+            } else {
+                self.buf.push(0x69);
+                self.buf.push(modrm(3, dst.low3(), dst.low3()));
+                self.emit(&i32bytes(imm));
+            }
+            return;
+        }
+        let ext = match op {
+            AluOp::Add => 0,
+            AluOp::Or => 1,
+            AluOp::And => 4,
+            AluOp::Sub => 5,
+            AluOp::Xor => 6,
+            AluOp::Cmp => 7,
+            AluOp::Imul => unreachable!(),
+        };
+        self.emit_rex(wide, false, false, dst.is_ext());
+        if (-128..=127).contains(&imm) {
+            self.buf.push(0x83);
+            self.buf.push(modrm(3, ext, dst.low3()));
+            self.buf.push(imm as u8);
+        } else {
+            self.buf.push(0x81);
+            self.buf.push(modrm(3, ext, dst.low3()));
+            self.emit(&i32bytes(imm));
+        }
+    }
+
+    fn emit_not_r(&mut self, dst: Reg, wide: bool) {
+        self.emit_rex(wide, false, false, dst.is_ext());
+        self.buf.push(0xf7);
+        self.buf.push(modrm(3, 2, dst.low3()));
+    }
+
+    fn emit_neg_r(&mut self, dst: Reg, wide: bool) {
+        self.emit_rex(wide, false, false, dst.is_ext());
+        self.buf.push(0xf7);
+        self.buf.push(modrm(3, 3, dst.low3()));
+    }
+
+    fn emit_shift_r_imm(&mut self, op: ShiftOp, dst: Reg, count: u8, wide: bool) {
+        let masked = if wide { count & 63 } else { count & 31 };
+        if masked == 0 {
+            if !wide {
+                // Ensure 32-bit zero-extension if needed (no-op for already normalized i32).
+            }
+            return;
+        }
+        let ext = match op {
+            ShiftOp::Shl => 4,
+            ShiftOp::Shr => 5,
+            ShiftOp::Sar => 7,
+        };
+        self.emit_rex(wide, false, false, dst.is_ext());
+        if masked == 1 {
+            self.buf.push(0xd1);
+            self.buf.push(modrm(3, ext, dst.low3()));
+        } else {
+            self.buf.push(0xc1);
+            self.buf.push(modrm(3, ext, dst.low3()));
+            self.buf.push(masked);
+        }
+    }
+
+    fn emit_shift_r_cl(&mut self, op: ShiftOp, dst: Reg, wide: bool) {
+        let ext = match op {
+            ShiftOp::Shl => 4,
+            ShiftOp::Shr => 5,
+            ShiftOp::Sar => 7,
+        };
+        self.emit_rex(wide, false, false, dst.is_ext());
+        self.buf.push(0xd3);
+        self.buf.push(modrm(3, ext, dst.low3()));
+    }
+
+    fn emit_test_rr(&mut self, a: Reg, b: Reg, wide: bool) {
+        self.emit_rex(wide, b.is_ext(), false, a.is_ext());
+        self.buf.push(0x85);
+        self.buf.push(modrm(3, b.low3(), a.low3()));
+    }
+
+    fn emit_mem_base_disp0(&mut self, opcode: u8, reg: Reg, base: Reg, wide: bool) {
+        self.emit_rex(wide, reg.is_ext(), false, base.is_ext());
+        self.buf.push(opcode);
+        if base.low3() == 4 {
+            self.buf.push(modrm(0, reg.low3(), 4));
+            self.buf.push(0x24);
+        } else if base.low3() == 5 {
+            self.buf.push(modrm(1, reg.low3(), 5));
+            self.buf.push(0x00);
+        } else {
+            self.buf.push(modrm(0, reg.low3(), base.low3()));
+        }
+    }
+
+    fn emit_bounds_check_reg(&mut self, idx: Reg, base: Reg) {
+        // Unsigned 32-bit compare catches both idx < 0 (>= 0x80000000) and idx >= len (len <= 0x7fffffff).
+        self.emit_mem_base_disp0(0x3b, idx, base, false); // cmp idx32, [base]
+        self.emit(b"\x72\x02"); // jb +2
+        self.emit(b"\x0f\x0b"); // ud2
+    }
+
+    fn emit_sib_load(&mut self, dst: Reg, base: Reg, idx: Reg, elem_type: &Type, is_string: bool) {
+        debug_assert!(idx != Reg::Rsp);
+        if is_string {
+            self.emit_rex(false, dst.is_ext(), idx.is_ext(), base.is_ext());
+            self.buf.push(0x0f);
+            self.buf.push(0xb6);
+            self.buf.push(modrm(1, dst.low3(), 4));
+            self.buf.push(sib(0, idx.low3(), base.low3()));
+            self.buf.push(4);
+        } else if *elem_type == Type::I64 {
+            self.emit_rex(true, dst.is_ext(), idx.is_ext(), base.is_ext());
+            self.buf.push(0x8b);
+            self.buf.push(modrm(1, dst.low3(), 4));
+            self.buf.push(sib(3, idx.low3(), base.low3()));
+            self.buf.push(4);
+        } else if *elem_type == Type::I32 {
+            self.emit_rex(true, dst.is_ext(), idx.is_ext(), base.is_ext());
+            self.buf.push(0x63); // movsxd dst, dword [base+idx*4+4]
+            self.buf.push(modrm(1, dst.low3(), 4));
+            self.buf.push(sib(2, idx.low3(), base.low3()));
+            self.buf.push(4);
+        } else {
+            let scale_bits = if type_width(elem_type) == 8 { 3 } else { 2 };
+            self.emit_rex(false, dst.is_ext(), idx.is_ext(), base.is_ext());
+            self.buf.push(0x8b);
+            self.buf.push(modrm(1, dst.low3(), 4));
+            self.buf.push(sib(scale_bits, idx.low3(), base.low3()));
+            self.buf.push(4);
+        }
+    }
+
+    fn emit_sib_store(&mut self, base: Reg, idx: Reg, src: Reg, elem_type: &Type) {
+        debug_assert!(idx != Reg::Rsp);
+        let wide = *elem_type == Type::I64;
+        let scale_bits = if type_width(elem_type) == 8 { 3 } else { 2 };
+        self.emit_rex(wide, src.is_ext(), idx.is_ext(), base.is_ext());
+        self.buf.push(0x89);
+        self.buf.push(modrm(1, src.low3(), 4));
+        self.buf.push(sib(scale_bits, idx.low3(), base.low3()));
+        self.buf.push(4);
+    }
+
+    fn load_var_to_reg(&mut self, info: &VarInfo, dst: Reg) {
+        let wide = is_wide_type(&info.typ);
+        match info.loc {
+            VarLoc::Const(c) => self.emit_mov_r_imm(dst, c.as_i64(), wide),
+            VarLoc::Reg(r) => self.emit_mov_rr(dst, r, wide),
+            VarLoc::Slot(slot) => self.emit_mov_r_rbp(dst, Self::slot_disp(slot), true),
+        }
+    }
+
+    fn store_reg_to_var(&mut self, info: &VarInfo, src: Reg) {
+        let wide = is_wide_type(&info.typ);
+        match info.loc {
+            VarLoc::Const(_) => unreachable!("cannot assign to immutable const"),
+            VarLoc::Reg(r) => self.emit_mov_rr(r, src, wide),
+            VarLoc::Slot(slot) => self.emit_mov_rbp_r(Self::slot_disp(slot), src, true),
+        }
+    }
+
     fn load_slot(&mut self, slot: usize) {
-        self.emit(b"\x48\x8b\x85");
-        self.emit(&i32bytes(-(slot as i32) * 8));
+        self.emit_mov_r_rbp(Reg::Rax, Self::slot_disp(slot), true);
     }
 
     fn store_slot(&mut self, slot: usize) {
-        self.emit(b"\x48\x89\x85");
-        self.emit(&i32bytes(-(slot as i32) * 8));
+        self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true);
     }
 
     fn load_typed_from_rax(&mut self, typ: &Type, offset: i32) {
@@ -241,33 +1263,20 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn mov_rax_imm(&mut self, value: i32) {
-        self.emit(b"\x48\xc7\xc0");
+        self.emit(b"\x48\xc7\xc0"); // mov rax,imm32 (sign-extended)
         self.emit(&i32bytes(value));
-    }
-
-    fn is_cached_param(&self, name: &str) -> bool {
-        if self.f.params.first().map(|p| p.name.as_str()) != Some(name) {
-            return false;
-        }
-        for (index, scope) in self.scopes.iter().enumerate().rev() {
-            if scope.contains_key(name) {
-                return index == 0;
-            }
-        }
-        false
     }
 
     fn emit_epilogue(&mut self) {
         if self.frameless {
             if self.f.params.first().is_some() {
-                self.emit(b"\x41\x5c"); // pop r12
+                self.emit_pop_reg(Reg::R12);
             }
             self.emit(b"\xc3"); // ret
             return;
         }
-        if let Some(slot) = self.saved_r12_slot {
-            self.emit(b"\x4c\x8b\xa5"); // mov r12,[rbp-disp32]
-            self.emit(&i32bytes(-(slot as i32) * 8));
+        for &(reg, slot) in &self.saved_callee_slots.clone() {
+            self.emit_mov_r_rbp(reg, Self::slot_disp(slot), true);
         }
         self.emit(b"\xc9\xc3");
     }
@@ -290,7 +1299,14 @@ impl<'a> FunctionEmitter<'a> {
             match stmt {
                 Stmt::Let { name, typ, expr, mutable } => {
                     let t = typ.clone().unwrap_or_else(|| self.infer_expr_type(expr));
-                    self.scopes.last_mut().unwrap().insert(name.clone(), (0, *mutable, t));
+                    self.scopes.last_mut().unwrap().insert(
+                        name.clone(),
+                        VarInfo {
+                            loc: VarLoc::Slot(0),
+                            mutable: *mutable,
+                            typ: t,
+                        },
+                    );
                 }
                 Stmt::FinalExpr(expr) => {
                     result = self.infer_expr_type(expr);
@@ -338,7 +1354,7 @@ impl<'a> FunctionEmitter<'a> {
                     Type::I32
                 }
             }
-            Expr::Var(name) => self.lookup(name).map(|v| v.2).unwrap_or(Type::I32),
+            Expr::Var(name) => self.lookup(name).map(|v| v.typ).unwrap_or(Type::I32),
             Expr::Borrow { target, .. } => self.infer_expr_type(target),
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr_type(inner) },
             Expr::Binary(op, left, _) => match op.as_str() {
@@ -351,7 +1367,7 @@ impl<'a> FunctionEmitter<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::MutSlice(Box::new(self.infer_expr_type(&args[1])))
-            } else if name == "i64" {
+            } else if name == "i64" || name == "clock_monotonic_ns" {
                 Type::I64
             } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" {
                 Type::Str
@@ -375,51 +1391,20 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
-    fn cmp_rax_zero(&mut self) { self.emit(b"\x48\x83\xf8\x00"); }
+    fn cmp_rax_zero(&mut self) { self.emit_test_rr(Reg::Rax, Reg::Rax, false); }
 
     fn cmp_rax_imm(&mut self, value: i32) {
-        if (-128..=127).contains(&value) {
-            self.emit(b"\x83\xf8"); // cmp eax,imm8
-            self.emit(&[value as u8]);
-        } else {
-            self.emit(b"\x3d"); // cmp eax,imm32
-            self.emit(&i32bytes(value));
-        }
-    }
-
-    fn add_rax_imm(&mut self, value: i32) {
-        if (-128..=127).contains(&value) {
-            self.emit(b"\x83\xc0"); // add eax,imm8
-            self.emit(&[value as u8]);
-        } else {
-            self.emit(b"\x05"); // add eax,imm32
-            self.emit(&i32bytes(value));
-        }
-    }
-
-    fn sub_rax_imm(&mut self, value: i32) {
-        if (-128..=127).contains(&value) {
-            self.emit(b"\x83\xe8"); // sub eax,imm8
-            self.emit(&[value as u8]);
-        } else {
-            self.emit(b"\x2d"); // sub eax,imm32
-            self.emit(&i32bytes(value));
-        }
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, value, false);
     }
 
     fn lea_rax_r12_imm(&mut self, value: i32) {
         if (-128..=127).contains(&value) {
-            self.emit(b"\x49\x8d\x44\x24"); // lea rax,[r12+disp8]
+            self.emit(b"\x41\x8d\x44\x24"); // lea eax,[r12d+disp8]
             self.emit(&[value as u8]);
         } else {
-            self.emit(b"\x49\x8d\x84\x24"); // lea rax,[r12+disp32]
+            self.emit(b"\x41\x8d\x84\x24"); // lea eax,[r12d+disp32]
             self.emit(&i32bytes(value));
         }
-    }
-
-    fn imul_rax_imm(&mut self, value: i32) {
-        self.emit(b"\x69\xc0"); // imul eax,eax,imm32
-        self.emit(&i32bytes(value));
     }
 
     fn inverse_jcc(op: &str) -> Result<u8> {
@@ -434,29 +1419,89 @@ impl<'a> FunctionEmitter<'a> {
         })
     }
 
+    fn direct_jcc(op: &str) -> Result<u8> {
+        Ok(match op {
+            "==" => 0x84, // je
+            "!=" => 0x85, // jne
+            "<" => 0x8c,  // jl
+            "<=" => 0x8e, // jle
+            ">" => 0x8f,  // jg
+            ">=" => 0x8d, // jge
+            _ => return err(format!("internal native backend error: cannot jump {op}")),
+        })
+    }
+
     fn encode_compare_operands(&mut self, left: &Expr, right: &Expr) -> Result<()> {
-        if let (Expr::Var(name), Expr::IntLit(value)) = (left, right) {
-            if self.is_cached_param(name) {
-                if (-128..=127).contains(value) {
-                    self.emit(b"\x41\x83\xfc"); // cmp r12d,imm8
-                    self.emit(&[*value as u8]);
+        let wide = is_wide_type(&self.infer_expr_type(left));
+        if let Expr::Var(lname) = left {
+            if let Ok(linfo) = self.lookup(lname) {
+                if let VarLoc::Reg(lreg) = linfo.loc {
+                    if let Some(rc) = self.eval_const(right) {
+                        if let Some(imm) = rc.as_i32_exact() {
+                            if imm == 0 {
+                                self.emit_test_rr(lreg, lreg, wide);
+                            } else {
+                                self.emit_alu_r_imm(AluOp::Cmp, lreg, imm, wide);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if let Expr::Var(rname) = right {
+                        if let Ok(rinfo) = self.lookup(rname) {
+                            match rinfo.loc {
+                                VarLoc::Reg(rreg) => {
+                                    self.emit_alu_rr(AluOp::Cmp, lreg, rreg, wide);
+                                    return Ok(());
+                                }
+                                VarLoc::Slot(rslot) => {
+                                    self.emit_alu_r_rbp(AluOp::Cmp, lreg, Self::slot_disp(rslot), wide);
+                                    return Ok(());
+                                }
+                                VarLoc::Const(_) => {}
+                            }
+                        }
+                    }
+                    if expr_is_pure_no_assign(right) {
+                        self.encode_expr(right)?;
+                        self.emit_alu_rr(AluOp::Cmp, lreg, Reg::Rax, wide);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Some(rc) = self.eval_const(right) {
+            if let Some(imm) = rc.as_i32_exact() {
+                self.encode_expr(left)?;
+                if imm == 0 {
+                    self.emit_test_rr(Reg::Rax, Reg::Rax, wide);
                 } else {
-                    self.emit(b"\x41\x81\xfc"); // cmp r12d,imm32
-                    self.emit(&i32bytes(*value));
+                    self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, imm, wide);
                 }
                 return Ok(());
             }
         }
-        if let Expr::IntLit(value) = right {
-            self.encode_expr(left)?;
-            self.cmp_rax_imm(*value);
-            return Ok(());
+        if let Expr::Var(rname) = right {
+            if let Ok(rinfo) = self.lookup(rname) {
+                match rinfo.loc {
+                    VarLoc::Reg(rreg) => {
+                        self.encode_expr(left)?;
+                        self.emit_alu_rr(AluOp::Cmp, Reg::Rax, rreg, wide);
+                        return Ok(());
+                    }
+                    VarLoc::Slot(rslot) => {
+                        self.encode_expr(left)?;
+                        self.emit_alu_r_rbp(AluOp::Cmp, Reg::Rax, Self::slot_disp(rslot), wide);
+                        return Ok(());
+                    }
+                    VarLoc::Const(_) => {}
+                }
+            }
         }
         self.encode_expr(left)?;
-        self.emit(b"\x50");
+        self.emit_push_reg(Reg::Rax);
         self.encode_expr(right)?;
-        self.emit(b"\x5b");
-        self.emit(b"\x48\x39\xc3");
+        self.emit_pop_reg(Reg::R11);
+        self.emit_alu_rr(AluOp::Cmp, Reg::R11, Reg::Rax, wide);
         Ok(())
     }
 
@@ -481,15 +1526,40 @@ impl<'a> FunctionEmitter<'a> {
         Ok(patch)
     }
 
+    fn encode_true_jump(&mut self, cond: &Expr, target: usize) -> Result<()> {
+        if let Expr::Binary(op, left, right) = cond {
+            let string_equality = matches!(op.as_str(), "==" | "!=")
+                && self.infer_expr_type(left) == Type::Str
+                && self.infer_expr_type(right) == Type::Str;
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") && !string_equality {
+                self.encode_compare_operands(left, right)?;
+                self.emit(&[0x0f, Self::direct_jcc(op)?]);
+                let rel = target as i32 - (self.buf.len() as i32 + 4);
+                self.emit(&i32bytes(rel));
+                return Ok(());
+            }
+        }
+        self.encode_expr(cond)?;
+        self.cmp_rax_zero();
+        self.emit(b"\x0f\x85");
+        let rel = target as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(rel));
+        Ok(())
+    }
+
     fn compile(mut self) -> Result<(Vec<u8>, Vec<(usize, String)>, Vec<(usize, String)>)> {
         if let Some(shape) = linear_recursion_shape(self.f) {
             self.compile_linearized_recursion(&shape)?;
             return Ok((self.buf, self.call_patches, self.string_patches));
         }
+        if self.f.params.len() > ARG_REGS.len() {
+            return err("native bootstrap backend supports at most six integer arguments");
+        }
         if self.frameless {
-            if self.f.params.first().is_some() {
-                self.emit(b"\x41\x54"); // push r12
-                self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+            if let Some(param) = self.f.params.first() {
+                self.emit_push_reg(Reg::R12);
+                self.emit_mov_rr(Reg::R12, Reg::Rdi, is_wide_type(&param.typ));
+                self.bind_var(&param.name, VarLoc::Reg(Reg::R12), param.typ.clone(), false);
             }
         } else {
             self.emit(b"\x55");
@@ -497,26 +1567,62 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(b"\x48\x81\xec");
             self.frame_patch_pos = self.buf.len();
             self.emit(b"\x00\x00\x00\x00");
-        }
 
-        if self.f.params.len() > ARG_REGS.len() {
-            return err("native bootstrap backend supports at most six integer arguments");
-        }
-        if !self.frameless && self.f.params.first().is_some() {
-            let slot = self.allocate("$heme_saved_r12", Type::I32, false);
-            self.saved_r12_slot = Some(slot);
-            self.emit(b"\x4c\x89\xa5"); // mov [rbp-disp32],r12
-            self.emit(&i32bytes(-(slot as i32) * 8));
-        }
-        for (index, (param, reg)) in self.f.params.iter().zip(ARG_REGS.iter()).enumerate() {
-            let slot = self.allocate(&param.name, param.typ.clone(), false);
-            if index == 0 {
-                if !self.frameless {
-                    self.emit(b"\x49\x89\xfc"); // mov r12,rdi
+            let callee_regs = self.plan.used_callee_saved.clone();
+            for reg in callee_regs {
+                let slot = self.alloc_raw_slot();
+                self.saved_callee_slots.push((reg, slot));
+                self.emit_mov_rbp_r(Self::slot_disp(slot), reg, true);
+            }
+
+            // Resolve parameter locations and move incoming ARG_REG_ENUMS cycle-safely.
+            let mut resolved_params: Vec<(Reg, VarLoc, Type, String)> = Vec::new();
+            for (index, param) in self.f.params.iter().enumerate() {
+                let ploc = self.plan.param_locs[index].clone();
+                let loc = self.resolve_plan_loc(&ploc);
+                resolved_params.push((ARG_REG_ENUMS[index], loc, param.typ.clone(), param.name.clone()));
+            }
+            // First store any stack-allocated params (never clobbers incoming arg regs).
+            for (src_reg, loc, typ, _) in &resolved_params {
+                if let VarLoc::Slot(slot) = *loc {
+                    let wide = is_wide_type(typ);
+                    if !wide {
+                        self.emit_mov_rr(Reg::Rax, *src_reg, false);
+                        self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true);
+                    } else {
+                        self.emit_mov_rbp_r(Self::slot_disp(slot), *src_reg, true);
+                    }
+                }
+            }
+            // Move register-allocated params safely: if any target is an incoming arg reg of another
+            // param, push all reg-param sources and pop into their destinations.
+            let reg_moves: Vec<(Reg, Reg, bool)> = resolved_params
+                .iter()
+                .filter_map(|(src, loc, typ, _)| match *loc {
+                    VarLoc::Reg(dst) => Some((*src, dst, is_wide_type(typ))),
+                    _ => None,
+                })
+                .collect();
+            let has_conflict = reg_moves.iter().enumerate().any(|(i, &(_, dst, _))| {
+                reg_moves[i + 1..].iter().any(|&(later_src, _, _)| later_src == dst)
+            });
+            if has_conflict {
+                for &(src, _, _) in &reg_moves {
+                    self.emit_push_reg(src);
+                }
+                for &(_, dst, wide) in reg_moves.iter().rev() {
+                    self.emit_pop_reg(dst);
+                    if !wide {
+                        self.emit_mov_rr(dst, dst, false);
+                    }
                 }
             } else {
-                self.emit(mov_rax_from(reg));
-                self.store_slot(slot);
+                for &(src, dst, wide) in &reg_moves {
+                    self.emit_mov_rr(dst, src, wide);
+                }
+            }
+            for (_, loc, typ, name) in resolved_params {
+                self.bind_var(&name, loc, typ, false);
             }
         }
 
@@ -531,7 +1637,7 @@ impl<'a> FunctionEmitter<'a> {
 
     fn compile_linearized_recursion(&mut self, shape: &LinearRecursionShape) -> Result<()> {
         let param = self.f.params[0].clone();
-        self.allocate(&param.name, param.typ, false);
+        self.bind_var(&param.name, VarLoc::Reg(Reg::R12), param.typ, false);
 
         // Direct-mapped memo-cache probe for this pure scalar recurrence. The
         // bootstrap heap reserves 1024 16-byte entries at 0x500010 before the bump arena.
@@ -593,6 +1699,66 @@ impl<'a> FunctionEmitter<'a> {
         Ok(())
     }
 
+    fn invalidate_checked_var(&mut self, name: &str) {
+        self.checked_bounds.retain(|(arr, idx)| {
+            if arr == name {
+                return false;
+            }
+            match idx {
+                CheckedIndex::Var(v) => v != name,
+                CheckedIndex::AddVar(a, b) => a != name && b != name,
+            }
+        });
+    }
+
+    fn index_key(index: &Expr) -> Option<CheckedIndex> {
+        match index {
+            Expr::Var(v) => Some(CheckedIndex::Var(v.clone())),
+            Expr::Binary(op, l, r) if op == "+" => {
+                if let (Expr::Var(a), Expr::Var(b)) = (l.as_ref(), r.as_ref()) {
+                    if a <= b {
+                        Some(CheckedIndex::AddVar(a.clone(), b.clone()))
+                    } else {
+                        Some(CheckedIndex::AddVar(b.clone(), a.clone()))
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_bounds_unchecked(&self, array: &Expr, index: &Expr) -> bool {
+        let Expr::Var(arr_name) = array else { return false; };
+        let Some(key) = Self::index_key(index) else { return false; };
+        if self.checked_bounds.contains(&(arr_name.clone(), key.clone())) {
+            return true;
+        }
+        for (iv_name, cand) in &self.unchecked_loop_bounds {
+            match (cand, &key) {
+                (BceCandidate::Direct(a), CheckedIndex::Var(v)) if a == arr_name && v == iv_name => {
+                    return true;
+                }
+                (BceCandidate::Offset(a, base), CheckedIndex::AddVar(x, y))
+                    if a == arr_name && ((x == base && y == iv_name) || (x == iv_name && y == base)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn record_checked_bound(&mut self, array: &Expr, index: &Expr) {
+        if let Expr::Var(arr_name) = array {
+            if let Some(key) = Self::index_key(index) {
+                self.checked_bounds.insert((arr_name.clone(), key));
+            }
+        }
+    }
+
     fn encode_block(&mut self, block: &Block) -> Result<()> {
         self.scopes.push(HashMap::new());
         for stmt in block {
@@ -606,14 +1772,69 @@ impl<'a> FunctionEmitter<'a> {
         match stmt {
             Stmt::Let { name, expr, mutable, .. } => {
                 let typ = self.infer_expr_type(expr);
-                self.encode_expr(expr)?;
-                let slot = self.allocate(name, typ, *mutable);
-                self.store_slot(slot);
+                let stmt_ptr = stmt as *const Stmt as usize;
+                let ploc = self.plan.let_locs.get(&stmt_ptr).cloned();
+                let loc = match ploc {
+                    Some(pl) => self.resolve_plan_loc(&pl),
+                    None => VarLoc::Slot(self.alloc_raw_slot()),
+                };
+                if !matches!(loc, VarLoc::Const(_)) {
+                    let info = VarInfo { loc, mutable: *mutable, typ: typ.clone() };
+                    let mut done = false;
+                    if let Expr::Var(src_name) = expr {
+                        if let Ok(src_info) = self.lookup(src_name) {
+                            if let VarLoc::Reg(sreg) = src_info.loc {
+                                self.store_reg_to_var(&info, sreg);
+                                done = true;
+                            }
+                        }
+                    }
+                    if !done {
+                        self.encode_expr(expr)?;
+                        self.store_reg_to_var(&info, Reg::Rax);
+                    }
+                }
+                self.invalidate_checked_var(name);
+                self.bind_var(name, loc, typ, *mutable);
             }
             Stmt::Assign { name, expr } => {
-                let (slot, _, _) = self.lookup(name)?;
-                self.encode_expr(expr)?;
-                self.store_slot(slot);
+                let info = self.lookup(name)?;
+                // Fast in-place increment/decrement for register-allocated i32/i64: x = x + imm / x - imm
+                if let VarLoc::Reg(reg) = info.loc {
+                    let wide = is_wide_type(&info.typ);
+                    if let Expr::Binary(op, l, r) = expr {
+                        if matches!(op.as_str(), "+" | "-") {
+                            if let Expr::Var(lname) = l.as_ref() {
+                                if lname == name {
+                                    if let Some(rc) = self.eval_const(r) {
+                                        if let Some(imm) = rc.as_i32_exact() {
+                                            if imm != 0 {
+                                                let alu = if op == "+" { AluOp::Add } else { AluOp::Sub };
+                                                self.emit_alu_r_imm(alu, reg, imm, wide);
+                                            }
+                                            self.invalidate_checked_var(name);
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut done = false;
+                if let Expr::Var(src_name) = expr {
+                    if let Ok(src_info) = self.lookup(src_name) {
+                        if let VarLoc::Reg(sreg) = src_info.loc {
+                            self.store_reg_to_var(&info, sreg);
+                            done = true;
+                        }
+                    }
+                }
+                if !done {
+                    self.encode_expr(expr)?;
+                    self.store_reg_to_var(&info, Reg::Rax);
+                }
+                self.invalidate_checked_var(name);
             }
             Stmt::Return(expr) => {
                 self.encode_expr(expr)?;
@@ -624,41 +1845,85 @@ impl<'a> FunctionEmitter<'a> {
             Stmt::IndexAssign { array, index, expr } => {
                 let array_type = self.infer_expr_type(array);
                 let element_type = array_element_type(&array_type).unwrap_or(Type::I32);
-                self.encode_expr(array)?;
-                self.emit(b"\x50"); // push array
-                self.encode_expr(index)?;
-                self.emit(b"\x50"); // push index
-                self.encode_expr(expr)?;
-                self.emit(b"\x59"); // pop rcx (index)
-                self.emit(b"\x5b"); // pop rbx (array)
-                self.emit_array_bounds_check_rcx();
-                self.emit(if type_width(&element_type) == 8 { b"\x48\xc1\xe1\x03" } else { b"\x48\xc1\xe1\x02" }); // shl rcx,log2(element width)
-                self.emit(b"\x48\x01\xd9"); // add rcx,rbx
-                if element_type == Type::I64 {
-                    self.emit(b"\x48\x89\x41\x04"); // mov [rcx+4],rax
+                let unchecked = self.is_bounds_unchecked(array, index);
+                if let (Expr::Var(arr_name), true) = (array, expr_is_pure_no_assign(index) && expr_is_pure_no_assign(expr)) {
+                    let arr_info = self.lookup(arr_name)?;
+                    self.encode_expr(expr)?;
+                    let base_reg = match arr_info.loc {
+                        VarLoc::Reg(r) => r,
+                        _ => {
+                            self.load_var_to_reg(&arr_info, Reg::R11);
+                            Reg::R11
+                        }
+                    };
+                    let idx_reg = if let Expr::Var(idx_name) = index {
+                        let idx_info = self.lookup(idx_name)?;
+                        match idx_info.loc {
+                            VarLoc::Reg(r) => r,
+                            _ => {
+                                self.load_var_to_reg(&idx_info, Reg::Rcx);
+                                Reg::Rcx
+                            }
+                        }
+                    } else {
+                        self.emit_push_reg(Reg::Rax);
+                        self.encode_expr(index)?;
+                        self.emit_mov_rr(Reg::Rcx, Reg::Rax, false);
+                        self.emit_pop_reg(Reg::Rax);
+                        Reg::Rcx
+                    };
+                    if !unchecked {
+                        self.emit_bounds_check_reg(idx_reg, base_reg);
+                        self.record_checked_bound(array, index);
+                    }
+                    self.emit_sib_store(base_reg, idx_reg, Reg::Rax, &element_type);
                 } else {
-                    self.emit(b"\x89\x41\x04"); // mov [rcx+4],eax
+                    self.encode_expr(array)?;
+                    self.emit_push_reg(Reg::Rax); // push array
+                    self.encode_expr(index)?;
+                    self.emit_push_reg(Reg::Rax); // push index
+                    self.encode_expr(expr)?;
+                    self.emit_pop_reg(Reg::Rcx); // pop rcx (index)
+                    self.emit_pop_reg(Reg::R11); // pop r11 (array)
+                    if !unchecked {
+                        self.emit_bounds_check_reg(Reg::Rcx, Reg::R11);
+                        self.record_checked_bound(array, index);
+                    }
+                    self.emit_mov_rr(Reg::Rcx, Reg::Rcx, false);
+                    self.emit_sib_store(Reg::R11, Reg::Rcx, Reg::Rax, &element_type);
                 }
             }
             Stmt::While { cond, body } => {
+                self.checked_bounds.clear();
                 if self.try_emit_arithmetic_progression_while(cond, body)? {
+                    self.checked_bounds.clear();
                     return Ok(());
                 }
-                let loop_start = self.buf.len();
-                let exit_patch = self.encode_false_jump(cond)?;
-                self.loop_contexts.push((loop_start, Vec::new()));
-                self.encode_block(body)?;
-                self.emit(b"\xe9");
-                let back = loop_start as i32 - (self.buf.len() as i32 + 4);
-                self.emit(&i32bytes(back));
-                let exit_target = self.buf.len() as i32;
-                let rel = exit_target - (exit_patch as i32 + 4);
-                self.buf[exit_patch..exit_patch + 4].copy_from_slice(&i32bytes(rel));
-                let (_, break_patches) = self.loop_contexts.pop().unwrap();
-                for patch in break_patches {
-                    let rel = exit_target - (patch as i32 + 4);
-                    self.buf[patch..patch + 4].copy_from_slice(&i32bytes(rel));
+                if self.try_emit_bce_versioned_while(cond, body)? {
+                    self.checked_bounds.clear();
+                    return Ok(());
                 }
+                // Rotate simple while loops: initial check -> bottom-tested body!
+                let exit_patch = self.encode_false_jump(cond)?;
+                let body_start = self.buf.len();
+                self.loop_contexts.push(LoopContext {
+                    continue_target: None,
+                    continue_patches: Vec::new(),
+                    break_patches: Vec::new(),
+                });
+                self.encode_block(body)?;
+                let cond_start = self.buf.len();
+                let ctx = self.loop_contexts.pop().unwrap();
+                for patch in ctx.continue_patches {
+                    self.patch_rel32(patch, cond_start);
+                }
+                self.encode_true_jump(cond, body_start)?;
+                let exit_target = self.buf.len();
+                self.patch_rel32(exit_patch, exit_target);
+                for patch in ctx.break_patches {
+                    self.patch_rel32(patch, exit_target);
+                }
+                self.checked_bounds.clear();
             }
             Stmt::Break => {
                 if self.loop_contexts.is_empty() {
@@ -667,19 +1932,427 @@ impl<'a> FunctionEmitter<'a> {
                 self.emit(b"\xe9");
                 let patch = self.buf.len();
                 self.emit(b"\x00\x00\x00\x00");
-                self.loop_contexts.last_mut().unwrap().1.push(patch);
+                self.loop_contexts.last_mut().unwrap().break_patches.push(patch);
             }
             Stmt::Continue => {
-                let Some((loop_start, _)) = self.loop_contexts.last() else {
+                let Some(continue_target) = self.loop_contexts.last().map(|c| c.continue_target) else {
                     return err("internal native backend error: continue outside loop");
                 };
-                let loop_start = *loop_start;
                 self.emit(b"\xe9");
-                let back = loop_start as i32 - (self.buf.len() as i32 + 4);
-                self.emit(&i32bytes(back));
+                if let Some(target) = continue_target {
+                    let back = target as i32 - (self.buf.len() as i32 + 4);
+                    self.emit(&i32bytes(back));
+                } else {
+                    let patch = self.buf.len();
+                    self.emit(b"\x00\x00\x00\x00");
+                    self.loop_contexts.last_mut().unwrap().continue_patches.push(patch);
+                }
             }
         }
         Ok(())
+    }
+
+    fn try_emit_bce_versioned_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
+        if self.frameless || body.is_empty() {
+            return Ok(false);
+        }
+        let Expr::Binary(op, left, right) = cond else {
+            return Ok(false);
+        };
+        let inclusive = match op.as_str() {
+            "<" => false,
+            "<=" => true,
+            _ => return Ok(false),
+        };
+        let Expr::Var(iv_name) = left.as_ref() else {
+            return Ok(false);
+        };
+        let iv_info = self.lookup(iv_name)?;
+        if iv_info.typ != Type::I32 {
+            return Ok(false);
+        }
+
+        // Last statement must be `iv = iv + 1` (or `1 + iv`).
+        let last_is_inc = matches!(
+            body.last(),
+            Some(Stmt::Assign { name, expr: Expr::Binary(op, l, r) })
+                if name == iv_name
+                    && op == "+"
+                    && ((matches!(l.as_ref(), Expr::Var(v) if v == iv_name) && matches!(r.as_ref(), Expr::IntLit(1)))
+                        || (matches!(l.as_ref(), Expr::IntLit(1)) && matches!(r.as_ref(), Expr::Var(v) if v == iv_name)))
+        );
+        if !last_is_inc {
+            return Ok(false);
+        }
+
+        // Collect all variables assigned or shadowed anywhere in body (excluding the final iv = iv + 1).
+        fn collect_modified_vars(block: &Block, skip_last: bool, out: &mut HashSet<String>) {
+            let len = if skip_last { block.len().saturating_sub(1) } else { block.len() };
+            for stmt in &block[..len] {
+                match stmt {
+                    Stmt::Let { name, expr, .. } => {
+                        out.insert(name.clone());
+                        collect_modified_in_expr(expr, out);
+                    }
+                    Stmt::Assign { name, expr } => {
+                        out.insert(name.clone());
+                        collect_modified_in_expr(expr, out);
+                    }
+                    Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::FinalExpr(e) => collect_modified_in_expr(e, out),
+                    Stmt::IndexAssign { array, index, expr } => {
+                        collect_modified_in_expr(array, out);
+                        collect_modified_in_expr(index, out);
+                        collect_modified_in_expr(expr, out);
+                    }
+                    Stmt::While { cond, body } => {
+                        collect_modified_in_expr(cond, out);
+                        collect_modified_vars(body, false, out);
+                    }
+                    Stmt::Break | Stmt::Continue => {}
+                }
+            }
+        }
+        fn collect_modified_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+            match expr {
+                Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) | Expr::Borrow { target: inner, .. } => {
+                    collect_modified_in_expr(inner, out);
+                }
+                Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+                    collect_modified_in_expr(l, out);
+                    collect_modified_in_expr(r, out);
+                }
+                Expr::Call(_, args) | Expr::ArrayLit(args) => {
+                    for a in args { collect_modified_in_expr(a, out); }
+                }
+                Expr::RecordLit(fs) => {
+                    for (_, v) in fs { collect_modified_in_expr(v, out); }
+                }
+                Expr::EnumConstruct { payload, .. } => {
+                    if let Some(v) = payload { collect_modified_in_expr(v, out); }
+                }
+                Expr::If(c, t, e) => {
+                    collect_modified_in_expr(c, out);
+                    collect_modified_vars(t, false, out);
+                    collect_modified_vars(e, false, out);
+                }
+                Expr::Match(s, arms) => {
+                    collect_modified_in_expr(s, out);
+                    for a in arms {
+                        if let Some(b) = &a.binding { out.insert(b.clone()); }
+                        collect_modified_vars(&a.body, false, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut modified = HashSet::new();
+        collect_modified_vars(body, true, &mut modified);
+        if modified.contains(iv_name) {
+            return Ok(false);
+        }
+
+        // Check bound is loop-invariant i32.
+        enum LoopBound {
+            Var(String),
+            Const(i32),
+            LenOf(String),
+        }
+        let bound = match right.as_ref() {
+            Expr::Var(bname) => {
+                if bname == iv_name || modified.contains(bname) {
+                    return Ok(false);
+                }
+                let binfo = self.lookup(bname)?;
+                if binfo.typ != Type::I32 {
+                    return Ok(false);
+                }
+                LoopBound::Var(bname.clone())
+            }
+            Expr::IntLit(v) => LoopBound::Const(*v),
+            Expr::Call(cname, args) if cname == "len" && args.len() == 1 => {
+                let Expr::Var(aname) = &args[0] else { return Ok(false); };
+                if modified.contains(aname) {
+                    return Ok(false);
+                }
+                LoopBound::LenOf(aname.clone())
+            }
+            _ => return Ok(false),
+        };
+
+        // Collect candidate array/string accesses in body indexed by iv or base + iv.
+        fn collect_cands_expr(
+            emitter: &FunctionEmitter,
+            expr: &Expr,
+            iv_name: &str,
+            modified: &HashSet<String>,
+            out: &mut Vec<BceCandidate>,
+        ) {
+            match expr {
+                Expr::Index(arr, idx) => {
+                    consider_access(emitter, arr, idx, iv_name, modified, out);
+                    collect_cands_expr(emitter, arr, iv_name, modified, out);
+                    collect_cands_expr(emitter, idx, iv_name, modified, out);
+                }
+                Expr::Unary(_, i) | Expr::TupleIndex(i, _) | Expr::Field(i, _) | Expr::Borrow { target: i, .. } => {
+                    collect_cands_expr(emitter, i, iv_name, modified, out);
+                }
+                Expr::Binary(_, l, r) => {
+                    collect_cands_expr(emitter, l, iv_name, modified, out);
+                    collect_cands_expr(emitter, r, iv_name, modified, out);
+                }
+                Expr::Call(_, args) | Expr::ArrayLit(args) => {
+                    for a in args { collect_cands_expr(emitter, a, iv_name, modified, out); }
+                }
+                Expr::RecordLit(fs) => {
+                    for (_, v) in fs { collect_cands_expr(emitter, v, iv_name, modified, out); }
+                }
+                Expr::EnumConstruct { payload, .. } => {
+                    if let Some(v) = payload { collect_cands_expr(emitter, v, iv_name, modified, out); }
+                }
+                Expr::If(c, t, e) => {
+                    collect_cands_expr(emitter, c, iv_name, modified, out);
+                    collect_cands_block(emitter, t, iv_name, modified, out);
+                    collect_cands_block(emitter, e, iv_name, modified, out);
+                }
+                Expr::Match(s, arms) => {
+                    collect_cands_expr(emitter, s, iv_name, modified, out);
+                    for a in arms { collect_cands_block(emitter, &a.body, iv_name, modified, out); }
+                }
+                _ => {}
+            }
+        }
+        fn consider_access(
+            emitter: &FunctionEmitter,
+            arr: &Expr,
+            idx: &Expr,
+            iv_name: &str,
+            modified: &HashSet<String>,
+            out: &mut Vec<BceCandidate>,
+        ) {
+            let Expr::Var(aname) = arr else { return; };
+            if modified.contains(aname) {
+                return;
+            }
+            if emitter.lookup(aname).is_err() {
+                return;
+            }
+            match idx {
+                Expr::Var(v) if v == iv_name => {
+                    let cand = BceCandidate::Direct(aname.clone());
+                    if !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                }
+                Expr::Binary(op, l, r) if op == "+" => {
+                    let base = match (l.as_ref(), r.as_ref()) {
+                        (Expr::Var(b), Expr::Var(v)) if v == iv_name && b != iv_name => Some(b),
+                        (Expr::Var(v), Expr::Var(b)) if v == iv_name && b != iv_name => Some(b),
+                        _ => None,
+                    };
+                    if let Some(bname) = base {
+                        if !modified.contains(bname) {
+                            if let Ok(binfo) = emitter.lookup(bname) {
+                                if binfo.typ == Type::I32 {
+                                    let cand = BceCandidate::Offset(aname.clone(), bname.clone());
+                                    if !out.contains(&cand) {
+                                        out.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_cands_block(
+            emitter: &FunctionEmitter,
+            block: &Block,
+            iv_name: &str,
+            modified: &HashSet<String>,
+            out: &mut Vec<BceCandidate>,
+        ) {
+            for stmt in block {
+                match stmt {
+                    Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                        collect_cands_expr(emitter, expr, iv_name, modified, out);
+                    }
+                    Stmt::IndexAssign { array, index, expr } => {
+                        consider_access(emitter, array, index, iv_name, modified, out);
+                        collect_cands_expr(emitter, array, iv_name, modified, out);
+                        collect_cands_expr(emitter, index, iv_name, modified, out);
+                        collect_cands_expr(emitter, expr, iv_name, modified, out);
+                    }
+                    Stmt::While { cond, body } => {
+                        collect_cands_expr(emitter, cond, iv_name, modified, out);
+                        collect_cands_block(emitter, body, iv_name, modified, out);
+                    }
+                    Stmt::Break | Stmt::Continue => {}
+                }
+            }
+        }
+
+        let mut candidates = Vec::new();
+        collect_cands_block(self, body, iv_name, &modified, &mut candidates);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        // 1. Initial loop condition check: if false, skip both fast and slow loops.
+        let initial_exit_patch = self.encode_false_jump(cond)?;
+
+        // 2. Pre-check all candidates in 64-bit signed arithmetic:
+        //    rcx = sign-extended iv_start
+        //    rdx = sign-extended max_iv (bound for <=, bound - 1 for <)
+        match iv_info.loc {
+            VarLoc::Reg(r) => self.emit_movsxd_rr(Reg::Rcx, r),
+            VarLoc::Slot(s) => self.emit_movsxd_r_rbp(Reg::Rcx, Self::slot_disp(s)),
+            VarLoc::Const(c) => self.emit_mov_r_imm(Reg::Rcx, c.as_i64(), true),
+        }
+        match &bound {
+            LoopBound::Var(bname) => {
+                let binfo = self.lookup(bname)?;
+                match binfo.loc {
+                    VarLoc::Reg(r) => self.emit_movsxd_rr(Reg::Rdx, r),
+                    VarLoc::Slot(s) => self.emit_movsxd_r_rbp(Reg::Rdx, Self::slot_disp(s)),
+                    VarLoc::Const(c) => self.emit_mov_r_imm(Reg::Rdx, c.as_i64(), true),
+                }
+            }
+            LoopBound::Const(v) => self.emit_mov_r_imm(Reg::Rdx, *v as i64, true),
+            LoopBound::LenOf(aname) => {
+                let ainfo = self.lookup(aname)?;
+                let base_reg = match ainfo.loc {
+                    VarLoc::Reg(r) => r,
+                    _ => {
+                        self.load_var_to_reg(&ainfo, Reg::R11);
+                        Reg::R11
+                    }
+                };
+                self.emit_mem_base_disp0(0x8b, Reg::Rdx, base_reg, false); // mov edx, [base] (zero-extended)
+            }
+        }
+        let mut slow_patches: Vec<usize> = Vec::new();
+        if inclusive {
+            // Ensure max_iv < i32::MAX so iv = iv + 1 cannot wrap.
+            self.emit_alu_r_imm(AluOp::Cmp, Reg::Rdx, i32::MAX, false);
+            self.emit(b"\x0f\x8d"); // jge slow
+            slow_patches.push(self.buf.len());
+            self.emit(b"\x00\x00\x00\x00");
+        } else {
+            self.emit_alu_r_imm(AluOp::Sub, Reg::Rdx, 1, true); // max_iv = bound - 1
+        }
+
+        let mut checked_iv_nonneg = false;
+        for cand in &candidates {
+            match cand {
+                BceCandidate::Direct(aname) => {
+                    if !checked_iv_nonneg {
+                        self.emit_test_rr(Reg::Rcx, Reg::Rcx, true);
+                        self.emit(b"\x0f\x88"); // js slow
+                        slow_patches.push(self.buf.len());
+                        self.emit(b"\x00\x00\x00\x00");
+                        checked_iv_nonneg = true;
+                    }
+                    let ainfo = self.lookup(aname)?;
+                    let base_reg = match ainfo.loc {
+                        VarLoc::Reg(r) => r,
+                        _ => {
+                            self.load_var_to_reg(&ainfo, Reg::R11);
+                            Reg::R11
+                        }
+                    };
+                    self.emit_mem_base_disp0(0x8b, Reg::Rax, base_reg, false); // mov eax, [arr]
+                    self.emit_alu_rr(AluOp::Cmp, Reg::Rdx, Reg::Rax, true); // cmp max_iv, len
+                    self.emit(b"\x0f\x8d"); // jge slow
+                    slow_patches.push(self.buf.len());
+                    self.emit(b"\x00\x00\x00\x00");
+                }
+                BceCandidate::Offset(aname, bname) => {
+                    let binfo = self.lookup(bname)?;
+                    match binfo.loc {
+                        VarLoc::Reg(r) => self.emit_movsxd_rr(Reg::Rax, r),
+                        VarLoc::Slot(s) => self.emit_movsxd_r_rbp(Reg::Rax, Self::slot_disp(s)),
+                        VarLoc::Const(c) => self.emit_mov_r_imm(Reg::Rax, c.as_i64(), true),
+                    }
+                    self.emit_mov_rr(Reg::R11, Reg::Rax, true);
+                    self.emit_alu_rr(AluOp::Add, Reg::R11, Reg::Rcx, true); // base + iv_start
+                    self.emit_test_rr(Reg::R11, Reg::R11, true);
+                    self.emit(b"\x0f\x88"); // js slow
+                    slow_patches.push(self.buf.len());
+                    self.emit(b"\x00\x00\x00\x00");
+
+                    self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::Rdx, true); // base + max_iv
+                    let ainfo = self.lookup(aname)?;
+                    let base_reg = match ainfo.loc {
+                        VarLoc::Reg(r) => r,
+                        _ => {
+                            self.load_var_to_reg(&ainfo, Reg::R11);
+                            Reg::R11
+                        }
+                    };
+                    self.emit_mem_base_disp0(0x8b, Reg::R11, base_reg, false); // mov r11d, [arr]
+                    self.emit_alu_rr(AluOp::Cmp, Reg::Rax, Reg::R11, true); // cmp base+max_iv, len
+                    self.emit(b"\x0f\x8d"); // jge slow
+                    slow_patches.push(self.buf.len());
+                    self.emit(b"\x00\x00\x00\x00");
+                }
+            }
+        }
+
+        // 3. Fast unchecked bottom-tested loop!
+        let prev_len = self.unchecked_loop_bounds.len();
+        for cand in &candidates {
+            self.unchecked_loop_bounds.push((iv_name.clone(), cand.clone()));
+        }
+        let fast_body_start = self.buf.len();
+        self.loop_contexts.push(LoopContext {
+            continue_target: None,
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+        });
+        self.checked_bounds.clear();
+        self.encode_block(body)?;
+        self.unchecked_loop_bounds.truncate(prev_len);
+        let fast_cond_start = self.buf.len();
+        let fast_ctx = self.loop_contexts.pop().unwrap();
+        for patch in fast_ctx.continue_patches {
+            self.patch_rel32(patch, fast_cond_start);
+        }
+        self.encode_true_jump(cond, fast_body_start)?;
+        self.emit(b"\xe9"); // jmp exit
+        let fast_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // 4. Slow checked fallback loop (exact original semantics if any pre-check failed).
+        let slow_body_start = self.buf.len();
+        for patch in slow_patches {
+            self.patch_rel32(patch, slow_body_start);
+        }
+        self.loop_contexts.push(LoopContext {
+            continue_target: None,
+            continue_patches: Vec::new(),
+            break_patches: Vec::new(),
+        });
+        self.checked_bounds.clear();
+        self.encode_block(body)?;
+        let slow_cond_start = self.buf.len();
+        let slow_ctx = self.loop_contexts.pop().unwrap();
+        for patch in slow_ctx.continue_patches {
+            self.patch_rel32(patch, slow_cond_start);
+        }
+        self.encode_true_jump(cond, slow_body_start)?;
+
+        let exit_target = self.buf.len();
+        self.patch_rel32(initial_exit_patch, exit_target);
+        self.patch_rel32(fast_done_patch, exit_target);
+        for patch in fast_ctx.break_patches {
+            self.patch_rel32(patch, exit_target);
+        }
+        for patch in slow_ctx.break_patches {
+            self.patch_rel32(patch, exit_target);
+        }
+        Ok(true)
     }
 
     fn try_emit_arithmetic_progression_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
@@ -695,12 +2368,12 @@ impl<'a> FunctionEmitter<'a> {
         let Expr::Var(counter) = left.as_ref() else {
             return Ok(false);
         };
-        let (i_slot, _, i_type) = self.lookup(counter)?;
-        if i_type != Type::I32 {
+        let i_info = self.lookup(counter)?;
+        if i_info.typ != Type::I32 {
             return Ok(false);
         }
         enum Limit {
-            Slot(String, usize),
+            Var(String, VarInfo),
             Const(i32),
         }
         let limit = match right.as_ref() {
@@ -708,11 +2381,11 @@ impl<'a> FunctionEmitter<'a> {
                 if limit_name == counter {
                     return Ok(false);
                 }
-                let (slot, _, typ) = self.lookup(limit_name)?;
-                if typ != Type::I32 {
+                let info = self.lookup(limit_name)?;
+                if info.typ != Type::I32 {
                     return Ok(false);
                 }
-                Limit::Slot(limit_name.clone(), slot)
+                Limit::Var(limit_name.clone(), info)
             }
             Expr::IntLit(value) => Limit::Const(*value),
             _ => return Ok(false),
@@ -735,13 +2408,13 @@ impl<'a> FunctionEmitter<'a> {
         if inc_name != counter || acc_name == counter {
             return Ok(false);
         }
-        if let Limit::Slot(limit_name, _) = &limit {
+        if let Limit::Var(limit_name, _) = &limit {
             if acc_name == limit_name {
                 return Ok(false);
             }
         }
-        let (acc_slot, _, acc_type) = self.lookup(acc_name)?;
-        if acc_type != Type::I32 {
+        let acc_info = self.lookup(acc_name)?;
+        if acc_info.typ != Type::I32 {
             return Ok(false);
         }
 
@@ -769,16 +2442,10 @@ impl<'a> FunctionEmitter<'a> {
 
         // Exact wrapping i32 closed-form sum for i..limit:
         // count = limit - i; sum = count * i + count * (count - 1) / 2 (mod 2^32)
-        self.load_slot(i_slot);
+        self.load_var_to_reg(&i_info, Reg::Rax);
         self.emit(b"\x48\x63\xc8"); // movsxd rcx,eax (i)
         match &limit {
-            Limit::Slot(name, slot) => {
-                if self.is_cached_param(name) {
-                    self.emit(b"\x4c\x89\xe0"); // mov rax,r12 (cached first parameter)
-                } else {
-                    self.load_slot(*slot);
-                }
-            }
+            Limit::Var(_, info) => self.load_var_to_reg(info, Reg::Rax),
             Limit::Const(value) => self.mov_rax_imm(*value),
         }
         self.emit(b"\x48\x63\xd0"); // movsxd rdx,eax (limit)
@@ -787,6 +2454,10 @@ impl<'a> FunctionEmitter<'a> {
         let done_patch = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
 
+        let save_regs = self.plan.used_array_clobbered.clone();
+        for &r in &save_regs {
+            self.emit_push_reg(r);
+        }
         self.emit(b"\x49\x89\xd0"); // mov r8,rdx
         self.emit(b"\x49\x29\xc8"); // sub r8,rcx (count = limit - i)
         self.emit(b"\x4d\x89\xc1"); // mov r9,r8
@@ -799,13 +2470,17 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x49\xd1\xea"); // shr r10,1
         self.emit(b"\x4d\x0f\xaf\xd0"); // imul r10,r8 (count*(count-1)/2 mod 2^32)
         self.emit(b"\x4d\x01\xd1"); // add r9,r10 (sum mod 2^32)
+        self.emit(b"\x45\x89\xcb"); // mov r11d,r9d
+        for &r in save_regs.iter().rev() {
+            self.emit_pop_reg(r);
+        }
 
-        self.load_slot(acc_slot);
-        self.emit(b"\x44\x01\xc8"); // add eax,r9d (zero-extends to rax, matching scalar i32 add)
-        self.store_slot(acc_slot);
+        self.load_var_to_reg(&acc_info, Reg::Rax);
+        self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::R11, false);
+        self.store_reg_to_var(&acc_info, Reg::Rax);
 
-        self.emit(b"\x48\x89\xd0"); // mov rax,rdx (i = limit)
-        self.store_slot(i_slot);
+        self.emit_mov_rr(Reg::Rax, Reg::Rdx, false);
+        self.store_reg_to_var(&i_info, Reg::Rax);
 
         let done_target = self.buf.len();
         self.patch_rel32(done_patch, done_target);
@@ -813,6 +2488,7 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_print_console(&mut self) {
+        self.emit_push_reg(Reg::R14);
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (string object)
         self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)
@@ -835,10 +2511,14 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x72"); // jb loop
         self.emit(&[back as u8]);
         self.emit(b"\x41\x5c"); // pop r12
+        self.emit_pop_reg(Reg::R14);
     }
 
     fn emit_read_file(&mut self) {
         const MIN_CAPACITY: i32 = 1024 * 1024;
+        self.emit_push_reg(Reg::Rbx);
+        self.emit_push_reg(Reg::R13);
+        self.emit_push_reg(Reg::R14);
         self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (NUL-terminated path bytes)
@@ -902,9 +2582,14 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
         self.emit(b"\x41\x5c"); // pop r12
         self.emit(b"\x48\x89\xd8"); // mov rax,rbx
+        self.emit_pop_reg(Reg::R14);
+        self.emit_pop_reg(Reg::R13);
+        self.emit_pop_reg(Reg::Rbx);
     }
 
     fn emit_write_file(&mut self) {
+        self.emit_push_reg(Reg::R13);
+        self.emit_push_reg(Reg::R14);
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (data object)
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (path bytes)
@@ -942,24 +2627,8 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xef"); // mov rdi,r13
         self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (close)
         self.emit(b"\x0f\x05"); // syscall
-    }
-
-    fn emit_array_bounds_check_rax(&mut self) {
-        self.emit(b"\x48\x85\xc0"); // test rax,rax
-        self.emit(b"\x79\x02"); // jns +2
-        self.emit(b"\x0f\x0b"); // ud2
-        self.emit(b"\x3b\x03"); // cmp eax,[rbx]
-        self.emit(b"\x72\x02"); // jb +2
-        self.emit(b"\x0f\x0b"); // ud2
-    }
-
-    fn emit_array_bounds_check_rcx(&mut self) {
-        self.emit(b"\x48\x85\xc9"); // test rcx,rcx
-        self.emit(b"\x79\x02"); // jns +2
-        self.emit(b"\x0f\x0b"); // ud2
-        self.emit(b"\x3b\x0b"); // cmp ecx,[rbx]
-        self.emit(b"\x72\x02"); // jb +2
-        self.emit(b"\x0f\x0b"); // ud2
+        self.emit_pop_reg(Reg::R14);
+        self.emit_pop_reg(Reg::R13);
     }
 
     fn emit_bump_alloc(&mut self, bytes: usize) {
@@ -1112,7 +2781,23 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(&(0x500000u32).to_le_bytes());
     }
 
+    fn emit_clock_monotonic_ns(&mut self) {
+        self.emit(b"\x48\x83\xec\x10"); // sub rsp,16 (struct timespec)
+        self.emit(b"\xb8\xe4\x00\x00\x00"); // mov eax,228 (SYS_clock_gettime)
+        self.emit(b"\xbf\x01\x00\x00\x00"); // mov edi,1 (CLOCK_MONOTONIC)
+        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x74\x02"); // jz +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x8b\x04\x24"); // mov rax,[rsp] (tv_sec)
+        self.emit(b"\x48\x69\xc0\x00\xca\x9a\x3b"); // imul rax,rax,1000000000
+        self.emit(b"\x48\x03\x44\x24\x08"); // add rax,[rsp+8] (tv_nsec)
+        self.emit(b"\x48\x83\xc4\x10"); // add rsp,16
+    }
+
     fn emit_arg(&mut self) {
+        self.emit_push_reg(Reg::Rbx);
         self.emit(b"\x89\xc1"); // mov ecx,eax (index)
         self.emit(b"\x85\xc9"); // test ecx,ecx
         self.emit(b"\x79\x02"); // jns +2
@@ -1163,9 +2848,11 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4b\x8d\x44\x01\x04"); // lea rax,[r9+r8+4]
         self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
         self.emit(b"\x4c\x89\xc8"); // mov rax,r9
+        self.emit_pop_reg(Reg::Rbx);
     }
 
     fn emit_bytepack(&mut self) {
+        self.emit_push_reg(Reg::Rbx);
         self.emit(b"\x48\x89\xc3"); // mov rbx,rax (source array)
         self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (byte count)
         self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
@@ -1192,6 +2879,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4b\x8d\x44\x01\x04"); // lea rax,[r9+r8+4]
         self.emit(b"\xc6\x00\x00"); // mov byte [rax],0
         self.emit(b"\x4c\x89\xc8"); // mov rax,r9
+        self.emit_pop_reg(Reg::Rbx);
     }
 
     fn emit_dynamic_array_alloc(&mut self, element_type: &Type, zero_initialized: bool) {
@@ -1231,13 +2919,25 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xc0"); // mov rax,r8
     }
 
+    fn expr_is_pure_no_assign(expr: &Expr) -> bool {
+        match expr {
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => true,
+            Expr::Unary(_, inner) | Expr::Borrow { target: inner, .. } => Self::expr_is_pure_no_assign(inner),
+            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+                Self::expr_is_pure_no_assign(l) && Self::expr_is_pure_no_assign(r)
+            }
+            Expr::Field(inner, _) | Expr::TupleIndex(inner, _) => Self::expr_is_pure_no_assign(inner),
+            Expr::Call(name, args) if matches!(name.as_str(), "len" | "i32" | "i64") => {
+                args.iter().all(Self::expr_is_pure_no_assign)
+            }
+            _ => false,
+        }
+    }
+
     fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
             Expr::IntLit(value) => self.mov_rax_imm(*value),
-            Expr::I64Lit(value) => {
-                self.emit(b"\x48\xb8"); // mov rax,imm64
-                self.emit(&value.to_le_bytes());
-            }
+            Expr::I64Lit(value) => self.emit_mov_r_imm(Reg::Rax, *value, true),
             Expr::BoolLit(value) => self.mov_rax_imm(if *value { 1 } else { 0 }),
             Expr::StringLit(value) => {
                 self.emit(b"\xb8"); // mov eax,imm32 (zero-extended string address)
@@ -1251,16 +2951,16 @@ impl<'a> FunctionEmitter<'a> {
                 let bytes = 4 + items.len() * width;
                 self.emit_bump_alloc(bytes);
                 self.emit(b"\x50"); // push base
-                self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
-                self.emit(b"\xc7\x03"); // mov dword [rbx],len
+                self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
+                self.emit(b"\x41\xc7\x03"); // mov dword [r11],len
                 self.emit(&i32bytes(items.len() as i32));
                 for (index, item) in items.iter().enumerate() {
                     self.encode_expr(item)?;
-                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
                     if element_type == Type::I64 {
-                        self.emit(b"\x48\x89\x83"); // mov [rbx+disp32],rax
+                        self.emit(b"\x49\x89\x83"); // mov [r11+disp32],rax
                     } else {
-                        self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                        self.emit(b"\x41\x89\x83"); // mov [r11+disp32],eax
                     }
                     self.emit(&i32bytes((4 + index * width) as i32));
                 }
@@ -1270,20 +2970,48 @@ impl<'a> FunctionEmitter<'a> {
                 let array_type = self.infer_expr_type(array);
                 let target_is_string = array_type == Type::Str;
                 let element_type = if target_is_string { Type::I32 } else { array_element_type(&array_type).unwrap_or(Type::I32) };
+                if let Expr::Var(aname) = array.as_ref() {
+                    let ainfo = self.lookup(aname)?;
+                    let unchecked = self.is_bounds_unchecked(array, index);
+                    if let Expr::Var(iname) = index.as_ref() {
+                        let iinfo = self.lookup(iname)?;
+                        if let VarLoc::Reg(ireg) = iinfo.loc {
+                            let base_reg = match ainfo.loc {
+                                VarLoc::Reg(areg) => areg,
+                                _ => {
+                                    self.load_var_to_reg(&ainfo, Reg::R11);
+                                    Reg::R11
+                                }
+                            };
+                            if !unchecked {
+                                self.emit_bounds_check_reg(ireg, base_reg);
+                            }
+                            self.emit_sib_load(Reg::Rax, base_reg, ireg, &element_type, target_is_string);
+                            self.record_checked_bound(array, index);
+                            return Ok(());
+                        }
+                    }
+                    self.encode_expr(index)?;
+                    let base_reg = match ainfo.loc {
+                        VarLoc::Reg(areg) => areg,
+                        _ => {
+                            self.load_var_to_reg(&ainfo, Reg::R11);
+                            Reg::R11
+                        }
+                    };
+                    if !unchecked {
+                        self.emit_bounds_check_reg(Reg::Rax, base_reg);
+                    }
+                    self.emit_sib_load(Reg::Rax, base_reg, Reg::Rax, &element_type, target_is_string);
+                    self.record_checked_bound(array, index);
+                    return Ok(());
+                }
                 self.encode_expr(array)?;
-                self.emit(b"\x50"); // push array
+                self.emit_push_reg(Reg::Rax);
                 self.encode_expr(index)?;
-                self.emit(b"\x5b"); // pop rbx (array)
-                self.emit_array_bounds_check_rax();
-                if !target_is_string {
-                    self.emit(if type_width(&element_type) == 8 { b"\x48\xc1\xe0\x03" } else { b"\x48\xc1\xe0\x02" }); // shl rax,log2(element width)
-                }
-                self.emit(b"\x48\x01\xd8"); // add rax,rbx
-                if target_is_string {
-                    self.emit(b"\x0f\xb6\x40\x04"); // movzx eax,byte [rax+4]
-                } else {
-                    self.load_typed_from_rax(&element_type, 4);
-                }
+                self.emit_pop_reg(Reg::R11);
+                self.emit_bounds_check_reg(Reg::Rax, Reg::R11);
+                self.emit_sib_load(Reg::Rax, Reg::R11, Reg::Rax, &element_type, target_is_string);
             }
             Expr::RecordLit(fields) => {
                 let mut typed = fields.iter()
@@ -1293,18 +3021,18 @@ impl<'a> FunctionEmitter<'a> {
                 let (offsets, total_bytes) = record_layout(&typed);
                 self.emit_bump_alloc(total_bytes as usize);
                 self.emit(b"\x50"); // push record base
-                self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
-                self.emit(b"\xc7\x03"); // mov dword [rbx],field_count
+                self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
+                self.emit(b"\x41\xc7\x03"); // mov dword [r11],field_count
                 self.emit(&i32bytes(fields.len() as i32));
                 for (name, value) in fields {
                     let index = typed.iter().position(|(field_name, _)| field_name == name).unwrap();
                     let (_, typ) = &typed[index];
                     self.encode_expr(value)?;
-                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
                     if *typ == Type::I64 {
-                        self.emit(b"\x48\x89\x83"); // mov [rbx+disp32],rax
+                        self.emit(b"\x49\x89\x83"); // mov [r11+disp32],rax
                     } else {
-                        self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                        self.emit(b"\x41\x89\x83"); // mov [r11+disp32],eax
                     }
                     self.emit(&i32bytes(offsets[index] as i32));
                 }
@@ -1352,22 +3080,23 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Var(name) => {
-                if self.is_cached_param(name) {
-                    self.emit(b"\x4c\x89\xe0"); // mov rax,r12
-                } else {
-                    let (slot, _, _) = self.lookup(name)?;
-                    self.load_slot(slot);
-                }
+                let info = self.lookup(name)?;
+                self.load_var_to_reg(&info, Reg::Rax);
             }
             Expr::Unary(op, inner) => {
+                if let Some(cv) = self.eval_const(expr) {
+                    match cv {
+                        ConstVal::I32(v) => self.mov_rax_imm(v),
+                        ConstVal::I64(v) => self.emit_mov_r_imm(Reg::Rax, v, true),
+                        ConstVal::Bool(b) => self.mov_rax_imm(if b { 1 } else { 0 }),
+                    }
+                    return Ok(());
+                }
                 self.encode_expr(inner)?;
                 match op.as_str() {
                     "-" => {
-                        if self.infer_expr_type(inner) == Type::I64 {
-                            self.emit(b"\x48\xf7\xd8"); // neg rax
-                        } else {
-                            self.emit(b"\xf7\xd8"); // neg eax
-                        }
+                        let wide = self.infer_expr_type(inner) == Type::I64;
+                        self.emit_neg_r(Reg::Rax, wide);
                     }
                     "!" => {
                         self.cmp_rax_zero();
@@ -1377,12 +3106,21 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             Expr::Binary(op, left, right) => {
+                if let Some(cv) = self.eval_const(expr) {
+                    match cv {
+                        ConstVal::I32(v) => self.mov_rax_imm(v),
+                        ConstVal::I64(v) => self.emit_mov_r_imm(Reg::Rax, v, true),
+                        ConstVal::Bool(b) => self.mov_rax_imm(if b { 1 } else { 0 }),
+                    }
+                    return Ok(());
+                }
                 if op == "&&" || op == "||" {
                     self.encode_expr(left)?;
                     self.cmp_rax_zero();
                     self.emit(if op == "&&" { b"\x0f\x84" } else { b"\x0f\x85" });
                     let shortcut_patch = self.buf.len();
                     self.emit(b"\x00\x00\x00\x00");
+                    self.checked_bounds.clear();
                     self.encode_expr(right)?;
                     self.cmp_rax_zero();
                     self.emit(b"\x0f\x95\xc0\x48\x0f\xb6\xc0"); // setne al; movzx rax,al
@@ -1393,13 +3131,14 @@ impl<'a> FunctionEmitter<'a> {
                     let rel_shortcut = shortcut_target - (shortcut_patch as i32 + 4);
                     self.buf[shortcut_patch..shortcut_patch + 4].copy_from_slice(&i32bytes(rel_shortcut));
                     if op == "&&" {
-                        self.emit(b"\x48\x31\xc0"); // xor rax,rax
+                        self.emit(b"\x31\xc0"); // xor eax,eax
                     } else {
                         self.mov_rax_imm(1);
                     }
                     let end_target = self.buf.len() as i32;
                     let rel_end = end_target - (end_patch as i32 + 4);
                     self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+                    self.checked_bounds.clear();
                     return Ok(());
                 }
                 if matches!(op.as_str(), "==" | "!=")
@@ -1407,117 +3146,330 @@ impl<'a> FunctionEmitter<'a> {
                     && self.infer_expr_type(right) == Type::Str
                 {
                     self.encode_expr(left)?;
-                    self.emit(b"\x50"); // push left string pointer
+                    self.emit_push_reg(Reg::Rax);
                     self.encode_expr(right)?;
-                    self.emit(b"\x5b"); // pop rbx (left); rax is right
+                    self.emit_pop_reg(Reg::R11);
+                    self.emit_push_reg(Reg::Rbx);
+                    self.emit_push_reg(Reg::R8);
+                    self.emit_mov_rr(Reg::Rbx, Reg::R11, true);
                     self.emit_string_eq();
+                    self.emit_pop_reg(Reg::R8);
+                    self.emit_pop_reg(Reg::Rbx);
                     if op == "!=" {
                         self.emit(b"\x48\x83\xf0\x01"); // xor rax,1
                     }
                     return Ok(());
                 }
-                if let Expr::IntLit(value) = right.as_ref() {
-                    if let Expr::Var(name) = left.as_ref() {
-                        if self.is_cached_param(name) && matches!(op.as_str(), "+" | "-") {
-                            let displacement = if op == "+" { *value } else { value.wrapping_neg() };
-                            self.lea_rax_r12_imm(displacement);
-                            return Ok(());
-                        }
-                    }
-                    match op.as_str() {
-                        "+" => {
-                            self.encode_expr(left)?;
-                            self.add_rax_imm(*value);
-                            return Ok(());
-                        }
-                        "-" => {
-                            self.encode_expr(left)?;
-                            self.sub_rax_imm(*value);
-                            return Ok(());
-                        }
-                        "*" => {
-                            self.encode_expr(left)?;
-                            self.imul_rax_imm(*value);
-                            return Ok(());
-                        }
-                        "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                            self.encode_expr(left)?;
-                            self.cmp_rax_imm(*value);
-                            self.emit(&[0x0f, setcc(op), 0xc0]);
-                            self.emit(b"\x48\x0f\xb6\xc0");
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
-                }
+
                 let operand_type = self.infer_expr_type(left);
                 let wide = operand_type == Type::I64;
-                self.encode_expr(left)?;
-                self.emit(b"\x50");
-                self.encode_expr(right)?;
-                self.emit(b"\x5b");
-                match op.as_str() {
-                    "+" => {
-                        self.emit(if wide { b"\x48\x01\xd8" } else { b"\x01\xd8" }); // add rax/eax,rbx/ebx
+
+                // Direct bitwise NOT lowering: `x ^ -1` or `-1 ^ x` -> `not eax`/`not rax`.
+                if op == "^" {
+                    let r_is_neg1 = matches!(
+                        self.eval_const(right),
+                        Some(ConstVal::I32(-1)) | Some(ConstVal::I64(-1))
+                    );
+                    if r_is_neg1 {
+                        self.encode_expr(left)?;
+                        self.emit_not_r(Reg::Rax, wide);
+                        return Ok(());
                     }
-                    "-" => {
-                        if wide {
-                            self.emit(b"\x48\x29\xc3\x48\x89\xd8"); // sub rbx,rax; mov rax,rbx
-                        } else {
-                            self.emit(b"\x29\xc3\x89\xd8\x48\x63\xc0"); // sub ebx,eax; mov eax,ebx; movsxd rax,eax
+                    let l_is_neg1 = matches!(
+                        self.eval_const(left),
+                        Some(ConstVal::I32(-1)) | Some(ConstVal::I64(-1))
+                    );
+                    if l_is_neg1 {
+                        self.encode_expr(right)?;
+                        self.emit_not_r(Reg::Rax, wide);
+                        return Ok(());
+                    }
+                }
+
+                // Immediate shift counts: `x << k`, `x >> k`, `x >>> k` -> `shl/sar/shr rax, imm8`.
+                if let Some(shift_op) = match op.as_str() {
+                    "<<" => Some(ShiftOp::Shl),
+                    ">>" => Some(ShiftOp::Sar),
+                    ">>>" => Some(ShiftOp::Shr),
+                    _ => None,
+                } {
+                    if let Some(rc) = self.eval_const(right) {
+                        let raw = match rc {
+                            ConstVal::I32(v) => v as i64,
+                            ConstVal::I64(v) => v,
+                            ConstVal::Bool(_) => 0,
+                        };
+                        let amt = if wide { (raw as u64 & 63) as u8 } else { (raw as u32 & 31) as u8 };
+                        self.encode_expr(left)?;
+                        if amt != 0 {
+                            self.emit_shift_r_imm(shift_op, Reg::Rax, amt, wide);
+                        }
+                        return Ok(());
+                    }
+                    if let Expr::Var(rname) = right.as_ref() {
+                        let rinfo = self.lookup(rname)?;
+                        self.encode_expr(left)?;
+                        self.load_var_to_reg(&rinfo, Reg::Rcx);
+                        self.emit_shift_r_cl(shift_op, Reg::Rax, wide);
+                        return Ok(());
+                    }
+                }
+
+                // Constant RHS (fits in imm32) for ALU, multiply, and comparisons.
+                if let Some(rc) = self.eval_const(right) {
+                    let imm32_opt: Option<i32> = match rc {
+                        ConstVal::I32(v) => Some(v),
+                        ConstVal::I64(v) => i32::try_from(v).ok(),
+                        ConstVal::Bool(b) => Some(if b { 1 } else { 0 }),
+                    };
+                    if let Some(imm) = imm32_opt {
+                        if let Expr::Var(name) = left.as_ref() {
+                            if !wide && matches!(op.as_str(), "+" | "-") {
+                                if let Ok(info) = self.lookup(name) {
+                                    if info.loc == VarLoc::Reg(Reg::R12) {
+                                        let disp = if op == "+" { imm } else { imm.wrapping_neg() };
+                                        self.lea_rax_r12_imm(disp);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        match op.as_str() {
+                            "+" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::Add, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "-" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::Sub, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "&" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::And, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "|" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::Or, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "^" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::Xor, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "*" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::Imul, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                                self.encode_expr(left)?;
+                                self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, imm, wide);
+                                self.emit(&[0x0f, setcc(op), 0xc0]);
+                                self.emit(b"\x48\x0f\xb6\xc0");
+                                return Ok(());
+                            }
+                            _ => {}
                         }
                     }
-                    "*" => {
-                        self.emit(if wide { b"\x48\x0f\xaf\xc3" } else { b"\x0f\xaf\xc3" }); // imul rax/eax,rbx/ebx
-                    }
-                    "&" => {
-                        self.emit(if wide { b"\x48\x21\xd8" } else { b"\x21\xd8" });
-                    }
-                    "|" => {
-                        self.emit(if wide { b"\x48\x09\xd8" } else { b"\x09\xd8" });
-                    }
-                    "^" => {
-                        self.emit(if wide { b"\x48\x31\xd8" } else { b"\x31\xd8" });
-                    }
-                    "<<" | ">>" | ">>>" => {
-                        self.emit(b"\x48\x89\xc1"); // mov rcx,rax (shift count)
-                        if wide {
-                            self.emit(b"\x48\x89\xd8"); // mov rax,rbx (value)
-                            self.emit(match op.as_str() {
-                                "<<" => b"\x48\xd3\xe0",
-                                ">>" => b"\x48\xd3\xf8",
-                                _ => b"\x48\xd3\xe8",
-                            });
-                        } else {
-                            self.emit(b"\x89\xd8"); // mov eax,ebx
-                            self.emit(match op.as_str() {
-                                "<<" => b"\xd3\xe0",
-                                ">>" => b"\xd3\xf8",
-                                _ => b"\xd3\xe8",
-                            });
+                }
+
+                // Constant LHS (fits in imm32) for commutative ALU/multiply/comparisons.
+                if let Some(lc) = self.eval_const(left) {
+                    let imm32_opt: Option<i32> = match lc {
+                        ConstVal::I32(v) => Some(v),
+                        ConstVal::I64(v) => i32::try_from(v).ok(),
+                        ConstVal::Bool(b) => Some(if b { 1 } else { 0 }),
+                    };
+                    if let Some(imm) = imm32_opt {
+                        match op.as_str() {
+                            "+" => {
+                                self.encode_expr(right)?;
+                                self.emit_alu_r_imm(AluOp::Add, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "&" => {
+                                self.encode_expr(right)?;
+                                self.emit_alu_r_imm(AluOp::And, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "|" => {
+                                self.encode_expr(right)?;
+                                self.emit_alu_r_imm(AluOp::Or, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "^" => {
+                                self.encode_expr(right)?;
+                                self.emit_alu_r_imm(AluOp::Xor, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "*" => {
+                                self.encode_expr(right)?;
+                                self.emit_alu_r_imm(AluOp::Imul, Reg::Rax, imm, wide);
+                                return Ok(());
+                            }
+                            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                                let swapped = match op.as_str() {
+                                    "<" => ">",
+                                    "<=" => ">=",
+                                    ">" => "<",
+                                    ">=" => "<=",
+                                    other => other,
+                                };
+                                self.encode_expr(right)?;
+                                self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, imm, wide);
+                                self.emit(&[0x0f, setcc(swapped), 0xc0]);
+                                self.emit(b"\x48\x0f\xb6\xc0");
+                                return Ok(());
+                            }
+                            _ => {}
                         }
                     }
-                    "/" | "%" => {
-                        self.emit(b"\x48\x89\xc1"); // mov rcx,rax (divisor)
+                }
+
+                // Direct register or stack-slot RHS without stack push/pop.
+                if let Expr::Var(rname) = right.as_ref() {
+                    let rinfo = self.lookup(rname)?;
+                    let alu_op = match op.as_str() {
+                        "+" => Some(AluOp::Add),
+                        "-" => Some(AluOp::Sub),
+                        "&" => Some(AluOp::And),
+                        "|" => Some(AluOp::Or),
+                        "^" => Some(AluOp::Xor),
+                        _ => None,
+                    };
+                    if let Some(aop) = alu_op {
+                        self.encode_expr(left)?;
+                        match rinfo.loc {
+                            VarLoc::Reg(rreg) => self.emit_alu_rr(aop, Reg::Rax, rreg, wide),
+                            VarLoc::Slot(rslot) => self.emit_alu_r_rbp(aop, Reg::Rax, -(rslot as i32 * 8), wide),
+                            VarLoc::Const(_) => {
+                                self.load_var_to_reg(&rinfo, Reg::R11);
+                                self.emit_alu_rr(aop, Reg::Rax, Reg::R11, wide);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if op == "*" {
+                        self.encode_expr(left)?;
+                        match rinfo.loc {
+                            VarLoc::Reg(rreg) => self.emit_alu_rr(AluOp::Imul, Reg::Rax, rreg, wide),
+                            VarLoc::Slot(rslot) => self.emit_alu_r_rbp(AluOp::Imul, Reg::Rax, -(rslot as i32 * 8), wide),
+                            VarLoc::Const(_) => {
+                                self.load_var_to_reg(&rinfo, Reg::R11);
+                                self.emit_alu_rr(AluOp::Imul, Reg::Rax, Reg::R11, wide);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if matches!(op.as_str(), "/" | "%") {
+                        self.encode_expr(left)?;
+                        self.load_var_to_reg(&rinfo, Reg::Rcx);
                         if wide {
-                            self.emit(b"\x48\x89\xd8"); // mov rax,rbx
                             self.emit(b"\x48\x99"); // cqo
                             self.emit(b"\x48\xf7\xf9"); // idiv rcx
                             if op == "%" { self.emit(b"\x48\x89\xd0"); }
                         } else {
-                            self.emit(b"\x89\xd8"); // mov eax,ebx
                             self.emit(b"\x99"); // cdq
                             self.emit(b"\xf7\xf9"); // idiv ecx
-                            if op == "%" { self.emit(b"\x89\xd0"); } // mov eax,edx
+                            if op == "%" { self.emit(b"\x89\xd0"); }
+                        }
+                        return Ok(());
+                    }
+                    if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                        self.encode_expr(left)?;
+                        match rinfo.loc {
+                            VarLoc::Reg(rreg) => self.emit_alu_rr(AluOp::Cmp, Reg::Rax, rreg, wide),
+                            VarLoc::Slot(rslot) => self.emit_alu_r_rbp(AluOp::Cmp, Reg::Rax, -(rslot as i32 * 8), wide),
+                            VarLoc::Const(_) => {
+                                self.load_var_to_reg(&rinfo, Reg::R11);
+                                self.emit_alu_rr(AluOp::Cmp, Reg::Rax, Reg::R11, wide);
+                            }
+                        }
+                        self.emit(&[0x0f, setcc(op), 0xc0]);
+                        self.emit(b"\x48\x0f\xb6\xc0");
+                        return Ok(());
+                    }
+                }
+
+                // Commutative pure-RHS swap: `var op complex_expr` -> evaluate `complex_expr`, then `op var`.
+                if let Expr::Var(lname) = left.as_ref() {
+                    if matches!(op.as_str(), "+" | "*" | "&" | "|" | "^")
+                        && Self::expr_is_pure_no_assign(right)
+                    {
+                        let linfo = self.lookup(lname)?;
+                        self.encode_expr(right)?;
+                        let aop = match op.as_str() {
+                            "+" => AluOp::Add,
+                            "*" => AluOp::Imul,
+                            "&" => AluOp::And,
+                            "|" => AluOp::Or,
+                            _ => AluOp::Xor,
+                        };
+                        match linfo.loc {
+                            VarLoc::Reg(lreg) => self.emit_alu_rr(aop, Reg::Rax, lreg, wide),
+                            VarLoc::Slot(lslot) => self.emit_alu_r_rbp(aop, Reg::Rax, -(lslot as i32 * 8), wide),
+                            VarLoc::Const(_) => {
+                                self.load_var_to_reg(&linfo, Reg::R11);
+                                self.emit_alu_rr(aop, Reg::Rax, Reg::R11, wide);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+
+                // General fallback using R11 (never clobbers RBX).
+                self.encode_expr(left)?;
+                self.emit_push_reg(Reg::Rax);
+                self.encode_expr(right)?;
+                self.emit_pop_reg(Reg::R11);
+                match op.as_str() {
+                    "+" => self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::R11, wide),
+                    "-" => {
+                        self.emit_alu_rr(AluOp::Sub, Reg::R11, Reg::Rax, wide);
+                        if wide {
+                            self.emit_mov_rr(Reg::Rax, Reg::R11, true);
+                        } else {
+                            self.emit_movsxd_rr(Reg::Rax, Reg::R11);
+                        }
+                    }
+                    "*" => self.emit_alu_rr(AluOp::Imul, Reg::Rax, Reg::R11, wide),
+                    "&" => self.emit_alu_rr(AluOp::And, Reg::Rax, Reg::R11, wide),
+                    "|" => self.emit_alu_rr(AluOp::Or, Reg::Rax, Reg::R11, wide),
+                    "^" => self.emit_alu_rr(AluOp::Xor, Reg::Rax, Reg::R11, wide),
+                    "<<" | ">>" | ">>>" => {
+                        self.emit_mov_rr(Reg::Rcx, Reg::Rax, true);
+                        self.emit_mov_rr(Reg::Rax, Reg::R11, wide);
+                        let sop = match op.as_str() {
+                            "<<" => ShiftOp::Shl,
+                            ">>" => ShiftOp::Sar,
+                            _ => ShiftOp::Shr,
+                        };
+                        self.emit_shift_r_cl(sop, Reg::Rax, wide);
+                    }
+                    "/" | "%" => {
+                        self.emit_mov_rr(Reg::Rcx, Reg::Rax, true);
+                        self.emit_mov_rr(Reg::Rax, Reg::R11, wide);
+                        if wide {
+                            self.emit(b"\x48\x99"); // cqo
+                            self.emit(b"\x48\xf7\xf9"); // idiv rcx
+                            if op == "%" { self.emit(b"\x48\x89\xd0"); }
+                        } else {
+                            self.emit(b"\x99"); // cdq
+                            self.emit(b"\xf7\xf9"); // idiv ecx
+                            if op == "%" { self.emit(b"\x89\xd0"); }
                         }
                     }
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                        self.emit(if wide { b"\x48\x39\xc3" } else { b"\x39\xc3" }); // cmp rbx/ebx,rax/eax
+                        self.emit_alu_rr(AluOp::Cmp, Reg::R11, Reg::Rax, wide);
                         self.emit(&[0x0f, setcc(op), 0xc0]);
                         self.emit(b"\x48\x0f\xb6\xc0");
                     }
-                    "&&" => self.emit(b"\x48\x21\xd8"),
-                    "||" => self.emit(b"\x48\x09\xd8"),
+                    "&&" => self.emit_alu_rr(AluOp::And, Reg::Rax, Reg::R11, true),
+                    "||" => self.emit_alu_rr(AluOp::Or, Reg::Rax, Reg::R11, true),
                     _ => return err(format!("internal native backend error: unknown binary {op}")),
                 }
             }
@@ -1527,16 +3479,16 @@ impl<'a> FunctionEmitter<'a> {
                     let (offsets, total_bytes) = tuple_layout(&types);
                     self.emit_bump_alloc(total_bytes as usize);
                     self.emit(b"\x50"); // push tuple base
-                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
-                    self.emit(b"\xc7\x03"); // mov dword [rbx],field_count
+                    self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
+                    self.emit(b"\x41\xc7\x03"); // mov dword [r11],field_count
                     self.emit(&i32bytes(args.len() as i32));
                     for ((arg, typ), offset) in args.iter().zip(&types).zip(&offsets) {
                         self.encode_expr(arg)?;
-                        self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                        self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
                         if *typ == Type::I64 {
-                            self.emit(b"\x48\x89\x83"); // mov [rbx+disp32],rax
+                            self.emit(b"\x49\x89\x83"); // mov [r11+disp32],rax
                         } else {
-                            self.emit(b"\x89\x83"); // mov [rbx+disp32],eax
+                            self.emit(b"\x41\x89\x83"); // mov [r11+disp32],eax
                         }
                         self.emit(&i32bytes(*offset as i32));
                     }
@@ -1550,13 +3502,16 @@ impl<'a> FunctionEmitter<'a> {
                 }
                 if name == "substring" {
                     self.encode_expr(&args[0])?;
-                    self.emit(b"\x50"); // push source string
+                    self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
-                    self.emit(b"\x50"); // push start
+                    self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[2])?;
-                    self.emit(b"\x5a"); // pop rdx (start)
-                    self.emit(b"\x5b"); // pop rbx (source); rax is length
+                    self.emit_pop_reg(Reg::Rdx);
+                    self.emit_pop_reg(Reg::R11);
+                    self.emit_push_reg(Reg::Rbx);
+                    self.emit_mov_rr(Reg::Rbx, Reg::R11, true);
                     self.emit_substring();
+                    self.emit_pop_reg(Reg::Rbx);
                     return Ok(());
                 }
                 if name == "byte_string" {
@@ -1583,6 +3538,13 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_arg();
                     return Ok(());
                 }
+                if name == "clock_monotonic_ns" {
+                    if !args.is_empty() {
+                        return err("native clock_monotonic_ns expects no arguments");
+                    }
+                    self.emit_clock_monotonic_ns();
+                    return Ok(());
+                }
                 if name == "bytepack" {
                     self.encode_expr(&args[0])?;
                     self.emit_bytepack();
@@ -1590,10 +3552,13 @@ impl<'a> FunctionEmitter<'a> {
                 }
                 if name == "concat" {
                     self.encode_expr(&args[0])?;
-                    self.emit(b"\x50"); // push left string pointer
+                    self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
-                    self.emit(b"\x5b"); // pop rbx (left); rax is right
+                    self.emit_pop_reg(Reg::R11);
+                    self.emit_push_reg(Reg::Rbx);
+                    self.emit_mov_rr(Reg::Rbx, Reg::R11, true);
                     self.emit_string_concat();
+                    self.emit_pop_reg(Reg::Rbx);
                     return Ok(());
                 }
                 if name == "array" {
@@ -1611,10 +3576,25 @@ impl<'a> FunctionEmitter<'a> {
                         self.emit(b"\x59"); // pop rcx (length)
                         self.emit(b"\x48\x89\xc2"); // mov rdx,rax (initial element)
                     }
+                    let save_regs = self.plan.used_array_clobbered.clone();
+                    for &r in &save_regs {
+                        self.emit_push_reg(r);
+                    }
                     self.emit_dynamic_array_alloc(&element_type, zero_initial);
+                    for &r in save_regs.iter().rev() {
+                        self.emit_pop_reg(r);
+                    }
                     return Ok(());
                 }
                 if name == "len" {
+                    if let Expr::Var(vname) = &args[0] {
+                        if let Ok(info) = self.lookup(vname) {
+                            if let VarLoc::Reg(r) = info.loc {
+                                self.emit_mem_base_disp0(0x8b, Reg::Rax, r, false);
+                                return Ok(());
+                            }
+                        }
+                    }
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x8b\x00"); // mov eax,[rax] (array length header)
                     return Ok(());
@@ -1626,10 +3606,13 @@ impl<'a> FunctionEmitter<'a> {
                 }
                 if name == "write_file" {
                     self.encode_expr(&args[0])?;
-                    self.emit(b"\x50"); // push path
+                    self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
-                    self.emit(b"\x5b"); // pop rbx (path); rax is data
+                    self.emit_pop_reg(Reg::R11);
+                    self.emit_push_reg(Reg::Rbx);
+                    self.emit_mov_rr(Reg::Rbx, Reg::R11, true);
                     self.emit_write_file();
+                    self.emit_pop_reg(Reg::Rbx);
                     return Ok(());
                 }
                 if name == "print" {
@@ -1647,12 +3630,39 @@ impl<'a> FunctionEmitter<'a> {
                     self.encode_expr(&args[0])?;
                     self.emit(b"\x48\x89\xc7"); // mov rdi,rax
                 } else {
-                    for arg in args {
-                        self.encode_expr(arg)?;
-                        self.emit(b"\x50");
-                    }
-                    for reg in ARG_REGS[..args.len()].iter().rev() {
-                        self.emit(pop_reg(reg));
+                    const CALL_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+                    let tail_direct = args.len() >= 2 && args[1..].iter().all(|arg| match arg {
+                        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+                        Expr::Var(vname) => self.lookup(vname).map(|info| match info.loc {
+                            VarLoc::Const(_) | VarLoc::Slot(_) => true,
+                            VarLoc::Reg(r) => TIER1_REGS.contains(&r),
+                        }).unwrap_or(false),
+                        _ => false,
+                    });
+                    if tail_direct {
+                        self.encode_expr(&args[0])?;
+                        self.emit_mov_rr(CALL_REGS[0], Reg::Rax, true);
+                        for (i, arg) in args[1..].iter().enumerate() {
+                            let dst = CALL_REGS[i + 1];
+                            match arg {
+                                Expr::IntLit(v) => self.emit_mov_r_imm(dst, *v as i64, true),
+                                Expr::I64Lit(v) => self.emit_mov_r_imm(dst, *v, true),
+                                Expr::BoolLit(b) => self.emit_mov_r_imm(dst, if *b { 1 } else { 0 }, true),
+                                Expr::Var(vname) => {
+                                    let info = self.lookup(vname)?;
+                                    self.load_var_to_reg(&info, dst);
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    } else {
+                        for arg in args {
+                            self.encode_expr(arg)?;
+                            self.emit(b"\x50");
+                        }
+                        for reg in ARG_REGS[..args.len()].iter().rev() {
+                            self.emit(pop_reg(reg));
+                        }
                     }
                 }
                 self.emit(b"\xe8");
@@ -1666,16 +3676,16 @@ impl<'a> FunctionEmitter<'a> {
                 let total_bytes = 4 + payload_type.as_ref().map(|typ| crate::compiler::type_width(typ)).unwrap_or(0) as usize;
                 self.emit_bump_alloc(total_bytes);
                 self.emit(b"\x50"); // push enum base
-                self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
-                self.emit(b"\xc7\x03"); // mov dword [rbx],tag
+                self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
+                self.emit(b"\x41\xc7\x03"); // mov dword [r11],tag
                 self.emit(&i32bytes(variant_index as i32));
                 if let (Some(typ), Some(value)) = (payload_type, payload) {
                     self.encode_expr(value)?;
-                    self.emit(b"\x48\x8b\x1c\x24"); // mov rbx,[rsp]
+                    self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
                     if typ == Type::I64 {
-                        self.emit(b"\x48\x89\x43\x04"); // mov [rbx+4],rax
+                        self.emit(b"\x49\x89\x43\x04"); // mov [r11+4],rax
                     } else {
-                        self.emit(b"\x89\x43\x04"); // mov [rbx+4],eax
+                        self.emit(b"\x41\x89\x43\x04"); // mov [r11+4],eax
                     }
                 }
                 self.emit(b"\x58"); // pop rax (enum base)
@@ -1689,7 +3699,8 @@ impl<'a> FunctionEmitter<'a> {
                 self.encode_expr(scrutinee)?;
                 self.temp_counter += 1;
                 let temp_name = format!("$heme_match_{}", self.temp_counter);
-                let temp_slot = self.allocate(&temp_name, Type::Enum(enum_name.clone()), false);
+                let temp_slot = self.alloc_raw_slot();
+                self.bind_var(&temp_name, VarLoc::Slot(temp_slot), Type::Enum(enum_name.clone()), false);
                 self.store_slot(temp_slot);
                 let mut end_patches = Vec::new();
                 for arm in arms {
@@ -1701,9 +3712,11 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\x0f\x85"); // jne next arm
                     let next_patch = self.buf.len();
                     self.emit(b"\x00\x00\x00\x00");
+                    self.checked_bounds.clear();
                     self.scopes.push(HashMap::new());
                     if let (Some(payload_type), Some(binding)) = (&variant.payload, &arm.binding) {
-                        let binding_slot = self.allocate(binding, payload_type.clone(), false);
+                        let binding_slot = self.alloc_raw_slot();
+                        self.bind_var(binding, VarLoc::Slot(binding_slot), payload_type.clone(), false);
                         self.load_slot(temp_slot);
                         self.load_typed_from_rax(payload_type, 4);
                         self.store_slot(binding_slot);
@@ -1719,9 +3732,11 @@ impl<'a> FunctionEmitter<'a> {
                 self.emit(b"\x0f\x0b"); // ud2; type checking proves this is unreachable
                 let end = self.buf.len();
                 for patch in end_patches { self.patch_rel32(patch, end); }
+                self.checked_bounds.clear();
             }
             Expr::If(cond, then_block, else_block) => {
                 let else_patch = self.encode_false_jump(cond)?;
+                self.checked_bounds.clear();
                 self.encode_block(then_block)?;
                 self.emit(b"\xe9");
                 let end_patch = self.buf.len();
@@ -1729,21 +3744,24 @@ impl<'a> FunctionEmitter<'a> {
                 let else_target = self.buf.len() as i32;
                 let rel_else = else_target - (else_patch as i32 + 4);
                 self.buf[else_patch..else_patch + 4].copy_from_slice(&i32bytes(rel_else));
+                self.checked_bounds.clear();
                 self.encode_block(else_block)?;
                 let end_target = self.buf.len() as i32;
                 let rel_end = end_target - (end_patch as i32 + 4);
                 self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+                self.checked_bounds.clear();
             }
             Expr::Borrow { target, .. } => {
                 self.encode_expr(target)?;
             }
             Expr::ParMap { var, start, end, body } => {
                 self.scopes.push(HashMap::new());
-                let start_slot = self.allocate("__par_start", Type::I32, true);
-                let len_slot = self.allocate("__par_len", Type::I32, true);
-                let out_slot = self.allocate("__par_out", Type::I32, true);
-                let idx_slot = self.allocate("__par_idx", Type::I32, true);
-                let var_slot = self.allocate(var, Type::I32, false);
+                let start_slot = self.alloc_raw_slot();
+                let len_slot = self.alloc_raw_slot();
+                let out_slot = self.alloc_raw_slot();
+                let idx_slot = self.alloc_raw_slot();
+                let var_slot = self.alloc_raw_slot();
+                self.bind_var(var, VarLoc::Slot(var_slot), Type::I32, false);
 
                 let element_type = self.infer_block_type_with_locals(body);
 
@@ -1786,17 +3804,19 @@ impl<'a> FunctionEmitter<'a> {
                 self.store_slot(var_slot);
 
                 // evaluate body -> rax
+                self.checked_bounds.clear();
                 self.encode_block(body)?;
+                self.checked_bounds.clear();
 
                 // store body result into out[idx]
                 self.emit(b"\x50"); // push rax (value)
                 self.load_slot(idx_slot);
                 self.emit(b"\x48\x89\xc1"); // mov rcx, rax (idx)
                 self.load_slot(out_slot);
-                self.emit(b"\x48\x89\xc3"); // mov rbx, rax (out)
+                self.emit(b"\x48\x89\xc2"); // mov rdx, rax (out)
                 self.emit(b"\x58"); // pop rax (value)
                 self.emit(if type_width(&element_type) == 8 { b"\x48\xc1\xe1\x03" } else { b"\x48\xc1\xe1\x02" }); // shl rcx, 2|3
-                self.emit(b"\x48\x01\xd9"); // add rcx, rbx
+                self.emit(b"\x48\x01\xd1"); // add rcx, rdx
                 if type_width(&element_type) == 8 {
                     self.emit(b"\x48\x89\x41\x04"); // mov [rcx+4], rax
                 } else {

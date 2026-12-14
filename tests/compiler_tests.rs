@@ -5118,3 +5118,331 @@ fn main() -> i32 {
     let _ = fs::remove_file(&sh_ir_path);
     let _ = fs::remove_file(&src_path);
 }
+
+#[test]
+fn llvm_range_versioned_loops_keep_results_and_traps() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let run = |name: &str, source: &str| {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let ir = compile_llvm_ir(&module).unwrap();
+        let path = temp_path(name);
+        write_llvm_executable(&module, &path).unwrap();
+        let status = run_executable(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+        (ir, status.code())
+    };
+
+    let (ir, code) = run("llvm-range-ok", r#"
+fn shift(xs: [i64], ys: &mut [mut i64], base: i32, n: i32) -> i64 {
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < n {
+    ys[i + base] = xs[i] + xs[base + i];
+    acc = acc + ys[i + base];
+    i = i + 1;
+  }
+  acc
+}
+
+fn upto(s: str, last: i32) -> i32 {
+  let mut i = 1;
+  let mut acc = 0;
+  while i <= last {
+    acc = acc + s[i - 1];
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 {
+  let xs = array(8, 3i64);
+  let mut ys = array(8, 0i64);
+  i32(shift(xs, &mut ys, 2, 6)) + upto("abc", 3) - 294 + i32(ys[7])
+}
+"#);
+    assert!(ir.contains("while.rangeok"), "expected a versioned loop");
+    assert_eq!(code, Some(42));
+
+    // Upper bound fails the preheader proof; the checked loop traps only after
+    // performing the earlier in-range stores.
+    let (_, code) = run("llvm-range-upper-trap", r#"
+fn fill(xs: &mut [mut i32], n: i32) -> i32 {
+  let mut i = 0;
+  while i < n {
+    xs[i] = 7;
+    i = i + 1;
+  }
+  0
+}
+
+fn main() -> i32 {
+  let mut xs = array(4, 0);
+  fill(&mut xs, 5)
+}
+"#);
+    assert_eq!(code, Some(134));
+
+    let (_, code) = run("llvm-range-negative-trap", r#"
+fn main() -> i32 {
+  let xs = array(4, 1);
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 4 {
+    acc = acc + xs[i - 1];
+    i = i + 1;
+  }
+  acc
+}
+"#);
+    assert_eq!(code, Some(134));
+
+    // The proof fails (bound exceeds the length) but the loop leaves early, so
+    // the checked fallback must run to completion without trapping.
+    let (_, code) = run("llvm-range-fallback-break", r#"
+fn main() -> i32 {
+  let xs = array(4, 5);
+  let mut i = 0;
+  let mut acc = 0;
+  while i <= 2147483647 {
+    if i == 3 { break; } else { };
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc + 27
+}
+"#);
+    assert_eq!(code, Some(42));
+
+    // Accesses inside an untaken branch still participate in the proof; when
+    // the proof fails the loop must still not trap.
+    let (_, code) = run("llvm-range-conditional-site", r#"
+fn main() -> i32 {
+  let xs = array(4, 10);
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 4 {
+    acc = acc + xs[i];
+    if i > 100 { acc = acc + xs[i + 50]; } else { };
+    i = i + 1;
+  }
+  acc + 2
+}
+"#);
+    assert_eq!(code, Some(42));
+}
+
+
+#[test]
+
+fn clock_monotonic_ns_requires_clock_effect_and_zero_args() {
+    let missing_effect = parse(r#"
+fn main() -> i32 {
+  let t = clock_monotonic_ns();
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    let err = typecheck(&missing_effect).unwrap_err().0;
+    assert!(err.contains("clock"), "expected clock effect error, got: {err}");
+
+    let wrong_arity = parse(r#"
+fn main() -> i32 with clock {
+  let t = clock_monotonic_ns(1);
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    assert!(typecheck(&wrong_arity).is_err());
+
+    let transitive_missing = parse(r#"
+fn now() -> i64 with clock {
+  clock_monotonic_ns()
+}
+fn main() -> i32 {
+  if now() > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    let err = typecheck(&transitive_missing).unwrap_err().0;
+    assert!(err.contains("clock"), "expected transitive clock effect error, got: {err}");
+
+    let valid = parse(r#"
+fn main() -> i32 with clock {
+  let t = clock_monotonic_ns();
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    typecheck(&valid).unwrap();
+    let wasm = compile_wasm(&valid).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+}
+
+#[test]
+fn clock_monotonic_ns_executes_in_direct_native_and_llvm_backends() {
+    let source = r#"
+fn frameless_clock(offset: i32) -> i64 with clock {
+  clock_monotonic_ns() + i64(offset) - clock_monotonic_ns()
+}
+
+fn busy_work(n: i32) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < n {
+    acc = acc + (i % 7);
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 with clock {
+  let t0 = clock_monotonic_ns();
+  let sink = busy_work(200000);
+  let t1 = clock_monotonic_ns();
+  let t2 = clock_monotonic_ns();
+  let delta = frameless_clock(100000000);
+  let mut code = 0;
+  if t0 <= 0i64 { code = code + 1; } else { };
+  if t1 < t0 { code = code + 2; } else { };
+  if t1 - t0 <= 0i64 { code = code + 4; } else { };
+  if t2 < t1 { code = code + 8; } else { };
+  if delta <= 0i64 { code = code + 16; } else { };
+  if sink == 0 { code = code + 32; } else { };
+  code
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    // Direct-native x86-64 ELF backend
+    let native_path = temp_path("native-clock-monotonic-ns");
+    write_native_executable(&module, &native_path).unwrap();
+    let native_status = run_executable(&native_path);
+    assert_eq!(native_status.code(), Some(0), "direct-native clock_monotonic_ns failed with code {:?}", native_status.code());
+    let _ = fs::remove_file(&native_path);
+
+    // LLVM backend
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let llvm_path = temp_path("llvm-clock-monotonic-ns");
+        write_llvm_executable(&module, &llvm_path).unwrap();
+        let llvm_status = run_executable(&llvm_path);
+        assert_eq!(llvm_status.code(), Some(0), "LLVM clock_monotonic_ns failed with code {:?}", llvm_status.code());
+        let _ = fs::remove_file(&llvm_path);
+        let _ = fs::remove_file(llvm_path.with_extension("ll"));
+    }
+}
+
+#[test]
+fn native_regalloc_bce_not_and_shifts_preserve_exact_semantics() {
+    // Verify bitwise NOT lowering, variable & immediate shifts, wrapping i32/i64 arithmetic,
+    // array aliasing inside BCE-versioned loops, and break/continue inside versioned loops.
+    let ok_src = r#"
+fn compute_all(n: i32, seed: i32) -> i32 {
+  let mask32 = -1;
+  let mask64 = i64(-1);
+  let mut a = array(n, 0);
+  let mut alias = a;
+  let mut i = 0;
+  while i < n {
+    let v = (i * 17 + seed) ^ mask32;
+    let shifted = ((v << (i & 7)) ^ (v >>> ((i + 3) & 7))) ^ -1;
+    a[i] = shifted;
+    i = i + 1;
+  }
+  let mut acc = 0;
+  let mut j = 0;
+  while j < n {
+    if j == 2 {
+      j = j + 1;
+      continue;
+    } else {
+      0;
+    };
+    alias[j] = alias[j] + 1;
+    acc = acc + a[j];
+    if j == n - 1 {
+      break;
+    } else {
+      0;
+    };
+    j = j + 1;
+  }
+  let mut x64 = i64(seed) ^ mask64;
+  let mut k = 0;
+  while k < 16 {
+    let s = i64(k + 1);
+    let t = (x64 << s) ^ (x64 >>> s);
+    x64 = (t ^ i64(-1)) + i64(1);
+    k = k + 1;
+  }
+  (acc ^ i32(x64)) & 127
+}
+
+fn main() -> i32 {
+  compute_all(12, 37)
+}
+"#;
+    let ok_mod = parse(ok_src).unwrap();
+    typecheck(&ok_mod).unwrap();
+    let wasm = compile_wasm(&ok_mod).unwrap();
+    let WasmRun::Value(expected) = run_wasm_main(&wasm) else {
+        panic!("expected wasm value");
+    };
+    let ok_bin = temp_path("native-opt-ok");
+    write_native_executable(&ok_mod, &ok_bin).unwrap();
+    assert_eq!(run_executable(&ok_bin).code(), Some(expected as i32));
+    let _ = fs::remove_file(&ok_bin);
+
+    // Out-of-bounds cases inside BCE-candidate loops must still trap via slow fallback.
+    let trap_cases = [
+        // Upper bound exceeds array length
+        r#"
+fn main() -> i32 {
+  let a = array(4, 1);
+  let mut i = 0;
+  let mut s = 0;
+  while i < 5 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+        // Negative start index
+        r#"
+fn main() -> i32 {
+  let a = array(4, 1);
+  let mut i = -1;
+  let mut s = 0;
+  while i < 4 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+        // Offset index base + i exceeds length
+        r#"
+fn main() -> i32 {
+  let a = array(6, 1);
+  let base = 4;
+  let mut i = 0;
+  let mut s = 0;
+  while i < 4 {
+    s = s + a[base + i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+    ];
+    for (idx, trap_src) in trap_cases.iter().enumerate() {
+        let m = parse(trap_src).unwrap();
+        typecheck(&m).unwrap();
+        let bin = temp_path(&format!("native-opt-trap-{idx}"));
+        write_native_executable(&m, &bin).unwrap();
+        let status = run_executable(&bin);
+        let _ = fs::remove_file(&bin);
+        assert_eq!(status.code(), None, "expected bounds trap (signal) for case {idx}, got {status:?}");
+    }
+}
