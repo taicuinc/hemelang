@@ -4,8 +4,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use heme::artifact::{
-    observe_elf_bytes, observe_elf_file, sha256_prefixed, sidecar_manifest_path,
-    EMBEDDED_META_SCHEMA, METADATA_SECTION_NAME, OBSERVE_SCHEMA,
+    observe_elf_bytes, observe_elf_bytes_with_sidecar, observe_elf_file, sha256_prefixed,
+    sidecar_manifest_path, EMBEDDED_META_SCHEMA, METADATA_SECTION_NAME, OBSERVE_SCHEMA,
 };
 use heme::compiler::{parse, typecheck};
 use heme::native::{
@@ -472,4 +472,38 @@ fn sidecar_manifest_binds_to_exact_elf_digest() {
 
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(sidecar_manifest_path(&path));
+}
+
+#[test]
+fn reject_deeply_nested_metadata_unbound_sidecar_page_misaligned_and_vaddr_overflow() {
+    let base_elf = build_minimal_static_elf(&[0xc3]);
+
+    // 1. Deeply nested JSON in sidecar must return a diagnostic instead of stack overflowing
+    let deep_json = format!("{}{}", "[".repeat(512), "]".repeat(512));
+    let obs_deep = observe_elf_bytes_with_sidecar(&base_elf, Some(deep_json.as_bytes()), None);
+    assert!(!obs_deep.ok);
+    assert!(obs_deep.diagnostics.iter().any(|d| d.code == "invalid-sidecar-metadata"));
+
+    // 2. Sidecar with artifact_digest: null must be rejected as unbound
+    let unbound_sidecar = br#"{"schema":"heme-artifact-meta-v1","artifact_digest":null,"target":"linux-x86_64","backend":"direct-native","abi":"heme-sysv-r15-v1","provenance":"compiled","profile_hint":"P2-candidate","source_path":null,"base_vaddr":4194304,"envelope":{"file_offset":0,"code_offset":176,"entry_offset":176,"entry_length":1},"slotted":false,"functions":[]}"#;
+    let obs_unbound = observe_elf_bytes_with_sidecar(&base_elf, Some(unbound_sidecar), None);
+    assert!(!obs_unbound.ok);
+    assert!(obs_unbound.diagnostics.iter().any(|d| d.code == "sidecar-digest-missing"));
+
+    // 3. Page-misaligned PT_LOAD with small p_align (0x10) must still fail segment-misaligned
+    let mut mis = base_elf.clone();
+    // Phdr 0: p_vaddr at 64+16, p_align at 64+48
+    mis[64 + 16..64 + 24].copy_from_slice(&0x400010u64.to_le_bytes());
+    mis[64 + 48..64 + 56].copy_from_slice(&0x10u64.to_le_bytes());
+    let obs_mis = observe_elf_bytes(&mis, None);
+    assert!(!obs_mis.ok);
+    assert!(obs_mis.diagnostics.iter().any(|d| d.code == "segment-misaligned"));
+
+    // 4. Overflowing p_vaddr + p_memsz must emit segment-vaddr-overflow
+    let mut ovf = base_elf.clone();
+    // Phdr 0: p_memsz at 64+40
+    ovf[64 + 40..64 + 48].copy_from_slice(&u64::MAX.to_le_bytes());
+    let obs_ovf = observe_elf_bytes(&ovf, None);
+    assert!(!obs_ovf.ok);
+    assert!(obs_ovf.diagnostics.iter().any(|d| d.code == "segment-vaddr-overflow"));
 }
