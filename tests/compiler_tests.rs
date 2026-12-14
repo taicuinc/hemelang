@@ -4328,6 +4328,11 @@ fn logical_right_shift_lexing_parsing_precedence_formatting_and_typechecking() {
         vec!["ident", ">>>", "ident", ">>", "ident", ">", "ident", ">>>", ">", "ident", "eof"]
     );
 
+    // Multibyte UTF-8 immediately after punctuation must not panic on 3-byte operator lookahead.
+    let utf8_tokens = lex("f(\"é\")").unwrap();
+    let utf8_kinds: Vec<&str> = utf8_tokens.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(utf8_kinds, vec!["ident", "(", "string", ")", "eof"]);
+
     // Precedence and left-associativity:
     // - additive (+, -) binds tighter than >>>
     // - >>>, >>, << are left-associative at the same precedence level

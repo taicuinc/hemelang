@@ -145,14 +145,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             });
             continue;
         }
-        if i + 3 <= bytes.len() {
-            let triple = &source[i..i + 3];
-            if THREE_CHAR.contains(&triple) {
-                i += 3;
-                col += 3;
-                tokens.push(Token { kind: triple.to_string(), value: triple.to_string(), pos: start, end: i, line: start_line, col: start_col });
-                continue;
-            }
+        if let Some(&triple) = THREE_CHAR.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
+            i += 3;
+            col += 3;
+            tokens.push(Token { kind: triple.to_string(), value: triple.to_string(), pos: start, end: i, line: start_line, col: start_col });
+            continue;
         }
         if i + 2 <= bytes.len() {
             let pair = &source[i..usize::min(i + 2, bytes.len())];
