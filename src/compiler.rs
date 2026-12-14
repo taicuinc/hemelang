@@ -2603,7 +2603,7 @@ impl ConstEvaluator {
                 }
             }
             Expr::Call(name, args) => {
-                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "sys_statx" | "sys_openat2" | "sys_mkdirat" | "sys_unlinkat" | "sys_renameat2" | "sys_getdents64" | "sys_ftruncate" | "sys_fsync" | "sys_getrandom" | "sys_envp_count" | "sys_envp" | "sys_auxv" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                if is_intrinsic_function_name(name) {
                     return Err(());
                 }
                 let mut values = Vec::new();
