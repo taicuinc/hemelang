@@ -33,6 +33,7 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match",
 ];
+const THREE_CHAR: &[&str] = &[">>>"];
 const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>"];
 const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.";
 
@@ -143,6 +144,15 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                 col: start_col,
             });
             continue;
+        }
+        if i + 3 <= bytes.len() {
+            let triple = &source[i..i + 3];
+            if THREE_CHAR.contains(&triple) {
+                i += 3;
+                col += 3;
+                tokens.push(Token { kind: triple.to_string(), value: triple.to_string(), pos: start, end: i, line: start_line, col: start_col });
+                continue;
+            }
         }
         if i + 2 <= bytes.len() {
             let pair = &source[i..usize::min(i + 2, bytes.len())];
@@ -645,7 +655,7 @@ impl<'a> Parser<'a> {
 
     fn parse_shift(&mut self) -> Result<Expr> {
         let mut expr = self.parse_additive()?;
-        while self.at("<<") || self.at(">>") {
+        while self.at("<<") || self.at(">>") || self.at(">>>") {
             let op = self.take(None)?.kind;
             expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_additive()?));
         }
@@ -1519,7 +1529,7 @@ impl<'a> TypeChecker<'a> {
                 let lp = peel_borrow(&lt);
                 let rp = peel_borrow(&rt);
                 match op.as_str() {
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                         if lp == rp && matches!(lp, Type::I32 | Type::I64) { Ok(lp.clone()) } else {
                             err(format!("type error in {}: arithmetic requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
@@ -2044,6 +2054,7 @@ impl ConstEvaluator {
                         "^" => Ok(ConstValue::I32(x ^ y)),
                         "<<" => Ok(ConstValue::I32(x.wrapping_shl((y as u32) & 31))),
                         ">>" => Ok(ConstValue::I32(x.wrapping_shr((y as u32) & 31))),
+                        ">>>" => Ok(ConstValue::I32(((x as u32).wrapping_shr((y as u32) & 31)) as i32)),
                         "==" => Ok(ConstValue::Bool(x == y)),
                         "!=" => Ok(ConstValue::Bool(x != y)),
                         "<" => Ok(ConstValue::Bool(x < y)),
@@ -2063,6 +2074,7 @@ impl ConstEvaluator {
                         "^" => Ok(ConstValue::I64(x ^ y)),
                         "<<" => Ok(ConstValue::I64(x.wrapping_shl((y as u32) & 63))),
                         ">>" => Ok(ConstValue::I64(x.wrapping_shr((y as u32) & 63))),
+                        ">>>" => Ok(ConstValue::I64(((x as u64).wrapping_shr((y as u32) & 63)) as i64)),
                         "==" => Ok(ConstValue::Bool(x == y)),
                         "!=" => Ok(ConstValue::Bool(x != y)),
                         "<" => Ok(ConstValue::Bool(x < y)),
@@ -2994,7 +3006,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
             }
             Expr::Binary(op, left, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr(left),
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => self.infer_expr(left),
                 _ => Type::Bool,
             },
             Expr::Call(name, args) => if name == "tuple" {
@@ -3548,6 +3560,7 @@ fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
         "^" => if i64 { 0x85 } else { 0x73 },
         "<<" => if i64 { 0x86 } else { 0x74 },
         ">>" => if i64 { 0x87 } else { 0x75 },
+        ">>>" => if i64 { 0x88 } else { 0x76 },
         "==" => if i64 { 0x51 } else { 0x46 },
         "!=" => if i64 { 0x52 } else { 0x47 },
         "<" => if i64 { 0x53 } else { 0x48 },

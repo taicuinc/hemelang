@@ -312,7 +312,7 @@ impl<'a> FunctionEmitter<'a> {
             Expr::Borrow { target, .. } => self.infer_expr_type(target),
             Expr::Unary(op, inner) => if op == "!" { Type::Bool } else { self.infer_expr_type(inner) },
             Expr::Binary(op, left, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => self.infer_expr_type(left),
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => self.infer_expr_type(left),
                 _ => Type::Bool,
             },
             Expr::Call(name, args) => if name == "tuple" {
@@ -1445,14 +1445,22 @@ impl<'a> FunctionEmitter<'a> {
                     "^" => {
                         self.emit(if wide { b"\x48\x31\xd8" } else { b"\x31\xd8" });
                     }
-                    "<<" | ">>" => {
+                    "<<" | ">>" | ">>>" => {
                         self.emit(b"\x48\x89\xc1"); // mov rcx,rax (shift count)
                         if wide {
                             self.emit(b"\x48\x89\xd8"); // mov rax,rbx (value)
-                            self.emit(if op == "<<" { b"\x48\xd3\xe0" } else { b"\x48\xd3\xf8" });
+                            self.emit(match op.as_str() {
+                                "<<" => b"\x48\xd3\xe0",
+                                ">>" => b"\x48\xd3\xf8",
+                                _ => b"\x48\xd3\xe8",
+                            });
                         } else {
                             self.emit(b"\x89\xd8"); // mov eax,ebx
-                            self.emit(if op == "<<" { b"\xd3\xe0" } else { b"\xd3\xf8" });
+                            self.emit(match op.as_str() {
+                                "<<" => b"\xd3\xe0",
+                                ">>" => b"\xd3\xf8",
+                                _ => b"\xd3\xe8",
+                            });
                         }
                     }
                     "/" | "%" => {

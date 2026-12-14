@@ -307,14 +307,18 @@ fn emit_binary_op(buf: { data: [mut i32], len: i32 }, op: str) -> EmitResult {
     return EmitResult::EmitOk(emit2(buf, 49, 216));
   } else {
   };
-  if op == "<<" || op == ">>" {
+  if op == "<<" || op == ">>" || op == ">>>" {
     let moved = emit2(buf, 72, 137);  # mov rcx,rax prefix+opcode is completed below
     let count_done = buf_push(moved, 193);
     let value_done = emit2(count_done, 137, 216);
     if op == "<<" {
       return EmitResult::EmitOk(emit2(value_done, 211, 224));
     } else {
-      return EmitResult::EmitOk(emit2(value_done, 211, 248));
+      if op == ">>" {
+        return EmitResult::EmitOk(emit2(value_done, 211, 248));
+      } else {
+        return EmitResult::EmitOk(emit2(value_done, 211, 232));
+      }
     };
   } else {
   };
@@ -367,12 +371,16 @@ fn emit_binary_op64(buf: { data: [mut i32], len: i32 }, op: str) -> EmitResult {
   };
   if op == "^" { return EmitResult::EmitOk(emit3(buf, 72, 49, 216)); } else {
   };
-  if op == "<<" || op == ">>" {
+  if op == "<<" || op == ">>" || op == ">>>" {
     let prepared = emit_bytes(buf, [72, 137, 193, 72, 137, 216]);
     if op == "<<" {
       return EmitResult::EmitOk(emit3(prepared, 72, 211, 224));
     } else {
-      return EmitResult::EmitOk(emit3(prepared, 72, 211, 248));
+      if op == ">>" {
+        return EmitResult::EmitOk(emit3(prepared, 72, 211, 248));
+      } else {
+        return EmitResult::EmitOk(emit3(prepared, 72, 211, 232));
+      }
     };
   } else {
   };

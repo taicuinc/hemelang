@@ -4317,3 +4317,288 @@ fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
     let _ = fs::remove_file(&shared_path);
     let _ = fs::remove_file(&shared_bin);
 }
+
+#[test]
+fn logical_right_shift_lexing_parsing_precedence_formatting_and_typechecking() {
+    // Lexing: >>> is a single token, distinct from >> and >; >>>> lexes as >>> followed by >.
+    let tokens = lex("a >>> b >> c > d >>>> e").unwrap();
+    let kinds: Vec<&str> = tokens.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["ident", ">>>", "ident", ">>", "ident", ">", "ident", ">>>", ">", "ident", "eof"]
+    );
+
+    // Precedence and left-associativity:
+    // - additive (+, -) binds tighter than >>>
+    // - >>>, >>, << are left-associative at the same precedence level
+    // - >>> binds tighter than comparisons (<, <=, >, >=) and bitwise &
+    let prec_src = r#"
+fn prec(a: i32, b: i32, c: i32) -> bool {
+  let x = a + 1 >>> b - 1;
+  let y = a >>> b >>> c;
+  let z = a >> 1 >>> 2;
+  (a >>> 1 < 0) && ((x & 7) == (y ^ z))
+}
+fn main() -> i32 { if prec(-1, 2, 1) { 1 } else { 0 } }
+"#;
+    let prec_mod = parse(prec_src).unwrap();
+    typecheck(&prec_mod).unwrap();
+    let prec_canon = canonical_module(&prec_mod);
+    // a + 1 >>> b - 1 parses as (a + 1) >>> (b - 1)
+    assert!(
+        prec_canon.contains(r#"["binary",">>>",["binary","+",["var","a"],["int",1]],["binary","-",["var","b"],["int",1]]]"#),
+        "unexpected additive/shift precedence: {prec_canon}"
+    );
+    // a >>> b >>> c parses as (a >>> b) >>> c
+    assert!(
+        prec_canon.contains(r#"["binary",">>>",["binary",">>>",["var","a"],["var","b"]],["var","c"]]"#),
+        "unexpected >>> associativity: {prec_canon}"
+    );
+    // a >> 1 >>> 2 parses as (a >> 1) >>> 2
+    assert!(
+        prec_canon.contains(r#"["binary",">>>",["binary",">>",["var","a"],["int",1]],["int",2]]"#),
+        "unexpected >> / >>> associativity: {prec_canon}"
+    );
+    // a >>> 1 < 0 parses as (a >>> 1) < 0
+    assert!(
+        prec_canon.contains(r#"["binary","<",["binary",">>>",["var","a"],["int",1]],["int",0]]"#),
+        "unexpected shift/comparison precedence: {prec_canon}"
+    );
+
+    // Formatting / pretty-printing round-trip via semantic merge preserves >>> distinct from >>.
+    let base = "fn f(x: i32) -> i32 { x >>> 1 }\nfn main() -> i32 { f(-2) }\n";
+    let ours = "fn f(x: i32) -> i32 { x >>> 2 }\nfn main() -> i32 { f(-2) }\n";
+    let theirs = "fn f(x: i32) -> i32 { x >>> 1 }\nfn g(x: i32) -> i32 { x >> 1 }\nfn main() -> i32 { f(-2) + g(-2) }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty(), "unexpected merge conflicts: {conflicts:?}");
+    assert!(merged.contains(">>>"), "formatted merge lost >>>: {merged}");
+    assert!(merged.contains(">>"), "formatted merge lost >>: {merged}");
+    let reparsed = parse(&merged).unwrap();
+    typecheck(&reparsed).unwrap();
+
+    // Typechecker rejects mismatched operands (i32 >>> i64, bool >>> i32).
+    let bad_mixed = parse("fn main() -> i32 { -1 >>> 1i64 }\n").unwrap();
+    assert!(typecheck(&bad_mixed).is_err());
+    let bad_bool = parse("fn main() -> i32 { true >>> 1 }\n").unwrap();
+    assert!(typecheck(&bad_bool).is_err());
+}
+
+#[test]
+fn logical_right_shift_canonical_hashing_matches_between_bootstrap_and_selfhost() {
+    let ushr_src = "fn shift_u(x: i32, y: i64) -> i32 { (x >>> 1) + i32(y >>> 1i64) }\nfn main() -> i32 { shift_u(-1, -1i64) }\n";
+    let ashr_src = "fn shift_u(x: i32, y: i64) -> i32 { (x >> 1) + i32(y >> 1i64) }\nfn main() -> i32 { shift_u(-1, -1i64) }\n";
+
+    let ushr_mod = parse(ushr_src).unwrap();
+    let ashr_mod = parse(ashr_src).unwrap();
+    typecheck(&ushr_mod).unwrap();
+    typecheck(&ashr_mod).unwrap();
+
+    let rust_ushr_canon = canonical_module(&ushr_mod);
+    let rust_ashr_canon = canonical_module(&ashr_mod);
+    assert_ne!(rust_ushr_canon, rust_ashr_canon);
+    assert!(rust_ushr_canon.contains(r#"["binary",">>>""#));
+
+    let cwd = std::env::current_dir().unwrap();
+    let pipeline_imp = cwd.join("selfhost/pipeline");
+    let canonical_imp = cwd.join("selfhost/canonical");
+    // Verify self-hosted canonical.heme produces identical canonical JSON and distinct SHA-256 hash.
+    let probe_src = format!(
+        r#"import {pipeline_imp:?};
+import {canonical_imp:?};
+fn main() -> i32 with console {{
+  let a = {ushr_lit};
+  let b = {ashr_lit};
+  let ca = match compile_frontend_source(a) {{
+    FrontendResult::FrontendError(m) => {{ concat("ERR:", m) }}
+    FrontendResult::FrontendOk(m) => {{ canonical_module(m) }}
+  }};
+  let ha = match compile_frontend_source(a) {{
+    FrontendResult::FrontendError(m) => {{ concat("ERR:", m) }}
+    FrontendResult::FrontendOk(m) => {{ semantic_hash_module(m) }}
+  }};
+  let hb = match compile_frontend_source(b) {{
+    FrontendResult::FrontendError(m) => {{ concat("ERR:", m) }}
+    FrontendResult::FrontendOk(m) => {{ semantic_hash_module(m) }}
+  }};
+  print(ca);
+  if ha == hb {{ 1 }} else {{ 0 }}
+}}
+"#,
+        ushr_lit = format!("{ushr_src:?}"),
+        ashr_lit = format!("{ashr_src:?}"),
+    );
+    let probe_path = temp_path("ushr-canon-probe.heme");
+    let probe_bin = temp_path("ushr-canon-probe-bin");
+    fs::write(&probe_path, probe_src).unwrap();
+    let probe_mod = load_module(&probe_path).unwrap();
+    typecheck(&probe_mod).unwrap();
+    write_native_executable(&probe_mod, &probe_bin).unwrap();
+    let out = run_executable_output(&probe_bin);
+    let _ = fs::remove_file(&probe_path);
+    let _ = fs::remove_file(&probe_bin);
+    assert_eq!(out.status.code(), Some(0), "hash collision between >> and >>>");
+    let selfhost_canon = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(selfhost_canon, rust_ushr_canon);
+}
+
+#[test]
+fn logical_right_shift_executes_identically_across_all_bootstrap_and_selfhost_backends() {
+    // Runtime + constant-folding program proving sign bits are zero-filled and shift counts
+    // are masked mod 32 (i32) and mod 64 (i64).
+    let runtime_source = r#"
+fn ushr32(x: i32, s: i32) -> i32 { x >>> s }
+fn ashr32(x: i32, s: i32) -> i32 { x >> s }
+fn ushr64(x: i64, s: i64) -> i64 { x >>> s }
+fn ashr64(x: i64, s: i64) -> i64 { x >> s }
+
+fn bit_ok(cond: bool, bit: i32) -> i32 { if cond { 1 << bit } else { 0 } }
+
+fn main() -> i32 {
+  let neg1 = 0 - 1;
+  let i32_min = 0 - 2147483647 - 1;
+  let neg1_64: i64 = 0i64 - 1i64;
+  let i64_min: i64 = 0i64 - 9223372036854775807i64 - 1i64;
+  let mut score = 0;
+
+  # i32 runtime: zero-fill sign bit vs arithmetic sign-extension
+  score = score + bit_ok(ushr32(neg1, 1) == 2147483647 && ashr32(neg1, 1) == neg1, 0);
+  score = score + bit_ok(ushr32(i32_min, 1) == 1073741824 && ushr32(i32_min, 31) == 1 && ashr32(i32_min, 31) == neg1, 1);
+  # i32 runtime: shift-count masking mod 32 (0, 32, 33, -1)
+  score = score + bit_ok(ushr32(neg1, 0) == neg1 && ushr32(neg1, 32) == neg1 && ushr32(neg1, 33) == 2147483647 && ushr32(i32_min, neg1) == 1, 2);
+
+  # i64 runtime: zero-fill sign bit vs arithmetic sign-extension
+  score = score + bit_ok(ushr64(neg1_64, 1i64) == 9223372036854775807i64 && ashr64(neg1_64, 1i64) == neg1_64, 3);
+  score = score + bit_ok(ushr64(i64_min, 63i64) == 1i64 && ashr64(i64_min, 63i64) == neg1_64 && ushr64(i64_min, 1i64) == 4611686018427387904i64, 4);
+  # i64 runtime: shift-count masking mod 64 (0, 64, 65, -1)
+  score = score + bit_ok(ushr64(neg1_64, 0i64) == neg1_64 && ushr64(neg1_64, 64i64) == neg1_64 && ushr64(neg1_64, 65i64) == 9223372036854775807i64 && ushr64(i64_min, neg1_64) == 1i64, 5);
+
+  # Constant-foldable pure expressions (literals + pure calls)
+  score = score + bit_ok((-1 >>> 1) == 2147483647 && (-1 >>> 32) == -1 && (-1 >>> -1) == 1, 6);
+  score = score + bit_ok((-1i64 >>> 1i64) == 9223372036854775807i64 && (-1i64 >>> 64i64) == -1i64 && (-1i64 >>> -1i64) == 1i64, 7);
+
+  score
+}
+"#;
+    let expected = 255; // all 8 checks (bits 0..=7)
+
+    let module = parse(runtime_source).unwrap();
+    typecheck(&module).unwrap();
+
+    // 1. Bootstrap native x86-64
+    let boot_native = temp_path("ushr-boot-native");
+    write_native_executable(&module, &boot_native).unwrap();
+    assert_eq!(run_executable(&boot_native).code(), Some(expected));
+    let _ = fs::remove_file(&boot_native);
+
+    // 2. Bootstrap WASM
+    let boot_wasm = compile_wasm(&module).unwrap();
+    assert_eq!(run_wasm_main(&boot_wasm), WasmRun::Value(expected as i64));
+
+    // 3. Bootstrap LLVM IR + execution
+    let boot_ir = compile_llvm_ir(&module).unwrap();
+    assert!(boot_ir.contains("lshr i32"), "bootstrap LLVM IR missing lshr i32");
+    assert!(boot_ir.contains("lshr i64"), "bootstrap LLVM IR missing lshr i64");
+    assert!(boot_ir.contains("and i32") && boot_ir.contains(", 31"), "bootstrap LLVM IR missing i32 shift mask");
+    assert!(boot_ir.contains("and i64") && boot_ir.contains(", 63"), "bootstrap LLVM IR missing i64 shift mask");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let boot_llvm = temp_path("ushr-boot-llvm");
+        write_llvm_executable(&module, &boot_llvm).unwrap();
+        assert_eq!(run_executable(&boot_llvm).code(), Some(expected));
+        let _ = fs::remove_file(&boot_llvm);
+        let _ = fs::remove_file(boot_llvm.with_extension("ll"));
+    }
+
+    let src_path = temp_path("ushr-runtime.heme");
+    fs::write(&src_path, runtime_source).unwrap();
+
+    // 4. Self-hosted native x86-64 (plus comptime/const evaluation!)
+    let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_driver).unwrap();
+    let stage1_native = temp_path("ushr-stage1-native");
+    write_native_executable(&native_driver, &stage1_native).unwrap();
+    let sh_native_out = temp_path("ushr-sh-native-bin");
+    let st = run_command_output(&stage1_native, &[src_path.to_str().unwrap(), sh_native_out.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost native compile: {}", String::from_utf8_lossy(&st.stdout));
+    assert_eq!(run_executable(&sh_native_out).code(), Some(expected));
+    let _ = fs::remove_file(&sh_native_out);
+
+    // Self-hosted comptime & module const with >>>
+    let comptime_src = r#"
+const C32_HALF: i32 = (0 - 1) >>> 1;
+const C32_SIGN: i32 = (0 - 2147483647 - 1) >>> 31;
+const C32_MASK: i32 = (0 - 1) >>> 32;
+const C64_HALF: i64 = (0i64 - 1i64) >>> 1i64;
+const C64_SIGN: i64 = (0i64 - 9223372036854775807i64 - 1i64) >>> 63i64;
+const C64_MASK: i64 = (0i64 - 1i64) >>> 64i64;
+
+fn main() -> i32 {
+  let ok_const = C32_HALF == 2147483647 && C32_SIGN == 1 && C32_MASK == -1
+    && C64_HALF == 9223372036854775807i64 && C64_SIGN == 1i64 && C64_MASK == -1i64;
+  let ct_val = comptime {
+    let a = (0 - 1) >>> 1;
+    let b = (0 - 2147483647 - 1) >>> -1;
+    let c = (0i64 - 1i64) >>> 65i64;
+    if a == 2147483647 && b == 1 && c == 9223372036854775807i64 { 42 } else { 0 }
+  };
+  if ok_const { ct_val } else { 0 }
+}
+"#;
+    let ct_path = temp_path("ushr-comptime.heme");
+    let ct_bin = temp_path("ushr-comptime-bin");
+    fs::write(&ct_path, comptime_src).unwrap();
+    let ct_compile = run_command_output(&stage1_native, &[ct_path.to_str().unwrap(), ct_bin.to_str().unwrap()]);
+    assert_eq!(ct_compile.status.code(), Some(0), "selfhost comptime compile: {}", String::from_utf8_lossy(&ct_compile.stdout));
+    assert_eq!(run_executable(&ct_bin).code(), Some(42));
+    let _ = fs::remove_file(&ct_path);
+    let _ = fs::remove_file(&ct_bin);
+    let _ = fs::remove_file(&stage1_native);
+
+    // 5. Self-hosted WASM
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_driver).unwrap();
+    let stage1_wasm = temp_path("ushr-stage1-wasm");
+    write_native_executable(&wasm_driver, &stage1_wasm).unwrap();
+    let sh_wasm_out = temp_path("ushr-sh-wasm.wasm");
+    let st = run_command_output(&stage1_wasm, &[src_path.to_str().unwrap(), sh_wasm_out.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost wasm compile: {}", String::from_utf8_lossy(&st.stdout));
+    let sh_wasm_bytes = fs::read(&sh_wasm_out).unwrap();
+    assert_eq!(run_wasm_main(&sh_wasm_bytes), WasmRun::Value(expected as i64));
+    let _ = fs::remove_file(&stage1_wasm);
+    let _ = fs::remove_file(&sh_wasm_out);
+
+    // 6. Self-hosted TIR-WASM
+    let tir_wasm_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_wasm_driver).unwrap();
+    let stage1_tir_wasm = temp_path("ushr-stage1-tir-wasm");
+    write_native_executable(&tir_wasm_driver, &stage1_tir_wasm).unwrap();
+    let sh_tir_wasm_out = temp_path("ushr-sh-tir-wasm.wasm");
+    let st = run_command_output(&stage1_tir_wasm, &[src_path.to_str().unwrap(), sh_tir_wasm_out.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost tir-wasm compile: {}", String::from_utf8_lossy(&st.stdout));
+    let sh_tir_wasm_bytes = fs::read(&sh_tir_wasm_out).unwrap();
+    assert_eq!(run_wasm_main(&sh_tir_wasm_bytes), WasmRun::Value(expected as i64));
+    let _ = fs::remove_file(&stage1_tir_wasm);
+    let _ = fs::remove_file(&sh_tir_wasm_out);
+
+    // 7. Self-hosted LLVM IR + execution
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&llvm_driver).unwrap();
+    let stage1_llvm = temp_path("ushr-stage1-llvm");
+    write_native_executable(&llvm_driver, &stage1_llvm).unwrap();
+    let sh_ir_path = temp_path("ushr-sh-llvm.ll");
+    let st = run_command_output(&stage1_llvm, &[src_path.to_str().unwrap(), sh_ir_path.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost llvm compile: {}", String::from_utf8_lossy(&st.stdout));
+    let sh_ir = fs::read_to_string(&sh_ir_path).unwrap();
+    assert!(sh_ir.contains("lshr i32"), "selfhost LLVM IR missing lshr i32");
+    assert!(sh_ir.contains("lshr i64"), "selfhost LLVM IR missing lshr i64");
+    assert!(sh_ir.contains("and i32") && sh_ir.contains(", 31"), "selfhost LLVM IR missing i32 shift mask");
+    assert!(sh_ir.contains("and i64") && sh_ir.contains(", 63"), "selfhost LLVM IR missing i64 shift mask");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let sh_llvm_bin = temp_path("ushr-sh-llvm-bin");
+        compile_selfhosted_llvm_nolibc(&sh_ir_path, &sh_llvm_bin);
+        assert_eq!(run_executable(&sh_llvm_bin).code(), Some(expected));
+        let _ = fs::remove_file(&sh_llvm_bin);
+    }
+    let _ = fs::remove_file(&stage1_llvm);
+    let _ = fs::remove_file(&sh_ir_path);
+    let _ = fs::remove_file(&src_path);
+}

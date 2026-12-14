@@ -1346,7 +1346,9 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut
                         if x.op == "|" { "or" } else {
                           if x.op == "^" { "xor" } else {
                             if x.op == "<<" { "shl" } else {
-                              if x.op == ">>" { "ashr" } else { "" }
+                              if x.op == ">>" { "ashr" } else {
+                                if x.op == ">>>" { "lshr" } else { "" }
+                              }
                             }
                           }
                         }
@@ -1357,17 +1359,37 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut
               }
             };
             if len(opname) != 0 {
-              let mut buf = sb_push4(right.buf, "  ", temp, " = ", opname);
-              buf = sb_push4(buf, " ", ty, " ", left.value);
-              buf = sb_push3(buf, ", ", right.value, "\n");
-              {
-                buf: buf,
-                next: right.next + 1,
-                value: temp,
-                typ: left.typ,
-                err: "",
-                failed: false,
-                terminated: false
+              if x.op == "<<" || x.op == ">>" || x.op == ">>>" {
+                let mask_val = if left.typ == 2 { "63" } else { "31" };
+                let masked = llvm_temp("t", right.next);
+                let shifted = llvm_temp("t", right.next + 1);
+                let mut buf = sb_push4(right.buf, "  ", masked, " = and ", ty);
+                buf = sb_push4(buf, " ", right.value, ", ", mask_val);
+                buf = sb_push4(buf, "\n  ", shifted, " = ", opname);
+                buf = sb_push4(buf, " ", ty, " ", left.value);
+                buf = sb_push3(buf, ", ", masked, "\n");
+                {
+                  buf: buf,
+                  next: right.next + 2,
+                  value: shifted,
+                  typ: left.typ,
+                  err: "",
+                  failed: false,
+                  terminated: false
+                }
+              } else {
+                let mut buf = sb_push4(right.buf, "  ", temp, " = ", opname);
+                buf = sb_push4(buf, " ", ty, " ", left.value);
+                buf = sb_push3(buf, ", ", right.value, "\n");
+                {
+                  buf: buf,
+                  next: right.next + 1,
+                  value: temp,
+                  typ: left.typ,
+                  err: "",
+                  failed: false,
+                  terminated: false
+                }
               }
             } else {
               let predicate = if x.op == "==" { "eq" } else {
