@@ -1,19 +1,22 @@
 import "pipeline";
 import "wasm_tir_backend";
 
-fn compile_file(path: str) -> WasmResult with fs {
+fn compile_file(path: str, is64: bool) -> WasmResult with fs {
   match compile_frontend_file(path) {
     FrontendResult::FrontendError(message) => { WasmResult::WasmError(message) }
-    FrontendResult::FrontendOk(module) => { compile_tir_wasm_module(module) }
+    FrontendResult::FrontendOk(module) => {
+      if is64 { compile_tir_wasm64_module(module) } else { compile_tir_wasm_module(module) }
+    }
   }
 }
 
 fn main() -> i32 with args, fs, console {
   if arg_count() < 3 {
-    print("usage: heme-wasm-tir <input.heme> <output.wasm>\n");
+    print("usage: heme-wasm-tir <input.heme> <output.wasm> [--wasm64]\n");
     1
   } else {
-    match compile_file(arg(1)) {
+    let is64 = arg_count() >= 4 && arg(3) == "--wasm64";
+    match compile_file(arg(1), is64) {
       WasmResult::WasmError(message) => {
         print(concat(concat("error: ", message), "\n"));
         1

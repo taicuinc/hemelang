@@ -71,6 +71,10 @@ fn tir_target_wasm32() -> TargetInfo {
   TargetInfo::Target({ name: "wasm32", ptr_bytes: 4 })
 }
 
+fn tir_target_wasm64() -> TargetInfo {
+  TargetInfo::Target({ name: "wasm64", ptr_bytes: 8 })
+}
+
 fn tir_target_x86_64() -> TargetInfo {
   TargetInfo::Target({ name: "x86-64", ptr_bytes: 8 })
 }

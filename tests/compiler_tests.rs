@@ -3249,6 +3249,269 @@ fn wasm32_real_host_syscalls_execute_end_to_end() {
     }
 }
 
+fn validate_wasm64(wasm: &[u8]) {
+    let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM3);
+    validator.validate_all(wasm).unwrap_or_else(|e| panic!("invalid wasm64 module: {e}"));
+    let mut saw_memory64 = false;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::MemorySection(reader) = payload.unwrap() {
+            for mem in reader {
+                if mem.unwrap().memory64 {
+                    saw_memory64 = true;
+                }
+            }
+        }
+    }
+    assert!(saw_memory64, "expected wasm64 module to declare a memory64 memory");
+}
+
+fn run_wasm64_with_host(
+    wasm: &[u8],
+    args: &[&str],
+    initial_files: &[(&str, &str)],
+    clock_ns: i64,
+) -> (WasmRun, Vec<String>, std::collections::HashMap<String, String>) {
+    use wasmi::{Caller, Config, Engine, Linker, Module, Store, Val};
+    let mut config = Config::default();
+    config.wasm_memory64(true);
+    let engine = Engine::new(&config);
+    let module = Module::new(&engine, wasm).unwrap();
+    let state = WasmHostState {
+        args: args.iter().map(|s| s.to_string()).collect(),
+        files: initial_files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        printed: Vec::new(),
+        clock_ns,
+        host_cursor: 0,
+    };
+    let mut store = Store::new(&engine, state);
+    let mut linker = Linker::<WasmHostState>::new(&engine);
+    linker
+        .func_wrap("env", "print", |mut caller: Caller<'_, WasmHostState>, ptr: i64| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let text = read_heme_str_from_memory(mem.data(&caller), ptr as i32);
+            caller.data_mut().printed.push(text);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "read_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let path = read_heme_str_from_memory(mem.data(&caller), path_ptr as i32);
+            let content = caller.data().files.get(&path).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &content) as u32 as i64
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "write_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i64, body_ptr: i64| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let data = mem.data(&caller);
+            let path = read_heme_str_from_memory(data, path_ptr as i32);
+            let body = read_heme_str_from_memory(data, body_ptr as i32);
+            caller.data_mut().files.insert(path, body);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg_count", |caller: Caller<'_, WasmHostState>| -> i32 {
+            caller.data().args.len() as i32
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg", |mut caller: Caller<'_, WasmHostState>, index: i32| -> i64 {
+            let text = caller.data().args.get(index as usize).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &text) as u32 as i64
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "clock_monotonic_ns", |caller: Caller<'_, WasmHostState>| -> i64 {
+            caller.data().clock_ns
+        })
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let main = instance.get_func(&store, "main").unwrap();
+    let result_ty = main.ty(&store).results()[0];
+    let mut results = [Val::default(result_ty)];
+    let run = match main.call(&mut store, &[], &mut results) {
+        Ok(()) => match results[0] {
+            Val::I32(v) => WasmRun::Value(v as i64),
+            Val::I64(v) => WasmRun::Value(v),
+            ref other => panic!("unexpected main result {other:?}"),
+        },
+        Err(_) => WasmRun::Trap,
+    };
+    let final_state = store.into_data();
+    (run, final_state.printed, final_state.files)
+}
+
+#[test]
+fn wasm64_bootstrap_and_tir_wasm_full_feature_parity() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm64-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let tir_out = temp_path("tir-wasm64.wasm");
+    let input = temp_path("tir-wasm64-input.heme");
+
+    for name in ["fib", "integers", "strings", "substring", "tuples", "records", "variants", "typed-arrays"] {
+        let program = PathBuf::from(format!("examples/{name}.heme"));
+        let module = load_module(&program).unwrap();
+        let boot32 = compile_wasm(&module).unwrap();
+        let boot64 = compile_wasm_with_target(&module, WasmTarget::Wasm64).unwrap();
+        validate_wasm64(&boot64);
+
+        let status = Command::new(&tir_stage).arg(&program).arg(&tir_out).arg("--wasm64").status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}: tir-wasm64 compile");
+        let tir64 = fs::read(&tir_out).unwrap();
+        validate_wasm64(&tir64);
+
+        let expected = run_wasm_main(&boot32);
+        let (run_boot64, _, _) = run_wasm64_with_host(&boot64, &[], &[], 1_000_000_000);
+        let (run_tir64, _, _) = run_wasm64_with_host(&tir64, &[], &[], 1_000_000_000);
+        assert_eq!(run_boot64, expected, "{name}: bootstrap wasm64 vs wasm32");
+        assert_eq!(run_tir64, expected, "{name}: tir-wasm64 vs wasm32");
+    }
+
+    let cases: &[(&str, &str, WasmRun)] = &[
+        (
+            "strings-and-bytepack",
+            "fn main() -> i32 {\n\
+               let a = concat(\"he\", \"me\");\n\
+               let b = substring(a, 1, 2);\n\
+               let c = byte_string(65);\n\
+               let d = bytepack([65, 66, 67]);\n\
+               if a == \"heme\" && b == \"em\" && c == \"A\" && d == \"ABC\" { len(a) * 10 + d[1] } else { 0 }\n\
+             }\n",
+            WasmRun::Value(106),
+        ),
+        (
+            "recursive-enum-tree",
+            "enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }\n\
+             fn sum(t: Tree) -> i32 {\n\
+               match t {\n\
+                 Tree::Leaf(v) => { v }\n\
+                 Tree::Node(n) => { sum(n.left) + sum(n.right) }\n\
+               }\n\
+             }\n\
+             fn main() -> i32 { sum(Tree::Node({ left: Tree::Leaf(10), right: Tree::Node({ left: Tree::Leaf(20), right: Tree::Leaf(12) }) })) }\n",
+            WasmRun::Value(42),
+        ),
+        (
+            "nested-record-tuple-enum",
+            "enum Val { Empty, Pair((i64, { a: i32, b: i64 })) }\n\
+             fn eval(v: Val) -> i64 {\n\
+               match v {\n\
+                 Val::Empty => { i64(0) }\n\
+                 Val::Pair(p) => { p.0 + i64(p.1.a) + p.1.b }\n\
+               }\n\
+             }\n\
+             fn main() -> i64 { eval(Val::Pair(tuple(i64(100), { b: i64(20), a: 3 }))) }\n",
+            WasmRun::Value(123),
+        ),
+        (
+            "array-aliasing-and-grow",
+            "fn main() -> i32 {\n\
+               let mut xs = array(20000, 1);\n\
+               let mut ys = xs;\n\
+               ys[19999] = 7;\n\
+               xs[0] + xs[19999]\n\
+             }\n",
+            WasmRun::Value(8),
+        ),
+        (
+            "negative-index-traps",
+            "fn main() -> i32 { let xs = [1, 2, 3]; xs[0 - 1] }\n",
+            WasmRun::Trap,
+        ),
+        (
+            "oob-index-traps",
+            "fn main() -> i32 { let xs = [1, 2, 3]; xs[3] }\n",
+            WasmRun::Trap,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let boot64 = compile_wasm_with_target(&module, WasmTarget::Wasm64).unwrap();
+        validate_wasm64(&boot64);
+
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).arg("--wasm64").status().unwrap();
+        assert_eq!(status.code(), Some(0), "{label}: tir-wasm64 compile");
+        let tir64 = fs::read(&tir_out).unwrap();
+        validate_wasm64(&tir64);
+
+        let (run_boot64, _, _) = run_wasm64_with_host(&boot64, &[], &[], 1_000_000_000);
+        let (run_tir64, _, _) = run_wasm64_with_host(&tir64, &[], &[], 1_000_000_000);
+        assert_eq!(run_boot64, *expected, "{label}: bootstrap wasm64");
+        assert_eq!(run_tir64, *expected, "{label}: tir-wasm64");
+    }
+
+    for path in [&tir_stage, &tir_out, &input] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn wasm64_real_host_syscalls_and_cli_target() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+
+    let source = "fn main() -> i64 with console, fs, args, clock {\n\
+      let n = arg_count();\n\
+      let src_path = arg(0);\n\
+      let dst_path = arg(1);\n\
+      let body = read_file(src_path);\n\
+      let out = concat(body, \":w64\");\n\
+      write_file(dst_path, out);\n\
+      print(out);\n\
+      clock_monotonic_ns() + i64(n) + i64(len(out))\n\
+    }\n";
+
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let boot64 = compile_wasm_with_target(&module, WasmTarget::Wasm64).unwrap();
+    validate_wasm64(&boot64);
+
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    let tir_stage = temp_path("tir-wasm64-host-stage");
+    let input = temp_path("tir-wasm64-host-input.heme");
+    let tir_out = temp_path("tir-wasm64-host.wasm");
+    let cli_out = temp_path("cli-wasm64-host.wasm");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    fs::write(&input, source).unwrap();
+
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).arg("--wasm64").status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir64 = fs::read(&tir_out).unwrap();
+    validate_wasm64(&tir64);
+    assert_eq!(wasm_import_count(&tir64), 6);
+
+    let cli_status = Command::new(env!("CARGO_BIN_EXE_heme"))
+        .args(["compile", input.to_str().unwrap(), "-o", cli_out.to_str().unwrap(), "--target", "wasm64"])
+        .status()
+        .unwrap();
+    assert_eq!(cli_status.code(), Some(0));
+    let cli64 = fs::read(&cli_out).unwrap();
+    validate_wasm64(&cli64);
+    assert_eq!(cli64, boot64);
+
+    for (label, wasm) in [("bootstrap-wasm64", &boot64), ("tir-wasm64", &tir64)] {
+        let (run, printed, files) = run_wasm64_with_host(
+            wasm,
+            &["in.txt", "out.txt"],
+            &[("in.txt", "heme")],
+            9_000_000_000,
+        );
+        assert_eq!(run, WasmRun::Value(9_000_000_000 + 2 + 8), "{label}: return value");
+        assert_eq!(printed, vec!["heme:w64".to_string()], "{label}: console output");
+        assert_eq!(files.get("out.txt").map(String::as_str), Some("heme:w64"), "{label}: written file");
+    }
+
+    for path in [&tir_stage, &input, &tir_out, &cli_out] {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[test]
 fn wasm32_par_map_sequential_semantics() {
     let cases: &[(&str, &str, i64)] = &[

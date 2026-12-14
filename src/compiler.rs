@@ -2840,12 +2840,52 @@ impl<'a> WasmFunctionCompiler<'a> {
         if self.target.is_wasm64() { 0x7c } else { 0x6a }
     }
 
+    fn ptr_sub_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x7d } else { 0x6b }
+    }
+
     fn ptr_mul_op(&self) -> u8 {
         if self.target.is_wasm64() { 0x7e } else { 0x6c }
     }
 
+    fn ptr_shr_u_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x88 } else { 0x76 }
+    }
+
+    fn ptr_eq_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x51 } else { 0x46 }
+    }
+
     fn ptr_lt_u_op(&self) -> u8 {
-        if self.target.is_wasm64() { 0x55 } else { 0x49 }
+        if self.target.is_wasm64() { 0x54 } else { 0x49 }
+    }
+
+    fn ptr_gt_u_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x56 } else { 0x4b }
+    }
+
+    fn ptr_extend_i32_u(&self) -> Vec<u8> {
+        if self.target.is_wasm64() { vec![0xad] } else { Vec::new() }
+    }
+
+    fn typed_load_for(&self, typ: &Type, offset: u32) -> Vec<u8> {
+        if wasm_valtype_for(typ, self.target) == 0x7e {
+            Self::i64_load(offset)
+        } else {
+            Self::i32_load(offset)
+        }
+    }
+
+    fn typed_store_for(&self, typ: &Type, offset: u32) -> Vec<u8> {
+        if wasm_valtype_for(typ, self.target) == 0x7e {
+            Self::i64_store(offset)
+        } else {
+            Self::i32_store(offset)
+        }
+    }
+
+    fn enum_payload_offset(&self) -> u32 {
+        if self.target.is_wasm64() { 8 } else { 4 }
     }
 
     fn alloc_typed_temp(&mut self, typ: &Type) -> usize {
@@ -2900,14 +2940,6 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
-    fn typed_load(typ: &Type, offset: u32) -> Vec<u8> {
-        if *typ == Type::I64 { Self::i64_load(offset) } else { Self::i32_load(offset) }
-    }
-
-    fn typed_store(typ: &Type, offset: u32) -> Vec<u8> {
-        if *typ == Type::I64 { Self::i64_store(offset) } else { Self::i32_store(offset) }
-    }
-
     fn array_bounds_check(&self, ptr_temp: usize, index_temp: usize) -> Vec<u8> {
         let mut out = Self::local_get(index_temp);
         out.extend(Self::i32_const(0));
@@ -2922,8 +2954,8 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn encode_string_eq(&mut self, left: &Expr, right: &Expr) -> Vec<u8> {
-        let left_temp = self.alloc_temp();
-        let right_temp = self.alloc_temp();
+        let left_temp = self.alloc_ptr_temp();
+        let right_temp = self.alloc_ptr_temp();
         let len_temp = self.alloc_temp();
         let index_temp = self.alloc_temp();
         let result_temp = self.alloc_temp();
@@ -2957,13 +2989,15 @@ impl<'a> WasmFunctionCompiler<'a> {
 
         out.extend(Self::local_get(left_temp));
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.push(0x2c); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
         out.extend(Self::local_get(right_temp));
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.push(0x2c); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
@@ -2986,8 +3020,8 @@ impl<'a> WasmFunctionCompiler<'a> {
         self.release_temp(result_temp);
         self.release_temp(index_temp);
         self.release_temp(len_temp);
-        self.release_temp(right_temp);
-        self.release_temp(left_temp);
+        self.release_ptr_temp(right_temp);
+        self.release_ptr_temp(left_temp);
         out
     }
 
@@ -3002,14 +3036,17 @@ impl<'a> WasmFunctionCompiler<'a> {
 
         out.extend(Self::local_get(dest_temp));
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         if let Some(offset_len) = dest_offset_len {
             out.extend(Self::local_get(offset_len));
-            out.push(0x6a); // i32.add
+            out.extend(self.ptr_extend_i32_u());
+            out.push(self.ptr_add_op());
         }
         out.extend(Self::local_get(src_temp));
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.push(0x2c); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
@@ -3027,37 +3064,53 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn encode_bump_alloc(&mut self, size_bytes: Vec<u8>, ptr_temp: usize) -> Vec<u8> {
-        let size_temp = self.alloc_temp();
+        let size_temp = self.alloc_ptr_temp();
         let mut out = size_bytes;
+        out.extend(self.ptr_extend_i32_u());
+        if self.target.is_wasm64() {
+            out.extend(self.ptr_const(7));
+            out.push(0x7c); // i64.add
+            out.extend(self.ptr_const((-8i64) as u64));
+            out.push(0x83); // i64.and (8-byte align)
+        }
         out.extend(Self::local_set(size_temp));
         out.extend([0x23, 0x00]); // global.get heap pointer
         out.extend(Self::local_set(ptr_temp));
         out.extend(Self::local_get(ptr_temp));
         out.extend(Self::local_get(size_temp));
-        out.push(0x6a); // i32.add -> new_end
+        out.push(self.ptr_add_op()); // new_end
         out.extend(Self::local_set(size_temp));
         out.extend(Self::local_get(size_temp));
         out.extend(Self::local_get(ptr_temp));
-        out.extend([0x49, 0x04, 0x40, 0x00, 0x0b]); // trap on 32-bit unsigned wraparound
-        out.extend(Self::local_get(size_temp));
-        out.extend([0x41, 0x01, 0x6b, 0x41, 0x10, 0x76, 0x41, 0x01, 0x6a, 0x3f, 0x00, 0x4b, 0x04, 0x40]);
-        out.extend(Self::local_get(size_temp));
-        out.extend([0x41, 0x01, 0x6b, 0x41, 0x10, 0x76, 0x41, 0x01, 0x6a, 0x3f, 0x00, 0x6b, 0x40, 0x00]);
-        out.extend(Self::i32_const(-1));
-        out.extend([0x46, 0x04, 0x40, 0x00, 0x0b, 0x0b]); // trap if memory.grow returns -1
+        out.extend([self.ptr_lt_u_op(), 0x04, 0x40, 0x00, 0x0b]); // trap on unsigned wraparound
+
+        let mut needed_pages = Self::local_get(size_temp);
+        needed_pages.extend(self.ptr_const(1));
+        needed_pages.push(self.ptr_sub_op());
+        needed_pages.extend(self.ptr_const(16));
+        needed_pages.push(self.ptr_shr_u_op());
+        needed_pages.extend(self.ptr_const(1));
+        needed_pages.push(self.ptr_add_op());
+
+        out.extend(needed_pages.clone());
+        out.extend([0x3f, 0x00, self.ptr_gt_u_op(), 0x04, 0x40]);
+        out.extend(needed_pages);
+        out.extend([0x3f, 0x00, self.ptr_sub_op(), 0x40, 0x00]);
+        out.extend(self.ptr_const((-1i64) as u64));
+        out.extend([self.ptr_eq_op(), 0x04, 0x40, 0x00, 0x0b, 0x0b]); // trap if memory.grow returns -1
         out.extend(Self::local_get(size_temp));
         out.extend([0x24, 0x00]); // global.set heap pointer
-        self.release_temp(size_temp);
+        self.release_ptr_temp(size_temp);
         out
     }
 
     fn encode_string_concat(&mut self, left: &Expr, right: &Expr) -> Vec<u8> {
-        let left_temp = self.alloc_temp();
-        let right_temp = self.alloc_temp();
+        let left_temp = self.alloc_ptr_temp();
+        let right_temp = self.alloc_ptr_temp();
         let left_len_temp = self.alloc_temp();
         let right_len_temp = self.alloc_temp();
         let total_len_temp = self.alloc_temp();
-        let out_temp = self.alloc_temp();
+        let out_temp = self.alloc_ptr_temp();
         let index_temp = self.alloc_temp();
 
         let mut out = self.encode_expr(left);
@@ -3095,7 +3148,8 @@ impl<'a> WasmFunctionCompiler<'a> {
 
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(total_len_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.extend(Self::i32_const(0));
         out.push(0x3a); // i32.store8
         out.extend(uleb(0));
@@ -3103,19 +3157,19 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(out_temp));
 
         self.release_temp(index_temp);
-        self.release_temp(out_temp);
+        self.release_ptr_temp(out_temp);
         self.release_temp(total_len_temp);
         self.release_temp(right_len_temp);
         self.release_temp(left_len_temp);
-        self.release_temp(right_temp);
-        self.release_temp(left_temp);
+        self.release_ptr_temp(right_temp);
+        self.release_ptr_temp(left_temp);
         out
     }
 
     fn encode_bytepack(&mut self, arg: &Expr) -> Vec<u8> {
-        let src_temp = self.alloc_temp();
+        let src_temp = self.alloc_ptr_temp();
         let len_temp = self.alloc_temp();
-        let out_temp = self.alloc_temp();
+        let out_temp = self.alloc_ptr_temp();
         let index_temp = self.alloc_temp();
         let mut out = self.encode_expr(arg);
         out.extend(Self::local_set(src_temp));
@@ -3141,12 +3195,14 @@ impl<'a> WasmFunctionCompiler<'a> {
 
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.extend(Self::local_get(src_temp));
         out.extend(Self::local_get(index_temp));
-        out.extend(Self::i32_const(4));
-        out.push(0x6c); // i32.mul
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.extend(self.ptr_const(4));
+        out.push(self.ptr_mul_op());
+        out.push(self.ptr_add_op());
         out.extend(Self::i32_load(4));
         out.push(0x3a); // i32.store8
         out.extend(uleb(0));
@@ -3161,7 +3217,8 @@ impl<'a> WasmFunctionCompiler<'a> {
 
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(len_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.extend(Self::i32_const(0));
         out.push(0x3a); // i32.store8
         out.extend(uleb(0));
@@ -3169,15 +3226,15 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(out_temp));
 
         self.release_temp(index_temp);
-        self.release_temp(out_temp);
+        self.release_ptr_temp(out_temp);
         self.release_temp(len_temp);
-        self.release_temp(src_temp);
+        self.release_ptr_temp(src_temp);
         out
     }
 
     fn encode_byte_string(&mut self, arg: &Expr) -> Vec<u8> {
         let byte_temp = self.alloc_temp();
-        let ptr_temp = self.alloc_temp();
+        let ptr_temp = self.alloc_ptr_temp();
         let mut out = self.encode_expr(arg);
         out.extend(Self::local_set(byte_temp));
         out.extend(self.encode_bump_alloc(Self::i32_const(6), ptr_temp));
@@ -3195,16 +3252,16 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(uleb(0));
         out.extend(uleb(5));
         out.extend(Self::local_get(ptr_temp));
-        self.release_temp(ptr_temp);
+        self.release_ptr_temp(ptr_temp);
         self.release_temp(byte_temp);
         out
     }
 
     fn encode_substring(&mut self, args: &[Expr]) -> Vec<u8> {
-        let src_temp = self.alloc_temp();
+        let src_temp = self.alloc_ptr_temp();
         let start_temp = self.alloc_temp();
         let len_temp = self.alloc_temp();
-        let out_temp = self.alloc_temp();
+        let out_temp = self.alloc_ptr_temp();
         let index_temp = self.alloc_temp();
 
         let mut out = self.encode_expr(&args[0]);
@@ -3247,12 +3304,15 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend([0x0d, 0x01]); // br_if done
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.extend(Self::local_get(src_temp));
         out.extend(Self::local_get(start_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.extend(Self::local_get(index_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.push(0x2c); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
@@ -3268,7 +3328,8 @@ impl<'a> WasmFunctionCompiler<'a> {
 
         out.extend(Self::local_get(out_temp));
         out.extend(Self::local_get(len_temp));
-        out.push(0x6a); // i32.add
+        out.extend(self.ptr_extend_i32_u());
+        out.push(self.ptr_add_op());
         out.extend(Self::i32_const(0));
         out.push(0x3a); // i32.store8
         out.extend(uleb(0));
@@ -3276,17 +3337,17 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(out_temp));
 
         self.release_temp(index_temp);
-        self.release_temp(out_temp);
+        self.release_ptr_temp(out_temp);
         self.release_temp(len_temp);
         self.release_temp(start_temp);
-        self.release_temp(src_temp);
+        self.release_ptr_temp(src_temp);
         out
     }
 
     fn encode_tuple(&mut self, args: &[Expr]) -> Vec<u8> {
         let types = args.iter().map(|arg| self.infer_expr(arg)).collect::<Vec<_>>();
-        let (offsets, total_bytes) = tuple_layout(&types);
-        let ptr_temp = self.alloc_temp();
+        let (offsets, total_bytes) = tuple_layout_for(&types, self.target.ptr_bytes());
+        let ptr_temp = self.alloc_ptr_temp();
 
         let mut out = self.encode_bump_alloc(Self::i32_const(total_bytes as i32), ptr_temp);
 
@@ -3296,10 +3357,10 @@ impl<'a> WasmFunctionCompiler<'a> {
         for ((arg, typ), offset) in args.iter().zip(&types).zip(&offsets) {
             out.extend(Self::local_get(ptr_temp));
             out.extend(self.encode_expr(arg));
-            out.extend(Self::typed_store(typ, *offset));
+            out.extend(self.typed_store_for(typ, *offset));
         }
         out.extend(Self::local_get(ptr_temp));
-        self.release_temp(ptr_temp);
+        self.release_ptr_temp(ptr_temp);
         out
     }
 
@@ -3308,8 +3369,8 @@ impl<'a> WasmFunctionCompiler<'a> {
             .map(|(name, value)| (name.clone(), self.infer_expr(value)))
             .collect::<Vec<_>>();
         typed.sort_by(|a, b| a.0.cmp(&b.0));
-        let (offsets, total_bytes) = record_layout(&typed);
-        let ptr_temp = self.alloc_temp();
+        let (offsets, total_bytes) = record_layout_for(&typed, self.target.ptr_bytes());
+        let ptr_temp = self.alloc_ptr_temp();
 
         let mut out = self.encode_bump_alloc(Self::i32_const(total_bytes as i32), ptr_temp);
 
@@ -3321,10 +3382,10 @@ impl<'a> WasmFunctionCompiler<'a> {
             let (_, typ) = &typed[index];
             out.extend(Self::local_get(ptr_temp));
             out.extend(self.encode_expr(value));
-            out.extend(Self::typed_store(typ, offsets[index]));
+            out.extend(self.typed_store_for(typ, offsets[index]));
         }
         out.extend(Self::local_get(ptr_temp));
-        self.release_temp(ptr_temp);
+        self.release_ptr_temp(ptr_temp);
         out
     }
 
@@ -3332,8 +3393,9 @@ impl<'a> WasmFunctionCompiler<'a> {
         let declaration = self.enums[enum_name].clone();
         let tag = declaration.variants.iter().position(|item| item.name == variant).unwrap() as i32;
         let payload_type = declaration.variants.iter().find(|item| item.name == variant).and_then(|item| item.payload.clone());
-        let total_bytes = 4 + payload_type.as_ref().map(|typ| type_width(typ)).unwrap_or(0);
-        let ptr_temp = self.alloc_temp();
+        let payload_offset = self.enum_payload_offset();
+        let total_bytes = payload_offset + payload_type.as_ref().map(|typ| type_width_for(typ, self.target.ptr_bytes())).unwrap_or(0);
+        let ptr_temp = self.alloc_ptr_temp();
 
         let mut out = self.encode_bump_alloc(Self::i32_const(total_bytes as i32), ptr_temp);
         out.extend(Self::local_get(ptr_temp));
@@ -3342,15 +3404,15 @@ impl<'a> WasmFunctionCompiler<'a> {
         if let (Some(typ), Some(value)) = (payload_type, payload) {
             out.extend(Self::local_get(ptr_temp));
             out.extend(self.encode_expr(value));
-            out.extend(Self::typed_store(&typ, 4));
+            out.extend(self.typed_store_for(&typ, payload_offset));
         }
         out.extend(Self::local_get(ptr_temp));
-        self.release_temp(ptr_temp);
+        self.release_ptr_temp(ptr_temp);
         out
     }
 
     fn encode_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) -> Vec<u8> {
-        let scrutinee_temp = self.alloc_temp();
+        let scrutinee_temp = self.alloc_ptr_temp();
         let result_type = self.infer_expr(&Expr::Match(Box::new(scrutinee.clone()), arms.to_vec()));
         let enum_name = match self.infer_expr(scrutinee) {
             Type::Enum(name) => name,
@@ -3360,7 +3422,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let mut out = self.encode_expr(scrutinee);
         out.extend(Self::local_set(scrutinee_temp));
         out.extend(self.encode_match_arms(scrutinee_temp, arms, &declaration, &result_type, 0));
-        self.release_temp(scrutinee_temp);
+        self.release_ptr_temp(scrutinee_temp);
         out
     }
 
@@ -3369,19 +3431,20 @@ impl<'a> WasmFunctionCompiler<'a> {
         let arm = &arms[index];
         let tag = declaration.variants.iter().position(|item| item.name == arm.variant).unwrap() as i32;
         let variant = declaration.variants.iter().find(|item| item.name == arm.variant).unwrap().clone();
+        let payload_offset = self.enum_payload_offset();
         let mut out = Self::local_get(scrutinee_temp);
         out.extend(Self::i32_load(0));
         out.extend(Self::i32_const(tag));
         out.push(0x46); // i32.eq
         out.push(0x04); // if
-        out.push(if *result_type == Type::Unit || *result_type == Type::Never { 0x40 } else { wasm_valtype(result_type) });
+        out.push(if *result_type == Type::Unit || *result_type == Type::Never { 0x40 } else { wasm_valtype_for(result_type, self.target) });
         self.structured_depth += 1;
 
         let binding_index = if let (Some(payload_type), Some(binding)) = (&variant.payload, &arm.binding) {
             let local = self.locals.len();
             self.locals.push(payload_type.clone());
             out.extend(Self::local_get(scrutinee_temp));
-            out.extend(Self::typed_load(payload_type, 4));
+            out.extend(self.typed_load_for(payload_type, payload_offset));
             out.push(0x21);
             out.extend(uleb(local as u64));
             Some((binding.clone(), local, payload_type.clone()))
@@ -3555,15 +3618,11 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(sleb(if *value { 1 } else { 0 }));
                 out
             }
-            Expr::StringLit(value) => {
-                let mut out = vec![0x41];
-                out.extend(sleb(self.string_offsets[value] as i64));
-                out
-            }
+            Expr::StringLit(value) => self.ptr_const(self.string_offsets[value] as u64),
             Expr::ArrayLit(items) => {
                 let element_type = items.first().map(|item| self.infer_expr(item)).unwrap_or(Type::I32);
-                let width = type_width(&element_type);
-                let ptr_temp = self.alloc_temp();
+                let width = type_width_for(&element_type, self.target.ptr_bytes());
+                let ptr_temp = self.alloc_ptr_temp();
                 let bytes = (4 + items.len() as u32 * width) as i32;
                 let mut out = self.encode_bump_alloc(Self::i32_const(bytes), ptr_temp);
 
@@ -3573,17 +3632,17 @@ impl<'a> WasmFunctionCompiler<'a> {
                 for (index, item) in items.iter().enumerate() {
                     out.extend(Self::local_get(ptr_temp));
                     out.extend(self.encode_expr(item));
-                    out.extend(Self::typed_store(&element_type, 4 + index as u32 * width));
+                    out.extend(self.typed_store_for(&element_type, 4 + index as u32 * width));
                 }
                 out.extend(Self::local_get(ptr_temp));
-                self.release_temp(ptr_temp);
+                self.release_ptr_temp(ptr_temp);
                 out
             }
             Expr::Index(array, index) => {
                 let target_type = self.infer_expr(array);
                 let element_type = if target_type == Type::Str { Type::I32 } else { array_element_type(&target_type).unwrap_or(Type::I32) };
-                let width = type_width(&element_type);
-                let ptr_temp = self.alloc_temp();
+                let width = type_width_for(&element_type, self.target.ptr_bytes());
+                let ptr_temp = self.alloc_ptr_temp();
                 let index_temp = self.alloc_temp();
                 let mut out = self.encode_expr(array);
                 out.extend(Self::local_set(ptr_temp));
@@ -3592,20 +3651,21 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(self.array_bounds_check(ptr_temp, index_temp));
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::local_get(index_temp));
+                out.extend(self.ptr_extend_i32_u());
                 if target_type != Type::Str {
-                    out.extend(Self::i32_const(width as i32));
-                    out.push(0x6c); // i32.mul
+                    out.extend(self.ptr_const(width as u64));
+                    out.push(self.ptr_mul_op());
                 }
-                out.push(0x6a); // i32.add
+                out.push(self.ptr_add_op());
                 if target_type == Type::Str {
                     out.push(0x2c); // i32.load8_u
                     out.extend(uleb(0));
                     out.extend(uleb(4));
                 } else {
-                    out.extend(Self::typed_load(&element_type, 4));
+                    out.extend(self.typed_load_for(&element_type, 4));
                 }
                 self.release_temp(index_temp);
-                self.release_temp(ptr_temp);
+                self.release_ptr_temp(ptr_temp);
                 out
             }
             Expr::RecordLit(fields) => self.encode_record(fields),
@@ -3615,9 +3675,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                     panic!("internal wasm backend error: field access on non-record");
                 };
                 let index = fields.iter().position(|(name, _)| name == field).unwrap();
-                let (offsets, _) = record_layout(&fields);
+                let (offsets, _) = record_layout_for(&fields, self.target.ptr_bytes());
                 let mut out = self.encode_expr(record);
-                out.extend(Self::typed_load(&fields[index].1, offsets[index]));
+                out.extend(self.typed_load_for(&fields[index].1, offsets[index]));
                 out
             }
             Expr::TupleIndex(tuple, field) => {
@@ -3625,9 +3685,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let Type::Tuple(items) = tuple_type else {
                     panic!("internal wasm backend error: field access on non-tuple");
                 };
-                let (offsets, _) = tuple_layout(&items);
+                let (offsets, _) = tuple_layout_for(&items, self.target.ptr_bytes());
                 let mut out = self.encode_expr(tuple);
-                out.extend(Self::typed_load(&items[*field], offsets[*field]));
+                out.extend(self.typed_load_for(&items[*field], offsets[*field]));
                 out
             }
             Expr::Var(name) => {
@@ -3708,10 +3768,10 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 if name == "array" {
                     let element_type = self.infer_expr(&args[1]);
-                    let width = type_width(&element_type);
+                    let width = type_width_for(&element_type, self.target.ptr_bytes());
                     let len_temp = self.alloc_temp();
                     let init_temp = self.alloc_typed_temp(&element_type);
-                    let ptr_temp = self.alloc_temp();
+                    let ptr_temp = self.alloc_ptr_temp();
                     let index_temp = self.alloc_temp();
                     let mut out = self.encode_expr(&args[0]);
                     out.extend(Self::local_set(len_temp));
@@ -3744,11 +3804,12 @@ impl<'a> WasmFunctionCompiler<'a> {
                     out.extend([0x0d, 0x01]); // br_if block
                     out.extend(Self::local_get(ptr_temp));
                     out.extend(Self::local_get(index_temp));
-                    out.extend(Self::i32_const(width as i32));
-                    out.push(0x6c); // i32.mul
-                    out.push(0x6a); // i32.add
+                    out.extend(self.ptr_extend_i32_u());
+                    out.extend(self.ptr_const(width as u64));
+                    out.push(self.ptr_mul_op());
+                    out.push(self.ptr_add_op());
                     out.extend(Self::local_get(init_temp));
-                    out.extend(Self::typed_store(&element_type, 4));
+                    out.extend(self.typed_store_for(&element_type, 4));
                     out.extend(Self::local_get(index_temp));
                     out.extend(Self::i32_const(1));
                     out.push(0x6a); // i32.add
@@ -3757,7 +3818,7 @@ impl<'a> WasmFunctionCompiler<'a> {
 
                     out.extend(Self::local_get(ptr_temp));
                     self.release_temp(index_temp);
-                    self.release_temp(ptr_temp);
+                    self.release_ptr_temp(ptr_temp);
                     self.release_temp(len_temp);
                     return out;
                 }
@@ -3780,7 +3841,7 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let result_type = self.infer_expr(expr);
                 let mut out = self.encode_expr(cond);
                 out.push(0x04);
-                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { wasm_valtype(&result_type) });
+                out.push(if result_type == Type::Unit || result_type == Type::Never { 0x40 } else { wasm_valtype_for(&result_type, self.target) });
                 self.structured_depth += 1;
                 out.extend(self.encode_block(then_block));
                 out.push(0x05);
@@ -3927,8 +3988,8 @@ impl<'a> WasmFunctionCompiler<'a> {
             Stmt::IndexAssign { array, index, expr } => {
                 let array_type = self.infer_expr(array);
                 let element_type = array_element_type(&array_type).unwrap_or(Type::I32);
-                let width = type_width(&element_type);
-                let ptr_temp = self.alloc_temp();
+                let width = type_width_for(&element_type, self.target.ptr_bytes());
+                let ptr_temp = self.alloc_ptr_temp();
                 let index_temp = self.alloc_temp();
                 let value_temp = self.alloc_typed_temp(&element_type);
                 let mut out = self.encode_expr(array);
@@ -3940,13 +4001,14 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(self.array_bounds_check(ptr_temp, index_temp));
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::local_get(index_temp));
-                out.extend(Self::i32_const(width as i32));
-                out.push(0x6c); // i32.mul
-                out.push(0x6a); // i32.add
+                out.extend(self.ptr_extend_i32_u());
+                out.extend(self.ptr_const(width as u64));
+                out.push(self.ptr_mul_op());
+                out.push(self.ptr_add_op());
                 out.extend(Self::local_get(value_temp));
-                out.extend(Self::typed_store(&element_type, 4));
+                out.extend(self.typed_store_for(&element_type, 4));
                 self.release_temp(index_temp);
-                self.release_temp(ptr_temp);
+                self.release_ptr_temp(ptr_temp);
                 out
             }
             Stmt::While { cond, body } => {
@@ -3981,7 +4043,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let extra = &self.locals[f.params.len()..];
         let mut groups: Vec<(usize, u8)> = Vec::new();
         for typ in extra {
-            let valtype = wasm_valtype(typ);
+            let valtype = wasm_valtype_for(typ, self.target);
             if let Some((count, last)) = groups.last_mut() {
                 if *last == valtype {
                     *count += 1;
@@ -4127,10 +4189,6 @@ fn wasm_valtype_for(typ: &Type, target: WasmTarget) -> u8 {
     }
 }
 
-fn wasm_valtype(typ: &Type) -> u8 {
-    wasm_valtype_for(typ, WasmTarget::Wasm32)
-}
-
 fn wasm_type_entry_for(params: &[Type], result: Type, target: WasmTarget) -> Vec<u8> {
     let mut entry = vec![0x60];
     entry.extend(uleb(params.len() as u64));
@@ -4149,9 +4207,6 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
 }
 
 pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Result<Vec<u8>> {
-    if target.is_wasm64() {
-        return err("wasm64 target is implemented in the follow-on memory64 branch");
-    }
     let mut import_specs: Vec<(&str, Vec<Type>, Type)> = Vec::new();
     if module_uses_function(module, "print") {
         import_specs.push(("print", vec![Type::Str], Type::Unit));
@@ -4228,7 +4283,11 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
         Some(section(2, vec_bytes(&imports)))
     };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
-    let heap_start = (next_string_offset + 3) & !3;
+    let heap_start = if target.is_wasm64() {
+        (next_string_offset + 7) & !7
+    } else {
+        (next_string_offset + 3) & !3
+    };
     let initial_pages = ((heap_start as u64 + 65535) / 65536).max(1);
     let mut memory_limits = vec![target.memory_limits_flag()];
     memory_limits.extend(uleb(initial_pages));
@@ -4255,7 +4314,7 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     let code_section = section(10, vec_bytes(&codes));
     let data_entries = string_data.iter().map(|(offset, bytes)| {
         let mut out = uleb(0);
-        out.push(0x41);
+        out.push(if target.is_wasm64() { 0x42 } else { 0x41 });
         out.extend(sleb(*offset as i64));
         out.push(0x0b);
         let mut with_nul = (bytes.len() as u32).to_le_bytes().to_vec();
