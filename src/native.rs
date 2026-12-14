@@ -92,6 +92,9 @@ fn expr_contains_call(expr: &Expr, name: &str) -> bool {
         Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_contains_call(value, name)).unwrap_or(false),
         Expr::Match(scrutinee, arms) => expr_contains_call(scrutinee, name) || arms.iter().any(|arm| block_contains_call(&arm.body, name)),
         Expr::Borrow { target, .. } => expr_contains_call(target, name),
+        Expr::ParMap { start, end, body, .. } => {
+            expr_contains_call(start, name) || expr_contains_call(end, name) || block_contains_call(body, name)
+        }
         _ => false,
     }
 }
@@ -160,6 +163,7 @@ fn expr_is_frameless(expr: &Expr) -> bool {
         Expr::Field(target, _) => expr_is_frameless(target),
         Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_is_frameless(value)).unwrap_or(true),
         Expr::Match(_, _) => false,
+        Expr::ParMap { .. } => false,
         Expr::Borrow { target, .. } => expr_is_frameless(target),
         _ => true,
     }
@@ -279,6 +283,28 @@ impl<'a> FunctionEmitter<'a> {
         Type::Unit
     }
 
+    fn infer_block_type_with_locals(&mut self, block: &Block) -> Type {
+        self.scopes.push(HashMap::new());
+        let mut result = Type::Unit;
+        for stmt in block {
+            match stmt {
+                Stmt::Let { name, typ, expr, mutable } => {
+                    let t = typ.clone().unwrap_or_else(|| self.infer_expr_type(expr));
+                    self.scopes.last_mut().unwrap().insert(name.clone(), (0, *mutable, t));
+                }
+                Stmt::FinalExpr(expr) => {
+                    result = self.infer_expr_type(expr);
+                }
+                Stmt::Return(_) | Stmt::Break | Stmt::Continue => {
+                    result = Type::Never;
+                }
+                _ => {}
+            }
+        }
+        self.scopes.pop();
+        result
+    }
+
     fn infer_expr_type(&self, expr: &Expr) -> Type {
         match expr {
             Expr::IntLit(_) => Type::I32,
@@ -341,6 +367,10 @@ impl<'a> FunctionEmitter<'a> {
                 let tt = self.infer_block_type(then_block);
                 let et = self.infer_block_type(else_block);
                 if tt == et { tt } else if tt == Type::Never { et } else { tt }
+            }
+            Expr::ParMap { body, .. } => {
+                let elem = self.infer_block_type(body);
+                Type::MutSlice(Box::new(elem))
             }
         }
     }
@@ -1706,6 +1736,89 @@ impl<'a> FunctionEmitter<'a> {
             }
             Expr::Borrow { target, .. } => {
                 self.encode_expr(target)?;
+            }
+            Expr::ParMap { var, start, end, body } => {
+                self.scopes.push(HashMap::new());
+                let start_slot = self.allocate("__par_start", Type::I32, true);
+                let len_slot = self.allocate("__par_len", Type::I32, true);
+                let out_slot = self.allocate("__par_out", Type::I32, true);
+                let idx_slot = self.allocate("__par_idx", Type::I32, true);
+                let var_slot = self.allocate(var, Type::I32, false);
+
+                let element_type = self.infer_block_type_with_locals(body);
+
+                self.encode_expr(start)?;
+                self.store_slot(start_slot);
+                self.encode_expr(end)?;
+                self.emit(b"\x48\x89\xc2"); // mov rdx, rax (end)
+                self.load_slot(start_slot); // rax = start
+                // if edx <= eax { ecx = 0 } else { ecx = edx - eax }
+                self.emit(b"\x39\xc2"); // cmp edx, eax
+                self.emit(b"\x7e\x06"); // jle +6 (zero)
+                self.emit(b"\x29\xc2"); // sub edx, eax
+                self.emit(b"\x89\xd1"); // mov ecx, edx
+                self.emit(b"\xeb\x02"); // jmp +2 (done)
+                self.emit(b"\x31\xc9"); // xor ecx, ecx
+                self.emit(b"\x48\x89\xc8"); // mov rax, rcx
+                self.store_slot(len_slot);
+
+                // allocate out array of length rcx
+                self.emit_dynamic_array_alloc(&element_type, true);
+                self.store_slot(out_slot);
+
+                // idx = 0
+                self.emit(b"\x31\xc0"); // xor eax, eax
+                self.store_slot(idx_slot);
+
+                let loop_start = self.buf.len();
+                self.load_slot(idx_slot);
+                self.emit(b"\x48\x89\xc1"); // mov rcx, rax (idx)
+                self.load_slot(len_slot); // rax = len
+                self.emit(b"\x39\xc1"); // cmp ecx, eax
+                self.emit(b"\x0f\x8d"); // jge loop_end
+                let end_patch = self.buf.len();
+                self.emit(b"\x00\x00\x00\x00");
+
+                // var = start + idx
+                self.load_slot(start_slot);
+                self.emit(b"\x01\xc8"); // add eax, ecx
+                self.emit(b"\x48\x63\xc0"); // movsxd rax, eax
+                self.store_slot(var_slot);
+
+                // evaluate body -> rax
+                self.encode_block(body)?;
+
+                // store body result into out[idx]
+                self.emit(b"\x50"); // push rax (value)
+                self.load_slot(idx_slot);
+                self.emit(b"\x48\x89\xc1"); // mov rcx, rax (idx)
+                self.load_slot(out_slot);
+                self.emit(b"\x48\x89\xc3"); // mov rbx, rax (out)
+                self.emit(b"\x58"); // pop rax (value)
+                self.emit(if type_width(&element_type) == 8 { b"\x48\xc1\xe1\x03" } else { b"\x48\xc1\xe1\x02" }); // shl rcx, 2|3
+                self.emit(b"\x48\x01\xd9"); // add rcx, rbx
+                if type_width(&element_type) == 8 {
+                    self.emit(b"\x48\x89\x41\x04"); // mov [rcx+4], rax
+                } else {
+                    self.emit(b"\x89\x41\x04"); // mov [rcx+4], eax
+                }
+
+                // idx = idx + 1
+                self.load_slot(idx_slot);
+                self.emit(b"\x48\xff\xc0"); // inc rax
+                self.store_slot(idx_slot);
+
+                // jmp loop_start
+                self.emit(b"\xe9");
+                let back = loop_start as i32 - (self.buf.len() as i32 + 4);
+                self.emit(&i32bytes(back));
+
+                let exit_target = self.buf.len() as i32;
+                let rel = exit_target - (end_patch as i32 + 4);
+                self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel));
+
+                self.load_slot(out_slot);
+                self.scopes.pop();
             }
         }
         Ok(())
