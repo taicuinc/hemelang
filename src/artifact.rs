@@ -1139,14 +1139,17 @@ enum JsonVal {
     Obj(BTreeMap<String, JsonVal>),
 }
 
+const MAX_JSON_DEPTH: usize = 32;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self { bytes, pos: 0, depth: 0 }
     }
 
     fn skip_ws(&mut self) {
@@ -1252,11 +1255,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds maximum ({MAX_JSON_DEPTH})"));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Arr(items));
         }
         loop {
@@ -1268,6 +1276,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Arr(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
@@ -1276,11 +1285,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds maximum ({MAX_JSON_DEPTH})"));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Obj(map));
         }
         loop {
@@ -1300,6 +1314,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Obj(map));
                 }
                 _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
