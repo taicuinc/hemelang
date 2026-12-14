@@ -482,3 +482,131 @@ fn levenshtein_par_benchmark_fixture_matches_expected_sum() {
         assert_eq!(seq_out.trim(), "554324");
     }
 }
+
+#[test]
+fn par_map_concurrent_memoized_recursion_and_hash_collisions() {
+    let source = r#"
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn collide(n: i32) -> i32 {
+    if n <= 0 {
+        1
+    } else {
+        let step = if n >= 1024 { n - 1024 } else { n - 1 };
+        collide(step) + (n & 7) + 1
+    }
+}
+
+fn main() -> i32 {
+    let fibs = par_map i in 0..512 {
+        fib(i % 36)
+    };
+    let mut bad = 0;
+    let mut i = 0;
+    while i < 512 {
+        let k = i % 36;
+        let mut a = 0;
+        let mut b = 1;
+        let mut j = 0;
+        while j < k {
+            let next = a + b;
+            a = b;
+            b = next;
+            j = j + 1;
+        }
+        if fibs[i] != a {
+            bad = bad + 1;
+        } else {
+            bad = bad;
+        };
+        i = i + 1;
+    }
+
+    let colls = par_map i in 0..1024 {
+        let base = i & 63;
+        let tier = (i / 64) % 3;
+        collide(base + tier * 1024)
+    };
+    let mut c = 0;
+    while c < 1024 {
+        let base = c & 63;
+        let tier = (c / 64) % 3;
+        let mut expected = 1;
+        let mut cur = base;
+        while cur > 0 {
+            expected = expected + (cur & 7) + 1;
+            cur = cur - 1;
+        }
+        let mut t = 1;
+        while t <= tier {
+            let v = base + t * 1024;
+            expected = expected + (v & 7) + 1;
+            t = t + 1;
+        }
+        if colls[c] != expected {
+            bad = bad + 1;
+        } else {
+            bad = bad;
+        };
+        c = c + 1;
+    }
+    bad
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("load atomic i32, i32* %stateptr acquire"));
+    assert!(ir.contains("cmpxchg i32* %stateptr, i32 0, i32 1 acq_rel monotonic"));
+    assert!(ir.contains("store atomic i32 2, i32* %stateptr release"));
+    assert_all_backends(source, 0, "par-memo-stress");
+}
+
+#[test]
+fn memoized_single_thread_regression_keeps_linear_time() {
+    let source = r#"
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn main() -> i32 {
+    let mut acc = 0;
+    let mut i = 0;
+    while i < 200000 {
+        acc = (acc ^ fib(42)) & 255;
+        i = i + 1;
+    }
+    if fib(42) == 267914296 && acc == 0 {
+        7
+    } else {
+        1
+    }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("memo-seq-reg");
+        write_llvm_executable(&module, &bin).unwrap();
+        let t0 = std::time::Instant::now();
+        let status = Command::new(&bin).status().unwrap();
+        let elapsed = t0.elapsed();
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+        assert_eq!(status.code().unwrap(), 7);
+        assert!(
+            elapsed.as_millis() < 500,
+            "single-thread memoized fib(42) x 200k took too long: {elapsed:?}"
+        );
+    }
+}

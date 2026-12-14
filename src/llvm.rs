@@ -3156,38 +3156,50 @@ fn memoization_candidate(function: &Function) -> bool {
 fn compile_memo_wrapper(function: &Function) -> String {
     let name = &function.name;
     format!(
-        r#"@heme_memo_{name} = internal global [3072 x i32] zeroinitializer
+        r#"@heme_memo_{name} = internal global [3072 x i32] zeroinitializer, align 64
 
 define internal i32 @heme_{name}(i32 %arg_value) {{
 entry:
   %masked = and i32 %arg_value, 1023
   %slotbase = mul i32 %masked, 3
   %base64 = zext i32 %slotbase to i64
-  %validptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %base64
-  %keyindex = add i64 %base64, 1
-  %keyptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %keyindex
-  %valid = load i32, i32* %validptr
-  %hasvalue = icmp ne i32 %valid, 0
-  br i1 %hasvalue, label %checkkey, label %miss
+  %stateptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %base64
+  %keyindex = add nuw nsw i64 %base64, 1
+  %keyptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %keyindex
+  %state = load atomic i32, i32* %stateptr acquire, align 4
+  %isvalid = icmp eq i32 %state, 2
+  br i1 %isvalid, label %checkkey, label %miss
 
 checkkey:
-  %key = load i32, i32* %keyptr
+  %key = load i32, i32* %keyptr, align 4
   %samekey = icmp eq i32 %key, %arg_value
-  br i1 %samekey, label %hit, label %miss
+  br i1 %samekey, label %hit, label %collision
 
 hit:
-  %valueindex = add i64 %base64, 2
-  %valueptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %valueindex
-  %cached = load i32, i32* %valueptr
+  %valueindex = add nuw nsw i64 %base64, 2
+  %valueptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %valueindex
+  %cached = load i32, i32* %valueptr, align 4
   ret i32 %cached
+
+collision:
+  %collresult = call i32 @heme_impl_{name}(i32 %arg_value)
+  ret i32 %collresult
 
 miss:
   %result = call i32 @heme_impl_{name}(i32 %arg_value)
-  store i32 1, i32* %validptr
-  store i32 %arg_value, i32* %keyptr
-  %resultindex = add i64 %base64, 2
-  %resultptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %resultindex
-  store i32 %result, i32* %resultptr
+  %claim = cmpxchg i32* %stateptr, i32 0, i32 1 acq_rel monotonic
+  %won = extractvalue {{ i32, i1 }} %claim, 1
+  br i1 %won, label %publish, label %done
+
+publish:
+  store i32 %arg_value, i32* %keyptr, align 4
+  %resultindex = add nuw nsw i64 %base64, 2
+  %resultptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %resultindex
+  store i32 %result, i32* %resultptr, align 4
+  store atomic i32 2, i32* %stateptr release, align 4
+  br label %done
+
+done:
   ret i32 %result
 }}
 
