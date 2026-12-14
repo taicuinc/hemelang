@@ -5120,6 +5120,52 @@ fn main() -> i32 {
 }
 
 #[test]
+fn llvm_heap_lazy_zero_and_large_allocations_keep_values() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    // Runtime-zero initial values skip the fill loop; a large (hugepage-advised)
+    // allocation followed by small ones must not overlap or lose values.
+    let module = parse(r#"
+fn main() -> i32 {
+  let zero = i64(0);
+  let mut big = array(700000, zero);
+  big[699999] = 5i64;
+  let mut ones = array(400000, 1);
+  let mut flags = array(10, 1 == 2);
+  flags[3] = true;
+  let mut small = array(16, i64(0));
+  small[15] = 9i64;
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < len(big) {
+    acc = acc + big[i];
+    i = i + 1;
+  }
+  let mut j = 0;
+  let mut count = 0;
+  while j < len(ones) {
+    count = count + ones[j];
+    j = j + 1;
+  }
+  let flag = if flags[3] { 1 } else { 0 };
+  let other = if flags[2] { 100 } else { 0 };
+  i32(acc) + i32(small[15]) + i32(small[0]) + (count - 400000) + flag + other + i32(big[0]) + 27
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-heap-lazy-zero");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(status.code(), Some(42));
+}
+
+
+#[test]
+
+
 fn llvm_range_versioned_loops_keep_results_and_traps() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;

@@ -987,7 +987,19 @@ impl<'m> FunctionCompiler<'m> {
                             let cond_label = self.fresh_label("array.init.cond");
                             let body_label = self.fresh_label("array.init.body");
                             let end_label = self.fresh_label("array.init.end");
-                            self.emit(format!("br label %{cond_label}"));
+                            if matches!(element, Type::I32 | Type::I64 | Type::Bool) {
+                                // heme_rt_malloc only hands out never-reused bytes of fresh
+                                // anonymous mappings, which the kernel zero-fills; skipping
+                                // the fill also leaves untouched pages unfaulted.
+                                let llvm = llvm_type(&element)?;
+                                let is_zero = self.fresh_temp();
+                                self.emit(format!("{is_zero} = icmp eq {llvm} {}, 0", initial.0));
+                                self.emit(format!(
+                                    "br i1 {is_zero}, label %{end_label}, label %{cond_label}"
+                                ));
+                            } else {
+                                self.emit(format!("br label %{cond_label}"));
+                            }
                             self.terminated = true;
 
                             self.emit_label(&cond_label);
@@ -3106,8 +3118,17 @@ current:
 
 grow:
   %big = icmp ugt i64 %aligned, 1048576
-  %capacity = select i1 %big, i64 %aligned, i64 1048576
+  %hugeround0 = add i64 %aligned, 2097151
+  %hugeround = and i64 %hugeround0, -2097152
+  %capacity = select i1 %big, i64 %hugeround, i64 1048576
   %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)
+  br i1 %big, label %hugepages, label %mapped
+
+hugepages:
+  %advised = call i64 @heme_rt_syscall(i64 28, i64 %mapint, i64 %capacity, i64 14, i64 0, i64 0, i64 0)
+  br label %mapped
+
+mapped:
   %map = inttoptr i64 %mapint to i8*
   store i8* %map, i8** @heme_heap_base
   store i64 %aligned, i64* @heme_heap_offset
