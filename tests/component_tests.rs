@@ -581,6 +581,18 @@ fn main() -> i32 with fs {
         "{error}"
     );
 
+    let composite_export = r#"
+fn pair(x: i32) -> (i32, str) {
+  tuple(x, "x")
+}
+"#;
+    let error = compile_source_component_with_target(composite_export, WasmTarget::Wasm32)
+        .unwrap_err();
+    assert!(
+        error.0.contains("tuple") && error.0.contains("not yet supported"),
+        "{error}"
+    );
+
     let error = compile_source_component_with_target(source, WasmTarget::Wasm64).unwrap_err();
     assert!(
         error.0.contains("wasm32 only") && error.0.contains("memory64"),
