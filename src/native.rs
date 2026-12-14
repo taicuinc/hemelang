@@ -1985,30 +1985,70 @@ pub fn compile_native_elf_with_metadata(
     Ok((out, embedded_meta))
 }
 
-fn write_temp_synced(bytes: &[u8], temp_path: &Path) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(temp_path)
-        .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_path.display())))?;
-    file.write_all(bytes)
-        .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_path.display())))?;
-    file.sync_all()
-        .map_err(|e| CompileError(format!("failed to sync {}: {e}", temp_path.display())))?;
-    Ok(())
+fn create_unique_temp_synced(
+    base: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<std::path::PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = base.with_extension(format!("tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(CompileError(format!(
+                        "failed to write {}: {e}",
+                        temp_path.display()
+                    )));
+                }
+                if executable {
+                    let mode_res = file.metadata().and_then(|meta| {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(perms.mode() | 0o111);
+                        file.set_permissions(perms)
+                    });
+                    if let Err(e) = mode_res {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(CompileError(e.to_string()));
+                    }
+                }
+                if let Err(e) = file.sync_all() {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(CompileError(format!(
+                        "failed to sync {}: {e}",
+                        temp_path.display()
+                    )));
+                }
+                return Ok(temp_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CompileError(format!(
+                    "failed to write {}: {e}",
+                    temp_path.display()
+                )));
+            }
+        }
+    }
+    Err(CompileError(format!(
+        "failed to create unique staging file for {}",
+        base.display()
+    )))
 }
 
 fn write_executable_bytes(bytes: &[u8], output: &Path) -> Result<()> {
-    let temp_output = output.with_extension(format!("tmp-{}", std::process::id()));
-    write_temp_synced(bytes, &temp_output)?;
-    let mut permissions = fs::metadata(&temp_output)
-        .map_err(|e| CompileError(e.to_string()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o111);
-    fs::set_permissions(&temp_output, permissions).map_err(|e| CompileError(e.to_string()))?;
-    fs::rename(&temp_output, output)
-        .map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
+    let temp_output = create_unique_temp_synced(output, bytes, true)?;
+    if let Err(e) = fs::rename(&temp_output, output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(format!("failed to install {}: {e}", output.display())));
+    }
     Ok(())
 }
 
@@ -2025,28 +2065,22 @@ pub fn write_native_executable_with_manifest(
     let (bytes, meta) = compile_native_elf_with_metadata(module, source_path)?;
     let sidecar = sidecar_manifest_path(output);
     let meta_bytes = serialize_embedded_metadata(&meta);
-    let temp_sidecar = sidecar.with_extension(format!("tmp-{}", std::process::id()));
-    let temp_output = output.with_extension(format!("tmp-{}", std::process::id()));
-    write_temp_synced(&meta_bytes, &temp_sidecar)?;
-    if let Err(err) = write_temp_synced(&bytes, &temp_output) {
-        let _ = fs::remove_file(&temp_sidecar);
-        return Err(err);
-    }
-    let mut permissions = fs::metadata(&temp_output)
-        .map_err(|e| CompileError(e.to_string()))?
-        .permissions();
-    permissions.set_mode(permissions.mode() | 0o111);
-    if let Err(e) = fs::set_permissions(&temp_output, permissions) {
-        let _ = fs::remove_file(&temp_sidecar);
-        let _ = fs::remove_file(&temp_output);
-        return Err(CompileError(e.to_string()));
-    }
+    let temp_sidecar = create_unique_temp_synced(&sidecar, &meta_bytes, false)?;
+    let temp_output = match create_unique_temp_synced(output, &bytes, true) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_sidecar);
+            return Err(err);
+        }
+    };
     if let Err(e) = fs::rename(&temp_sidecar, &sidecar) {
         let _ = fs::remove_file(&temp_sidecar);
         let _ = fs::remove_file(&temp_output);
         return Err(CompileError(format!("failed to install {}: {e}", sidecar.display())));
     }
-    fs::rename(&temp_output, output)
-        .map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
+    if let Err(e) = fs::rename(&temp_output, output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(format!("failed to install {}: {e}", output.display())));
+    }
     Ok(())
 }
