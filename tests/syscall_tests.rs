@@ -397,7 +397,7 @@ fn modern_filesystem_statx_openat2_and_directory_ops() {
     let renamed_str = renamed.to_string_lossy().to_string();
 
     let source = r#"
-fn main() -> i32 with args, fs {
+fn main() -> i32 with args, fs, memory {
     let root = arg(1);
     let file = arg(2);
     let renamed = arg(3);
@@ -430,6 +430,14 @@ fn main() -> i32 with args, fs {
     if sys_renameat2(dirfd, "file", dirfd, "renamed", 0) != 0i64 { return 14; } else {};
     let rst = sys_statx(dirfd, "renamed", 0, 2047);
     if rst.errno != 0 || rst.size != 4i64 { return 15; } else {};
+
+    # Raw NUL-terminated pointer forms avoid copying path strings in hot traversal loops.
+    let rawname = sys_str_ptr("renamed", 0);
+    let pst = sys_statx_ptr(dirfd, rawname, 0, 2047);
+    if pst.errno != 0 || pst.size != 4i64 || pst.ino != rst.ino { return 25; } else {};
+    let pfd_rc = sys_openat2_ptr(dirfd, rawname, 0, 0, 0i64);
+    if sys_is_err(pfd_rc) { return 26; } else {};
+    if sys_close(i32(pfd_rc)) != 0i64 { return 27; } else {};
 
     let entries = sys_getdents64(dirfd, 4096);
     if entries.errno != 0 || len(entries.data) == 0 { return 16; } else {};
