@@ -1,10 +1,10 @@
 # Heme Syscall & OS Capability Layer Roadmap
 
-This document tracks the incremental PR sequence for Heme's no-libc Linux syscall and OS capability layer, preserving minimal static-ELF startup (`171 B` direct-native `exit42`, `~0.24 ms` wall time) while advancing toward zero-cost typed capabilities, `io_uring`, `aarch64`, and compiler-synthesized sandboxes.
+This document tracks the incremental PR sequence for Heme's no-libc Linux syscall and OS capability layer, preserving minimal static-ELF startup (`283 B` direct-native `exit42`, `~0.24 ms` wall time) while advancing toward zero-cost typed capabilities, `io_uring`, `aarch64`, and compiler-synthesized sandboxes.
 
 ## PR Sequence
 
-### PR 1 (This PR): Typed Syscall / Error-Result Foundation + vDSO Clock + EINTR/Short-I/O
+### PR 1 (Merged): Typed Syscall / Error-Result Foundation + vDSO Clock + EINTR/Short-I/O
 - **Pure error decoders:** `sys_is_err(rc: i64) -> bool` and `sys_errno(rc: i64) -> i32` implementing Linux's `-4095..-1` unsigned range check in registers with zero heap allocation.
 - **Typed non-trapping syscall primitives** across direct-native (`src/native.rs`) and LLVM (`src/llvm.rs`), plus typechecker/comptime/WASM-import parity:
   - `sys_openat(dirfd, path, flags, mode) -> i64` (`with fs`, retries `EINTR`)
@@ -20,10 +20,15 @@ This document tracks the incremental PR sequence for Heme's no-libc Linux syscal
   - `llvm.rs` `heme_rt_read_file` switched from `lseek(SEEK_END)` to `fstat(5)` + minimum capacity, enabling `/proc` and pipe reads consistently across backends.
   - `native.rs` `_start` exits via `SYS_exit_group(231)` instead of `SYS_exit(60)`.
 
-### PR 2: Modern Filesystem, Environment & Entropy (`statx`, `openat2`, `auxv`/`envp`, `getrandom`)
-- Capture `envp`, `AT_PAGESZ`, and `AT_RANDOM` from `auxv` lazily.
-- Add `sys_statx`, `sys_openat2` (`RESOLVE_BENEATH`), `sys_getrandom`, `sys_mkdirat`, `sys_unlinkat`, `sys_renameat2`, `sys_getdents64`, `sys_ftruncate`, `sys_fsync`.
-- Enforce `O_CLOEXEC` by default in high-level `os::fs` wrappers.
+### PR 2 (This PR): Modern Filesystem, Environment & Entropy (`statx`, `openat2`, `auxv`/`envp`, `getrandom`)
+- **Modern typed filesystem primitives** across the typechecker, direct-native backend, LLVM backend, WASM import surface, and self-hosted typechecker/comptime effect exclusions:
+  - `sys_statx(dirfd, path, flags, mask) -> { errno, gid, ino, mode, mtime_ns, nlink, size, uid }` using Linux `statx(332)` with the positive errno magnitude decoded from Linux `-errno` results in `errno` and zeroed metadata on failure.
+  - `sys_openat2(dirfd, path, flags, mode, resolve) -> i64` using Linux `openat2(437)` and supporting `RESOLVE_BENEATH`/`RESOLVE_IN_ROOT` resolution policies, with `EINTR` retry.
+  - `sys_mkdirat`, `sys_unlinkat`, `sys_renameat2`, `sys_ftruncate`, and `sys_fsync` returning exact raw syscall results without lossy trapping.
+  - `sys_getdents64(fd, max_bytes) -> { data, errno }` using the same length-prefixed byte-string result contract as `sys_read`.
+- **Environment and entropy capabilities:** new granular `env` and `entropy` effects. `sys_envp_count`/`sys_envp(index)` expose copied process environment strings; `sys_auxv(key)` lazily walks the initial process stack after `envp` and exposes dynamic vector entries including `AT_PAGESZ` and `AT_RANDOM`; `sys_getrandom(max_bytes)` returns `{ data, errno }`, validates negative lengths as `EINVAL`, retries `EINTR`, and preserves partial success byte counts exactly.
+- **`O_CLOEXEC` hardening:** high-level `read_file`/`write_file` opens now include `O_CLOEXEC` in both native backends. Raw `sys_*` primitives continue to expose exactly the flags callers request.
+- **Runtime invariants:** LLVM heap results use only the existing per-thread TLS bump allocator; direct-native emits syscall code only when the corresponding builtin is used, so the static no-libc `exit42` ELF remains exactly `283 B`. No libc, dynamic linker, or global mutable cache is introduced for `envp`/`auxv` access.
 
 ### PR 3: Process & Pipe Primitives
 - `pipe2(O_CLOEXEC)`, `dup3`, `fcntl`, `clone3`/`execveat`/`waitid`, `pidfd_open`, `pidfd_send_signal`, `rt_sigaction`/`rt_sigprocmask`.

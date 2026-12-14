@@ -1,0 +1,15 @@
+fn main() -> i32 with fs, env, entropy {
+  let st = sys_statx(0 - 100, "/tmp", 0, 2047);
+  let fd = sys_openat2(0 - 100, "/tmp", 0, 0, 0i64);
+  let mk = sys_mkdirat(0 - 100, "/tmp/heme-typecheck-missing", 493);
+  let un = sys_unlinkat(0 - 100, "/tmp/heme-typecheck-missing", 512);
+  let rn = sys_renameat2(0 - 100, "a", 0 - 100, "b", 0);
+  let entries = sys_getdents64(0, 128);
+  let tr = sys_ftruncate(0, 0i64);
+  let sy = sys_fsync(0);
+  let random = sys_getrandom(8);
+  let count = sys_envp_count();
+  let first = sys_envp(0);
+  let pagesz = sys_auxv(6i64);
+  if st.errno == 22 && len(entries.data) == 0 && len(random.data) == 0 && count == 0 && len(first) == 0 && pagesz == 0i64 && fd == mk && un == rn && tr == sy { 1 } else { 0 }
+}

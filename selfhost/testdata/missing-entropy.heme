@@ -1,0 +1,4 @@
+fn main() -> i32 {
+  let random = sys_getrandom(8);
+  len(random.data)
+}

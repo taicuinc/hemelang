@@ -1081,6 +1081,91 @@ impl BorrowPlace {
     }
 }
 
+
+pub fn sys_bytes_result_type() -> Type {
+    Type::Record(vec![
+        ("data".to_string(), Type::Str),
+        ("errno".to_string(), Type::I32),
+    ])
+}
+
+pub fn sys_statx_result_type() -> Type {
+    Type::Record(vec![
+        ("errno".to_string(), Type::I32),
+        ("gid".to_string(), Type::I32),
+        ("ino".to_string(), Type::I64),
+        ("mode".to_string(), Type::I32),
+        ("mtime_ns".to_string(), Type::I64),
+        ("nlink".to_string(), Type::I32),
+        ("size".to_string(), Type::I64),
+        ("uid".to_string(), Type::I32),
+    ])
+}
+
+pub fn insert_modern_syscall_signatures(functions: &mut HashMap<String, Signature>) {
+    let fs = || vec!["fs".to_string()];
+    functions.insert("sys_statx".to_string(), Signature {
+        params: vec![Type::I32, Type::Str, Type::I32, Type::I32],
+        result: sys_statx_result_type(),
+        effects: fs(),
+    });
+    functions.insert("sys_openat2".to_string(), Signature {
+        params: vec![Type::I32, Type::Str, Type::I32, Type::I32, Type::I64],
+        result: Type::I64,
+        effects: fs(),
+    });
+    functions.insert("sys_mkdirat".to_string(), Signature {
+        params: vec![Type::I32, Type::Str, Type::I32],
+        result: Type::I64,
+        effects: fs(),
+    });
+    functions.insert("sys_unlinkat".to_string(), Signature {
+        params: vec![Type::I32, Type::Str, Type::I32],
+        result: Type::I64,
+        effects: fs(),
+    });
+    functions.insert("sys_renameat2".to_string(), Signature {
+        params: vec![Type::I32, Type::Str, Type::I32, Type::Str, Type::I32],
+        result: Type::I64,
+        effects: fs(),
+    });
+    functions.insert("sys_getdents64".to_string(), Signature {
+        params: vec![Type::I32, Type::I32],
+        result: sys_bytes_result_type(),
+        effects: fs(),
+    });
+    functions.insert("sys_ftruncate".to_string(), Signature {
+        params: vec![Type::I32, Type::I64],
+        result: Type::I64,
+        effects: fs(),
+    });
+    functions.insert("sys_fsync".to_string(), Signature {
+        params: vec![Type::I32],
+        result: Type::I64,
+        effects: fs(),
+    });
+    functions.insert("sys_getrandom".to_string(), Signature {
+        params: vec![Type::I32],
+        result: sys_bytes_result_type(),
+        effects: vec!["entropy".to_string()],
+    });
+    functions.insert("sys_envp_count".to_string(), Signature {
+        params: vec![],
+        result: Type::I32,
+        effects: vec!["env".to_string()],
+    });
+    functions.insert("sys_envp".to_string(), Signature {
+        params: vec![Type::I32],
+        result: Type::Str,
+        effects: vec!["env".to_string()],
+    });
+    functions.insert("sys_auxv".to_string(), Signature {
+        params: vec![Type::I64],
+        result: Type::I64,
+        effects: vec!["env".to_string()],
+    });
+}
+
 #[derive(Clone, Debug)]
 struct ActiveBorrow {
     place: BorrowPlace,
@@ -1189,6 +1274,7 @@ impl<'a> TypeChecker<'a> {
             result: Type::I64,
             effects: vec!["clock".to_string()],
         });
+        insert_modern_syscall_signatures(&mut functions);
         let mut enums = HashMap::new();
         for declaration in &module.enums {
             if declaration.variants.is_empty() {
@@ -1213,7 +1299,7 @@ impl<'a> TypeChecker<'a> {
         }
         for f in &module.functions {
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "clock" | "console" | "fs") {
+                if !matches!(effect.as_str(), "args" | "clock" | "console" | "fs" | "env" | "entropy") {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -2547,7 +2633,7 @@ impl ConstEvaluator {
                 }
             }
             Expr::Call(name, args) => {
-                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "sys_statx" | "sys_openat2" | "sys_mkdirat" | "sys_unlinkat" | "sys_renameat2" | "sys_getdents64" | "sys_ftruncate" | "sys_fsync" | "sys_getrandom" | "sys_envp_count" | "sys_envp" | "sys_auxv" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
                     return Err(());
                 }
                 let mut values = Vec::new();
@@ -2834,6 +2920,7 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
             result: Type::I64,
             effects: vec!["clock".to_string()],
         });
+    insert_modern_syscall_signatures(&mut out);
     out
 }
 
@@ -4373,6 +4460,42 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     }
     if module_uses_function(module, "sys_clock_gettime_ns") {
         import_specs.push(("sys_clock_gettime_ns", vec![Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_statx") {
+        import_specs.push(("sys_statx", vec![Type::I32, Type::Str, Type::I32, Type::I32], sys_statx_result_type()));
+    }
+    if module_uses_function(module, "sys_openat2") {
+        import_specs.push(("sys_openat2", vec![Type::I32, Type::Str, Type::I32, Type::I32, Type::I64], Type::I64));
+    }
+    if module_uses_function(module, "sys_mkdirat") {
+        import_specs.push(("sys_mkdirat", vec![Type::I32, Type::Str, Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_unlinkat") {
+        import_specs.push(("sys_unlinkat", vec![Type::I32, Type::Str, Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_renameat2") {
+        import_specs.push(("sys_renameat2", vec![Type::I32, Type::Str, Type::I32, Type::Str, Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_getdents64") {
+        import_specs.push(("sys_getdents64", vec![Type::I32, Type::I32], sys_bytes_result_type()));
+    }
+    if module_uses_function(module, "sys_ftruncate") {
+        import_specs.push(("sys_ftruncate", vec![Type::I32, Type::I64], Type::I64));
+    }
+    if module_uses_function(module, "sys_fsync") {
+        import_specs.push(("sys_fsync", vec![Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_getrandom") {
+        import_specs.push(("sys_getrandom", vec![Type::I32], sys_bytes_result_type()));
+    }
+    if module_uses_function(module, "sys_envp_count") {
+        import_specs.push(("sys_envp_count", vec![], Type::I32));
+    }
+    if module_uses_function(module, "sys_envp") {
+        import_specs.push(("sys_envp", vec![Type::I32], Type::Str));
+    }
+    if module_uses_function(module, "sys_auxv") {
+        import_specs.push(("sys_auxv", vec![Type::I64], Type::I64));
     }
     let imported_functions = import_specs.len();
     let mut function_indices: HashMap<String, usize> = HashMap::new();

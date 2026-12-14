@@ -263,7 +263,7 @@ fn string_in(xs: [str], value: str) -> bool {
 }
 
 fn effect_known(name: str) -> bool {
-  name == "args" || name == "clock" || name == "console" || name == "fs"
+  name == "args" || name == "clock" || name == "console" || name == "fs" || name == "env" || name == "entropy"
 }
 
 fn effects_available(available: [str], needed: [str]) -> bool {
@@ -744,6 +744,150 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         };
       } else {
       };
+      if name == "sys_statx" {
+        if len(types) == 4 && type_kind(types[0]) == 0 && type_kind(types[1]) == 3 && type_kind(types[2]) == 0 && type_kind(types[3]) == 0 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(sys_statx_type_node());
+          } else {
+            return ctx_err(ctx, "sys_statx requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_statx expects (i32, str, i32, i32)");
+        };
+      } else {
+      };
+      if name == "sys_openat2" {
+        if len(types) == 5 && type_kind(types[0]) == 0 && type_kind(types[1]) == 3 && type_kind(types[2]) == 0 && type_kind(types[3]) == 0 && type_kind(types[4]) == 1 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_openat2 requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_openat2 expects (i32, str, i32, i32, i64)");
+        };
+      } else {
+      };
+      if name == "sys_mkdirat" {
+        if len(types) == 3 && type_kind(types[0]) == 0 && type_kind(types[1]) == 3 && type_kind(types[2]) == 0 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_mkdirat requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_mkdirat expects (i32, str, i32)");
+        };
+      } else {
+      };
+      if name == "sys_unlinkat" {
+        if len(types) == 3 && type_kind(types[0]) == 0 && type_kind(types[1]) == 3 && type_kind(types[2]) == 0 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_unlinkat requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_unlinkat expects (i32, str, i32)");
+        };
+      } else {
+      };
+      if name == "sys_renameat2" {
+        if len(types) == 5 && type_kind(types[0]) == 0 && type_kind(types[1]) == 3 && type_kind(types[2]) == 0 && type_kind(types[3]) == 3 && type_kind(types[4]) == 0 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_renameat2 requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_renameat2 expects (i32, str, i32, str, i32)");
+        };
+      } else {
+      };
+      if name == "sys_getdents64" {
+        if len(types) == 2 && type_kind(types[0]) == 0 && type_kind(types[1]) == 0 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(sys_bytes_type_node());
+          } else {
+            return ctx_err(ctx, "sys_getdents64 requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_getdents64 expects (i32, i32)");
+        };
+      } else {
+      };
+      if name == "sys_ftruncate" {
+        if len(types) == 2 && type_kind(types[0]) == 0 && type_kind(types[1]) == 1 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_ftruncate requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_ftruncate expects (i32, i64)");
+        };
+      } else {
+      };
+      if name == "sys_fsync" {
+        if len(types) == 1 && type_kind(types[0]) == 0 {
+          if string_in(ctx_effects(ctx), "fs") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_fsync requires effect fs");
+          };
+        } else {
+          return ctx_err(ctx, "sys_fsync expects one i32 fd");
+        };
+      } else {
+      };
+      if name == "sys_getrandom" {
+        if len(types) == 1 && type_kind(types[0]) == 0 {
+          if string_in(ctx_effects(ctx), "entropy") {
+            return InferResult::Inferred(sys_bytes_type_node());
+          } else {
+            return ctx_err(ctx, "sys_getrandom requires effect entropy");
+          };
+        } else {
+          return ctx_err(ctx, "sys_getrandom expects one i32 max_bytes");
+        };
+      } else {
+      };
+      if name == "sys_envp_count" {
+        if len(types) == 0 {
+          if string_in(ctx_effects(ctx), "env") {
+            return InferResult::Inferred(TypeNode::TI32);
+          } else {
+            return ctx_err(ctx, "sys_envp_count requires effect env");
+          };
+        } else {
+          return ctx_err(ctx, "sys_envp_count expects no arguments");
+        };
+      } else {
+      };
+      if name == "sys_envp" {
+        if len(types) == 1 && type_kind(types[0]) == 0 {
+          if string_in(ctx_effects(ctx), "env") {
+            return InferResult::Inferred(TypeNode::TStr);
+          } else {
+            return ctx_err(ctx, "sys_envp requires effect env");
+          };
+        } else {
+          return ctx_err(ctx, "sys_envp expects one i32 index");
+        };
+      } else {
+      };
+      if name == "sys_auxv" {
+        if len(types) == 1 && type_kind(types[0]) == 1 {
+          if string_in(ctx_effects(ctx), "env") {
+            return InferResult::Inferred(TypeNode::TI64);
+          } else {
+            return ctx_err(ctx, "sys_auxv requires effect env");
+          };
+        } else {
+          return ctx_err(ctx, "sys_auxv expects one i64 key");
+        };
+      } else {
+      };
       match lookup_function(module_functions(ctx_module(ctx)), name) {
         FunctionLookup::FunctionMissing => { ctx_err(ctx, "unknown function") }
         FunctionLookup::FunctionFound(function) => {
@@ -769,6 +913,24 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
       }
     }
   }
+}
+
+fn sys_bytes_type_node() -> TypeNode {
+  let mut rf = array(2, TypeFieldNode::TypeField({ name: "data", typ: TypeNode::TStr }));
+  rf[1] = TypeFieldNode::TypeField({ name: "errno", typ: TypeNode::TI32 });
+  TypeNode::TRecord(rf)
+}
+
+fn sys_statx_type_node() -> TypeNode {
+  let mut rf = array(8, TypeFieldNode::TypeField({ name: "errno", typ: TypeNode::TI32 }));
+  rf[1] = TypeFieldNode::TypeField({ name: "gid", typ: TypeNode::TI32 });
+  rf[2] = TypeFieldNode::TypeField({ name: "ino", typ: TypeNode::TI64 });
+  rf[3] = TypeFieldNode::TypeField({ name: "mode", typ: TypeNode::TI32 });
+  rf[4] = TypeFieldNode::TypeField({ name: "mtime_ns", typ: TypeNode::TI64 });
+  rf[5] = TypeFieldNode::TypeField({ name: "nlink", typ: TypeNode::TI32 });
+  rf[6] = TypeFieldNode::TypeField({ name: "size", typ: TypeNode::TI64 });
+  rf[7] = TypeFieldNode::TypeField({ name: "uid", typ: TypeNode::TI32 });
+  TypeNode::TRecord(rf)
 }
 
 fn infer_binary(op: str, left: TypeNode, right: TypeNode, ctx: CheckCtx) -> InferResult {

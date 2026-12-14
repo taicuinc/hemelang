@@ -1792,7 +1792,7 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let _ = fs::remove_file(&negative_path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("EXPECTED ").count(), 8);
+    assert_eq!(stdout.matches("EXPECTED ").count(), 9);
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
 }
