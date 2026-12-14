@@ -48,16 +48,48 @@ A function qualifies when all of these hold:
 Callees need no special check: anything a callee returns or stores into a
 caller array is still bounded by the caller's own return and parameter types.
 
-Such a function gets a wrapper that saves the bump pointer (`heme_heap_base`,
-`heme_heap_offset`), calls the body, then calls `heme_rt_heap_reset`. The reset
-moves the pointer back to the mark. If the call mapped a new chunk, the reset
-goes to offset 0 of that chunk instead, since everything in the chunk was
-allocated during the call. Objects allocated before the call are never
-touched, and nested scoped calls reset to their own, later, marks.
+Such a function gets a wrapper that calls `heme_rt_heap_mark`, calls the body
+(emitted `noinline`, so none of its memory accesses can be moved past the
+reset), then calls `heme_rt_heap_reset`. Both helpers read and write only the
+calling thread's allocator slab (`%fs:0`, the same per-thread slot `par_map`
+workers use): slot 1 is the chunk base, slot 2 the offset, slot 3 the chunk
+end and slot 4 the dirty high-water mark. The reset moves the offset back to
+the mark. If the call mapped a new chunk, the reset goes to offset 0 of that
+chunk instead, since everything in the chunk was allocated during the call.
+Objects allocated before the call are never touched, nested scoped calls reset
+to their own, later, marks, and a reset never touches another thread's slab,
+so no lock is needed.
 
-`heme_heap_dirty` records the highest offset reached in the current chunk.
+The dirty slot records the highest offset reached in the current chunk.
 `heme_rt_malloc` zeroes the part of a new allocation below it, so reused
 memory reads as zero exactly like fresh `mmap` memory.
+
+### Scoped calls inside `par_map` workers
+
+A scoped call on a worker resets only memory that worker allocated after the
+mark. That memory cannot reach the `par_map` output array or any other
+pre-existing object:
+
+- The output array is written only with the body's result value. A scoped
+  call returns a scalar, so a result value is never an object allocated inside
+  a scoped call.
+- `par_map` captures are frozen recursively (`[mut T]` becomes `[T]` at every
+  level, mutable borrows are rejected, enums with mutable memory are
+  rejected), so worker code cannot store into captured memory at all.
+- Storing into memory reachable from a parameter needs an index store
+  (`Stmt::IndexAssign`) into an array whose element type holds a pointer.
+  Borrow variables cannot be reassigned and there is no field assignment.
+  `pointer_store_free` rejects every array/slice whose element is not
+  `i32`/`i64`/`bool`, mutable or not, and recurses through borrows, tuples,
+  records and enum payloads, so such a parameter at any nesting depth
+  disqualifies the function. Strings are immutable.
+- Memo tables are static `i32` arrays, and the runtime keeps no heap pointers
+  across calls.
+
+`tests/parallel_tests.rs` checks this both ways: scoped work on workers next to
+live `par_map` results, and stores through records, tuples, enums, mutable
+borrows, nested arrays and string arrays, which must stay unscoped and keep
+their stored arrays.
 
 Example: a Wagner–Fischer `distance(a: str, b: str) -> i32` that allocates
 `prev`/`curr` on every call now reuses the same bytes on every call.
@@ -71,6 +103,9 @@ Limitations:
   function. Only whole calls are.
 - Memory abandoned in an old chunk when a scoped call maps a new one is not
   returned.
+- A scoped function that runs `par_map` reclaims only the calling thread's
+  allocations; what workers allocated for it stays allocated (safe, not
+  reclaimed).
 
 ## Not done (and why)
 
