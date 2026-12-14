@@ -371,6 +371,11 @@ fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
     }
 
     let can_use_tier2 = !block_clobbers_caller_saved(&f.body) && !block_has_str_eq_candidate(&f.body);
+    // A self-recursive function's parameters are usually hot even when the
+    // static loop depth is zero (for example divide-and-conquer or nested
+    // recursive calls). Do not apply the cold-function callee-save heuristic
+    // that would spill all non-primary parameters in exactly those functions.
+    let recursive_hot = block_contains_call(&f.body, &f.name);
     let mut vars: Vec<VarAnalysisEntry> = Vec::new();
     let mut let_consts: HashMap<usize, ConstVal> = HashMap::new();
     let mut id_scopes: Vec<HashMap<String, Option<usize>>> = vec![HashMap::new()];
@@ -608,7 +613,7 @@ fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
         let end = vars[id].last_use_pos;
         // In functions with calls, saving/restoring a callee-saved register in prologue/epilogue
         // only pays off for loop-hot variables or the primary parameter.
-        if !can_use_tier2 && vars[id].weight < 10 && vars[id].is_param != Some(0) {
+        if !can_use_tier2 && !recursive_hot && vars[id].weight < 10 && vars[id].is_param != Some(0) {
             continue;
         }
         for &reg in &pool {
@@ -1915,7 +1920,7 @@ impl<'a> FunctionEmitter<'a> {
             }
         }
 
-        self.encode_block(&self.f.body)?;
+        self.encode_tail_block(&self.f.body)?;
         self.emit_epilogue();
         if !self.frameless {
             let frame_size = ((self.next_slot * 8 + 15) / 16) * 16;
@@ -2046,6 +2051,122 @@ impl<'a> FunctionEmitter<'a> {
                 self.checked_bounds.insert((arr_name.clone(), key));
             }
         }
+    }
+
+    fn emit_tail_call_frame_teardown(&mut self) {
+        if self.frameless {
+            if self.f.params.first().is_some() {
+                self.emit_pop_reg(Reg::R12);
+            }
+            return;
+        }
+        for &(reg, slot) in &self.saved_callee_slots.clone() {
+            self.emit_mov_r_rbp(reg, Self::slot_disp(slot), true);
+        }
+        self.emit(b"\xc9"); // leave, without the ret emitted by a normal epilogue
+    }
+
+    fn encode_call_arguments(&mut self, args: &[Expr]) -> Result<()> {
+        if args.len() > ARG_REGS.len() {
+            return err("native bootstrap backend supports at most six integer arguments");
+        }
+        if args.len() == 1 {
+            self.encode_expr(&args[0])?;
+            self.emit(b"\x48\x89\xc7"); // mov rdi,rax
+        } else {
+            const CALL_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+            let tail_direct = args.len() >= 2 && args[1..].iter().all(|arg| match arg {
+                Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+                Expr::Var(vname) => self.lookup(vname).map(|info| match info.loc {
+                    VarLoc::Const(_) | VarLoc::Slot(_) => true,
+                    VarLoc::Reg(r) => TIER1_REGS.contains(&r),
+                }).unwrap_or(false),
+                _ => false,
+            });
+            if tail_direct {
+                self.encode_expr(&args[0])?;
+                self.emit_mov_rr(CALL_REGS[0], Reg::Rax, true);
+                for (i, arg) in args[1..].iter().enumerate() {
+                    let dst = CALL_REGS[i + 1];
+                    match arg {
+                        Expr::IntLit(v) => self.emit_mov_r_imm(dst, *v as i64, true),
+                        Expr::I64Lit(v) => self.emit_mov_r_imm(dst, *v, true),
+                        Expr::BoolLit(b) => self.emit_mov_r_imm(dst, if *b { 1 } else { 0 }, true),
+                        Expr::Var(vname) => {
+                            let info = self.lookup(vname)?;
+                            self.load_var_to_reg(&info, dst);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            } else {
+                for arg in args {
+                    self.encode_expr(arg)?;
+                    self.emit(b"\x50");
+                }
+                for reg in ARG_REGS[..args.len()].iter().rev() {
+                    self.emit(pop_reg(reg));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Encodes an expression that is itself in tail position. Self-calls become
+    // proper tail calls (`jmp` after frame teardown); if-expressions propagate
+    // that position into both arms. Returns false when the expression is not a
+    // tail-position candidate and still needs ordinary encoding by the caller.
+    fn encode_tail_expr(&mut self, expr: &Expr) -> Result<bool> {
+        if self.heap_scoped {
+            return Ok(false);
+        }
+        match expr {
+            Expr::Call(name, args) if name == &self.f.name => {
+                self.encode_call_arguments(args)?;
+                self.emit_tail_call_frame_teardown();
+                self.emit(b"\xe9");
+                self.call_patches.push((self.buf.len(), self.f.name.clone()));
+                self.emit(b"\x00\x00\x00\x00");
+                Ok(true)
+            }
+            Expr::If(cond, then_block, else_block) => {
+                let else_patch = self.encode_false_jump(cond)?;
+                self.checked_bounds.clear();
+                self.encode_tail_block(then_block)?;
+                self.emit(b"\xe9");
+                let end_patch = self.buf.len();
+                self.emit(b"\x00\x00\x00\x00");
+                let else_target = self.buf.len() as i32;
+                let rel_else = else_target - (else_patch as i32 + 4);
+                self.buf[else_patch..else_patch + 4].copy_from_slice(&i32bytes(rel_else));
+                self.checked_bounds.clear();
+                self.encode_tail_block(else_block)?;
+                let end_target = self.buf.len() as i32;
+                let rel_end = end_target - (end_patch as i32 + 4);
+                self.buf[end_patch..end_patch + 4].copy_from_slice(&i32bytes(rel_end));
+                self.checked_bounds.clear();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn encode_tail_block(&mut self, block: &Block) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        let last = block.len().saturating_sub(1);
+        for (index, stmt) in block.iter().enumerate() {
+            if index == last {
+                if let Stmt::FinalExpr(expr) = stmt {
+                    if !self.encode_tail_expr(expr)? {
+                        self.encode_expr(expr)?;
+                    }
+                    continue;
+                }
+            }
+            self.encode_stmt(stmt)?;
+        }
+        self.scopes.pop();
+        Ok(())
     }
 
     fn encode_block(&mut self, block: &Block) -> Result<()> {
@@ -5888,48 +6009,7 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_print_console();
                     return Ok(());
                 }
-                if args.len() > ARG_REGS.len() {
-                    return err("native bootstrap backend supports at most six integer arguments");
-                }
-                if args.len() == 1 {
-                    self.encode_expr(&args[0])?;
-                    self.emit(b"\x48\x89\xc7"); // mov rdi,rax
-                } else {
-                    const CALL_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
-                    let tail_direct = args.len() >= 2 && args[1..].iter().all(|arg| match arg {
-                        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
-                        Expr::Var(vname) => self.lookup(vname).map(|info| match info.loc {
-                            VarLoc::Const(_) | VarLoc::Slot(_) => true,
-                            VarLoc::Reg(r) => TIER1_REGS.contains(&r),
-                        }).unwrap_or(false),
-                        _ => false,
-                    });
-                    if tail_direct {
-                        self.encode_expr(&args[0])?;
-                        self.emit_mov_rr(CALL_REGS[0], Reg::Rax, true);
-                        for (i, arg) in args[1..].iter().enumerate() {
-                            let dst = CALL_REGS[i + 1];
-                            match arg {
-                                Expr::IntLit(v) => self.emit_mov_r_imm(dst, *v as i64, true),
-                                Expr::I64Lit(v) => self.emit_mov_r_imm(dst, *v, true),
-                                Expr::BoolLit(b) => self.emit_mov_r_imm(dst, if *b { 1 } else { 0 }, true),
-                                Expr::Var(vname) => {
-                                    let info = self.lookup(vname)?;
-                                    self.load_var_to_reg(&info, dst);
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                    } else {
-                        for arg in args {
-                            self.encode_expr(arg)?;
-                            self.emit(b"\x50");
-                        }
-                        for reg in ARG_REGS[..args.len()].iter().rev() {
-                            self.emit(pop_reg(reg));
-                        }
-                    }
-                }
+                self.encode_call_arguments(args)?;
                 self.emit(b"\xe8");
                 self.call_patches.push((self.buf.len(), name.clone()));
                 self.emit(b"\x00\x00\x00\x00");

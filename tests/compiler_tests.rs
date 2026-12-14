@@ -4961,6 +4961,76 @@ fn main() -> i32 {
 }
 
 #[test]
+fn native_proper_tail_calls_preserve_multi_param_semantics() {
+    let source = r#"
+fn down(x: i32, y: i32, z: i32) -> i32 {
+  if x <= 0 {
+    y + z
+  } else {
+    down(x - 1, z + 1, y + 2)
+  }
+}
+
+fn nontail(x: i32) -> i32 {
+  if x <= 0 { 0 } else { 1 + nontail(x - 1) }
+}
+
+fn main() -> i32 {
+  let mut depth = 5000;
+  (down(depth, 3, 5) + nontail(97)) & 127
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-proper-tail-calls");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    let mut x = 5000i32;
+    let mut y = 3i32;
+    let mut z = 5i32;
+    while x > 0 {
+        let next_y = z.wrapping_add(1);
+        z = y.wrapping_add(2);
+        y = next_y;
+        x -= 1;
+    }
+    let expected = y.wrapping_add(z).wrapping_add(97) & 127;
+    assert_eq!(run_executable(&native_bin).code(), Some(expected));
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
+fn native_recursive_multi_param_register_allocation_preserves_semantics() {
+    let source = r#"
+fn branchy(x: i32, y: i32, z: i32) -> i32 {
+  if x <= 0 {
+    y + z
+  } else {
+    branchy(x - 1, y + 1, z) + branchy(x - 2, z, y)
+  }
+}
+
+fn main() -> i32 {
+  branchy(7, 3, 5) & 127
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native_bin = temp_path("native-recursive-multi-param-regalloc");
+    write_native_executable(&module, &native_bin).unwrap();
+
+    fn reference(x: i32, y: i32, z: i32) -> i32 {
+        if x <= 0 {
+            y.wrapping_add(z)
+        } else {
+            reference(x - 1, y.wrapping_add(1), z).wrapping_add(reference(x - 2, z, y))
+        }
+    }
+    assert_eq!(run_executable(&native_bin).code(), Some(reference(7, 3, 5) & 127));
+    let _ = fs::remove_file(&native_bin);
+}
+
+#[test]
 fn native_immediate_indexed_stores_preserve_semantics_and_bounds() {
     let source = r#"
 fn main() -> i32 {
