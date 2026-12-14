@@ -2590,10 +2590,10 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     write_native_executable(&load_module(&input).unwrap(), &native).unwrap();
     assert_eq!(run_executable(&native).code(), Some(42));
 
-    fs::write(&input, "fn main() -> i32 { len(\"hi\") }\n").unwrap();
+    fs::write(&input, "fn main() -> i32 { let r = { v: 2 }; r.v }\n").unwrap();
     let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W1: unsupported"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"));
     fs::write(&input, "fn main() -> i32 { true }\n").unwrap();
     let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -2642,6 +2642,146 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
         println!("{name}: Value({value})");
     }
     programs.extend(comptime);
+    for program in &programs {
+        let status = Command::new(&tir_stage).arg(program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let status = run_with_args(&stage1_tir, program, &old_out);
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(fs::read(&tir_out).unwrap(), fs::read(&old_out).unwrap(), "{}: stage1 TIR-WASM bytes", program.display());
+    }
+
+    for path in [&tir_stage, &old_stage, &tir_out, &old_out, &native, &input, &stage1, &stage1_tir] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    let tir_stage = temp_path("tir-wasm-data-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let old_stage = temp_path("tir-wasm-data-old-stage");
+    write_native_executable(&load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(), &old_stage).unwrap();
+
+    let examples = [
+        "allocated-array",
+        "args",
+        "arrays",
+        "effects-preview",
+        "hello",
+        "i64-array-init",
+        "int-to-string",
+        "returned-array-index",
+        "slices",
+        "strings",
+        "substring",
+    ];
+    let mut programs: Vec<PathBuf> = examples.iter().map(|name| PathBuf::from(format!("examples/{name}.heme"))).collect();
+    for dir in ["selfhost/testdata/tir-wasm-data", "selfhost/testdata/tir-wasm-data/traps"] {
+        let mut fixtures: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "heme"))
+            .collect();
+        fixtures.sort();
+        programs.extend(fixtures);
+    }
+    assert_eq!(programs.len(), examples.len() + 3 + 5);
+
+    let tir_out = temp_path("tir-wasm-data-new.wasm");
+    let old_out = temp_path("tir-wasm-data-old.wasm");
+    let native = temp_path("tir-wasm-data-native");
+    let mut traps = Vec::new();
+    let mut old_mismatches = Vec::new();
+    for program in &programs {
+        let name = program.display();
+        let file = program.file_name().unwrap().to_string_lossy().into_owned();
+        let output = Command::new(&tir_stage).arg(program).arg(&tir_out).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{name}: TIR-WASM invalid: {e}"));
+
+        let module = load_module(program).unwrap();
+        let bootstrap = compile_wasm(&module).unwrap();
+        wasmparser::Validator::new().validate_all(&bootstrap).unwrap_or_else(|e| panic!("{name}: bootstrap WASM invalid: {e}"));
+        let expected = run_wasm_main(&bootstrap);
+        assert_eq!(run_wasm_main(&tir), expected, "{name}: TIR-WASM vs bootstrap WASM");
+
+        let status = Command::new(&old_stage).arg(program).arg(&old_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}: self-hosted WASM");
+        let old = fs::read(&old_out).unwrap();
+        wasmparser::Validator::new().validate_all(&old).unwrap();
+        let old_run = run_wasm_main(&old);
+        if old_run != expected {
+            old_mismatches.push(format!("{file}: {old_run:?}"));
+        }
+        assert_eq!(wasm_memories(&tir), wasm_memories(&old), "{name}: linear memory limits");
+        // Host imports are the full existing set, emitted only when a host intrinsic is used.
+        let imports = wasm_import_count(&tir);
+        assert_eq!(imports, if wasm_import_count(&bootstrap) > 0 { 5 } else { 0 }, "{name}: host imports");
+
+        println!("{name}: {expected:?}");
+        write_native_executable(&module, &native).unwrap();
+        let status = run_executable(&native);
+        match expected {
+            WasmRun::Value(v) => assert_eq!(status.code(), Some((v & 255) as i32), "{name}: native"),
+            WasmRun::Trap => {
+                traps.push(file);
+                assert_eq!(status.code(), None, "{name}: native");
+            }
+        }
+    }
+    traps.sort();
+    assert_eq!(
+        traps,
+        ["array-negative-len.heme", "index-oob.heme", "store-negative.heme", "string-index-oob.heme", "substring-oob.heme"]
+    );
+    // Known self-hosted AST WASM bugs (bootstrap WASM, native and TIR-WASM agree):
+    // nested `xs[i][j]` reads/stores miss the inner array, and substring has no bounds check.
+    assert_eq!(old_mismatches, ["alias.heme: Value(1163)", "wide.heme: Value(6206)", "substring-oob.heme: Value(2)"]);
+
+    // File effects run against stub host functions here, so these are checked
+    // for validity and the host import set only.
+    for name in ["bytepack", "file-effects"] {
+        let program = PathBuf::from(format!("examples/{name}.heme"));
+        let status = Command::new(&tir_stage).arg(&program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap();
+        assert_eq!(wasm_import_count(&tir), 5, "{name}");
+        programs.push(program);
+    }
+
+    // Tuples, records, enums and `match` are still rejected explicitly.
+    let input = temp_path("tir-wasm-data-input.heme");
+    let unsupported = [
+        "fn main() -> i32 { let r = { v: 2 }; r.v }\n",
+        "fn main() -> i32 { let xs = [{ v: 2 }]; len(xs) }\n",
+        "enum E { A, B }\nfn main() -> i32 { match E::A { E::A => { 1 } E::B => { 2 } } }\n",
+    ];
+    for source in unsupported {
+        fs::write(&input, source).unwrap();
+        let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{source}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"), "{source}");
+    }
+    // A module whose only memory operation is a store through a slice parameter.
+    fs::write(&input, "fn set(xs: [mut i32]) -> unit { let mut ys = xs; ys[0] = 1; }\nfn main() -> i32 { 3 }\n").unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(run_wasm_main(&tir), WasmRun::Value(3));
+    let output = Command::new(&tir_stage).arg("examples/typed-arrays.heme").arg(&tir_out).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"));
+
+    // The Heme-written compiler builds a TIR-WASM driver that emits the same bytes.
+    let stage1 = temp_path("tir-wasm-data-stage1");
+    write_native_executable(&load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(), &stage1).unwrap();
+    let stage1_tir = temp_path("tir-wasm-data-stage1-driver");
+    let status = Command::new(&stage1).arg("selfhost/wasm_tir_driver.heme").arg(&stage1_tir).status().unwrap();
+    assert_eq!(status.code(), Some(0));
     for program in &programs {
         let status = Command::new(&tir_stage).arg(program).arg(&tir_out).status().unwrap();
         assert_eq!(status.code(), Some(0));
