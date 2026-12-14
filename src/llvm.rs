@@ -291,11 +291,28 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "i32" {
                     return Ok(Type::I32);
                 }
-                if name == "i64" || name == "clock_monotonic_ns" {
+                if name == "i64"
+                    || name == "clock_monotonic_ns"
+                    || name == "sys_openat"
+                    || name == "sys_close"
+                    || name == "sys_write"
+                    || name == "sys_lseek"
+                    || name == "sys_fstat_size"
+                    || name == "sys_clock_gettime_ns"
+                {
                     return Ok(Type::I64);
                 }
-                if name == "len" || name == "arg_count" {
+                if name == "sys_is_err" {
+                    return Ok(Type::Bool);
+                }
+                if name == "len" || name == "arg_count" || name == "sys_errno" {
                     return Ok(Type::I32);
+                }
+                if name == "sys_read" {
+                    return Ok(Type::Record(vec![
+                        ("data".to_string(), Type::Str),
+                        ("errno".to_string(), Type::I32),
+                    ]));
                 }
                 if name == "array" {
                     if args.len() != 2 {
@@ -1120,6 +1137,144 @@ impl<'m> FunctionCompiler<'m> {
                         }
                         let temp = self.fresh_temp();
                         self.emit(format!("{temp} = call i64 @heme_rt_clock_monotonic_ns()"));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_is_err" => {
+                        if args.len() != 1 {
+                            return err("sys_is_err expects one i64 argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        let value = self.compile_conversion(value, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = icmp uge i64 {}, -4095", value.0));
+                        return Ok((temp, Type::Bool));
+                    }
+                    "sys_errno" => {
+                        if args.len() != 1 {
+                            return err("sys_errno expects one i64 argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        let value = self.compile_conversion(value, &Type::I64)?;
+                        let is_err = self.fresh_temp();
+                        let neg = self.fresh_temp();
+                        let neg32 = self.fresh_temp();
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{is_err} = icmp uge i64 {}, -4095", value.0));
+                        self.emit(format!("{neg} = sub i64 0, {}", value.0));
+                        self.emit(format!("{neg32} = trunc i64 {neg} to i32"));
+                        self.emit(format!("{temp} = select i1 {is_err}, i32 {neg32}, i32 0"));
+                        return Ok((temp, Type::I32));
+                    }
+                    "sys_openat" => {
+                        if args.len() != 4 {
+                            return err("sys_openat expects (dirfd, path, flags, mode)");
+                        }
+                        let dirfd = self.compile_expr(&args[0])?;
+                        let dirfd = self.compile_conversion(dirfd, &Type::I32)?;
+                        let path = self.compile_expr(&args[1])?;
+                        if path.1 != Type::Str {
+                            return err("sys_openat path must be str");
+                        }
+                        let flags = self.compile_expr(&args[2])?;
+                        let flags = self.compile_conversion(flags, &Type::I32)?;
+                        let mode = self.compile_expr(&args[3])?;
+                        let mode = self.compile_conversion(mode, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_openat(i32 {}, i8* {}, i32 {}, i32 {})",
+                            dirfd.0, path.0, flags.0, mode.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_close" => {
+                        if args.len() != 1 {
+                            return err("sys_close expects one i32 fd");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_close(i32 {})", fd.0));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_read" => {
+                        if args.len() != 2 {
+                            return err("sys_read expects (fd, max_bytes)");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let max_bytes = self.compile_expr(&args[1])?;
+                        let max_bytes = self.compile_conversion(max_bytes, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_sys_read(i32 {}, i32 {})",
+                            fd.0, max_bytes.0
+                        ));
+                        return Ok((
+                            temp,
+                            Type::Record(vec![
+                                ("data".to_string(), Type::Str),
+                                ("errno".to_string(), Type::I32),
+                            ]),
+                        ));
+                    }
+                    "sys_write" => {
+                        if args.len() != 2 {
+                            return err("sys_write expects (fd, data)");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let data = self.compile_expr(&args[1])?;
+                        if data.1 != Type::Str {
+                            return err("sys_write data must be str");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_write(i32 {}, i8* {})",
+                            fd.0, data.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_lseek" => {
+                        if args.len() != 3 {
+                            return err("sys_lseek expects (fd, offset, whence)");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let whence = self.compile_expr(&args[2])?;
+                        let whence = self.compile_conversion(whence, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_lseek(i32 {}, i64 {}, i32 {})",
+                            fd.0, offset.0, whence.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_fstat_size" => {
+                        if args.len() != 1 {
+                            return err("sys_fstat_size expects one i32 fd");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_fstat_size(i32 {})",
+                            fd.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_clock_gettime_ns" => {
+                        if args.len() != 1 {
+                            return err("sys_clock_gettime_ns expects one i32 clock_id");
+                        }
+                        let clock_id = self.compile_expr(&args[0])?;
+                        let clock_id = self.compile_conversion(clock_id, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_clock_gettime_ns(i32 {})",
+                            clock_id.0
+                        ));
                         return Ok((temp, Type::I64));
                     }
                     "arg" => {
@@ -2721,6 +2876,15 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "arg_count"
             | "arg"
             | "clock_monotonic_ns"
+            | "sys_is_err"
+            | "sys_errno"
+            | "sys_openat"
+            | "sys_close"
+            | "sys_read"
+            | "sys_write"
+            | "sys_lseek"
+            | "sys_fstat_size"
+            | "sys_clock_gettime_ns"
             | "print"
             | "concat"
             | "substring"
@@ -3271,11 +3435,8 @@ entry:
 
 define internal i64 @heme_rt_clock_monotonic_ns() {
 entry:
-  %ts = alloca [2 x i64], align 8
-  %tsptr = bitcast [2 x i64]* %ts to i8*
-  %tsint = ptrtoint i8* %tsptr to i64
-  %rc = call i64 @heme_rt_syscall(i64 228, i64 1, i64 %tsint, i64 0, i64 0, i64 0, i64 0)
-  %failed = icmp ne i64 %rc, 0
+  %ns = call i64 @heme_rt_sys_clock_gettime_ns(i32 1)
+  %failed = icmp uge i64 %ns, -4095
   br i1 %failed, label %fail, label %ok
 
 fail:
@@ -3283,13 +3444,7 @@ fail:
   unreachable
 
 ok:
-  %secptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 0
-  %nsecptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 1
-  %sec = load i64, i64* %secptr, align 8
-  %nsec = load i64, i64* %nsecptr, align 8
-  %sec_ns = mul i64 %sec, 1000000000
-  %total = add i64 %sec_ns, %nsec
-  ret i64 %total
+  ret i64 %ns
 }
 
 define internal i8* @heme_rt_arg(i32 %index) {
@@ -3321,29 +3476,9 @@ invalid:
 
 define internal void @heme_rt_print(i8* %text) {
 entry:
-  %lenptr = bitcast i8* %text to i32*
-  %len32 = load i32, i32* %lenptr
-  %len64 = zext i32 %len32 to i64
-  %data = getelementptr i8, i8* %text, i64 4
-  br label %printloop
-
-printloop:
-  %offset = phi i64 [ 0, %entry ], [ %nextoffset, %printcheck ]
-  %remaining = sub i64 %len64, %offset
-  %dest = getelementptr i8, i8* %data, i64 %offset
-  %destint = ptrtoint i8* %dest to i64
-  %chunk = call i64 @heme_rt_syscall(i64 1, i64 1, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
-  %printfailed = icmp sle i64 %chunk, 0
-  br i1 %printfailed, label %printcheckzero, label %printcheck
-
-printcheckzero:
-  %emptywrite = icmp eq i64 %remaining, 0
-  br i1 %emptywrite, label %printdone, label %printfail
-
-printcheck:
-  %nextoffset = add i64 %offset, %chunk
-  %atend = icmp eq i64 %nextoffset, %len64
-  br i1 %atend, label %printdone, label %printloop
+  %rc = call i64 @heme_rt_sys_write(i32 1, i8* %text)
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %printfail, label %printdone
 
 printdone:
   ret void
@@ -3489,31 +3624,38 @@ entry:
 
 define internal i8* @heme_rt_read_file(i8* %path) {
 entry:
-  %cpath = call i8* @heme_rt_cstring(i8* %path)
-  %cpathint = ptrtoint i8* %cpath to i64
-  %fd = call i64 @heme_rt_syscall(i64 257, i64 -100, i64 %cpathint, i64 0, i64 0, i64 0, i64 0)
-  %opened = icmp sge i64 %fd, 0
+  %fd = call i64 @heme_rt_sys_openat(i32 -100, i8* %path, i32 0, i32 0)
+  %opened = icmp ult i64 %fd, -4095
   br i1 %opened, label %openedfile, label %failed
 
 openedfile:
-  %end = call i64 @heme_rt_syscall(i64 8, i64 %fd, i64 0, i64 2, i64 0, i64 0, i64 0)
-  %validend = icmp sge i64 %end, 0
-  br i1 %validend, label %readblock, label %closefailed
+  %fd32 = trunc i64 %fd to i32
+  %st_size = call i64 @heme_rt_sys_fstat_size(i32 %fd32)
+  %valid_stat = icmp ult i64 %st_size, -4095
+  br i1 %valid_stat, label %readblock, label %closefailed
 
 readblock:
-  %start = call i64 @heme_rt_syscall(i64 8, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
-  %len32 = trunc i64 %end to i32
-  %out = call i8* @heme_rt_alloc_string(i32 %len32)
+  %use_min = icmp slt i64 %st_size, 1048576
+  %cap = select i1 %use_min, i64 1048576, i64 %st_size
+  %cap32 = trunc i64 %cap to i32
+  %out = call i8* @heme_rt_alloc_string(i32 %cap32)
   %data = getelementptr i8, i8* %out, i64 4
   br label %readloop
 
 readloop:
-  %offset = phi i64 [ 0, %readblock ], [ %nextoffset, %readmore ]
-  %remaining = sub i64 %end, %offset
+  %offset = phi i64 [ 0, %readblock ], [ %nextoffset, %readmore ], [ %offset, %readeintr ]
+  %remaining = sub i64 %cap, %offset
   %dest = getelementptr i8, i8* %data, i64 %offset
   %destint = ptrtoint i8* %dest to i64
   %chunk = call i64 @heme_rt_syscall(i64 0, i64 %fd, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
-  %readfailed = icmp slt i64 %chunk, 0
+  %is_eintr = icmp eq i64 %chunk, -4
+  br i1 %is_eintr, label %readeintr, label %check_err
+
+readeintr:
+  br label %readloop
+
+check_err:
+  %readfailed = icmp uge i64 %chunk, -4095
   br i1 %readfailed, label %closefailed, label %readcheck
 
 readcheck:
@@ -3522,7 +3664,7 @@ readcheck:
 
 readmore:
   %nextoffset = add i64 %offset, %chunk
-  %atend = icmp eq i64 %nextoffset, %end
+  %atend = icmp eq i64 %nextoffset, %cap
   br i1 %atend, label %readdone, label %readloop
 
 readdone:
@@ -3532,11 +3674,11 @@ readdone:
   store i32 %final32, i32* %outlenptr
   %finalnul = getelementptr i8, i8* %data, i64 %finaloffset
   store i8 0, i8* %finalnul
-  %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
+  %closed = call i64 @heme_rt_sys_close(i32 %fd32)
   ret i8* %out
 
 closefailed:
-  %closedbad = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
+  %closedbad = call i64 @heme_rt_sys_close(i32 %fd32)
   call void @abort()
   unreachable
 
@@ -3547,49 +3689,491 @@ failed:
 
 define internal void @heme_rt_write_file(i8* %path, i8* %text) {
 entry:
-  %cpath = call i8* @heme_rt_cstring(i8* %path)
-  %cpathint = ptrtoint i8* %cpath to i64
-  %fd = call i64 @heme_rt_syscall(i64 257, i64 -100, i64 %cpathint, i64 577, i64 420, i64 0, i64 0)
-  %opened = icmp sge i64 %fd, 0
+  %fd = call i64 @heme_rt_sys_openat(i32 -100, i8* %path, i32 577, i32 420)
+  %opened = icmp ult i64 %fd, -4095
   br i1 %opened, label %writeblock, label %failed
 
 writeblock:
-  %lenptr = bitcast i8* %text to i32*
-  %len32 = load i32, i32* %lenptr
-  %len64 = zext i32 %len32 to i64
-  %data = getelementptr i8, i8* %text, i64 4
-  br label %writeloop
-
-writeloop:
-  %offset = phi i64 [ 0, %writeblock ], [ %nextoffset, %writecheck ]
-  %remaining = sub i64 %len64, %offset
-  %dest = getelementptr i8, i8* %data, i64 %offset
-  %destint = ptrtoint i8* %dest to i64
-  %chunk = call i64 @heme_rt_syscall(i64 1, i64 %fd, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
-  %writefailed = icmp sle i64 %chunk, 0
-  br i1 %writefailed, label %writecheckzero, label %writecheck
-
-writecheckzero:
-  %emptywrite = icmp eq i64 %remaining, 0
-  br i1 %emptywrite, label %writedone, label %closewritefailed
-
-writecheck:
-  %nextoffset = add i64 %offset, %chunk
-  %atend = icmp eq i64 %nextoffset, %len64
-  br i1 %atend, label %writedone, label %writeloop
+  %fd32 = trunc i64 %fd to i32
+  %written = call i64 @heme_rt_sys_write(i32 %fd32, i8* %text)
+  %closed = call i64 @heme_rt_sys_close(i32 %fd32)
+  %writefailed = icmp uge i64 %written, -4095
+  br i1 %writefailed, label %failed, label %writedone
 
 writedone:
-  %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   ret void
-
-closewritefailed:
-  %closedbadwrite = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
-  call void @abort()
-  unreachable
 
 failed:
   call void @abort()
   unreachable
+}
+"#;
+
+const LLVM_SYSCALL_RUNTIME_IR: &str = r#"
+@heme_vdso_clock_gettime = internal global i8* null
+@heme_vdso_probed = internal global i32 0
+@.vdso_cg_name = private constant [21 x i8] c"__vdso_clock_gettime\00"
+
+define internal i1 @heme_rt_cstr_eq_vdso_cg(i8* %s) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %p1 = getelementptr i8, i8* %s, i64 %i
+  %b1 = load i8, i8* %p1
+  %p2 = getelementptr [21 x i8], [21 x i8]* @.vdso_cg_name, i64 0, i64 %i
+  %b2 = load i8, i8* %p2
+  %eq = icmp eq i8 %b1, %b2
+  br i1 %eq, label %check_end, label %mismatch
+
+check_end:
+  %done = icmp eq i64 %i, 20
+  br i1 %done, label %matched, label %cont
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+matched:
+  ret i1 true
+
+mismatch:
+  ret i1 false
+}
+
+define internal i8* @heme_rt_vdso_resolve_clock_gettime() noinline {
+entry:
+  %probed = load i32, i32* @heme_vdso_probed
+  %already = icmp ne i32 %probed, 0
+  br i1 %already, label %cached, label %probe
+
+cached:
+  %fn_cached = load i8*, i8** @heme_vdso_clock_gettime
+  ret i8* %fn_cached
+
+probe:
+  store i32 1, i32* @heme_vdso_probed
+  %argv = load i8**, i8*** @heme_argv
+  %argv_null = icmp eq i8** %argv, null
+  br i1 %argv_null, label %fail, label %walk_env
+
+walk_env:
+  %argc32 = load i32, i32* @heme_argc
+  %argc64 = sext i32 %argc32 to i64
+  %env_idx0 = add i64 %argc64, 1
+  %env0 = getelementptr i8*, i8** %argv, i64 %env_idx0
+  br label %env_loop
+
+env_loop:
+  %ep = phi i8** [ %env0, %walk_env ], [ %ep_next, %env_cont ]
+  %ev = load i8*, i8** %ep
+  %ev_null = icmp eq i8* %ev, null
+  br i1 %ev_null, label %auxv_start, label %env_cont
+
+env_cont:
+  %ep_next = getelementptr i8*, i8** %ep, i64 1
+  br label %env_loop
+
+auxv_start:
+  %aux_raw = getelementptr i8*, i8** %ep, i64 1
+  %aux0 = bitcast i8** %aux_raw to i64*
+  br label %auxv_loop
+
+auxv_loop:
+  %ap = phi i64* [ %aux0, %auxv_start ], [ %ap_next, %auxv_cont ]
+  %atype = load i64, i64* %ap
+  %at_null = icmp eq i64 %atype, 0
+  br i1 %at_null, label %fail, label %auxv_check
+
+auxv_check:
+  %is_ehdr = icmp eq i64 %atype, 33
+  br i1 %is_ehdr, label %auxv_found, label %auxv_cont
+
+auxv_cont:
+  %ap_next = getelementptr i64, i64* %ap, i64 2
+  br label %auxv_loop
+
+auxv_found:
+  %val_ptr = getelementptr i64, i64* %ap, i64 1
+  %vdso_base = load i64, i64* %val_ptr
+  %vdso_zero = icmp eq i64 %vdso_base, 0
+  br i1 %vdso_zero, label %fail, label %parse_ehdr
+
+parse_ehdr:
+  %ehdr = inttoptr i64 %vdso_base to i8*
+  %magic_ptr = bitcast i8* %ehdr to i32*
+  %magic = load i32, i32* %magic_ptr
+  %magic_ok = icmp eq i32 %magic, 1179403647
+  br i1 %magic_ok, label %read_phdrs, label %fail
+
+read_phdrs:
+  %phoff_b = getelementptr i8, i8* %ehdr, i64 32
+  %phoff_p = bitcast i8* %phoff_b to i64*
+  %phoff = load i64, i64* %phoff_p
+  %phent_b = getelementptr i8, i8* %ehdr, i64 54
+  %phent_p = bitcast i8* %phent_b to i16*
+  %phent16 = load i16, i16* %phent_p
+  %phent = zext i16 %phent16 to i64
+  %phnum_b = getelementptr i8, i8* %ehdr, i64 56
+  %phnum_p = bitcast i8* %phnum_b to i16*
+  %phnum16 = load i16, i16* %phnum_p
+  %phnum = zext i16 %phnum16 to i64
+  br label %phdr_loop
+
+phdr_loop:
+  %pi = phi i64 [ 0, %read_phdrs ], [ %pi_next, %phdr_step ]
+  %bias = phi i64 [ %vdso_base, %read_phdrs ], [ %bias_next, %phdr_step ]
+  %bias_set = phi i1 [ false, %read_phdrs ], [ %bias_set_next, %phdr_step ]
+  %dyn_va = phi i64 [ 0, %read_phdrs ], [ %dyn_va_next, %phdr_step ]
+  %pdone = icmp uge i64 %pi, %phnum
+  br i1 %pdone, label %phdr_done, label %phdr_body
+
+phdr_body:
+  %poff_mul = mul i64 %pi, %phent
+  %poff = add i64 %phoff, %poff_mul
+  %phdr = getelementptr i8, i8* %ehdr, i64 %poff
+  %ptype_p = bitcast i8* %phdr to i32*
+  %ptype = load i32, i32* %ptype_p
+  %p_offset_b = getelementptr i8, i8* %phdr, i64 8
+  %p_offset_p = bitcast i8* %p_offset_b to i64*
+  %p_offset = load i64, i64* %p_offset_p
+  %p_vaddr_b = getelementptr i8, i8* %phdr, i64 16
+  %p_vaddr_p = bitcast i8* %p_vaddr_b to i64*
+  %p_vaddr = load i64, i64* %p_vaddr_p
+  %is_load = icmp eq i32 %ptype, 1
+  %off_zero = icmp eq i64 %p_offset, 0
+  %not_set = xor i1 %bias_set, true
+  %take_bias0 = and i1 %is_load, %off_zero
+  %take_bias = and i1 %take_bias0, %not_set
+  %cand_bias = sub i64 %vdso_base, %p_vaddr
+  %bias_next = select i1 %take_bias, i64 %cand_bias, i64 %bias
+  %bias_set_next = or i1 %bias_set, %take_bias
+  %is_dyn = icmp eq i32 %ptype, 2
+  %dyn_va_next = select i1 %is_dyn, i64 %p_vaddr, i64 %dyn_va
+  br label %phdr_step
+
+phdr_step:
+  %pi_next = add i64 %pi, 1
+  br label %phdr_loop
+
+phdr_done:
+  %no_dyn = icmp eq i64 %dyn_va, 0
+  br i1 %no_dyn, label %fail, label %dyn_init
+
+dyn_init:
+  %dyn_addr = add i64 %bias, %dyn_va
+  %dyn0 = inttoptr i64 %dyn_addr to i64*
+  br label %dyn_loop
+
+dyn_loop:
+  %dp = phi i64* [ %dyn0, %dyn_init ], [ %dp_next, %dyn_step ]
+  %strtab = phi i64 [ 0, %dyn_init ], [ %strtab_next, %dyn_step ]
+  %symtab = phi i64 [ 0, %dyn_init ], [ %symtab_next, %dyn_step ]
+  %hashtab = phi i64 [ 0, %dyn_init ], [ %hashtab_next, %dyn_step ]
+  %dtag = load i64, i64* %dp
+  %ddone = icmp eq i64 %dtag, 0
+  br i1 %ddone, label %dyn_done, label %dyn_body
+
+dyn_body:
+  %dval_p = getelementptr i64, i64* %dp, i64 1
+  %dval = load i64, i64* %dval_p
+  %is_hash = icmp eq i64 %dtag, 4
+  %is_str = icmp eq i64 %dtag, 5
+  %is_sym = icmp eq i64 %dtag, 6
+  %hashtab_next = select i1 %is_hash, i64 %dval, i64 %hashtab
+  %strtab_next = select i1 %is_str, i64 %dval, i64 %strtab
+  %symtab_next = select i1 %is_sym, i64 %dval, i64 %symtab
+  br label %dyn_step
+
+dyn_step:
+  %dp_next = getelementptr i64, i64* %dp, i64 2
+  br label %dyn_loop
+
+dyn_done:
+  %no_str = icmp eq i64 %strtab, 0
+  %no_sym = icmp eq i64 %symtab, 0
+  %no_hash = icmp eq i64 %hashtab, 0
+  %miss0 = or i1 %no_str, %no_sym
+  %miss = or i1 %miss0, %no_hash
+  br i1 %miss, label %fail, label %sym_init
+
+sym_init:
+  %str_addr = add i64 %bias, %strtab
+  %sym_addr = add i64 %bias, %symtab
+  %hash_addr = add i64 %bias, %hashtab
+  %str_ptr = inttoptr i64 %str_addr to i8*
+  %sym_ptr = inttoptr i64 %sym_addr to i8*
+  %hash_ptr = inttoptr i64 %hash_addr to i32*
+  %nchains_p = getelementptr i32, i32* %hash_ptr, i64 1
+  %nchains32 = load i32, i32* %nchains_p
+  %nchains = zext i32 %nchains32 to i64
+  br label %sym_loop
+
+sym_loop:
+  %si = phi i64 [ 0, %sym_init ], [ %si_next, %sym_cont ]
+  %sdone = icmp uge i64 %si, %nchains
+  br i1 %sdone, label %fail, label %sym_body
+
+sym_body:
+  %soff = mul i64 %si, 24
+  %sym = getelementptr i8, i8* %sym_ptr, i64 %soff
+  %st_name_p = bitcast i8* %sym to i32*
+  %st_name32 = load i32, i32* %st_name_p
+  %st_name = zext i32 %st_name32 to i64
+  %st_val_b = getelementptr i8, i8* %sym, i64 8
+  %st_val_p = bitcast i8* %st_val_b to i64*
+  %st_val = load i64, i64* %st_val_p
+  %val_ok = icmp ne i64 %st_val, 0
+  br i1 %val_ok, label %sym_cmp, label %sym_cont
+
+sym_cmp:
+  %name_ptr = getelementptr i8, i8* %str_ptr, i64 %st_name
+  %is_match = call i1 @heme_rt_cstr_eq_vdso_cg(i8* %name_ptr)
+  br i1 %is_match, label %sym_found, label %sym_cont
+
+sym_cont:
+  %si_next = add i64 %si, 1
+  br label %sym_loop
+
+sym_found:
+  %fn_addr = add i64 %bias, %st_val
+  %fn_ptr = inttoptr i64 %fn_addr to i8*
+  store i8* %fn_ptr, i8** @heme_vdso_clock_gettime
+  ret i8* %fn_ptr
+
+fail:
+  ret i8* null
+}
+
+define internal i64 @heme_rt_sys_clock_gettime_ns(i32 %clock_id) {
+entry:
+  %ts = alloca [2 x i64], align 8
+  %tsptr = bitcast [2 x i64]* %ts to i8*
+  %probed = load i32, i32* @heme_vdso_probed
+  %already = icmp ne i32 %probed, 0
+  br i1 %already, label %load_cached, label %do_resolve
+
+load_cached:
+  %fn_fast = load i8*, i8** @heme_vdso_clock_gettime
+  br label %dispatch
+
+do_resolve:
+  %fn_slow = call i8* @heme_rt_vdso_resolve_clock_gettime()
+  br label %dispatch
+
+dispatch:
+  %vdso_raw = phi i8* [ %fn_fast, %load_cached ], [ %fn_slow, %do_resolve ]
+  %has_vdso = icmp ne i8* %vdso_raw, null
+  br i1 %has_vdso, label %call_vdso, label %call_syscall
+
+call_vdso:
+  %vdso_fn = bitcast i8* %vdso_raw to i32 (i32, i8*)*
+  %vrc32 = call i32 %vdso_fn(i32 %clock_id, i8* %tsptr)
+  %vrc64 = sext i32 %vrc32 to i64
+  br label %check_rc
+
+call_syscall:
+  %cid64 = sext i32 %clock_id to i64
+  %tsint = ptrtoint i8* %tsptr to i64
+  %src64 = call i64 @heme_rt_syscall(i64 228, i64 %cid64, i64 %tsint, i64 0, i64 0, i64 0, i64 0)
+  br label %check_rc
+
+check_rc:
+  %rc = phi i64 [ %vrc64, %call_vdso ], [ %src64, %call_syscall ]
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %ret_err, label %ret_ok
+
+ret_err:
+  ret i64 %rc
+
+ret_ok:
+  %secptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 0
+  %nsecptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 1
+  %sec = load i64, i64* %secptr, align 8
+  %nsec = load i64, i64* %nsecptr, align 8
+  %sec_ns = mul i64 %sec, 1000000000
+  %total = add i64 %sec_ns, %nsec
+  ret i64 %total
+}
+
+define internal i64 @heme_rt_sys_openat(i32 %dirfd, i8* %path, i32 %flags, i32 %mode) {
+entry:
+  %dirfd64 = sext i32 %dirfd to i64
+  %cpath = getelementptr i8, i8* %path, i64 4
+  %cpathint = ptrtoint i8* %cpath to i64
+  %flags64 = sext i32 %flags to i64
+  %mode64 = zext i32 %mode to i64
+  br label %loop
+
+loop:
+  %rc = call i64 @heme_rt_syscall(i64 257, i64 %dirfd64, i64 %cpathint, i64 %flags64, i64 %mode64, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %rc, -4
+  br i1 %is_eintr, label %loop, label %done
+
+done:
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_close(i32 %fd) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %rc = call i64 @heme_rt_syscall(i64 3, i64 %fd64, i64 0, i64 0, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_lseek(i32 %fd, i64 %offset, i32 %whence) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %whence64 = sext i32 %whence to i64
+  %rc = call i64 @heme_rt_syscall(i64 8, i64 %fd64, i64 %offset, i64 %whence64, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_fstat_size(i32 %fd) {
+entry:
+  %st = alloca [18 x i64], align 8
+  %stptr = bitcast [18 x i64]* %st to i8*
+  %stint = ptrtoint i8* %stptr to i64
+  %fd64 = sext i32 %fd to i64
+  %rc = call i64 @heme_rt_syscall(i64 5, i64 %fd64, i64 %stint, i64 0, i64 0, i64 0, i64 0)
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %err, label %ok
+
+err:
+  ret i64 %rc
+
+ok:
+  %szptr = getelementptr [18 x i64], [18 x i64]* %st, i64 0, i64 6
+  %sz = load i64, i64* %szptr, align 8
+  ret i64 %sz
+}
+
+define internal i64 @heme_rt_sys_write(i32 %fd, i8* %text) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %lenptr = bitcast i8* %text to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %is_empty = icmp eq i64 %len64, 0
+  br i1 %is_empty, label %ret_zero, label %start
+
+ret_zero:
+  ret i64 0
+
+start:
+  %data = getelementptr i8, i8* %text, i64 4
+  br label %loop
+
+loop:
+  %offset = phi i64 [ 0, %start ], [ %nextoffset, %advance ], [ %offset, %retry ]
+  %remaining = sub i64 %len64, %offset
+  %dest = getelementptr i8, i8* %data, i64 %offset
+  %destint = ptrtoint i8* %dest to i64
+  %chunk = call i64 @heme_rt_syscall(i64 1, i64 %fd64, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %chunk, -4
+  br i1 %is_eintr, label %retry, label %check_err
+
+retry:
+  br label %loop
+
+check_err:
+  %is_err = icmp uge i64 %chunk, -4095
+  br i1 %is_err, label %ret_err, label %check_zero
+
+check_zero:
+  %is_zero = icmp eq i64 %chunk, 0
+  br i1 %is_zero, label %ret_partial, label %advance
+
+advance:
+  %nextoffset = add i64 %offset, %chunk
+  %done = icmp eq i64 %nextoffset, %len64
+  br i1 %done, label %ret_done, label %loop
+
+ret_err:
+  ret i64 %chunk
+
+ret_partial:
+  ret i64 %offset
+
+ret_done:
+  ret i64 %nextoffset
+}
+
+define internal i8* @heme_rt_sys_read(i32 %fd, i32 %max_bytes) {
+entry:
+  %rec = call noalias i8* @heme_rt_malloc(i64 16)
+  %neg = icmp slt i32 %max_bytes, 0
+  br i1 %neg, label %invalid, label %check_zero
+
+invalid:
+  %empty_inv = call i8* @heme_rt_alloc_string(i32 0)
+  %inv_nul = getelementptr i8, i8* %empty_inv, i64 4
+  store i8 0, i8* %inv_nul
+  %rec_d0 = bitcast i8* %rec to i8**
+  store i8* %empty_inv, i8** %rec_d0
+  %rec_e0b = getelementptr i8, i8* %rec, i64 8
+  %rec_e0 = bitcast i8* %rec_e0b to i32*
+  store i32 22, i32* %rec_e0
+  ret i8* %rec
+
+check_zero:
+  %zero = icmp eq i32 %max_bytes, 0
+  br i1 %zero, label %ret_empty, label %alloc_buf
+
+ret_empty:
+  %empty_z = call i8* @heme_rt_alloc_string(i32 0)
+  %z_nul = getelementptr i8, i8* %empty_z, i64 4
+  store i8 0, i8* %z_nul
+  %rec_dz = bitcast i8* %rec to i8**
+  store i8* %empty_z, i8** %rec_dz
+  %rec_ezb = getelementptr i8, i8* %rec, i64 8
+  %rec_ez = bitcast i8* %rec_ezb to i32*
+  store i32 0, i32* %rec_ez
+  ret i8* %rec
+
+alloc_buf:
+  %buf = call i8* @heme_rt_alloc_string(i32 %max_bytes)
+  %data = getelementptr i8, i8* %buf, i64 4
+  %dataint = ptrtoint i8* %data to i64
+  %fd64 = sext i32 %fd to i64
+  %max64 = zext i32 %max_bytes to i64
+  br label %loop
+
+loop:
+  %chunk = call i64 @heme_rt_syscall(i64 0, i64 %fd64, i64 %dataint, i64 %max64, i64 0, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %chunk, -4
+  br i1 %is_eintr, label %loop, label %check_err
+
+check_err:
+  %is_err = icmp uge i64 %chunk, -4095
+  br i1 %is_err, label %ret_err, label %ret_ok
+
+ret_err:
+  %blen0 = bitcast i8* %buf to i32*
+  store i32 0, i32* %blen0
+  store i8 0, i8* %data
+  %neg_err = sub i64 0, %chunk
+  %errno32 = trunc i64 %neg_err to i32
+  %rec_de = bitcast i8* %rec to i8**
+  store i8* %buf, i8** %rec_de
+  %rec_eeb = getelementptr i8, i8* %rec, i64 8
+  %rec_ee = bitcast i8* %rec_eeb to i32*
+  store i32 %errno32, i32* %rec_ee
+  ret i8* %rec
+
+ret_ok:
+  %n32 = trunc i64 %chunk to i32
+  %blen1 = bitcast i8* %buf to i32*
+  store i32 %n32, i32* %blen1
+  %nul = getelementptr i8, i8* %data, i64 %chunk
+  store i8 0, i8* %nul
+  %rec_do = bitcast i8* %rec to i8**
+  store i8* %buf, i8** %rec_do
+  %rec_eob = getelementptr i8, i8* %rec, i64 8
+  %rec_eo = bitcast i8* %rec_eob to i32*
+  store i32 0, i32* %rec_eo
+  ret i8* %rec
 }
 "#;
 
@@ -3683,6 +4267,7 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
         }
     }
     out.push_str(LLVM_RUNTIME_IR);
+    out.push_str(LLVM_SYSCALL_RUNTIME_IR);
     out.push_str(MAIN_WRAPPER_IR);
     Ok(out)
 }
