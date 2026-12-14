@@ -1985,27 +1985,30 @@ pub fn compile_native_elf_with_metadata(
     Ok((out, embedded_meta))
 }
 
+fn write_temp_synced(bytes: &[u8], temp_path: &Path) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(temp_path)
+        .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_path.display())))?;
+    file.sync_all()
+        .map_err(|e| CompileError(format!("failed to sync {}: {e}", temp_path.display())))?;
+    Ok(())
+}
+
 fn write_executable_bytes(bytes: &[u8], output: &Path) -> Result<()> {
     let temp_output = output.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp_output)
-            .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_output.display())))?;
-        file.write_all(bytes)
-            .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_output.display())))?;
-        file.sync_all()
-            .map_err(|e| CompileError(format!("failed to sync {}: {e}", temp_output.display())))?;
-    }
-    fs::rename(&temp_output, output)
-        .map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
-    let mut permissions = fs::metadata(output)
+    write_temp_synced(bytes, &temp_output)?;
+    let mut permissions = fs::metadata(&temp_output)
         .map_err(|e| CompileError(e.to_string()))?
         .permissions();
     permissions.set_mode(permissions.mode() | 0o111);
-    fs::set_permissions(output, permissions).map_err(|e| CompileError(e.to_string()))?;
+    fs::set_permissions(&temp_output, permissions).map_err(|e| CompileError(e.to_string()))?;
+    fs::rename(&temp_output, output)
+        .map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
     Ok(())
 }
 
@@ -2020,10 +2023,30 @@ pub fn write_native_executable_with_manifest(
     source_path: Option<&str>,
 ) -> Result<()> {
     let (bytes, meta) = compile_native_elf_with_metadata(module, source_path)?;
-    write_executable_bytes(&bytes, output)?;
     let sidecar = sidecar_manifest_path(output);
     let meta_bytes = serialize_embedded_metadata(&meta);
-    fs::write(&sidecar, &meta_bytes)
-        .map_err(|e| CompileError(format!("failed to write {}: {e}", sidecar.display())))?;
+    let temp_sidecar = sidecar.with_extension(format!("tmp-{}", std::process::id()));
+    let temp_output = output.with_extension(format!("tmp-{}", std::process::id()));
+    write_temp_synced(&meta_bytes, &temp_sidecar)?;
+    if let Err(err) = write_temp_synced(&bytes, &temp_output) {
+        let _ = fs::remove_file(&temp_sidecar);
+        return Err(err);
+    }
+    let mut permissions = fs::metadata(&temp_output)
+        .map_err(|e| CompileError(e.to_string()))?
+        .permissions();
+    permissions.set_mode(permissions.mode() | 0o111);
+    if let Err(e) = fs::set_permissions(&temp_output, permissions) {
+        let _ = fs::remove_file(&temp_sidecar);
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(e.to_string()));
+    }
+    if let Err(e) = fs::rename(&temp_sidecar, &sidecar) {
+        let _ = fs::remove_file(&temp_sidecar);
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(format!("failed to install {}: {e}", sidecar.display())));
+    }
+    fs::rename(&temp_output, output)
+        .map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
     Ok(())
 }
