@@ -534,18 +534,18 @@ fn elab_intrinsic_code(name: str) -> i32 {
   0 - 1
 }
 
-fn elab_intrinsic_names() -> [str; 12] {
-  ["len", "concat", "substring", "byte_string", "bytepack", "i32", "i64", "print", "read_file", "write_file", "arg", "arg_count"]
+fn elab_intrinsic_names() -> [str; 13] {
+  ["len", "concat", "substring", "byte_string", "bytepack", "i32", "i64", "print", "read_file", "write_file", "arg", "arg_count", "clock_monotonic_ns"]
 }
 
 fn elab_intrinsic_text(op: i32) -> str {
-  let names = ["Len", "Concat", "Substring", "ByteString", "Bytepack", "ToI32", "ToI64", "Print", "ReadFile", "WriteFile", "Arg", "ArgCount"];
+  let names = ["Len", "Concat", "Substring", "ByteString", "Bytepack", "ToI32", "ToI64", "Print", "ReadFile", "WriteFile", "Arg", "ArgCount", "ClockMonotonicNs"];
   names[op]
 }
 
 fn elab_intrinsic_ret(op: i32) -> TypeNode {
   if op == 0 || op == 5 || op == 11 { TypeNode::TI32 } else {
-  if op == 6 { TypeNode::TI64 } else {
+  if op == 6 || op == 12 { TypeNode::TI64 } else {
   if op == 7 || op == 9 { TypeNode::TUnit } else { TypeNode::TStr } } }
 }
 
