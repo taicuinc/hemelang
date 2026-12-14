@@ -344,7 +344,7 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "sys_is_err" {
                     return Ok(Type::Bool);
                 }
-                if name == "len" || name == "arg_count" || name == "sys_errno" || name == "sys_envp_count" || name == "str_find_byte" || name == "str_find" {
+                if name == "len" || name == "arg_count" || name == "sys_errno" || name == "sys_envp_count" || name == "str_find_byte" || name == "str_find" || name == "sys_ptr_read_byte" {
                     return Ok(Type::I32);
                 }
                 if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
@@ -362,13 +362,13 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "sys_atomic_add" || name == "sys_write_ptr" || name == "sys_ptr_read_i64" {
                     return Ok(Type::I64);
                 }
-                if name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_i64" {
+                if name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_str_range" || name == "sys_ptr_write_i64" {
                     return Ok(Type::Unit);
                 }
-                if name == "sys_mmap_shared" || name == "sys_mmap_private" {
+                if name == "sys_mmap_shared" || name == "sys_mmap_private" || name == "sys_mmap_file" || name == "sys_str_ptr" {
                     return Ok(Type::Ptr);
                 }
-                if name == "sys_exit" {
+                if name == "sys_exit" || name == "sys_sched_yield" {
                     return Ok(Type::Unit);
                 }
                 if name == "array" {
@@ -392,6 +392,7 @@ impl<'m> FunctionCompiler<'m> {
                     || name == "bytepack"
                     || name == "read_file"
                     || name == "read_file_at"
+                    || name == "sys_memory_str"
                 {
                     return Ok(Type::Str);
                 }
@@ -1615,6 +1616,16 @@ impl<'m> FunctionCompiler<'m> {
                         ));
                         return Ok((temp, Type::I64));
                     }
+                    "sys_ptr_read_byte" => {
+                        if args.len() != 2 { return err("sys_ptr_read_byte expects (address, offset)"); }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr { return err("sys_ptr_read_byte address must be ptr"); }
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i32 @heme_rt_sys_ptr_read_byte(i8* {}, i64 {})", address.0, offset.0));
+                        return Ok((temp, Type::I32));
+                    }
                     "sys_ptr_read_i64" => {
                         if args.len() != 2 { return err("sys_ptr_read_i64 expects (address, offset)"); }
                         let address = self.compile_expr(&args[0])?;
@@ -1662,6 +1673,21 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("call void @heme_rt_sys_ptr_write_str(i8* {}, i64 {}, i8* {})", address.0, offset.0, text.0));
                         return Ok(("void".to_string(), Type::Unit));
                     }
+                    "sys_ptr_write_str_range" => {
+                        if args.len() != 5 { return err("sys_ptr_write_str_range expects (address, offset, text, start, count)"); }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr { return err("sys_ptr_write_str_range address must be ptr"); }
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let text = self.compile_expr(&args[2])?;
+                        if text.1 != Type::Str { return err("sys_ptr_write_str_range text must be str"); }
+                        let start = self.compile_expr(&args[3])?;
+                        let start = self.compile_conversion(start, &Type::I32)?;
+                        let count = self.compile_expr(&args[4])?;
+                        let count = self.compile_conversion(count, &Type::I32)?;
+                        self.emit(format!("call void @heme_rt_sys_ptr_write_str_range(i8* {}, i64 {}, i8* {}, i32 {}, i32 {})", address.0, offset.0, text.0, start.0, count.0));
+                        return Ok(("void".to_string(), Type::Unit));
+                    }
                     "sys_write_ptr" => {
                         if args.len() != 4 {
                             return err("sys_write_ptr expects (fd, address, offset, count)");
@@ -1677,6 +1703,38 @@ impl<'m> FunctionCompiler<'m> {
                         let temp = self.fresh_temp();
                         self.emit(format!("{temp} = call i64 @heme_rt_sys_write_ptr(i32 {}, i8* {}, i64 {}, i64 {})", fd.0, address.0, offset.0, count.0));
                         return Ok((temp, Type::I64));
+                    }
+                    "sys_mmap_file" => {
+                        if args.len() != 3 { return err("sys_mmap_file expects (fd, offset, bytes)"); }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let bytes = self.compile_expr(&args[2])?;
+                        let bytes = self.compile_conversion(bytes, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i8* @heme_rt_sys_mmap_file(i32 {}, i64 {}, i64 {})", fd.0, offset.0, bytes.0));
+                        return Ok((temp, Type::Ptr));
+                    }
+                    "sys_str_ptr" => {
+                        if args.len() != 2 { return err("sys_str_ptr expects (text, offset)"); }
+                        let text = self.compile_expr(&args[0])?;
+                        if text.1 != Type::Str { return err("sys_str_ptr text must be str"); }
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i8* @heme_rt_sys_str_ptr(i8* {}, i32 {})", text.0, offset.0));
+                        return Ok((temp, Type::Ptr));
+                    }
+                    "sys_memory_str" => {
+                        if args.len() != 2 { return err("sys_memory_str expects (address, offset)"); }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr { return err("sys_memory_str address must be ptr"); }
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i8* @heme_rt_sys_memory_str(i8* {}, i64 {})", address.0, offset.0));
+                        return Ok((temp, Type::Str));
                     }
                     "sys_mmap_private" => {
                         if args.len() != 1 {
@@ -1711,6 +1769,11 @@ impl<'m> FunctionCompiler<'m> {
                         let temp = self.fresh_temp();
                         self.emit(format!("{temp} = call i64 @heme_rt_sys_atomic_add(i8* {}, i64 {})", address.0, delta.0));
                         return Ok((temp, Type::I64));
+                    }
+                    "sys_sched_yield" => {
+                        if !args.is_empty() { return err("sys_sched_yield expects no arguments"); }
+                        self.emit("call void @heme_rt_sys_sched_yield()".to_string());
+                        return Ok(("void".to_string(), Type::Unit));
                     }
                     "sys_exit" => {
                         if args.len() != 1 {
@@ -3637,12 +3700,18 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "sys_dup3"
             | "sys_fork"
             | "sys_exit"
+            | "sys_sched_yield"
             | "sys_mmap_shared"
             | "sys_mmap_private"
+            | "sys_mmap_file"
+            | "sys_memory_str"
+            | "sys_str_ptr"
             | "sys_ptr_write_byte"
             | "sys_ptr_read_i64"
+            | "sys_ptr_read_byte"
             | "sys_ptr_write_i64"
             | "sys_ptr_write_str"
+            | "sys_ptr_write_str_range"
             | "sys_write_ptr"
             | "sys_atomic_add"
             | "sys_execve"
@@ -4651,6 +4720,7 @@ equal:
 
 declare i16 @llvm.cttz.i16(i16, i1)
 declare i32 @llvm.cttz.i32(i32, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
 declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)
 
 define internal noalias i8* @heme_rt_alloc_string(i32 %len) {
@@ -4734,6 +4804,16 @@ entry:
   %leftlen = load i32, i32* %leftlenptr
   %rightlenptr = bitcast i8* %right to i32*
   %rightlen = load i32, i32* %rightlenptr
+  %leftempty = icmp eq i32 %leftlen, 0
+  br i1 %leftempty, label %returnright, label %checkright
+returnright:
+  ret i8* %right
+checkright:
+  %rightempty = icmp eq i32 %rightlen, 0
+  br i1 %rightempty, label %returnleft, label %copyboth
+returnleft:
+  ret i8* %left
+copyboth:
   %totallen = add i32 %leftlen, %rightlen
   %out = call i8* @heme_rt_alloc_string(i32 %totallen)
   %dst = getelementptr i8, i8* %out, i64 4
@@ -4817,6 +4897,41 @@ entry:
 
 
 @heme_rt_avx2_state = internal global i32 -1, align 4
+@heme_rt_avx512bw_state = internal global i32 -1, align 4
+
+
+define internal i32 @heme_rt_cpu_has_avx512bw() {
+entry:
+  %cached = load i32, i32* @heme_rt_avx512bw_state, align 4
+  %known = icmp sge i32 %cached, 0
+  br i1 %known, label %done, label %probe
+
+probe:
+  %maxleaf = call { i32, i32, i32, i32 } asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx}"(i32 0, i32 0)
+  %max = extractvalue { i32, i32, i32, i32 } %maxleaf, 0
+  %leaf = icmp sge i32 %max, 7
+  br i1 %leaf, label %features, label %savezero
+
+features:
+  %r = call { i32, i32, i32, i32 } asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx}"(i32 7, i32 0)
+  %ebx = extractvalue { i32, i32, i32, i32 } %r, 1
+  %fbit = and i32 %ebx, 65536
+  %bwbit = and i32 %ebx, 1073741824
+  %hasf = icmp ne i32 %fbit, 0
+  %hasbw = icmp ne i32 %bwbit, 0
+  %yes = and i1 %hasf, %hasbw
+  %value = zext i1 %yes to i32
+  store i32 %value, i32* @heme_rt_avx512bw_state, align 4
+  br label %done
+
+savezero:
+  store i32 0, i32* @heme_rt_avx512bw_state, align 4
+  br label %done
+
+done:
+  %final = phi i32 [ %cached, %entry ], [ %value, %features ], [ 0, %savezero ]
+  ret i32 %final
+}
 
 define internal i32 @heme_rt_cpu_has_avx2() {
 entry:
@@ -4885,7 +5000,7 @@ setup:
   %fv1 = shufflevector <32 x i8> %fv0, <32 x i8> undef, <32 x i32> zeroinitializer
   %lv0 = insertelement <32 x i8> undef, i8 %last8, i32 0
   %lv1 = shufflevector <32 x i8> %lv0, <32 x i8> undef, <32 x i32> zeroinitializer
-  %vecmax = sub i32 %space, 26
+  %vecmax = sub i32 %space, 31
   %canvec = icmp sle i32 %st0, %vecmax
   br i1 %canvec, label %vloop, label %scalar
 
@@ -4946,6 +5061,155 @@ notcand:
 
 vadvance:
   %nextpos = add i32 %pos, 32
+  %vmore = icmp sle i32 %nextpos, %vecmax
+  br i1 %vmore, label %vloop, label %scalar
+
+scalar:
+  %spos = phi i32 [ %st0, %setup ], [ %nextpos, %vadvance ]
+  br label %sloop
+
+sloop:
+  %sp = phi i32 [ %spos, %scalar ], [ %snext, %sfail ]
+  %sinrange = icmp sle i32 %sp, %space
+  br i1 %sinrange, label %scheckfirst, label %missret
+
+scheckfirst:
+  %sp64 = zext i32 %sp to i64
+  %shp = getelementptr i8, i8* %hdata, i64 %sp64
+  %shb = load i8, i8* %shp
+  %feq = icmp eq i8 %shb, %first8
+  br i1 %feq, label %sverify, label %sfail
+
+sverify:
+  %si = phi i32 [ 1, %scheckfirst ], [ %sinext, %snextbyte ]
+  %sicontinue = icmp slt i32 %si, %nlen
+  br i1 %sicontinue, label %sicmp, label %shit
+
+sicmp:
+  %sp64b = zext i32 %sp to i64
+  %si64 = zext i32 %si to i64
+  %sofs = add i64 %sp64b, %si64
+  %shp2 = getelementptr i8, i8* %hdata, i64 %sofs
+  %shb2 = load i8, i8* %shp2
+  %snp2 = getelementptr i8, i8* %ndata, i64 %si64
+  %snb2 = load i8, i8* %snp2
+  %seq = icmp eq i8 %shb2, %snb2
+  br i1 %seq, label %snextbyte, label %sfail
+
+snextbyte:
+  %sinext = add i32 %si, 1
+  br label %sverify
+
+shit:
+  ret i32 %sp
+
+sfail:
+  %snext = add i32 %sp, 1
+  br label %sloop
+
+missret:
+  ret i32 -1
+}
+
+
+define internal i32 @heme_rt_str_find_avx512bw(i8* %haystack, i8* %needle, i32 %start) "target-features"="+avx512f,+avx512bw" {
+entry:
+  %hp32 = bitcast i8* %haystack to i32*
+  %hlen = load i32, i32* %hp32
+  %np32 = bitcast i8* %needle to i32*
+  %nlen = load i32, i32* %np32
+  %hdata = getelementptr i8, i8* %haystack, i64 4
+  %ndata = getelementptr i8, i8* %needle, i64 4
+  %empty = icmp eq i32 %nlen, 0
+  br i1 %empty, label %emptycase, label %nonempty
+
+emptycase:
+  %startok = icmp sle i32 %start, %hlen
+  %er = select i1 %startok, i32 %start, i32 -1
+  ret i32 %er
+
+nonempty:
+  %stneg = icmp slt i32 %start, 0
+  %st0 = select i1 %stneg, i32 0, i32 %start
+  %space = sub i32 %hlen, %nlen
+  %possible = icmp sle i32 %st0, %space
+  br i1 %possible, label %setup, label %missret
+
+setup:
+  %nlasti = sub i32 %nlen, 1
+  %nlast64 = zext i32 %nlasti to i64
+  %firstptr = getelementptr i8, i8* %ndata, i64 0
+  %lastptr = getelementptr i8, i8* %ndata, i64 %nlast64
+  %first8 = load i8, i8* %firstptr
+  %last8 = load i8, i8* %lastptr
+  %f32 = zext i8 %first8 to i32
+  %l32 = zext i8 %last8 to i32
+  %fv0 = insertelement <64 x i8> undef, i8 %first8, i32 0
+  %fv1 = shufflevector <64 x i8> %fv0, <64 x i8> undef, <64 x i32> zeroinitializer
+  %lv0 = insertelement <64 x i8> undef, i8 %last8, i32 0
+  %lv1 = shufflevector <64 x i8> %lv0, <64 x i8> undef, <64 x i32> zeroinitializer
+  %vecmax = sub i32 %space, 63
+  %canvec = icmp sle i32 %st0, %vecmax
+  br i1 %canvec, label %vloop, label %scalar
+
+vloop:
+  %pos = phi i32 [ %st0, %setup ], [ %nextpos, %vadvance ]
+  %pos64 = zext i32 %pos to i64
+  %fp = getelementptr i8, i8* %hdata, i64 %pos64
+  %fpv = bitcast i8* %fp to <64 x i8>*
+  %fchunk = load <64 x i8>, <64 x i8>* %fpv, align 1
+  %lastbase32 = add i32 %pos, %nlasti
+  %lastbase = zext i32 %lastbase32 to i64
+  %lp = getelementptr i8, i8* %hdata, i64 %lastbase
+  %lpv = bitcast i8* %lp to <64 x i8>*
+  %lchunk = load <64 x i8>, <64 x i8>* %lpv, align 1
+  %fcmp = icmp eq <64 x i8> %fchunk, %fv1
+  %lcmp = icmp eq <64 x i8> %lchunk, %lv1
+  %fbits = bitcast <64 x i1> %fcmp to i64
+  %lbits = bitcast <64 x i1> %lcmp to i64
+  %bits = and i64 %fbits, %lbits
+  %hasbits = icmp ne i64 %bits, 0
+  br i1 %hasbits, label %bitloop, label %vadvance
+
+bitloop:
+  %curbits = phi i64 [ %bits, %vloop ], [ %clearbits, %notcand ]
+  %bit64 = call i64 @llvm.cttz.i64(i64 %curbits, i1 false)
+  %bit = trunc i64 %bit64 to i32
+  %cand = add i32 %pos, %bit
+  %candvalid = icmp sle i32 %cand, %space
+  br i1 %candvalid, label %verify, label %notcand
+
+verify:
+  %vi = phi i32 [ 0, %bitloop ], [ %vinext, %vnextbyte ]
+  %vcontinue = icmp slt i32 %vi, %nlen
+  br i1 %vcontinue, label %vcmp, label %vdone
+
+vcmp:
+  %cand64a = zext i32 %cand to i64
+  %vi64 = zext i32 %vi to i64
+  %hbo = add i64 %cand64a, %vi64
+  %hbp = getelementptr i8, i8* %hdata, i64 %hbo
+  %hb = load i8, i8* %hbp
+  %nbp = getelementptr i8, i8* %ndata, i64 %vi64
+  %nb = load i8, i8* %nbp
+  %beq = icmp eq i8 %hb, %nb
+  br i1 %beq, label %vnextbyte, label %notcand
+
+vnextbyte:
+  %vinext = add i32 %vi, 1
+  br label %verify
+
+vdone:
+  ret i32 %cand
+
+notcand:
+  %minusone = sub i64 %curbits, 1
+  %clearbits = and i64 %curbits, %minusone
+  %morebits = icmp ne i64 %clearbits, 0
+  br i1 %morebits, label %bitloop, label %vadvance
+
+vadvance:
+  %nextpos = add i32 %pos, 64
   %vmore = icmp sle i32 %nextpos, %vecmax
   br i1 %vmore, label %vloop, label %scalar
 
@@ -5058,6 +5322,13 @@ miss:
 
 define internal i32 @heme_rt_str_find(i8* %haystack, i8* %needle, i32 %start) {
 entry:
+  %avx512 = call i32 @heme_rt_cpu_has_avx512bw()
+  %yes512 = icmp eq i32 %avx512, 1
+  br i1 %yes512, label %useavx512, label %checkavx
+useavx512:
+  %r512 = call i32 @heme_rt_str_find_avx512bw(i8* %haystack, i8* %needle, i32 %start)
+  ret i32 %r512
+checkavx:
   %avx = call i32 @heme_rt_cpu_has_avx2()
   %yes = icmp eq i32 %avx, 1
   br i1 %yes, label %useavx, label %usescalar
@@ -6340,7 +6611,7 @@ define internal i64 @heme_rt_sys_ptr_read_i64(i8* %address, i64 %offset) {
 entry:
   %dst = getelementptr i8, i8* %address, i64 %offset
   %cell = bitcast i8* %dst to i64*
-  %value = load i64, i64* %cell
+  %value = load volatile i64, i64* %cell
   ret i64 %value
 }
 
@@ -6348,15 +6619,23 @@ define internal void @heme_rt_sys_ptr_write_i64(i8* %address, i64 %offset, i64 %
 entry:
   %dst = getelementptr i8, i8* %address, i64 %offset
   %cell = bitcast i8* %dst to i64*
-  store i64 %value, i64* %cell
+  store volatile i64 %value, i64* %cell
   ret void
+}
+
+define internal i32 @heme_rt_sys_ptr_read_byte(i8* %address, i64 %offset) {
+entry:
+  %src = getelementptr i8, i8* %address, i64 %offset
+  %byte = load volatile i8, i8* %src
+  %out = zext i8 %byte to i32
+  ret i32 %out
 }
 
 define internal void @heme_rt_sys_ptr_write_byte(i8* %address, i64 %offset, i32 %byte) {
 entry:
   %dst = getelementptr i8, i8* %address, i64 %offset
   %byte8 = trunc i32 %byte to i8
-  store i8 %byte8, i8* %dst
+  store volatile i8 %byte8, i8* %dst
   ret void
 }
 
@@ -6371,6 +6650,17 @@ entry:
   ret void
 }
 
+define internal void @heme_rt_sys_ptr_write_str_range(i8* %address, i64 %offset, i8* %text, i32 %start, i32 %count) {
+entry:
+  %dst = getelementptr i8, i8* %address, i64 %offset
+  %start64 = zext i32 %start to i64
+  %srcbase = getelementptr i8, i8* %text, i64 4
+  %src = getelementptr i8, i8* %srcbase, i64 %start64
+  %count64 = zext i32 %count to i64
+  call void @llvm.memcpy.p0i8.p0i8.i64(i8* %dst, i8* %src, i64 %count64, i1 false)
+  ret void
+}
+
 define internal i64 @heme_rt_sys_write_ptr(i32 %fd, i8* %address, i64 %offset, i64 %count) {
 entry:
   %fd64 = sext i32 %fd to i64
@@ -6380,10 +6670,39 @@ entry:
   ret i64 %rc
 }
 
+define internal i8* @heme_rt_sys_mmap_file(i32 %fd, i64 %offset, i64 %bytes) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %rc = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %bytes, i64 3, i64 2, i64 %fd64, i64 %offset)
+  %bad = icmp uge i64 %rc, -4095
+  %map = inttoptr i64 %rc to i8*
+  %out = select i1 %bad, i8* null, i8* %map
+  ret i8* %out
+}
+
+define internal i8* @heme_rt_sys_str_ptr(i8* %text, i32 %offset) {
+entry:
+  %base = getelementptr i8, i8* %text, i64 4
+  %offset64 = zext i32 %offset to i64
+  %out = getelementptr i8, i8* %base, i64 %offset64
+  ret i8* %out
+}
+
+define internal i8* @heme_rt_sys_memory_str(i8* %address, i64 %offset) {
+entry:
+  %out = getelementptr i8, i8* %address, i64 %offset
+  ret i8* %out
+}
+
 define internal i8* @heme_rt_sys_mmap_private(i64 %bytes) {
 entry:
   %rc = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %bytes, i64 3, i64 34, i64 -1, i64 0)
   %bad = icmp uge i64 %rc, -4095
+  br i1 %bad, label %ret, label %advise
+advise:
+  %madv = call i64 @heme_rt_syscall(i64 28, i64 %rc, i64 %bytes, i64 14, i64 0, i64 0, i64 0)
+  br label %ret
+ret:
   %map = inttoptr i64 %rc to i8*
   %out = select i1 %bad, i8* null, i8* %map
   ret i8* %out
@@ -6393,6 +6712,11 @@ define internal i8* @heme_rt_sys_mmap_shared(i64 %bytes) {
 entry:
   %rc = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %bytes, i64 3, i64 33, i64 -1, i64 0)
   %bad = icmp uge i64 %rc, -4095
+  br i1 %bad, label %ret, label %advise
+advise:
+  %madv = call i64 @heme_rt_syscall(i64 28, i64 %rc, i64 %bytes, i64 14, i64 0, i64 0, i64 0)
+  br label %ret
+ret:
   %map = inttoptr i64 %rc to i8*
   %out = select i1 %bad, i8* null, i8* %map
   ret i8* %out
@@ -6403,6 +6727,12 @@ entry:
   %cell = bitcast i8* %address to i64*
   %old = atomicrmw add i64* %cell, i64 %delta seq_cst
   ret i64 %old
+}
+
+define internal void @heme_rt_sys_sched_yield() {
+entry:
+  %rc = call i64 @heme_rt_syscall(i64 24, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)
+  ret void
 }
 
 define internal void @heme_rt_sys_exit(i32 %status) noreturn {

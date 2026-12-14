@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare hgrep with other fixed-string grep implementations on a directory tree.
 
-Usage: python3 scripts/bench_hgrep.py CORPUS HGREP [BGREP]
+Usage: python3 scripts/bench_hgrep.py CORPUS HGREP [BGREP [BIGFILE]]
 Output correctness is checked before timing. Timings are interleaved wall-clock
 milliseconds with stdout redirected to /dev/null.
 """
@@ -15,7 +15,7 @@ import time
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("usage: bench_hgrep.py CORPUS HGREP [BGREP]", file=sys.stderr)
+        print("usage: bench_hgrep.py CORPUS HGREP [BGREP [BIGFILE]]", file=sys.stderr)
         return 2
     corpus, heme = sys.argv[1], sys.argv[2]
     tools = [("heme", heme), ("rg", "rg")]
@@ -26,9 +26,15 @@ def main() -> int:
         ("files", ["--files", corpus]),
         ("files-with-matches", ["-l", "fn ", corpus]),
         ("count", ["-c", "fn ", corpus]),
-        ("print-rare", ["unlikelyneedlexyz", corpus]),
-        ("print-common", ["fn ", corpus]),
+        ("tree-scan-no-match", ["unlikelyneedlexyz", corpus]),
+        ("tree-print-common", ["fn ", corpus]),
     ]
+    if len(sys.argv) > 4:
+        bigfile = sys.argv[4]
+        cases.extend([
+            ("big-scan-no-match", ["unlikelyneedlexyz", bigfile]),
+            ("big-print-common", ["zzz", bigfile]),
+        ])
 
     failed = False
     for case_name, args in cases:
@@ -43,11 +49,16 @@ def main() -> int:
         if len(set(counts.values())) != 1:
             print("ERROR: exit status or output shape differs", file=sys.stderr)
             failed = True
-        baseline_name, baseline = next(iter(outputs.items()))
+        baseline_name, baseline = "rg", outputs["rg"]
         for name, output in outputs.items():
-            if name != baseline_name and sorted(output.splitlines()) != sorted(baseline.splitlines()):
-                print(f"ERROR: {name} output lines differ from {baseline_name}", file=sys.stderr)
-                failed = True
+            if name != baseline_name:
+                if case_name.startswith("big-"):
+                    same_output = output == baseline
+                else:
+                    same_output = sorted(output.splitlines()) == sorted(baseline.splitlines())
+                if not same_output:
+                    print(f"ERROR: {name} output lines differ from {baseline_name}", file=sys.stderr)
+                    failed = True
 
         timings = {name: [] for name, _ in tools}
         for _ in range(7):

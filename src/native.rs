@@ -1755,11 +1755,11 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_ptr_read_i64"
             {
                 Type::I64
-            } else if name == "sys_mmap_shared" || name == "sys_mmap_private" {
+            } else if name == "sys_mmap_shared" || name == "sys_mmap_private" || name == "sys_mmap_file" || name == "sys_str_ptr" {
                 Type::Ptr
-            } else if name == "sys_exit" || name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_i64" {
+            } else if name == "sys_exit" || name == "sys_sched_yield" || name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_str_range" || name == "sys_ptr_write_i64" {
                 Type::Unit
-            } else if name == "sys_envp_count" {
+            } else if name == "sys_envp_count" || name == "sys_ptr_read_byte" {
                 Type::I32
             } else if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
                 sys_bytes_result_type()
@@ -1769,7 +1769,7 @@ impl<'a> FunctionEmitter<'a> {
                 sys_pipe_result_type()
             } else if name == "sys_wait4" {
                 sys_wait_result_type()
-            } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" || name == "sys_envp" || name == "read_file_at" {
+            } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" || name == "sys_envp" || name == "read_file_at" || name == "sys_memory_str" {
                 Type::Str
             } else {
                 self.signatures[name].result.clone()
@@ -4560,6 +4560,12 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(hit_done_patch, done);
     }
 
+    fn emit_sys_ptr_read_byte(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // address
+        self.emit(b"\x48\x01\xd0"); // add rax,rdx
+        self.emit(b"\x0f\xb6\x00"); // movzx eax,byte [rax]
+    }
+
     fn emit_sys_ptr_read_i64(&mut self) {
         self.emit_pop_reg(Reg::Rdx); // address
         self.emit(b"\x48\x8b\x04\x02"); // mov rax,[rdx+rax]
@@ -4597,6 +4603,21 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x31\xc0"); // xor eax,eax (unit)
     }
 
+    fn emit_sys_ptr_write_str_range(&mut self) {
+        // stack: [address, offset, text, start]; rax=count.
+        self.emit_pop_reg(Reg::R8); // start
+        self.emit_pop_reg(Reg::R9); // text
+        self.emit_pop_reg(Reg::Rdx); // offset
+        self.emit_pop_reg(Reg::Rcx); // address
+        self.emit(b"\x48\x8d\x3c\x11"); // lea rdi,[rcx+rdx] (dst)
+        self.emit_alu_rr(AluOp::Add, Reg::R9, Reg::R8, true); // text + start
+        self.emit_alu_r_imm(AluOp::Add, Reg::R9, 4, true); // string data
+        self.emit_mov_rr(Reg::Rsi, Reg::R9, true);
+        self.emit(b"\x48\x89\xc1"); // mov rcx,rax (count)
+        self.emit(b"\xf3\xa4"); // rep movsb
+        self.emit(b"\x31\xc0"); // xor eax,eax (unit)
+    }
+
     fn emit_sys_write_ptr(&mut self) {
         self.emit_pop_reg(Reg::R8); // offset
         self.emit_pop_reg(Reg::R9); // address
@@ -4604,6 +4625,28 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4b\x8d\x34\x08"); // lea rsi,[r8+r9]
         self.emit(b"\x48\x89\xc2"); // mov rdx,rax (count)
         self.emit_syscall_once(1);
+    }
+
+    fn emit_sys_mmap_file(&mut self) {
+        // stack: [fd, offset]; rax=bytes. mmap(NULL,bytes,RW,PRIVATE,fd,offset)
+        self.emit_pop_reg(Reg::R9); // offset
+        self.emit_pop_reg(Reg::R8); // fd
+        self.emit_mov_rr(Reg::Rsi, Reg::Rax, true); // bytes
+        self.emit(b"\x31\xff"); // xor edi,edi
+        self.emit(b"\xba\x03\x00\x00\x00"); // mov edx,3 (PROT_READ|PROT_WRITE)
+        self.emit(b"\x41\xba\x02\x00\x00\x00"); // mov r10d,2 (MAP_PRIVATE)
+        self.emit_syscall_once(9);
+    }
+
+    fn emit_sys_str_ptr(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // text
+        self.emit(b"\x48\x01\xd0"); // add rax,rdx
+        self.emit(b"\x48\x83\xc0\x04"); // add rax,4
+    }
+
+    fn emit_sys_memory_str(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // address
+        self.emit(b"\x48\x01\xd0"); // add rax,rdx
     }
 
     fn emit_sys_mmap_flags(&mut self, flags: i32) {
@@ -6246,6 +6289,12 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_sys_dup3();
                     return Ok(());
                 }
+                if name == "sys_sched_yield" {
+                    if !args.is_empty() { return err("native sys_sched_yield expects no arguments"); }
+                    self.emit_syscall_once(24);
+                    self.emit(b"\x31\xc0"); // xor eax,eax (unit)
+                    return Ok(());
+                }
                 if name == "sys_exit" {
                     if args.len() != 1 {
                         return err("native sys_exit expects 1 argument");
@@ -6396,6 +6445,32 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_read_file_at();
                     return Ok(());
                 }
+                if name == "sys_mmap_file" {
+                    if args.len() != 3 { return err("native sys_mmap_file expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_mmap_file();
+                    return Ok(());
+                }
+                if name == "sys_str_ptr" {
+                    if args.len() != 2 { return err("native sys_str_ptr expects 2 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_str_ptr();
+                    return Ok(());
+                }
+                if name == "sys_memory_str" {
+                    if args.len() != 2 { return err("native sys_memory_str expects 2 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_memory_str();
+                    return Ok(());
+                }
                 if name == "sys_mmap_shared" || name == "sys_mmap_private" {
                     if args.len() != 1 { return err("native sys_mmap expects 1 argument"); }
                     self.encode_expr(&args[0])?;
@@ -6408,6 +6483,14 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
                     self.emit_sys_atomic_add();
+                    return Ok(());
+                }
+                if name == "sys_ptr_read_byte" {
+                    if args.len() != 2 { return err("native sys_ptr_read_byte expects 2 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_ptr_read_byte();
                     return Ok(());
                 }
                 if name == "sys_ptr_read_i64" {
@@ -6436,6 +6519,20 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[2])?;
                     self.emit_sys_ptr_write_byte();
+                    return Ok(());
+                }
+                if name == "sys_ptr_write_str_range" {
+                    if args.len() != 5 { return err("native sys_ptr_write_str_range expects 5 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[3])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[4])?;
+                    self.emit_sys_ptr_write_str_range();
                     return Ok(());
                 }
                 if name == "sys_ptr_write_str" {
