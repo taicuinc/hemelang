@@ -1,0 +1,143 @@
+import "lib/cli";
+
+fn hgrep_contains(haystack: str, needle: str) -> bool {
+  if len(needle) == 0 {
+    true
+  } else {
+    let mut found = false;
+    let mut start = 0;
+    while !found && start + len(needle) <= len(haystack) {
+      let mut offset = 0;
+      let mut same = true;
+      while same && offset < len(needle) {
+        if haystack[start + offset] != needle[offset] {
+          same = false;
+        } else {};
+        offset = offset + 1;
+      }
+      if same {
+        found = true;
+      } else {
+        start = start + 1;
+      };
+    }
+    found
+  }
+}
+
+fn hgrep_emit_if_match(line: str, needle: str) -> i32 with fs {
+  if hgrep_contains(line, needle) {
+    let write_errno = cli_write_stdout(concat(line, "\n"));
+    if write_errno == 0 { 1 } else { 0 - write_errno }
+  } else {
+    0
+  }
+}
+
+fn hgrep_stream(fd: i32, needle: str) -> { errno: i32, matched: bool } with fs {
+  let mut done = false;
+  let mut errno = 0;
+  let mut matched = false;
+  let mut line = "";
+  while !done {
+    let chunk = sys_read(fd, 8192);
+    if chunk.errno != 0 {
+      errno = chunk.errno;
+      done = true;
+    } else {
+      if len(chunk.data) == 0 {
+        done = true;
+      } else {
+        let mut index = 0;
+        let mut segment_start = 0;
+        while index < len(chunk.data) {
+          if chunk.data[index] == 10 {
+            if index > segment_start {
+              line = concat(line, substring(chunk.data, segment_start, index - segment_start));
+            } else {};
+            let emitted = hgrep_emit_if_match(line, needle);
+            if emitted > 0 {
+              matched = true;
+            } else {};
+            if emitted < 0 {
+              errno = 0 - emitted;
+              done = true;
+              break;
+            } else {};
+            line = "";
+            index = index + 1;
+            segment_start = index;
+          } else {
+            index = index + 1;
+          };
+        }
+        if segment_start < len(chunk.data) {
+          line = concat(line, substring(chunk.data, segment_start, len(chunk.data) - segment_start));
+        } else {};
+      };
+    };
+  }
+  if errno == 0 && len(line) > 0 {
+    let emitted = hgrep_emit_if_match(line, needle);
+    if emitted > 0 {
+      matched = true;
+    } else {};
+    if emitted < 0 {
+      errno = 0 - emitted;
+    } else {};
+  } else {};
+  { errno: errno, matched: matched }
+}
+
+fn hgrep_file(path: str, needle: str) -> { errno: i32, matched: bool } with fs {
+  let fd_result = cli_open_input(path);
+  if sys_is_err(fd_result) {
+    cli_report_error("hgrep", path, sys_errno(fd_result));
+    { errno: sys_errno(fd_result), matched: false }
+  } else {
+    let fd = i32(fd_result);
+    let result = hgrep_stream(fd, needle);
+    cli_close_input(fd);
+    if result.errno != 0 {
+      cli_report_error("hgrep", path, result.errno);
+    } else {};
+    result
+  }
+}
+
+fn hgrep_write_usage() -> unit with fs {
+  let _ = cli_write_stderr("usage: hgrep FIXED_STRING [FILE...]\n");
+}
+
+fn main() -> i32 with args, fs {
+  if arg_count() < 2 {
+    hgrep_write_usage();
+    2
+  } else {
+    let needle = arg(1);
+    let mut matched = false;
+    let mut had_error = false;
+    if arg_count() == 2 {
+      let result = hgrep_file("-", needle);
+      matched = result.matched;
+      had_error = result.errno != 0;
+    } else {
+      let mut index = 2;
+      while index < arg_count() {
+        let result = hgrep_file(arg(index), needle);
+        if result.matched {
+          matched = true;
+        } else {};
+        if result.errno != 0 {
+          had_error = true;
+        } else {};
+        index = index + 1;
+      }
+    };
+    if had_error {
+      2
+    } else {
+      if matched { 0 } else { 1 }
+    }
+  }
+}

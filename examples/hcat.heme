@@ -1,0 +1,55 @@
+import "lib/cli";
+
+fn hcat_stream(fd: i32) -> i32 with fs {
+  let mut done = false;
+  let mut status = 0;
+  while !done {
+    let chunk = sys_read(fd, 8192);
+    if chunk.errno != 0 {
+      let _ = cli_write_stderr(concat(concat("hcat: read failed: errno ", cli_int_to_string(chunk.errno)), "\n"));
+      status = 1;
+      done = true;
+    } else {
+      if len(chunk.data) == 0 {
+        done = true;
+      } else {
+        let write_errno = cli_write_stdout(chunk.data);
+        if write_errno != 0 {
+          let _ = cli_write_stderr(concat(concat("hcat: write failed: errno ", cli_int_to_string(write_errno)), "\n"));
+          status = 1;
+          done = true;
+        } else {};
+      };
+    };
+  }
+  status
+}
+
+fn hcat_file(path: str) -> i32 with fs {
+  let fd_result = cli_open_input(path);
+  if sys_is_err(fd_result) {
+    cli_report_error("hcat", path, sys_errno(fd_result));
+    1
+  } else {
+    let fd = i32(fd_result);
+    let status = hcat_stream(fd);
+    cli_close_input(fd);
+    status
+  }
+}
+
+fn main() -> i32 with args, fs {
+  if arg_count() < 2 {
+    hcat_file("-")
+  } else {
+    let mut status = 0;
+    let mut index = 1;
+    while index < arg_count() {
+      if hcat_file(arg(index)) != 0 {
+        status = 1;
+      } else {};
+      index = index + 1;
+    }
+    status
+  }
+}
