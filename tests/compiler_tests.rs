@@ -2235,7 +2235,7 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     assert_eq!(status.code(), Some(0));
     let emitted = run_executable(&output);
     assert_eq!(emitted.code(), Some(42));
-    assert_eq!(fs::metadata(&output).unwrap().len(), 179);
+    assert_eq!(fs::metadata(&output).unwrap().len(), 291);
 
     for (source, expected) in [
         ("fn main() -> i32 { 40 + 2 }\n", 42),
@@ -2334,6 +2334,203 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
     let _ = fs::remove_file(&stage1);
     let _ = fs::remove_file(&input);
     let _ = fs::remove_file(&output);
+}
+
+#[test]
+fn self_hosted_native_backend_emits_wx_elf_segments_and_fixed_point() {
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
+
+    fn assert_wx_elf_layout(elf: &[u8], expect_rodata: bool, expected_rodata_needle: Option<&[u8]>) {
+        let (e_entry, phdrs) = parse_elf64_phdrs(elf);
+        for p in &phdrs {
+            assert_ne!(
+                p.p_flags & (PF_W | PF_X),
+                PF_W | PF_X,
+                "W^X violated: p_type=0x{:x} p_flags=0x{:x}",
+                p.p_type,
+                p.p_flags
+            );
+        }
+        let gnu_stack = phdrs
+            .iter()
+            .find(|p| p.p_type == PT_GNU_STACK)
+            .expect("expected PT_GNU_STACK program header");
+        assert_eq!(gnu_stack.p_flags, PF_R | PF_W, "PT_GNU_STACK must be non-executable RW");
+
+        let loads: Vec<&Elf64Phdr> = phdrs.iter().filter(|p| p.p_type == PT_LOAD).collect();
+        if expect_rodata {
+            assert_eq!(loads.len(), 3, "expected RX text, R rodata, and RW data/heap PT_LOAD segments");
+            assert_eq!(loads[0].p_flags, PF_R | PF_X);
+            assert_eq!(loads[1].p_flags, PF_R);
+            assert_eq!(loads[2].p_flags, PF_R | PF_W);
+            assert_eq!(loads[1].p_vaddr, 0x00e0_0000);
+            assert!(loads[1].p_filesz > 0 && loads[1].p_filesz == loads[1].p_memsz);
+            if let Some(needle) = expected_rodata_needle {
+                let start = loads[1].p_offset as usize;
+                let end = (loads[1].p_offset + loads[1].p_filesz) as usize;
+                assert!(
+                    elf[start..end].windows(needle.len()).any(|w| w == needle),
+                    "expected string literal in R rodata PT_LOAD segment"
+                );
+            }
+        } else {
+            assert_eq!(loads.len(), 2, "program without strings should omit empty rodata segment");
+            assert_eq!(loads[0].p_flags, PF_R | PF_X);
+            assert_eq!(loads[1].p_flags, PF_R | PF_W);
+        }
+
+        let text_load = loads[0];
+        let rw_load = loads[loads.len() - 1];
+        assert_eq!(text_load.p_offset, 0);
+        assert_eq!(text_load.p_vaddr, 0x0040_0000);
+        assert_eq!(text_load.p_filesz, text_load.p_memsz);
+        assert!(
+            e_entry >= text_load.p_vaddr && e_entry < text_load.p_vaddr + text_load.p_memsz,
+            "entry point 0x{e_entry:x} outside RX text segment"
+        );
+        assert_eq!(rw_load.p_vaddr, 0x0100_0000, "runtime data/heap base must remain 0x01000000");
+        assert_eq!(rw_load.p_filesz, 0, "RW data/heap segment must be zero-filled");
+        assert!(rw_load.p_memsz >= 1024 * 1024 * 1024, "RW data/heap segment must reserve >= 1 GiB");
+
+        let mut prev_end_page = 0u64;
+        for load in &loads {
+            assert_eq!(load.p_align, 0x1000);
+            assert_eq!(load.p_offset % load.p_align, load.p_vaddr % load.p_align);
+            assert!(load.p_vaddr >= prev_end_page, "PT_LOAD segments must not overlap pages");
+            prev_end_page = (load.p_vaddr + load.p_memsz + 0xfff) & !0xfff;
+        }
+    }
+
+    let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&driver).unwrap();
+    let stage1 = temp_path("selfhost-wx-stage1");
+    write_native_executable(&driver, &stage1).unwrap();
+
+    let stage2 = temp_path("selfhost-wx-stage2");
+    assert_eq!(
+        run_executable_with_args(
+            &stage1,
+            &[
+                std::ffi::OsStr::new("selfhost/compiler_driver.heme"),
+                stage2.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+    let stage3 = temp_path("selfhost-wx-stage3");
+    assert_eq!(
+        run_executable_with_args(
+            &stage2,
+            &[
+                std::ffi::OsStr::new("selfhost/compiler_driver.heme"),
+                stage3.as_os_str(),
+            ],
+        )
+        .code(),
+        Some(0)
+    );
+
+    let stage2_bytes = fs::read(&stage2).unwrap();
+    let stage3_bytes = fs::read(&stage3).unwrap();
+    assert_eq!(stage2_bytes, stage3_bytes, "W^X stage2 and stage3 must be byte-identical");
+    assert_wx_elf_layout(&stage2_bytes, true, Some(b"usage: heme-stage1"));
+
+    if let Ok(readelf) = Command::new("readelf").arg("-lW").arg(&stage2).output() {
+        assert!(readelf.status.success());
+        let text = String::from_utf8_lossy(&readelf.stdout);
+        assert!(!text.contains("RWE"), "readelf reported RWX segment in stage2:\n{text}");
+        let load_lines: Vec<&str> = text.lines().filter(|l| l.trim_start().starts_with("LOAD")).collect();
+        assert_eq!(load_lines.len(), 3, "unexpected readelf LOAD lines for stage2:\n{text}");
+        assert!(load_lines[0].contains(" R E "), "expected RX text segment:\n{text}");
+        assert!(load_lines[1].contains(" R   "), "expected R rodata segment:\n{text}");
+        assert!(load_lines[2].contains(" RW  "), "expected RW data/heap segment:\n{text}");
+        assert!(
+            text.lines().any(|l| l.trim_start().starts_with("GNU_STACK") && l.contains(" RW ")),
+            "expected non-executable GNU_STACK in stage2:\n{text}"
+        );
+    }
+
+    let io_src = temp_path("selfhost-wx-io.heme");
+    let io_bin = temp_path("selfhost-wx-io-bin");
+    let io_file = temp_path("selfhost-wx-io-out.txt");
+    let io_program = format!(
+        r#"
+enum Boxed {{
+  Empty,
+  Pair({{ tag: str, total: i32 }})
+}}
+
+fn fib(n: i32) -> i32 {{
+  if n < 2 {{ n }} else {{ fib(n - 1) + fib(n - 2) }}
+}}
+
+fn main() -> i32 with console, args, fs {{
+  let mut xs = array(3, 10);
+  xs[2] = fib(7);
+  let b = Boxed::Pair({{ tag: concat("selfhost-rodata-", arg(1)), total: xs[0] + xs[1] + xs[2] }});
+  let out_msg = match b {{
+    Boxed::Empty => {{ "empty" }}
+    Boxed::Pair(p) => {{ p.tag }}
+  }};
+  let score = match b {{
+    Boxed::Empty => {{ 0 }}
+    Boxed::Pair(p) => {{ p.total }}
+  }};
+  write_file("{}", out_msg);
+  print(read_file("{}"));
+  print("\n");
+  print(read_file("/proc/self/maps"));
+  score
+}}
+"#,
+        io_file.display(),
+        io_file.display()
+    );
+    fs::write(&io_src, io_program).unwrap();
+    assert_eq!(
+        run_executable_with_args(&stage3, &[io_src.as_os_str(), io_bin.as_os_str()]).code(),
+        Some(0)
+    );
+    let io_bytes = fs::read(&io_bin).unwrap();
+    assert_wx_elf_layout(&io_bytes, true, Some(b"selfhost-rodata-"));
+
+    let io_exec = Command::new(&io_bin).arg("wx-ok").output().unwrap();
+    assert_eq!(io_exec.status.code(), Some(33));
+    let io_stdout = String::from_utf8_lossy(&io_exec.stdout);
+    assert!(io_stdout.starts_with("selfhost-rodata-wx-ok\n"), "unexpected stdout: {io_stdout}");
+    assert!(io_stdout.contains("00400000-") && io_stdout.contains(" r-xp "), "expected r-xp text VMA:\n{io_stdout}");
+    assert!(io_stdout.contains("00e00000-") && io_stdout.contains(" r--p "), "expected r--p rodata VMA:\n{io_stdout}");
+    assert!(io_stdout.contains("01000000-") && io_stdout.contains(" rw-p "), "expected rw-p data/heap VMA:\n{io_stdout}");
+    assert!(!io_stdout.contains("rwxp"), "process had an rwxp VMA:\n{io_stdout}");
+
+    let pure_src = temp_path("selfhost-wx-pure.heme");
+    let pure_bin = temp_path("selfhost-wx-pure-bin");
+    fs::write(
+        &pure_src,
+        "fn fib(n: i32) -> i32 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfn main() -> i32 { fib(10) }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_executable_with_args(&stage3, &[pure_src.as_os_str(), pure_bin.as_os_str()]).code(),
+        Some(0)
+    );
+    let pure_bytes = fs::read(&pure_bin).unwrap();
+    assert_wx_elf_layout(&pure_bytes, false, None);
+    assert_eq!(run_executable(&pure_bin).code(), Some(55));
+
+    let _ = fs::remove_file(&stage1);
+    let _ = fs::remove_file(&stage2);
+    let _ = fs::remove_file(&stage3);
+    let _ = fs::remove_file(&io_src);
+    let _ = fs::remove_file(&io_bin);
+    let _ = fs::remove_file(&io_file);
+    let _ = fs::remove_file(&pure_src);
+    let _ = fs::remove_file(&pure_bin);
 }
 
 #[test]
@@ -2463,6 +2660,7 @@ fn run_wasm_main(wasm: &[u8]) -> WasmRun {
     linker.func_wrap("env", "write_file", |_: i32, _: i32| {}).unwrap();
     linker.func_wrap("env", "arg_count", || -> i32 { 0 }).unwrap();
     linker.func_wrap("env", "arg", |_: i32| -> i32 { 0 }).unwrap();
+    linker.func_wrap("env", "clock_monotonic_ns", || -> i64 { 1_000_000_000 }).unwrap();
     let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
     let main = instance.get_func(&store, "main").unwrap();
     let result_ty = main.ty(&store).results()[0];
@@ -2590,10 +2788,12 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     write_native_executable(&load_module(&input).unwrap(), &native).unwrap();
     assert_eq!(run_executable(&native).code(), Some(42));
 
-    fs::write(&input, "fn main() -> i32 { len(\"hi\") }\n").unwrap();
-    let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W1: unsupported"));
+    fs::write(&input, "fn main() -> i32 { let r = { v: 2 }; r.v }\n").unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(run_wasm_main(&tir), WasmRun::Value(2));
     fs::write(&input, "fn main() -> i32 { true }\n").unwrap();
     let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -2652,6 +2852,716 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
 
     for path in [&tir_stage, &old_stage, &tir_out, &old_out, &native, &input, &stage1, &stage1_tir] {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    let tir_stage = temp_path("tir-wasm-data-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let old_stage = temp_path("tir-wasm-data-old-stage");
+    write_native_executable(&load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(), &old_stage).unwrap();
+
+    let examples = [
+        "allocated-array",
+        "args",
+        "arrays",
+        "effects-preview",
+        "hello",
+        "i64-array-init",
+        "int-to-string",
+        "returned-array-index",
+        "slices",
+        "strings",
+        "substring",
+    ];
+    let mut programs: Vec<PathBuf> = examples.iter().map(|name| PathBuf::from(format!("examples/{name}.heme"))).collect();
+    for dir in ["selfhost/testdata/tir-wasm-data", "selfhost/testdata/tir-wasm-data/traps"] {
+        let mut fixtures: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "heme"))
+            .collect();
+        fixtures.sort();
+        programs.extend(fixtures);
+    }
+    assert_eq!(programs.len(), examples.len() + 3 + 5);
+
+    let tir_out = temp_path("tir-wasm-data-new.wasm");
+    let old_out = temp_path("tir-wasm-data-old.wasm");
+    let native = temp_path("tir-wasm-data-native");
+    let mut traps = Vec::new();
+    let mut old_mismatches = Vec::new();
+    for program in &programs {
+        let name = program.display();
+        let file = program.file_name().unwrap().to_string_lossy().into_owned();
+        let output = Command::new(&tir_stage).arg(program).arg(&tir_out).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{name}: TIR-WASM invalid: {e}"));
+
+        let module = load_module(program).unwrap();
+        let bootstrap = compile_wasm(&module).unwrap();
+        wasmparser::Validator::new().validate_all(&bootstrap).unwrap_or_else(|e| panic!("{name}: bootstrap WASM invalid: {e}"));
+        let expected = run_wasm_main(&bootstrap);
+        assert_eq!(run_wasm_main(&tir), expected, "{name}: TIR-WASM vs bootstrap WASM");
+
+        let status = Command::new(&old_stage).arg(program).arg(&old_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}: self-hosted WASM");
+        let old = fs::read(&old_out).unwrap();
+        wasmparser::Validator::new().validate_all(&old).unwrap();
+        let old_run = run_wasm_main(&old);
+        if old_run != expected {
+            old_mismatches.push(format!("{file}: {old_run:?}"));
+        }
+        assert_eq!(wasm_memories(&tir), wasm_memories(&old), "{name}: linear memory limits");
+        // Host imports are the full existing set, emitted only when a host intrinsic is used.
+        let imports = wasm_import_count(&tir);
+        assert_eq!(imports, if wasm_import_count(&bootstrap) > 0 { 5 } else { 0 }, "{name}: host imports");
+
+        println!("{name}: {expected:?}");
+        write_native_executable(&module, &native).unwrap();
+        let status = run_executable(&native);
+        match expected {
+            WasmRun::Value(v) => assert_eq!(status.code(), Some((v & 255) as i32), "{name}: native"),
+            WasmRun::Trap => {
+                traps.push(file);
+                assert_eq!(status.code(), None, "{name}: native");
+            }
+        }
+    }
+    traps.sort();
+    assert_eq!(
+        traps,
+        ["array-negative-len.heme", "index-oob.heme", "store-negative.heme", "string-index-oob.heme", "substring-oob.heme"]
+    );
+    // Known self-hosted AST WASM bugs (bootstrap WASM, native and TIR-WASM agree):
+    // nested `xs[i][j]` reads/stores miss the inner array, and substring has no bounds check.
+    assert_eq!(old_mismatches, ["alias.heme: Value(1163)", "wide.heme: Value(6206)", "substring-oob.heme: Value(2)"]);
+
+    // File effects run against stub host functions here, so these are checked
+    // for validity and the host import set only.
+    for name in ["bytepack", "file-effects"] {
+        let program = PathBuf::from(format!("examples/{name}.heme"));
+        let status = Command::new(&tir_stage).arg(&program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap();
+        assert_eq!(wasm_import_count(&tir), 5, "{name}");
+        programs.push(program);
+    }
+
+    // W3: tuples, records, enums, `match`, and arrays of records now compile and run.
+    let input = temp_path("tir-wasm-data-input.heme");
+    let w3_cases = [
+        ("fn main() -> i32 { let r = { v: 2 }; r.v }\n", 2),
+        ("fn main() -> i32 { let xs = [{ v: 2 }]; len(xs) }\n", 1),
+        ("enum E { A, B }\nfn main() -> i32 { match E::A { E::A => { 1 } E::B => { 2 } } }\n", 1),
+    ];
+    for (source, expected) in w3_cases {
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{source}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap();
+        assert_eq!(run_wasm_main(&tir), WasmRun::Value(expected), "{source}");
+    }
+    // A module whose only memory operation is a store through a slice parameter.
+    fs::write(&input, "fn set(xs: [mut i32]) -> unit { let mut ys = xs; ys[0] = 1; }\nfn main() -> i32 { 3 }\n").unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(run_wasm_main(&tir), WasmRun::Value(3));
+    let typed_arrays = PathBuf::from("examples/typed-arrays.heme");
+    let status = Command::new(&tir_stage).arg(&typed_arrays).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    let boot = compile_wasm(&load_module(&typed_arrays).unwrap()).unwrap();
+    assert_eq!(run_wasm_main(&tir), run_wasm_main(&boot));
+    programs.push(typed_arrays);
+
+    // The Heme-written compiler builds a TIR-WASM driver that emits the same bytes.
+    let stage1 = temp_path("tir-wasm-data-stage1");
+    write_native_executable(&load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(), &stage1).unwrap();
+    let stage1_tir = temp_path("tir-wasm-data-stage1-driver");
+    let status = Command::new(&stage1).arg("selfhost/wasm_tir_driver.heme").arg(&stage1_tir).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    for program in &programs {
+        let status = Command::new(&tir_stage).arg(program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let status = run_with_args(&stage1_tir, program, &old_out);
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(fs::read(&tir_out).unwrap(), fs::read(&old_out).unwrap(), "{}: stage1 TIR-WASM bytes", program.display());
+    }
+
+    for path in [&tir_stage, &old_stage, &tir_out, &old_out, &native, &input, &stage1, &stage1_tir] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+struct WasmHostState {
+    args: Vec<String>,
+    files: std::collections::HashMap<String, String>,
+    printed: Vec<String>,
+    clock_ns: i64,
+    host_cursor: usize,
+}
+
+fn read_heme_str_from_memory(mem: &[u8], ptr: i32) -> String {
+    let base = ptr as usize;
+    let len = u32::from_le_bytes(mem[base..base + 4].try_into().unwrap()) as usize;
+    String::from_utf8(mem[base + 4..base + 4 + len].to_vec()).unwrap()
+}
+
+fn write_heme_str_to_memory(caller: &mut wasmi::Caller<'_, WasmHostState>, text: &str) -> i32 {
+    let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+    let bytes = text.as_bytes();
+    let needed = (4 + bytes.len() + 1 + 7) & !7;
+    if caller.data().host_cursor == 0 {
+        let old_pages = mem.grow(&mut *caller, 1).unwrap() as usize;
+        caller.data_mut().host_cursor = old_pages * 65536;
+    }
+    let cur = caller.data().host_cursor;
+    let end = cur + needed;
+    let current_bytes = mem.size(&*caller) as usize * 65536;
+    if end > current_bytes {
+        let extra_pages = ((end - current_bytes) + 65535) / 65536;
+        mem.grow(&mut *caller, extra_pages as u64).unwrap();
+    }
+    caller.data_mut().host_cursor = end;
+    let data = mem.data_mut(caller);
+    data[cur..cur + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    data[cur + 4..cur + 4 + bytes.len()].copy_from_slice(bytes);
+    data[cur + 4 + bytes.len()] = 0;
+    cur as i32
+}
+
+fn run_wasm_with_host(
+    wasm: &[u8],
+    args: &[&str],
+    initial_files: &[(&str, &str)],
+    clock_ns: i64,
+) -> (WasmRun, Vec<String>, std::collections::HashMap<String, String>) {
+    use wasmi::{Caller, Engine, Linker, Module, Store, Val};
+    let engine = Engine::default();
+    let module = Module::new(&engine, wasm).unwrap();
+    let state = WasmHostState {
+        args: args.iter().map(|s| s.to_string()).collect(),
+        files: initial_files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        printed: Vec::new(),
+        clock_ns,
+        host_cursor: 0,
+    };
+    let mut store = Store::new(&engine, state);
+    let mut linker = Linker::<WasmHostState>::new(&engine);
+    linker
+        .func_wrap("env", "print", |mut caller: Caller<'_, WasmHostState>, ptr: i32| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let text = read_heme_str_from_memory(mem.data(&caller), ptr);
+            caller.data_mut().printed.push(text);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "read_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i32| -> i32 {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let path = read_heme_str_from_memory(mem.data(&caller), path_ptr);
+            let content = caller.data().files.get(&path).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &content)
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "write_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i32, body_ptr: i32| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let data = mem.data(&caller);
+            let path = read_heme_str_from_memory(data, path_ptr);
+            let body = read_heme_str_from_memory(data, body_ptr);
+            caller.data_mut().files.insert(path, body);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg_count", |caller: Caller<'_, WasmHostState>| -> i32 {
+            caller.data().args.len() as i32
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg", |mut caller: Caller<'_, WasmHostState>, index: i32| -> i32 {
+            let text = caller.data().args.get(index as usize).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &text)
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "clock_monotonic_ns", |caller: Caller<'_, WasmHostState>| -> i64 {
+            caller.data().clock_ns
+        })
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let main = instance.get_func(&store, "main").unwrap();
+    let result_ty = main.ty(&store).results()[0];
+    let mut results = [Val::default(result_ty)];
+    let run = match main.call(&mut store, &[], &mut results) {
+        Ok(()) => match results[0] {
+            Val::I32(v) => WasmRun::Value(v as i64),
+            Val::I64(v) => WasmRun::Value(v),
+            ref other => panic!("unexpected main result {other:?}"),
+        },
+        Err(_) => WasmRun::Trap,
+    };
+    let final_state = store.into_data();
+    (run, final_state.printed, final_state.files)
+}
+
+#[test]
+fn tir_wasm_w3_composites_enums_match_and_clock_parity() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm-w3-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let tir_out = temp_path("tir-wasm-w3.wasm");
+    let input = temp_path("tir-wasm-w3-input.heme");
+
+    for name in ["tuples", "records", "variants", "typed-arrays"] {
+        let program = PathBuf::from(format!("examples/{name}.heme"));
+        let status = Command::new(&tir_stage).arg(&program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let boot = compile_wasm(&load_module(&program).unwrap()).unwrap();
+        wasmparser::Validator::new().validate_all(&boot).unwrap();
+        assert_eq!(run_wasm_main(&tir), run_wasm_main(&boot), "{name}: TIR-WASM vs bootstrap WASM");
+    }
+
+    let cases: &[(&str, &str, i64)] = &[
+        (
+            "recursive-enum-tree",
+            "enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }\n\
+             fn sum(t: Tree) -> i32 {\n\
+               match t {\n\
+                 Tree::Leaf(v) => { v }\n\
+                 Tree::Node(n) => { sum(n.left) + sum(n.right) }\n\
+               }\n\
+             }\n\
+             fn main() -> i32 { sum(Tree::Node({ left: Tree::Leaf(10), right: Tree::Node({ left: Tree::Leaf(20), right: Tree::Leaf(12) }) })) }\n",
+            42,
+        ),
+        (
+            "nested-record-tuple-enum",
+            "enum Val { Empty, Pair((i64, { a: i32, b: i64 })) }\n\
+             fn eval(v: Val) -> i64 {\n\
+               match v {\n\
+                 Val::Empty => { i64(0) }\n\
+                 Val::Pair(p) => { p.0 + i64(p.1.a) + p.1.b }\n\
+               }\n\
+             }\n\
+             fn main() -> i64 { eval(Val::Pair(tuple(i64(100), { b: i64(20), a: 3 }))) }\n",
+            123,
+        ),
+        (
+            "record-source-eval-order",
+            "fn bump(xs: [mut i32], v: i32) -> i32 { let mut a = xs; a[0] = a[0] * 10 + v; a[0] }\n\
+             fn main() -> i32 { let log = array(1, 0); let r = { z: bump(log, 1), a: bump(log, 2) }; r.z * 100 + r.a }\n",
+            112,
+        ),
+        (
+            "diverging-match-in-loop",
+            "enum Step { Keep(i32), Stop }\n\
+             fn main() -> i32 {\n\
+               let mut total = 0;\n\
+               let mut i = 0;\n\
+               while i < 5 {\n\
+                 let s = if i == 3 { Step::Stop } else { Step::Keep(i + 10) };\n\
+                 let add = match s { Step::Keep(n) => { n } Step::Stop => { break; } };\n\
+                 total = total + add;\n\
+                 i = i + 1;\n\
+               }\n\
+               total\n\
+             }\n",
+            33,
+        ),
+        (
+            "clock-monotonic-ns",
+            "fn main() -> i64 with clock { clock_monotonic_ns() }\n",
+            1_000_000_000,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{label}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let boot = compile_source_wasm(source).unwrap();
+        wasmparser::Validator::new().validate_all(&boot).unwrap();
+        assert_eq!(run_wasm_main(&boot), WasmRun::Value(*expected), "{label}: bootstrap");
+        assert_eq!(run_wasm_main(&tir), WasmRun::Value(*expected), "{label}: TIR-WASM");
+    }
+
+    for path in [&tir_stage, &tir_out, &input] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn wasm32_real_host_syscalls_execute_end_to_end() {
+    let source = "fn main() -> i64 with console, fs, args, clock {\n\
+      let n = arg_count();\n\
+      let src_path = arg(0);\n\
+      let dst_path = arg(1);\n\
+      let body = read_file(src_path);\n\
+      let out = concat(body, \":ok\");\n\
+      write_file(dst_path, out);\n\
+      print(out);\n\
+      clock_monotonic_ns() + i64(n) + i64(len(out))\n\
+    }\n";
+
+    let boot = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&boot).unwrap();
+
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    let tir_stage = temp_path("tir-wasm-host-stage");
+    let input = temp_path("tir-wasm-host-input.heme");
+    let tir_out = temp_path("tir-wasm-host.wasm");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    fs::write(&input, source).unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(wasm_import_count(&tir), 6);
+
+    for (label, wasm) in [("bootstrap", &boot), ("tir-wasm", &tir)] {
+        let (run, printed, files) = run_wasm_with_host(
+            wasm,
+            &["in.txt", "out.txt"],
+            &[("in.txt", "heme")],
+            5_000_000_000,
+        );
+        assert_eq!(run, WasmRun::Value(5_000_000_000 + 2 + 7), "{label}: return value");
+        assert_eq!(printed, vec!["heme:ok".to_string()], "{label}: console output");
+        assert_eq!(files.get("out.txt").map(String::as_str), Some("heme:ok"), "{label}: written file");
+    }
+
+    for path in [&tir_stage, &input, &tir_out] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn validate_wasm64(wasm: &[u8]) {
+    let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM3);
+    validator.validate_all(wasm).unwrap_or_else(|e| panic!("invalid wasm64 module: {e}"));
+    let mut saw_memory64 = false;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::MemorySection(reader) = payload.unwrap() {
+            for mem in reader {
+                if mem.unwrap().memory64 {
+                    saw_memory64 = true;
+                }
+            }
+        }
+    }
+    assert!(saw_memory64, "expected wasm64 module to declare a memory64 memory");
+}
+
+fn run_wasm64_with_host(
+    wasm: &[u8],
+    args: &[&str],
+    initial_files: &[(&str, &str)],
+    clock_ns: i64,
+) -> (WasmRun, Vec<String>, std::collections::HashMap<String, String>) {
+    use wasmi::{Caller, Config, Engine, Linker, Module, Store, Val};
+    let mut config = Config::default();
+    config.wasm_memory64(true);
+    let engine = Engine::new(&config);
+    let module = Module::new(&engine, wasm).unwrap();
+    let state = WasmHostState {
+        args: args.iter().map(|s| s.to_string()).collect(),
+        files: initial_files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        printed: Vec::new(),
+        clock_ns,
+        host_cursor: 0,
+    };
+    let mut store = Store::new(&engine, state);
+    let mut linker = Linker::<WasmHostState>::new(&engine);
+    linker
+        .func_wrap("env", "print", |mut caller: Caller<'_, WasmHostState>, ptr: i64| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let text = read_heme_str_from_memory(mem.data(&caller), ptr as i32);
+            caller.data_mut().printed.push(text);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "read_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let path = read_heme_str_from_memory(mem.data(&caller), path_ptr as i32);
+            let content = caller.data().files.get(&path).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &content) as u32 as i64
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "write_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i64, body_ptr: i64| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let data = mem.data(&caller);
+            let path = read_heme_str_from_memory(data, path_ptr as i32);
+            let body = read_heme_str_from_memory(data, body_ptr as i32);
+            caller.data_mut().files.insert(path, body);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg_count", |caller: Caller<'_, WasmHostState>| -> i32 {
+            caller.data().args.len() as i32
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg", |mut caller: Caller<'_, WasmHostState>, index: i32| -> i64 {
+            let text = caller.data().args.get(index as usize).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &text) as u32 as i64
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "clock_monotonic_ns", |caller: Caller<'_, WasmHostState>| -> i64 {
+            caller.data().clock_ns
+        })
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let main = instance.get_func(&store, "main").unwrap();
+    let result_ty = main.ty(&store).results()[0];
+    let mut results = [Val::default(result_ty)];
+    let run = match main.call(&mut store, &[], &mut results) {
+        Ok(()) => match results[0] {
+            Val::I32(v) => WasmRun::Value(v as i64),
+            Val::I64(v) => WasmRun::Value(v),
+            ref other => panic!("unexpected main result {other:?}"),
+        },
+        Err(_) => WasmRun::Trap,
+    };
+    let final_state = store.into_data();
+    (run, final_state.printed, final_state.files)
+}
+
+#[test]
+fn wasm64_bootstrap_and_tir_wasm_full_feature_parity() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm64-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let tir_out = temp_path("tir-wasm64.wasm");
+    let input = temp_path("tir-wasm64-input.heme");
+
+    for name in ["fib", "integers", "strings", "substring", "tuples", "records", "variants", "typed-arrays"] {
+        let program = PathBuf::from(format!("examples/{name}.heme"));
+        let module = load_module(&program).unwrap();
+        let boot32 = compile_wasm(&module).unwrap();
+        let boot64 = compile_wasm_with_target(&module, WasmTarget::Wasm64).unwrap();
+        validate_wasm64(&boot64);
+
+        let status = Command::new(&tir_stage).arg(&program).arg(&tir_out).arg("--wasm64").status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}: tir-wasm64 compile");
+        let tir64 = fs::read(&tir_out).unwrap();
+        validate_wasm64(&tir64);
+
+        let expected = run_wasm_main(&boot32);
+        let (run_boot64, _, _) = run_wasm64_with_host(&boot64, &[], &[], 1_000_000_000);
+        let (run_tir64, _, _) = run_wasm64_with_host(&tir64, &[], &[], 1_000_000_000);
+        assert_eq!(run_boot64, expected, "{name}: bootstrap wasm64 vs wasm32");
+        assert_eq!(run_tir64, expected, "{name}: tir-wasm64 vs wasm32");
+    }
+
+    let cases: &[(&str, &str, WasmRun)] = &[
+        (
+            "strings-and-bytepack",
+            "fn main() -> i32 {\n\
+               let a = concat(\"he\", \"me\");\n\
+               let b = substring(a, 1, 2);\n\
+               let c = byte_string(65);\n\
+               let d = bytepack([65, 66, 67]);\n\
+               if a == \"heme\" && b == \"em\" && c == \"A\" && d == \"ABC\" { len(a) * 10 + d[1] } else { 0 }\n\
+             }\n",
+            WasmRun::Value(106),
+        ),
+        (
+            "recursive-enum-tree",
+            "enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }\n\
+             fn sum(t: Tree) -> i32 {\n\
+               match t {\n\
+                 Tree::Leaf(v) => { v }\n\
+                 Tree::Node(n) => { sum(n.left) + sum(n.right) }\n\
+               }\n\
+             }\n\
+             fn main() -> i32 { sum(Tree::Node({ left: Tree::Leaf(10), right: Tree::Node({ left: Tree::Leaf(20), right: Tree::Leaf(12) }) })) }\n",
+            WasmRun::Value(42),
+        ),
+        (
+            "nested-record-tuple-enum",
+            "enum Val { Empty, Pair((i64, { a: i32, b: i64 })) }\n\
+             fn eval(v: Val) -> i64 {\n\
+               match v {\n\
+                 Val::Empty => { i64(0) }\n\
+                 Val::Pair(p) => { p.0 + i64(p.1.a) + p.1.b }\n\
+               }\n\
+             }\n\
+             fn main() -> i64 { eval(Val::Pair(tuple(i64(100), { b: i64(20), a: 3 }))) }\n",
+            WasmRun::Value(123),
+        ),
+        (
+            "array-aliasing-and-grow",
+            "fn main() -> i32 {\n\
+               let mut xs = array(20000, 1);\n\
+               let mut ys = xs;\n\
+               ys[19999] = 7;\n\
+               xs[0] + xs[19999]\n\
+             }\n",
+            WasmRun::Value(8),
+        ),
+        (
+            "negative-index-traps",
+            "fn main() -> i32 { let xs = [1, 2, 3]; xs[0 - 1] }\n",
+            WasmRun::Trap,
+        ),
+        (
+            "oob-index-traps",
+            "fn main() -> i32 { let xs = [1, 2, 3]; xs[3] }\n",
+            WasmRun::Trap,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let boot64 = compile_wasm_with_target(&module, WasmTarget::Wasm64).unwrap();
+        validate_wasm64(&boot64);
+
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).arg("--wasm64").status().unwrap();
+        assert_eq!(status.code(), Some(0), "{label}: tir-wasm64 compile");
+        let tir64 = fs::read(&tir_out).unwrap();
+        validate_wasm64(&tir64);
+
+        let (run_boot64, _, _) = run_wasm64_with_host(&boot64, &[], &[], 1_000_000_000);
+        let (run_tir64, _, _) = run_wasm64_with_host(&tir64, &[], &[], 1_000_000_000);
+        assert_eq!(run_boot64, *expected, "{label}: bootstrap wasm64");
+        assert_eq!(run_tir64, *expected, "{label}: tir-wasm64");
+    }
+
+    // Bootstrap wasm64 sequential lowering for `par_map` (including pointer-typed record elements).
+    let par_map_src = "fn main() -> i32 {\n\
+      let rs = par_map i in 1..4 { { a: i, b: i * i } };\n\
+      rs[0].a + rs[0].b + rs[1].a + rs[1].b + rs[2].a + rs[2].b\n\
+    }\n";
+    let par_map_mod = parse(par_map_src).unwrap();
+    typecheck(&par_map_mod).unwrap();
+    let par_map_w64 = compile_wasm_with_target(&par_map_mod, WasmTarget::Wasm64).unwrap();
+    validate_wasm64(&par_map_w64);
+    let (par_run, _, _) = run_wasm64_with_host(&par_map_w64, &[], &[], 1_000_000_000);
+    assert_eq!(par_run, WasmRun::Value(20), "bootstrap wasm64 par_map");
+
+    for path in [&tir_stage, &tir_out, &input] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn wasm64_real_host_syscalls_and_cli_target() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+
+    let source = "fn main() -> i64 with console, fs, args, clock {\n\
+      let n = arg_count();\n\
+      let src_path = arg(0);\n\
+      let dst_path = arg(1);\n\
+      let body = read_file(src_path);\n\
+      let out = concat(body, \":w64\");\n\
+      write_file(dst_path, out);\n\
+      print(out);\n\
+      clock_monotonic_ns() + i64(n) + i64(len(out))\n\
+    }\n";
+
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let boot64 = compile_wasm_with_target(&module, WasmTarget::Wasm64).unwrap();
+    validate_wasm64(&boot64);
+
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    let tir_stage = temp_path("tir-wasm64-host-stage");
+    let input = temp_path("tir-wasm64-host-input.heme");
+    let tir_out = temp_path("tir-wasm64-host.wasm");
+    let cli_out = temp_path("cli-wasm64-host.wasm");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    fs::write(&input, source).unwrap();
+
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).arg("--wasm64").status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir64 = fs::read(&tir_out).unwrap();
+    validate_wasm64(&tir64);
+    assert_eq!(wasm_import_count(&tir64), 6);
+
+    let cli_status = Command::new(env!("CARGO_BIN_EXE_heme"))
+        .args(["compile", input.to_str().unwrap(), "-o", cli_out.to_str().unwrap(), "--target", "wasm64"])
+        .status()
+        .unwrap();
+    assert_eq!(cli_status.code(), Some(0));
+    let cli64 = fs::read(&cli_out).unwrap();
+    validate_wasm64(&cli64);
+    assert_eq!(cli64, boot64);
+
+    for (label, wasm) in [("bootstrap-wasm64", &boot64), ("tir-wasm64", &tir64)] {
+        let (run, printed, files) = run_wasm64_with_host(
+            wasm,
+            &["in.txt", "out.txt"],
+            &[("in.txt", "heme")],
+            9_000_000_000,
+        );
+        assert_eq!(run, WasmRun::Value(9_000_000_000 + 2 + 8), "{label}: return value");
+        assert_eq!(printed, vec!["heme:w64".to_string()], "{label}: console output");
+        assert_eq!(files.get("out.txt").map(String::as_str), Some("heme:w64"), "{label}: written file");
+    }
+
+    for path in [&tir_stage, &input, &tir_out, &cli_out] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn wasm32_par_map_sequential_semantics() {
+    let cases: &[(&str, &str, i64)] = &[
+        (
+            "par-map-i32-captured",
+            "fn main() -> i32 {\n\
+               let scale = 3;\n\
+               let xs = par_map i in 1..6 { i * scale + 1 };\n\
+               let mut sum = 0;\n\
+               let mut j = 0;\n\
+               while j < len(xs) { sum = sum + xs[j]; j = j + 1; }\n\
+               sum\n\
+             }\n",
+            50,
+        ),
+        (
+            "par-map-i64-and-empty",
+            "fn main() -> i64 {\n\
+               let empty = par_map i in 5..2 { i64(i) };\n\
+               let xs = par_map i in 0..4 { i64(i) * i64(10) };\n\
+               i64(len(empty)) + xs[0] + xs[1] + xs[2] + xs[3]\n\
+             }\n",
+            60,
+        ),
+        (
+            "par-map-composite-records",
+            "fn main() -> i32 {\n\
+               let rs = par_map i in 1..4 { { a: i, b: i * i } };\n\
+               rs[0].a + rs[0].b + rs[1].a + rs[1].b + rs[2].a + rs[2].b\n\
+             }\n",
+            20,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        let wasm = compile_source_wasm(source).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(run_wasm_main(&wasm), WasmRun::Value(*expected), "{label}");
     }
 }
 
@@ -4316,4 +5226,1098 @@ fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
     let _ = fs::remove_file(&parity_ct_bin);
     let _ = fs::remove_file(&shared_path);
     let _ = fs::remove_file(&shared_bin);
+}
+
+#[test]
+fn llvm_tail_recursion_elimination_preserves_arg_order_and_deep_stack() {
+    let source = "\
+fn sum_tail(n: i32, acc: i32) -> i32 {
+  if n <= 0 {
+    acc
+  } else {
+    sum_tail(n - 1, acc + n)
+  }
+}
+
+fn gcd_swap(a: i32, b: i32) -> i32 {
+  if b == 0 {
+    a
+  } else {
+    gcd_swap(b, a % b)
+  }
+}
+
+fn find_tail(n: i32, target: i32) -> i32 {
+  let mut k = 0;
+  while k < 2 {
+    if n == target {
+      return n;
+    } else {
+      k = k + 1;
+    };
+  }
+  if n <= 0 {
+    0
+  } else {
+    find_tail(n - 1, target)
+  }
+}
+
+fn len(x: i32) -> i32 {
+  if x == 0 {
+    len(\"abc\")
+  } else {
+    x
+  }
+}
+
+fn main() -> i32 {
+  let s = sum_tail(200000, 0);
+  let g = gcd_swap(1071, 462);
+  let f = find_tail(100, 37);
+  if g != 21 {
+    return 1;
+  } else {
+    0
+  };
+  if f != 37 {
+    return 2;
+  } else {
+    0
+  };
+  s & 127
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("tail.loop"), "expected tail-recursion loop label in IR");
+    assert!(
+        !ir.contains("heme.inline1.sum_tail"),
+        "pure tail-recursive function should not emit recursive inline helpers"
+    );
+    assert!(
+        !ir.contains("call i32 @heme_gcd_swap(") || ir.matches("call i32 @heme_gcd_swap(").count() == 1,
+        "gcd_swap should only be called from main, not recursively"
+    );
+
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("llvm-tre-test");
+        write_llvm_executable(&module, &bin).unwrap();
+        let status = run_executable(&bin);
+        let mut expected: i32 = 0;
+        for n in 1..=200_000i32 {
+            expected = expected.wrapping_add(n);
+        }
+        assert_eq!(status.code(), Some(expected & 127));
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+    }
+}
+
+#[test]
+fn llvm_bounded_recursive_inlining_preserves_multi_arg_and_side_effects() {
+    let source = "\
+fn ack(m: i32, n: i32) -> i32 {
+  if m == 0 {
+    n + 1
+  } else {
+    if n == 0 {
+      ack(m - 1, 1)
+    } else {
+      ack(m - 1, ack(m, n - 1))
+    }
+  }
+}
+
+fn comb(n: i32, k: i32) -> i32 {
+  if k == 0 || k == n {
+    1
+  } else {
+    comb(n - 1, k - 1) + comb(n - 1, k)
+  }
+}
+
+fn comb_inline1() -> i32 {
+  7
+}
+
+fn record_order(n: i32, log: [mut i32], idx: [mut i32]) -> i32 {
+  if n <= 0 {
+    0
+  } else {
+    let mut log_m = log;
+    let mut idx_m = idx;
+    let pos = idx_m[0];
+    log_m[pos] = n;
+    idx_m[0] = pos + 1;
+    record_order(n - 1, log_m, idx_m) + record_order(n - 2, log_m, idx_m)
+  }
+}
+
+fn main() -> i32 {
+  let a = ack(3, 4);
+  let c = comb(8, 3);
+  if a != 125 {
+    return 1;
+  } else {
+    0
+  };
+  if c != 56 || comb_inline1() != 7 {
+    return 2;
+  } else {
+    0
+  };
+  let mut log = array(16, 0);
+  let mut idx = array(1, 0);
+  let _ = record_order(3, log, idx);
+  if idx[0] != 4 || log[0] != 3 || log[1] != 2 || log[2] != 1 || log[3] != 1 {
+    return 3;
+  } else {
+    0
+  };
+  0
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(
+        ir.contains("@heme.inline1.ack") && ir.contains("@heme.inline2.ack"),
+        "expected bounded 2-level recursive inline helpers for ack"
+    );
+    assert!(
+        ir.contains("alwaysinline nounwind"),
+        "expected alwaysinline nounwind on recursive inline helpers"
+    );
+
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("llvm-rec-inline-test");
+        write_llvm_executable(&module, &bin).unwrap();
+        let status = run_executable(&bin);
+        assert_eq!(status.code(), Some(0));
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+    }
+}
+
+#[test]
+fn logical_right_shift_lexing_parsing_precedence_formatting_and_typechecking() {
+    // Lexing: >>> is a single token, distinct from >> and >; >>>> lexes as >>> followed by >.
+    let tokens = lex("a >>> b >> c > d >>>> e").unwrap();
+    let kinds: Vec<&str> = tokens.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["ident", ">>>", "ident", ">>", "ident", ">", "ident", ">>>", ">", "ident", "eof"]
+    );
+
+    // Multibyte UTF-8 immediately after punctuation must not panic on 3-byte operator lookahead.
+    let utf8_tokens = lex("f(\"é\")").unwrap();
+    let utf8_kinds: Vec<&str> = utf8_tokens.iter().map(|t| t.kind.as_str()).collect();
+    assert_eq!(utf8_kinds, vec!["ident", "(", "string", ")", "eof"]);
+
+    // Precedence and left-associativity:
+    // - additive (+, -) binds tighter than >>>
+    // - >>>, >>, << are left-associative at the same precedence level
+    // - >>> binds tighter than comparisons (<, <=, >, >=) and bitwise &
+    let prec_src = r#"
+fn prec(a: i32, b: i32, c: i32) -> bool {
+  let x = a + 1 >>> b - 1;
+  let y = a >>> b >>> c;
+  let z = a >> 1 >>> 2;
+  (a >>> 1 < 0) && ((x & 7) == (y ^ z))
+}
+fn main() -> i32 { if prec(-1, 2, 1) { 1 } else { 0 } }
+"#;
+    let prec_mod = parse(prec_src).unwrap();
+    typecheck(&prec_mod).unwrap();
+    let prec_canon = canonical_module(&prec_mod);
+    // a + 1 >>> b - 1 parses as (a + 1) >>> (b - 1)
+    assert!(
+        prec_canon.contains(r#"["binary",">>>",["binary","+",["var","a"],["int",1]],["binary","-",["var","b"],["int",1]]]"#),
+        "unexpected additive/shift precedence: {prec_canon}"
+    );
+    // a >>> b >>> c parses as (a >>> b) >>> c
+    assert!(
+        prec_canon.contains(r#"["binary",">>>",["binary",">>>",["var","a"],["var","b"]],["var","c"]]"#),
+        "unexpected >>> associativity: {prec_canon}"
+    );
+    // a >> 1 >>> 2 parses as (a >> 1) >>> 2
+    assert!(
+        prec_canon.contains(r#"["binary",">>>",["binary",">>",["var","a"],["int",1]],["int",2]]"#),
+        "unexpected >> / >>> associativity: {prec_canon}"
+    );
+    // a >>> 1 < 0 parses as (a >>> 1) < 0
+    assert!(
+        prec_canon.contains(r#"["binary","<",["binary",">>>",["var","a"],["int",1]],["int",0]]"#),
+        "unexpected shift/comparison precedence: {prec_canon}"
+    );
+
+    // Formatting / pretty-printing round-trip via semantic merge preserves >>> distinct from >>.
+    let base = "fn f(x: i32) -> i32 { x >>> 1 }\nfn main() -> i32 { f(-2) }\n";
+    let ours = "fn f(x: i32) -> i32 { x >>> 2 }\nfn main() -> i32 { f(-2) }\n";
+    let theirs = "fn f(x: i32) -> i32 { x >>> 1 }\nfn g(x: i32) -> i32 { x >> 1 }\nfn main() -> i32 { f(-2) + g(-2) }\n";
+    let (merged, conflicts) = merge_sources(base, ours, theirs).unwrap();
+    assert!(conflicts.is_empty(), "unexpected merge conflicts: {conflicts:?}");
+    assert!(merged.contains(">>>"), "formatted merge lost >>>: {merged}");
+    assert!(merged.contains(">>"), "formatted merge lost >>: {merged}");
+    let reparsed = parse(&merged).unwrap();
+    typecheck(&reparsed).unwrap();
+
+    // Typechecker rejects mismatched operands (i32 >>> i64, bool >>> i32).
+    let bad_mixed = parse("fn main() -> i32 { -1 >>> 1i64 }\n").unwrap();
+    assert!(typecheck(&bad_mixed).is_err());
+    let bad_bool = parse("fn main() -> i32 { true >>> 1 }\n").unwrap();
+    assert!(typecheck(&bad_bool).is_err());
+}
+
+#[test]
+fn logical_right_shift_canonical_hashing_matches_between_bootstrap_and_selfhost() {
+    let ushr_src = "fn shift_u(x: i32, y: i64) -> i32 { (x >>> 1) + i32(y >>> 1i64) }\nfn main() -> i32 { shift_u(-1, -1i64) }\n";
+    let ashr_src = "fn shift_u(x: i32, y: i64) -> i32 { (x >> 1) + i32(y >> 1i64) }\nfn main() -> i32 { shift_u(-1, -1i64) }\n";
+
+    let ushr_mod = parse(ushr_src).unwrap();
+    let ashr_mod = parse(ashr_src).unwrap();
+    typecheck(&ushr_mod).unwrap();
+    typecheck(&ashr_mod).unwrap();
+
+    let rust_ushr_canon = canonical_module(&ushr_mod);
+    let rust_ashr_canon = canonical_module(&ashr_mod);
+    assert_ne!(rust_ushr_canon, rust_ashr_canon);
+    assert!(rust_ushr_canon.contains(r#"["binary",">>>""#));
+
+    let cwd = std::env::current_dir().unwrap();
+    let pipeline_imp = cwd.join("selfhost/pipeline");
+    let canonical_imp = cwd.join("selfhost/canonical");
+    // Verify self-hosted canonical.heme produces identical canonical JSON and distinct SHA-256 hash.
+    let probe_src = format!(
+        r#"import {pipeline_imp:?};
+import {canonical_imp:?};
+fn main() -> i32 with console {{
+  let a = {ushr_lit};
+  let b = {ashr_lit};
+  let ca = match compile_frontend_source(a) {{
+    FrontendResult::FrontendError(m) => {{ concat("ERR:", m) }}
+    FrontendResult::FrontendOk(m) => {{ canonical_module(m) }}
+  }};
+  let ha = match compile_frontend_source(a) {{
+    FrontendResult::FrontendError(m) => {{ concat("ERR:", m) }}
+    FrontendResult::FrontendOk(m) => {{ semantic_hash_module(m) }}
+  }};
+  let hb = match compile_frontend_source(b) {{
+    FrontendResult::FrontendError(m) => {{ concat("ERR:", m) }}
+    FrontendResult::FrontendOk(m) => {{ semantic_hash_module(m) }}
+  }};
+  print(ca);
+  if ha == hb {{ 1 }} else {{ 0 }}
+}}
+"#,
+        ushr_lit = format!("{ushr_src:?}"),
+        ashr_lit = format!("{ashr_src:?}"),
+    );
+    let probe_path = temp_path("ushr-canon-probe.heme");
+    let probe_bin = temp_path("ushr-canon-probe-bin");
+    fs::write(&probe_path, probe_src).unwrap();
+    let probe_mod = load_module(&probe_path).unwrap();
+    typecheck(&probe_mod).unwrap();
+    write_native_executable(&probe_mod, &probe_bin).unwrap();
+    let out = run_executable_output(&probe_bin);
+    let _ = fs::remove_file(&probe_path);
+    let _ = fs::remove_file(&probe_bin);
+    assert_eq!(out.status.code(), Some(0), "hash collision between >> and >>>");
+    let selfhost_canon = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(selfhost_canon, rust_ushr_canon);
+}
+
+#[test]
+fn logical_right_shift_executes_identically_across_all_bootstrap_and_selfhost_backends() {
+    // Runtime + constant-folding program proving sign bits are zero-filled and shift counts
+    // are masked mod 32 (i32) and mod 64 (i64).
+    let runtime_source = r#"
+fn ushr32(x: i32, s: i32) -> i32 { x >>> s }
+fn ashr32(x: i32, s: i32) -> i32 { x >> s }
+fn ushr64(x: i64, s: i64) -> i64 { x >>> s }
+fn ashr64(x: i64, s: i64) -> i64 { x >> s }
+
+fn bit_ok(cond: bool, bit: i32) -> i32 { if cond { 1 << bit } else { 0 } }
+
+fn main() -> i32 {
+  let neg1 = 0 - 1;
+  let i32_min = 0 - 2147483647 - 1;
+  let neg1_64: i64 = 0i64 - 1i64;
+  let i64_min: i64 = 0i64 - 9223372036854775807i64 - 1i64;
+  let mut score = 0;
+
+  # i32 runtime: zero-fill sign bit vs arithmetic sign-extension
+  score = score + bit_ok(ushr32(neg1, 1) == 2147483647 && ashr32(neg1, 1) == neg1, 0);
+  score = score + bit_ok(ushr32(i32_min, 1) == 1073741824 && ushr32(i32_min, 31) == 1 && ashr32(i32_min, 31) == neg1, 1);
+  # i32 runtime: shift-count masking mod 32 (0, 32, 33, -1)
+  score = score + bit_ok(ushr32(neg1, 0) == neg1 && ushr32(neg1, 32) == neg1 && ushr32(neg1, 33) == 2147483647 && ushr32(i32_min, neg1) == 1, 2);
+
+  # i64 runtime: zero-fill sign bit vs arithmetic sign-extension
+  score = score + bit_ok(ushr64(neg1_64, 1i64) == 9223372036854775807i64 && ashr64(neg1_64, 1i64) == neg1_64, 3);
+  score = score + bit_ok(ushr64(i64_min, 63i64) == 1i64 && ashr64(i64_min, 63i64) == neg1_64 && ushr64(i64_min, 1i64) == 4611686018427387904i64, 4);
+  # i64 runtime: shift-count masking mod 64 (0, 64, 65, -1)
+  score = score + bit_ok(ushr64(neg1_64, 0i64) == neg1_64 && ushr64(neg1_64, 64i64) == neg1_64 && ushr64(neg1_64, 65i64) == 9223372036854775807i64 && ushr64(i64_min, neg1_64) == 1i64, 5);
+
+  # Constant-foldable pure expressions (literals + pure calls)
+  score = score + bit_ok((-1 >>> 1) == 2147483647 && (-1 >>> 32) == -1 && (-1 >>> -1) == 1, 6);
+  score = score + bit_ok((-1i64 >>> 1i64) == 9223372036854775807i64 && (-1i64 >>> 64i64) == -1i64 && (-1i64 >>> -1i64) == 1i64, 7);
+
+  score
+}
+"#;
+    let expected = 255; // all 8 checks (bits 0..=7)
+
+    let module = parse(runtime_source).unwrap();
+    typecheck(&module).unwrap();
+
+    // 1. Bootstrap native x86-64
+    let boot_native = temp_path("ushr-boot-native");
+    write_native_executable(&module, &boot_native).unwrap();
+    assert_eq!(run_executable(&boot_native).code(), Some(expected));
+    let _ = fs::remove_file(&boot_native);
+
+    // 2. Bootstrap WASM
+    let boot_wasm = compile_wasm(&module).unwrap();
+    assert_eq!(run_wasm_main(&boot_wasm), WasmRun::Value(expected as i64));
+
+    // 3. Bootstrap LLVM IR + execution
+    let boot_ir = compile_llvm_ir(&module).unwrap();
+    assert!(boot_ir.contains("lshr i32"), "bootstrap LLVM IR missing lshr i32");
+    assert!(boot_ir.contains("lshr i64"), "bootstrap LLVM IR missing lshr i64");
+    assert!(boot_ir.contains("and i32") && boot_ir.contains(", 31"), "bootstrap LLVM IR missing i32 shift mask");
+    assert!(boot_ir.contains("and i64") && boot_ir.contains(", 63"), "bootstrap LLVM IR missing i64 shift mask");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let boot_llvm = temp_path("ushr-boot-llvm");
+        write_llvm_executable(&module, &boot_llvm).unwrap();
+        assert_eq!(run_executable(&boot_llvm).code(), Some(expected));
+        let _ = fs::remove_file(&boot_llvm);
+        let _ = fs::remove_file(boot_llvm.with_extension("ll"));
+    }
+
+    let src_path = temp_path("ushr-runtime.heme");
+    fs::write(&src_path, runtime_source).unwrap();
+
+    // 4. Self-hosted native x86-64 (plus comptime/const evaluation!)
+    let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
+    typecheck(&native_driver).unwrap();
+    let stage1_native = temp_path("ushr-stage1-native");
+    write_native_executable(&native_driver, &stage1_native).unwrap();
+    let sh_native_out = temp_path("ushr-sh-native-bin");
+    let st = run_command_output(&stage1_native, &[src_path.to_str().unwrap(), sh_native_out.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost native compile: {}", String::from_utf8_lossy(&st.stdout));
+    assert_eq!(run_executable(&sh_native_out).code(), Some(expected));
+    let _ = fs::remove_file(&sh_native_out);
+
+    // Self-hosted comptime & module const with >>>
+    let comptime_src = r#"
+const C32_HALF: i32 = (0 - 1) >>> 1;
+const C32_SIGN: i32 = (0 - 2147483647 - 1) >>> 31;
+const C32_MASK: i32 = (0 - 1) >>> 32;
+const C64_HALF: i64 = (0i64 - 1i64) >>> 1i64;
+const C64_SIGN: i64 = (0i64 - 9223372036854775807i64 - 1i64) >>> 63i64;
+const C64_MASK: i64 = (0i64 - 1i64) >>> 64i64;
+
+fn main() -> i32 {
+  let ok_const = C32_HALF == 2147483647 && C32_SIGN == 1 && C32_MASK == -1
+    && C64_HALF == 9223372036854775807i64 && C64_SIGN == 1i64 && C64_MASK == -1i64;
+  let ct_val = comptime {
+    let a = (0 - 1) >>> 1;
+    let b = (0 - 2147483647 - 1) >>> -1;
+    let c = (0i64 - 1i64) >>> 65i64;
+    if a == 2147483647 && b == 1 && c == 9223372036854775807i64 { 42 } else { 0 }
+  };
+  if ok_const { ct_val } else { 0 }
+}
+"#;
+    let ct_path = temp_path("ushr-comptime.heme");
+    let ct_bin = temp_path("ushr-comptime-bin");
+    fs::write(&ct_path, comptime_src).unwrap();
+    let ct_compile = run_command_output(&stage1_native, &[ct_path.to_str().unwrap(), ct_bin.to_str().unwrap()]);
+    assert_eq!(ct_compile.status.code(), Some(0), "selfhost comptime compile: {}", String::from_utf8_lossy(&ct_compile.stdout));
+    assert_eq!(run_executable(&ct_bin).code(), Some(42));
+    let _ = fs::remove_file(&ct_path);
+    let _ = fs::remove_file(&ct_bin);
+    let _ = fs::remove_file(&stage1_native);
+
+    // 5. Self-hosted WASM
+    let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
+    typecheck(&wasm_driver).unwrap();
+    let stage1_wasm = temp_path("ushr-stage1-wasm");
+    write_native_executable(&wasm_driver, &stage1_wasm).unwrap();
+    let sh_wasm_out = temp_path("ushr-sh-wasm.wasm");
+    let st = run_command_output(&stage1_wasm, &[src_path.to_str().unwrap(), sh_wasm_out.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost wasm compile: {}", String::from_utf8_lossy(&st.stdout));
+    let sh_wasm_bytes = fs::read(&sh_wasm_out).unwrap();
+    assert_eq!(run_wasm_main(&sh_wasm_bytes), WasmRun::Value(expected as i64));
+    let _ = fs::remove_file(&stage1_wasm);
+    let _ = fs::remove_file(&sh_wasm_out);
+
+    // 6. Self-hosted TIR-WASM
+    let tir_wasm_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_wasm_driver).unwrap();
+    let stage1_tir_wasm = temp_path("ushr-stage1-tir-wasm");
+    write_native_executable(&tir_wasm_driver, &stage1_tir_wasm).unwrap();
+    let sh_tir_wasm_out = temp_path("ushr-sh-tir-wasm.wasm");
+    let st = run_command_output(&stage1_tir_wasm, &[src_path.to_str().unwrap(), sh_tir_wasm_out.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost tir-wasm compile: {}", String::from_utf8_lossy(&st.stdout));
+    let sh_tir_wasm_bytes = fs::read(&sh_tir_wasm_out).unwrap();
+    assert_eq!(run_wasm_main(&sh_tir_wasm_bytes), WasmRun::Value(expected as i64));
+    let _ = fs::remove_file(&stage1_tir_wasm);
+    let _ = fs::remove_file(&sh_tir_wasm_out);
+
+    // 7. Self-hosted LLVM IR + execution
+    let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
+    typecheck(&llvm_driver).unwrap();
+    let stage1_llvm = temp_path("ushr-stage1-llvm");
+    write_native_executable(&llvm_driver, &stage1_llvm).unwrap();
+    let sh_ir_path = temp_path("ushr-sh-llvm.ll");
+    let st = run_command_output(&stage1_llvm, &[src_path.to_str().unwrap(), sh_ir_path.to_str().unwrap()]);
+    assert_eq!(st.status.code(), Some(0), "selfhost llvm compile: {}", String::from_utf8_lossy(&st.stdout));
+    let sh_ir = fs::read_to_string(&sh_ir_path).unwrap();
+    assert!(sh_ir.contains("lshr i32"), "selfhost LLVM IR missing lshr i32");
+    assert!(sh_ir.contains("lshr i64"), "selfhost LLVM IR missing lshr i64");
+    assert!(sh_ir.contains("and i32") && sh_ir.contains(", 31"), "selfhost LLVM IR missing i32 shift mask");
+    assert!(sh_ir.contains("and i64") && sh_ir.contains(", 63"), "selfhost LLVM IR missing i64 shift mask");
+    assert!(sh_ir.contains("sub i64 0, 1"), "selfhost LLVM IR must lower negated i64 operands as i64: {sh_ir}");
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let sh_llvm_bin = temp_path("ushr-sh-llvm-bin");
+        compile_selfhosted_llvm_nolibc(&sh_ir_path, &sh_llvm_bin);
+        assert_eq!(run_executable(&sh_llvm_bin).code(), Some(expected));
+        let _ = fs::remove_file(&sh_llvm_bin);
+    }
+    let _ = fs::remove_file(&stage1_llvm);
+    let _ = fs::remove_file(&sh_ir_path);
+    let _ = fs::remove_file(&src_path);
+}
+
+#[test]
+fn llvm_heap_lazy_zero_and_large_allocations_keep_values() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    // Runtime-zero initial values skip the fill loop; a large (hugepage-advised)
+    // allocation followed by small ones must not overlap or lose values.
+    let module = parse(r#"
+fn main() -> i32 {
+  let zero = i64(0);
+  let mut big = array(700000, zero);
+  big[699999] = 5i64;
+  let mut ones = array(400000, 1);
+  let mut flags = array(10, 1 == 2);
+  flags[3] = true;
+  let mut small = array(16, i64(0));
+  small[15] = 9i64;
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < len(big) {
+    acc = acc + big[i];
+    i = i + 1;
+  }
+  let mut j = 0;
+  let mut count = 0;
+  while j < len(ones) {
+    count = count + ones[j];
+    j = j + 1;
+  }
+  let flag = if flags[3] { 1 } else { 0 };
+  let other = if flags[2] { 100 } else { 0 };
+  i32(acc) + i32(small[15]) + i32(small[0]) + (count - 400000) + flag + other + i32(big[0]) + 27
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-heap-lazy-zero");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(status.code(), Some(42));
+}
+
+
+#[test]
+
+
+fn llvm_range_versioned_loops_keep_results_and_traps() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let run = |name: &str, source: &str| {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let ir = compile_llvm_ir(&module).unwrap();
+        let path = temp_path(name);
+        write_llvm_executable(&module, &path).unwrap();
+        let status = run_executable(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+        (ir, status.code())
+    };
+
+    let (ir, code) = run("llvm-range-ok", r#"
+fn shift(xs: [i64], ys: &mut [mut i64], base: i32, n: i32) -> i64 {
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < n {
+    ys[i + base] = xs[i] + xs[base + i];
+    acc = acc + ys[i + base];
+    i = i + 1;
+  }
+  acc
+}
+
+fn upto(s: str, last: i32) -> i32 {
+  let mut i = 1;
+  let mut acc = 0;
+  while i <= last {
+    acc = acc + s[i - 1];
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 {
+  let xs = array(8, 3i64);
+  let mut ys = array(8, 0i64);
+  i32(shift(xs, &mut ys, 2, 6)) + upto("abc", 3) - 294 + i32(ys[7])
+}
+"#);
+    assert!(ir.contains("while.rangeok"), "expected a versioned loop");
+    assert_eq!(code, Some(42));
+
+    // Upper bound fails the preheader proof; the checked loop traps only after
+    // performing the earlier in-range stores.
+    let (_, code) = run("llvm-range-upper-trap", r#"
+fn fill(xs: &mut [mut i32], n: i32) -> i32 {
+  let mut i = 0;
+  while i < n {
+    xs[i] = 7;
+    i = i + 1;
+  }
+  0
+}
+
+fn main() -> i32 {
+  let mut xs = array(4, 0);
+  fill(&mut xs, 5)
+}
+"#);
+    assert_eq!(code, Some(134));
+
+    let (_, code) = run("llvm-range-negative-trap", r#"
+fn main() -> i32 {
+  let xs = array(4, 1);
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 4 {
+    acc = acc + xs[i - 1];
+    i = i + 1;
+  }
+  acc
+}
+"#);
+    assert_eq!(code, Some(134));
+
+    // The proof fails (bound exceeds the length) but the loop leaves early, so
+    // the checked fallback must run to completion without trapping.
+    let (_, code) = run("llvm-range-fallback-break", r#"
+fn main() -> i32 {
+  let xs = array(4, 5);
+  let mut i = 0;
+  let mut acc = 0;
+  while i <= 2147483647 {
+    if i == 3 { break; } else { };
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc + 27
+}
+"#);
+    assert_eq!(code, Some(42));
+
+    // Accesses inside an untaken branch still participate in the proof; when
+    // the proof fails the loop must still not trap.
+    let (_, code) = run("llvm-range-conditional-site", r#"
+fn main() -> i32 {
+  let xs = array(4, 10);
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 4 {
+    acc = acc + xs[i];
+    if i > 100 { acc = acc + xs[i + 50]; } else { };
+    i = i + 1;
+  }
+  acc + 2
+}
+"#);
+    assert_eq!(code, Some(42));
+}
+
+
+#[test]
+
+fn clock_monotonic_ns_requires_clock_effect_and_zero_args() {
+    let missing_effect = parse(r#"
+fn main() -> i32 {
+  let t = clock_monotonic_ns();
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    let err = typecheck(&missing_effect).unwrap_err().0;
+    assert!(err.contains("clock"), "expected clock effect error, got: {err}");
+
+    let wrong_arity = parse(r#"
+fn main() -> i32 with clock {
+  let t = clock_monotonic_ns(1);
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    assert!(typecheck(&wrong_arity).is_err());
+
+    let transitive_missing = parse(r#"
+fn now() -> i64 with clock {
+  clock_monotonic_ns()
+}
+fn main() -> i32 {
+  if now() > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    let err = typecheck(&transitive_missing).unwrap_err().0;
+    assert!(err.contains("clock"), "expected transitive clock effect error, got: {err}");
+
+    let valid = parse(r#"
+fn main() -> i32 with clock {
+  let t = clock_monotonic_ns();
+  if t > 0i64 { 0 } else { 1 }
+}
+"#).unwrap();
+    typecheck(&valid).unwrap();
+    let wasm = compile_wasm(&valid).unwrap();
+    wasmparser::Validator::new().validate_all(&wasm).unwrap();
+}
+
+#[test]
+fn clock_monotonic_ns_executes_in_direct_native_and_llvm_backends() {
+    let source = r#"
+fn frameless_clock(offset: i32) -> i64 with clock {
+  clock_monotonic_ns() + i64(offset) - clock_monotonic_ns()
+}
+
+fn busy_work(n: i32) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < n {
+    acc = acc + (i % 7);
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 with clock {
+  let t0 = clock_monotonic_ns();
+  let sink = busy_work(200000);
+  let t1 = clock_monotonic_ns();
+  let t2 = clock_monotonic_ns();
+  let delta = frameless_clock(100000000);
+  let mut code = 0;
+  if t0 <= 0i64 { code = code + 1; } else { };
+  if t1 < t0 { code = code + 2; } else { };
+  if t1 - t0 <= 0i64 { code = code + 4; } else { };
+  if t2 < t1 { code = code + 8; } else { };
+  if delta <= 0i64 { code = code + 16; } else { };
+  if sink == 0 { code = code + 32; } else { };
+  code
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+
+    // Direct-native x86-64 ELF backend
+    let native_path = temp_path("native-clock-monotonic-ns");
+    write_native_executable(&module, &native_path).unwrap();
+    let native_status = run_executable(&native_path);
+    assert_eq!(native_status.code(), Some(0), "direct-native clock_monotonic_ns failed with code {:?}", native_status.code());
+    let _ = fs::remove_file(&native_path);
+
+    // LLVM backend
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let llvm_path = temp_path("llvm-clock-monotonic-ns");
+        write_llvm_executable(&module, &llvm_path).unwrap();
+        let llvm_status = run_executable(&llvm_path);
+        assert_eq!(llvm_status.code(), Some(0), "LLVM clock_monotonic_ns failed with code {:?}", llvm_status.code());
+        let _ = fs::remove_file(&llvm_path);
+        let _ = fs::remove_file(llvm_path.with_extension("ll"));
+    }
+}
+
+#[test]
+fn native_regalloc_bce_not_and_shifts_preserve_exact_semantics() {
+    // Verify bitwise NOT lowering, variable & immediate shifts, wrapping i32/i64 arithmetic,
+    // array aliasing inside BCE-versioned loops, and break/continue inside versioned loops.
+    let ok_src = r#"
+fn compute_all(n: i32, seed: i32) -> i32 {
+  let mask32 = -1;
+  let mask64 = i64(-1);
+  let mut a = array(n, 0);
+  let mut alias = a;
+  let mut i = 0;
+  while i < n {
+    let v = (i * 17 + seed) ^ mask32;
+    let shifted = ((v << (i & 7)) ^ (v >>> ((i + 3) & 7))) ^ -1;
+    a[i] = shifted;
+    i = i + 1;
+  }
+  let mut acc = 0;
+  let mut j = 0;
+  while j < n {
+    if j == 2 {
+      j = j + 1;
+      continue;
+    } else {
+      0;
+    };
+    alias[j] = alias[j] + 1;
+    acc = acc + a[j];
+    if j == n - 1 {
+      break;
+    } else {
+      0;
+    };
+    j = j + 1;
+  }
+  let mut x64 = i64(seed) ^ mask64;
+  let mut k = 0;
+  while k < 16 {
+    let s = i64(k + 1);
+    let t = (x64 << s) ^ (x64 >>> s);
+    x64 = (t ^ i64(-1)) + i64(1);
+    k = k + 1;
+  }
+  (acc ^ i32(x64)) & 127
+}
+
+fn main() -> i32 {
+  compute_all(12, 37)
+}
+"#;
+    let ok_mod = parse(ok_src).unwrap();
+    typecheck(&ok_mod).unwrap();
+    let wasm = compile_wasm(&ok_mod).unwrap();
+    let WasmRun::Value(expected) = run_wasm_main(&wasm) else {
+        panic!("expected wasm value");
+    };
+    let ok_bin = temp_path("native-opt-ok");
+    write_native_executable(&ok_mod, &ok_bin).unwrap();
+    assert_eq!(run_executable(&ok_bin).code(), Some(expected as i32));
+    let _ = fs::remove_file(&ok_bin);
+
+    // Out-of-bounds cases inside BCE-candidate loops must still trap via slow fallback.
+    let trap_cases = [
+        // Upper bound exceeds array length
+        r#"
+fn main() -> i32 {
+  let a = array(4, 1);
+  let mut i = 0;
+  let mut s = 0;
+  while i < 5 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+        // Negative start index
+        r#"
+fn main() -> i32 {
+  let a = array(4, 1);
+  let mut i = -1;
+  let mut s = 0;
+  while i < 4 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+        // Offset index base + i exceeds length
+        r#"
+fn main() -> i32 {
+  let a = array(6, 1);
+  let base = 4;
+  let mut i = 0;
+  let mut s = 0;
+  while i < 4 {
+    s = s + a[base + i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+    ];
+    for (idx, trap_src) in trap_cases.iter().enumerate() {
+        let m = parse(trap_src).unwrap();
+        typecheck(&m).unwrap();
+        let bin = temp_path(&format!("native-opt-trap-{idx}"));
+        write_native_executable(&m, &bin).unwrap();
+        let status = run_executable(&bin);
+        let _ = fs::remove_file(&bin);
+        assert_eq!(status.code(), None, "expected bounds trap (signal) for case {idx}, got {status:?}");
+    }
+}
+
+#[test]
+fn llvm_heap_scoped_functions_reuse_memory_without_breaking_aliases() {
+    let source = r#"
+enum Box { Wrap([i64]) }
+
+fn fill(n: i32, seed: i32) -> i32 {
+  let zero = 0;
+  let mut a = array(n, zero);
+  let mut b = array(n, 0);
+  let mut f = array(n, 1 == 2);
+  let mut bad = 0;
+  let mut i = 0;
+  while i < n {
+    if a[i] != 0 || b[i] != 0 || f[i] { bad = bad + 1; } else { };
+    a[i] = seed;
+    b[i] = seed + 1;
+    f[i] = true;
+    i = i + 1;
+  }
+  bad
+}
+
+fn grow(n: i32) -> i32 {
+  let mut big = array(n, i64(0));
+  big[n - 1] = 3i64;
+  i32(big[n - 1]) + i32(big[0]) + fill(64, 9)
+}
+
+fn bump(xs: &mut [mut i64], k: i32) -> unit {
+  let mut tmp = array(8, i64(0));
+  tmp[0] = i64(k);
+  xs[0] = xs[0] + tmp[0];
+}
+
+fn depth(k: i32, s: i32) -> i32 {
+  let t = array(4, k + s);
+  if k == 0 { 0 } else { depth(k - 1, s) + fill(16, k) + t[0] - k - s }
+}
+
+fn make(n: i32) -> [i64] { array(n, i64(5)) }
+
+fn wrap(n: i32) -> Box {
+  let items: [i64] = array(n, i64(6));
+  Box::Wrap(items)
+}
+
+fn stash(slots: [mut [mut i64]], n: i32) -> i32 {
+  let mut s = slots;
+  s[0] = array(n, i64(8));
+  n
+}
+
+fn unwrap_first(b: Box) -> i64 {
+  match b { Box::Wrap(items) => { items[0] } }
+}
+
+fn main() -> i32 {
+  let keep = array(100, 7);
+  let mut errors = 0;
+  let mut r = 0;
+  while r < 200 {
+    errors = errors + fill(1000, r + 1);
+    r = r + 1;
+  }
+  let g = grow(300000);
+  errors = errors + fill(5000, 2) + fill(200000, 3);
+  let mut acc = array(1, i64(0));
+  bump(&mut acc, 4);
+  bump(&mut acc, 6);
+  let d = depth(30, 5);
+  let made = make(10);
+  let wrapped = wrap(10);
+  let mut slots = array(1, array(1, i64(0)));
+  let stashed = stash(slots, 12);
+  errors = errors + fill(64, 1) + fill(64, 2);
+  let ok = keep[99] == 7 && made[3] == 5i64 && unwrap_first(wrapped) == 6i64
+    && len(slots[0]) == stashed && slots[0][11] == 8i64 && acc[0] == 10i64;
+  errors + d + g + (if ok { 39 } else { 0 })
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    for scoped in ["fill", "grow", "bump", "depth"] {
+        assert!(ir.contains(&format!("@heme.scoped.{scoped}(")), "{scoped} should be heap-scoped");
+    }
+    for escaping in ["make", "wrap", "stash", "unwrap_first", "user_main"] {
+        assert!(!ir.contains(&format!("@heme.scoped.{escaping}(")), "{escaping} must not be heap-scoped");
+    }
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let path = temp_path("llvm-heap-scoped");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(status.code(), Some(42));
+}
+
+
+#[test]
+fn llvm_array_noalias_preserves_aliasing_and_promotes_recurrences() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let run = |name: &str, source: &str| {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let ir = compile_llvm_ir(&module).unwrap();
+        let path = temp_path(name);
+        write_llvm_executable(&module, &path).unwrap();
+        let status = run_executable(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+        (ir, status.code())
+    };
+
+    // 1. Reference-like mutable array/slice aliasing must remain sound:
+    //    local alias rebinding, same-array helper args, and conditional aliasing.
+    let (_, code) = run("llvm-alias-soundness", r#"
+fn propagate(src: [mut i32], dst: [mut i32], n: i32) -> i32 {
+  let mut out = dst;
+  let mut i = 1;
+  while i < n {
+    out[i] = src[i - 1] + 2;
+    i = i + 1;
+  }
+  src[n - 1]
+}
+
+fn cond_alias(flag: bool) -> i32 {
+  let mut a = array(5, 1);
+  let mut b = if flag { a } else { array(5, 10) };
+  let mut i = 1;
+  while i < 5 {
+    b[i] = a[i - 1] + 3;
+    i = i + 1;
+  }
+  a[4] + b[4]
+}
+
+fn main() -> i32 {
+  let mut a = array(6, 1);
+  let mut b = a;
+  let mut i = 1;
+  while i < 6 {
+    b[i] = a[i - 1] + 2;
+    i = i + 1;
+  }
+  let r1 = a[5];
+
+  let c = array(4, 1);
+  let r2 = propagate(c, c, 4);
+
+  let r3 = cond_alias(true);
+  let r4 = cond_alias(false);
+
+  r1 + r2 + r3 + r4 - 7
+}
+"#);
+    assert_eq!(code, Some(42));
+
+    // 2. Distinct local allocations swapped across an outer loop (Wagner-Fischer
+    //    recurrence) must preserve noalias so LLVM -O3 promotes both prev[k-1]
+    //    and curr[k-1] into registers (leaving only one i32 load in the inner loop).
+    let (ir, code) = run("llvm-noalias-recurrence", r#"
+fn min3(a: i32, b: i32, c: i32) -> i32 {
+  let m = if a < b { a } else { b };
+  if m < c { m } else { c }
+}
+
+fn lev(s1: str, s2: str) -> i32 {
+  let m = len(s1);
+  let n = len(s2);
+  let mut prev = array(n + 1, 0);
+  let mut curr = array(n + 1, 0);
+  let mut j = 0;
+  while j <= n {
+    prev[j] = j;
+    j = j + 1;
+  }
+  let mut i = 1;
+  while i <= m {
+    curr[0] = i;
+    let c1 = s1[i - 1];
+    let mut k = 1;
+    while k <= n {
+      let cost = if c1 == s2[k - 1] { 0 } else { 1 };
+      curr[k] = min3(prev[k] + 1, curr[k - 1] + 1, prev[k - 1] + cost);
+      k = k + 1;
+    }
+    let tmp = prev;
+    prev = curr;
+    curr = tmp;
+    i = i + 1;
+  }
+  prev[n]
+}
+
+fn main() -> i32 with args {
+  let d = if arg_count() > 2 {
+    lev(arg(1), arg(2))
+  } else {
+    lev("kitten", "sitting") * 10 + lev("intention", "execution") * 2 + 2
+  };
+  d
+}
+"#);
+    assert_eq!(code, Some(42));
+    assert!(
+        ir.contains("define internal noalias i8* @heme_rt_malloc(i64 %size) noinline"),
+        "expected noalias noinline heme_rt_malloc"
+    );
+    assert!(
+        ir.contains("getelementptr inbounds i32, i32*"),
+        "expected typed inbounds array element GEP"
+    );
+    assert!(
+        ir.contains("add nsw i32"),
+        "expected proven-nsw increment in versioned fast loop"
+    );
+
+    let ir_path = temp_path("llvm-noalias-opt-in").with_extension("ll");
+    let opt_path = temp_path("llvm-noalias-opt-out").with_extension("ll");
+    fs::write(&ir_path, &ir).unwrap();
+    let status = Command::new("clang")
+        .args(["-O3", "-S", "-emit-llvm"])
+        .arg(&ir_path)
+        .arg("-o")
+        .arg(&opt_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let opt_ir = fs::read_to_string(&opt_path).unwrap();
+    let _ = fs::remove_file(&ir_path);
+    let _ = fs::remove_file(&opt_path);
+    // In the optimized inner loop of lev, both prev[k-1] and curr[k-1] should
+    // be carried in i32 phi nodes so there is at most one `load i32` in the
+    // recurrence loop body.
+    let mut found_promoted_loop = false;
+    for block in opt_ir.split("\n\n") {
+        let i32_phis = block.matches("= phi i32").count();
+        let i32_loads = block.matches("= load i32,").count();
+        let i32_stores = block.matches("store i32 ").count();
+        if i32_phis >= 2 && i32_loads == 1 && i32_stores == 1 && block.contains("select i1") {
+            found_promoted_loop = true;
+            break;
+        }
+    }
+    assert!(
+        found_promoted_loop,
+        "expected clang -O3 to promote both prev[k-1] and curr[k-1] into i32 PHIs"
+    );
 }

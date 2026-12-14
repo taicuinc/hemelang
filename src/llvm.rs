@@ -3,7 +3,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::compiler::{peel_borrow, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
+use crate::compiler::{
+    collect_free_vars_block, peel_borrow, Block, CompileError, EnumDecl, Expr, Function, ModuleAst,
+    Stmt, Type,
+};
 
 pub type Result<T> = std::result::Result<T, CompileError>;
 
@@ -106,6 +109,13 @@ struct StringGlobals {
     definitions: String,
 }
 
+struct TailRecursionContext {
+    fn_name: String,
+    return_type: Type,
+    param_slots: Vec<(String, Type)>,
+    loop_label: String,
+}
+
 struct FunctionCompiler<'m> {
     _module: &'m ModuleAst,
     signatures: HashMap<String, (Vec<Type>, Type)>,
@@ -118,6 +128,14 @@ struct FunctionCompiler<'m> {
     label: usize,
     terminated: bool,
     loops: Vec<(String, String)>,
+    tail_rec: Option<TailRecursionContext>,
+    self_call_target: Option<(String, String)>,
+    fn_symbol: String,
+    par_counter: usize,
+    extra_functions: Vec<String>,
+    proven_index_exprs: HashSet<usize>,
+    proven_index_stmts: HashSet<usize>,
+    proven_nsw_add_exprs: HashSet<usize>,
 }
 
 impl<'m> FunctionCompiler<'m> {
@@ -156,6 +174,14 @@ impl<'m> FunctionCompiler<'m> {
             label: 0,
             terminated: false,
             loops: Vec::new(),
+            tail_rec: None,
+            self_call_target: None,
+            fn_symbol: String::new(),
+            par_counter: 0,
+            extra_functions: Vec::new(),
+            proven_index_exprs: HashSet::new(),
+            proven_index_stmts: HashSet::new(),
+            proven_nsw_add_exprs: HashSet::new(),
         }
     }
 
@@ -264,7 +290,7 @@ impl<'m> FunctionCompiler<'m> {
                 }
             }
             Expr::Binary(op, left, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                     self.infer_expr(left)
                 }
                 "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ok(Type::Bool),
@@ -274,11 +300,28 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "i32" {
                     return Ok(Type::I32);
                 }
-                if name == "i64" {
+                if name == "i64"
+                    || name == "clock_monotonic_ns"
+                    || name == "sys_openat"
+                    || name == "sys_close"
+                    || name == "sys_write"
+                    || name == "sys_lseek"
+                    || name == "sys_fstat_size"
+                    || name == "sys_clock_gettime_ns"
+                {
                     return Ok(Type::I64);
                 }
-                if name == "len" || name == "arg_count" {
+                if name == "sys_is_err" {
+                    return Ok(Type::Bool);
+                }
+                if name == "len" || name == "arg_count" || name == "sys_errno" {
                     return Ok(Type::I32);
+                }
+                if name == "sys_read" {
+                    return Ok(Type::Record(vec![
+                        ("data".to_string(), Type::Str),
+                        ("errno".to_string(), Type::I32),
+                    ]));
                 }
                 if name == "array" {
                     if args.len() != 2 {
@@ -398,6 +441,19 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 Ok(result)
             }
+            Expr::ParMap { var, body, .. } => {
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(
+                    var.clone(),
+                    Binding {
+                        ptr: String::new(),
+                        typ: Type::I32,
+                    },
+                );
+                let elem = self.infer_block(body)?;
+                self.scopes.pop();
+                Ok(Type::MutSlice(Box::new(elem)))
+            }
         }
     }
 
@@ -488,44 +544,98 @@ impl<'m> FunctionCompiler<'m> {
         Ok(wide)
     }
 
+    fn compile_proven_index(&mut self, index: &str) -> String {
+        let wide = self.fresh_temp();
+        self.emit(format!("{wide} = sext i32 {index} to i64"));
+        wide
+    }
+
+    fn compile_string_byte_load(&mut self, text: &str, index64: &str) -> Result<(String, Type)> {
+        let data = self.fresh_temp();
+        let ptr = self.fresh_temp();
+        let byte = self.fresh_temp();
+        let temp = self.fresh_temp();
+        self.emit(format!("{data} = getelementptr inbounds i8, i8* {text}, i64 4"));
+        self.emit(format!("{ptr} = getelementptr inbounds i8, i8* {data}, i64 {index64}"));
+        self.emit(format!("{byte} = load i8, i8* {ptr}"));
+        self.emit(format!("{temp} = zext i8 {byte} to i32"));
+        Ok((temp, Type::I32))
+    }
+
+    fn compile_index_assign(
+        &mut self,
+        stmt: &Stmt,
+        array: &Expr,
+        index: &Expr,
+        expr: &Expr,
+    ) -> Result<()> {
+        let proven = self
+            .proven_index_stmts
+            .contains(&(stmt as *const Stmt as usize));
+        let array_value = self.compile_expr(array)?;
+        let Some(element) = array_element_type(&array_value.1) else {
+            return err("llvm backend index assignment requires an array");
+        };
+        let index_value = self.compile_expr(index)?;
+        let index_value = self.compile_conversion(index_value, &Type::I32)?;
+        let value = self.compile_expr(expr)?;
+        let value = self.compile_conversion(value, &element)?;
+        let wide = if proven {
+            self.compile_proven_index(&index_value.0)
+        } else {
+            self.compile_array_bounds_check(&array_value.0, &index_value.0)?
+        };
+        self.compile_array_store(&array_value.0, &wide, &element, &value.0)
+    }
+
+    fn compile_array_element_ptr(
+        &mut self,
+        array: &str,
+        index64: &str,
+        elem_llvm: &str,
+    ) -> String {
+        let data_i8 = self.fresh_temp();
+        let data_ptr = self.fresh_temp();
+        let elem_ptr = self.fresh_temp();
+        self.emit(format!("{data_i8} = getelementptr inbounds i8, i8* {array}, i64 8"));
+        self.emit(format!("{data_ptr} = bitcast i8* {data_i8} to {elem_llvm}*"));
+        self.emit(format!(
+            "{elem_ptr} = getelementptr inbounds {elem_llvm}, {elem_llvm}* {data_ptr}, i64 {index64}"
+        ));
+        elem_ptr
+    }
+
     fn compile_array_load(
         &mut self,
         array: &str,
         index64: &str,
         typ: &Type,
     ) -> Result<(String, Type)> {
-        let stride = element_stride(typ)?;
-        let scaled = self.fresh_temp();
-        let offset = self.fresh_temp();
-        let byteptr = self.fresh_temp();
-        let casted = self.fresh_temp();
-        self.emit(format!("{scaled} = mul i64 {index64}, {stride}"));
-        self.emit(format!("{offset} = add i64 {scaled}, 8"));
-        self.emit(format!("{byteptr} = getelementptr i8, i8* {array}, i64 {offset}"));
+        let _ = element_stride(typ)?;
         if Self::pointer_storage(typ) {
+            let elem_ptr = self.compile_array_element_ptr(array, index64, "i8*");
             let temp = self.fresh_temp();
-            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
-            self.emit(format!("{temp} = load i8*, i8** {casted}"));
+            self.emit(format!("{temp} = load i8*, i8** {elem_ptr}"));
             Ok((temp, typ.clone()))
         } else {
             match typ {
                 Type::I32 => {
+                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
                     let temp = self.fresh_temp();
-                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                    self.emit(format!("{temp} = load i32, i32* {casted}"));
+                    self.emit(format!("{temp} = load i32, i32* {elem_ptr}"));
                     Ok((temp, Type::I32))
                 }
                 Type::I64 => {
+                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i64");
                     let temp = self.fresh_temp();
-                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
-                    self.emit(format!("{temp} = load i64, i64* {casted}"));
+                    self.emit(format!("{temp} = load i64, i64* {elem_ptr}"));
                     Ok((temp, Type::I64))
                 }
                 Type::Bool => {
+                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
                     let raw = self.fresh_temp();
                     let temp = self.fresh_temp();
-                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                    self.emit(format!("{raw} = load i32, i32* {casted}"));
+                    self.emit(format!("{raw} = load i32, i32* {elem_ptr}"));
                     self.emit(format!("{temp} = icmp ne i32 {raw}, 0"));
                     Ok((temp, Type::Bool))
                 }
@@ -544,33 +654,26 @@ impl<'m> FunctionCompiler<'m> {
         typ: &Type,
         value: &str,
     ) -> Result<()> {
-        let stride = element_stride(typ)?;
-        let scaled = self.fresh_temp();
-        let offset = self.fresh_temp();
-        let byteptr = self.fresh_temp();
-        let casted = self.fresh_temp();
-        self.emit(format!("{scaled} = mul i64 {index64}, {stride}"));
-        self.emit(format!("{offset} = add i64 {scaled}, 8"));
-        self.emit(format!("{byteptr} = getelementptr i8, i8* {array}, i64 {offset}"));
+        let _ = element_stride(typ)?;
         if Self::pointer_storage(typ) {
-            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
-            self.emit(format!("store i8* {value}, i8** {casted}"));
+            let elem_ptr = self.compile_array_element_ptr(array, index64, "i8*");
+            self.emit(format!("store i8* {value}, i8** {elem_ptr}"));
             return Ok(());
         }
         match typ {
             Type::I32 => {
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                self.emit(format!("store i32 {value}, i32* {casted}"));
+                let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
+                self.emit(format!("store i32 {value}, i32* {elem_ptr}"));
             }
             Type::I64 => {
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
-                self.emit(format!("store i64 {value}, i64* {casted}"));
+                let elem_ptr = self.compile_array_element_ptr(array, index64, "i64");
+                self.emit(format!("store i64 {value}, i64* {elem_ptr}"));
             }
             Type::Bool => {
                 let wide = self.fresh_temp();
                 self.emit(format!("{wide} = zext i1 {value} to i32"));
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                self.emit(format!("store i32 {wide}, i32* {casted}"));
+                let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
+                self.emit(format!("store i32 {wide}, i32* {elem_ptr}"));
             }
             other => {
                 return err(format!(
@@ -799,9 +902,15 @@ impl<'m> FunctionCompiler<'m> {
                 let rhs = self.compile_conversion(rhs, &lhs.1)?;
                 let temp = self.fresh_temp();
                 match op.as_str() {
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                         signedness(&lhs.1)?;
                         let instruction = match op.as_str() {
+                            "+" if self
+                                .proven_nsw_add_exprs
+                                .contains(&(expr as *const Expr as usize)) =>
+                            {
+                                "add nsw"
+                            }
                             "+" => "add",
                             "-" => "sub",
                             "*" => "mul",
@@ -812,12 +921,21 @@ impl<'m> FunctionCompiler<'m> {
                             "^" => "xor",
                             "<<" => "shl",
                             ">>" => "ashr",
+                            ">>>" => "lshr",
                             _ => unreachable!(),
                         };
                         let llvm = llvm_type(&lhs.1)?;
+                        let rhs_operand = if matches!(op.as_str(), "<<" | ">>" | ">>>") {
+                            let mask = if lhs.1 == Type::I64 { 63 } else { 31 };
+                            let masked = self.fresh_temp();
+                            self.emit(format!("{masked} = and {llvm} {}, {mask}", rhs.0));
+                            masked
+                        } else {
+                            rhs.0
+                        };
                         self.emit(format!(
-                            "{temp} = {instruction} {llvm} {}, {}",
-                            lhs.0, rhs.0
+                            "{temp} = {instruction} {llvm} {}, {rhs_operand}",
+                            lhs.0
                         ));
                         Ok((temp, lhs.1))
                     }
@@ -908,7 +1026,19 @@ impl<'m> FunctionCompiler<'m> {
                             let cond_label = self.fresh_label("array.init.cond");
                             let body_label = self.fresh_label("array.init.body");
                             let end_label = self.fresh_label("array.init.end");
-                            self.emit(format!("br label %{cond_label}"));
+                            if matches!(element, Type::I32 | Type::I64 | Type::Bool) {
+                                // heme_rt_malloc always returns zeroed bytes (fresh mappings,
+                                // or reused ones it re-zeroes); skipping the fill also leaves
+                                // untouched pages unfaulted.
+                                let llvm = llvm_type(&element)?;
+                                let is_zero = self.fresh_temp();
+                                self.emit(format!("{is_zero} = icmp eq {llvm} {}, 0", initial.0));
+                                self.emit(format!(
+                                    "br i1 {is_zero}, label %{end_label}, label %{cond_label}"
+                                ));
+                            } else {
+                                self.emit(format!("br label %{cond_label}"));
+                            }
                             self.terminated = true;
 
                             self.emit_label(&cond_label);
@@ -1023,6 +1153,152 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("{temp} = call i32 @heme_rt_arg_count()"));
                         return Ok((temp, Type::I32));
                     }
+                    "clock_monotonic_ns" => {
+                        if !args.is_empty() {
+                            return err("clock_monotonic_ns expects no arguments");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_clock_monotonic_ns()"));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_is_err" => {
+                        if args.len() != 1 {
+                            return err("sys_is_err expects one i64 argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        let value = self.compile_conversion(value, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = icmp uge i64 {}, -4095", value.0));
+                        return Ok((temp, Type::Bool));
+                    }
+                    "sys_errno" => {
+                        if args.len() != 1 {
+                            return err("sys_errno expects one i64 argument");
+                        }
+                        let value = self.compile_expr(&args[0])?;
+                        let value = self.compile_conversion(value, &Type::I64)?;
+                        let is_err = self.fresh_temp();
+                        let neg = self.fresh_temp();
+                        let neg32 = self.fresh_temp();
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{is_err} = icmp uge i64 {}, -4095", value.0));
+                        self.emit(format!("{neg} = sub i64 0, {}", value.0));
+                        self.emit(format!("{neg32} = trunc i64 {neg} to i32"));
+                        self.emit(format!("{temp} = select i1 {is_err}, i32 {neg32}, i32 0"));
+                        return Ok((temp, Type::I32));
+                    }
+                    "sys_openat" => {
+                        if args.len() != 4 {
+                            return err("sys_openat expects (dirfd, path, flags, mode)");
+                        }
+                        let dirfd = self.compile_expr(&args[0])?;
+                        let dirfd = self.compile_conversion(dirfd, &Type::I32)?;
+                        let path = self.compile_expr(&args[1])?;
+                        if path.1 != Type::Str {
+                            return err("sys_openat path must be str");
+                        }
+                        let flags = self.compile_expr(&args[2])?;
+                        let flags = self.compile_conversion(flags, &Type::I32)?;
+                        let mode = self.compile_expr(&args[3])?;
+                        let mode = self.compile_conversion(mode, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_openat(i32 {}, i8* {}, i32 {}, i32 {})",
+                            dirfd.0, path.0, flags.0, mode.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_close" => {
+                        if args.len() != 1 {
+                            return err("sys_close expects one i32 fd");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_close(i32 {})", fd.0));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_read" => {
+                        if args.len() != 2 {
+                            return err("sys_read expects (fd, max_bytes)");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let max_bytes = self.compile_expr(&args[1])?;
+                        let max_bytes = self.compile_conversion(max_bytes, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i8* @heme_rt_sys_read(i32 {}, i32 {})",
+                            fd.0, max_bytes.0
+                        ));
+                        return Ok((
+                            temp,
+                            Type::Record(vec![
+                                ("data".to_string(), Type::Str),
+                                ("errno".to_string(), Type::I32),
+                            ]),
+                        ));
+                    }
+                    "sys_write" => {
+                        if args.len() != 2 {
+                            return err("sys_write expects (fd, data)");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let data = self.compile_expr(&args[1])?;
+                        if data.1 != Type::Str {
+                            return err("sys_write data must be str");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_write(i32 {}, i8* {})",
+                            fd.0, data.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_lseek" => {
+                        if args.len() != 3 {
+                            return err("sys_lseek expects (fd, offset, whence)");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let whence = self.compile_expr(&args[2])?;
+                        let whence = self.compile_conversion(whence, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_lseek(i32 {}, i64 {}, i32 {})",
+                            fd.0, offset.0, whence.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_fstat_size" => {
+                        if args.len() != 1 {
+                            return err("sys_fstat_size expects one i32 fd");
+                        }
+                        let fd = self.compile_expr(&args[0])?;
+                        let fd = self.compile_conversion(fd, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_fstat_size(i32 {})",
+                            fd.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_clock_gettime_ns" => {
+                        if args.len() != 1 {
+                            return err("sys_clock_gettime_ns expects one i32 clock_id");
+                        }
+                        let clock_id = self.compile_expr(&args[0])?;
+                        let clock_id = self.compile_conversion(clock_id, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_sys_clock_gettime_ns(i32 {})",
+                            clock_id.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
                     "arg" => {
                         if args.len() != 1 {
                             return err("arg expects one argument");
@@ -1096,7 +1372,15 @@ impl<'m> FunctionCompiler<'m> {
                     encoded.push(format!("{} {}", llvm_type(param_type)?, value.0));
                 }
                 let llvm_result = llvm_type(&result)?;
-                let symbol = if name == "main" {
+                let symbol = if let Some((self_name, target_symbol)) = &self.self_call_target {
+                    if name == self_name {
+                        target_symbol.clone()
+                    } else if name == "main" {
+                        "heme_user_main".to_string()
+                    } else {
+                        format!("heme_{name}")
+                    }
+                } else if name == "main" {
                     "heme_user_main".to_string()
                 } else {
                     format!("heme_{name}")
@@ -1117,15 +1401,26 @@ impl<'m> FunctionCompiler<'m> {
                 self.compile_if_expr(cond, then_block, else_block)
             }
             Expr::Index(target, index) => {
+                let proven = self
+                    .proven_index_exprs
+                    .contains(&(expr as *const Expr as usize));
                 let target_value = self.compile_expr(target)?;
                 let index_value = self.compile_expr(index)?;
                 let index_value = self.compile_conversion(index_value, &Type::I32)?;
                 if let Some(element) = array_element_type(&target_value.1) {
-                    let wide = self.compile_array_bounds_check(&target_value.0, &index_value.0)?;
+                    let wide = if proven {
+                        self.compile_proven_index(&index_value.0)
+                    } else {
+                        self.compile_array_bounds_check(&target_value.0, &index_value.0)?
+                    };
                     return self.compile_array_load(&target_value.0, &wide, &element);
                 }
                 if target_value.1 != Type::Str {
                     return err("llvm backend indexing requires a string or array");
+                }
+                if proven {
+                    let wide = self.compile_proven_index(&index_value.0);
+                    return self.compile_string_byte_load(&target_value.0, &wide);
                 }
                 let lenptr = self.fresh_temp();
                 let len = self.fresh_temp();
@@ -1148,20 +1443,8 @@ impl<'m> FunctionCompiler<'m> {
                 self.emit("unreachable");
                 self.terminated = true;
                 self.emit_label(&valid_label);
-                let wide = self.fresh_temp();
-                let offset = self.fresh_temp();
-                let ptr = self.fresh_temp();
-                let byte = self.fresh_temp();
-                let temp = self.fresh_temp();
-                self.emit(format!("{wide} = sext i32 {} to i64", index_value.0));
-                self.emit(format!("{offset} = add i64 {wide}, 4"));
-                self.emit(format!(
-                    "{ptr} = getelementptr i8, i8* {}, i64 {offset}",
-                    target_value.0
-                ));
-                self.emit(format!("{byte} = load i8, i8* {ptr}"));
-                self.emit(format!("{temp} = zext i8 {byte} to i32"));
-                Ok((temp, Type::I32))
+                let wide = self.compile_proven_index(&index_value.0);
+                self.compile_string_byte_load(&target_value.0, &wide)
             }
             Expr::ArrayLit(items) => {
                 let Some(first) = items.first() else {
@@ -1236,7 +1519,191 @@ impl<'m> FunctionCompiler<'m> {
             }
             Expr::Match(scrutinee, arms) => self.compile_match_expr(scrutinee, arms),
             Expr::Borrow { target, .. } => self.compile_expr(target),
+            Expr::ParMap { var, start, end, body } => {
+                self.compile_par_map(var, start, end, body)
+            }
         }
+    }
+
+    fn compile_par_map(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &Block,
+    ) -> Result<(String, Type)> {
+        self.scopes.push(HashMap::new());
+        self.scopes.last_mut().unwrap().insert(
+            var.to_string(),
+            Binding {
+                ptr: String::new(),
+                typ: Type::I32,
+            },
+        );
+        let element_type = self.infer_block(body)?;
+        self.scopes.pop();
+
+        let start_val = self.compile_expr(start)?;
+        let start_val = self.compile_conversion(start_val, &Type::I32)?;
+        let end_val = self.compile_expr(end)?;
+        let end_val = self.compile_conversion(end_val, &Type::I32)?;
+
+        let has_elems = self.fresh_temp();
+        let diff = self.fresh_temp();
+        let len32 = self.fresh_temp();
+        let len64 = self.fresh_temp();
+        let stride = element_stride(&element_type)?;
+        let data_bytes = self.fresh_temp();
+        let total_bytes = self.fresh_temp();
+        let out_ptr = self.fresh_temp();
+        let lenptr = self.fresh_temp();
+
+        self.emit(format!(
+            "{has_elems} = icmp sgt i32 {}, {}",
+            end_val.0, start_val.0
+        ));
+        self.emit(format!("{diff} = sub i32 {}, {}", end_val.0, start_val.0));
+        self.emit(format!("{len32} = select i1 {has_elems}, i32 {diff}, i32 0"));
+        self.emit(format!("{len64} = zext i32 {len32} to i64"));
+        self.emit(format!("{data_bytes} = mul i64 {len64}, {stride}"));
+        self.emit(format!("{total_bytes} = add i64 {data_bytes}, 8"));
+        self.emit(format!(
+            "{out_ptr} = call noalias i8* @heme_rt_malloc(i64 {total_bytes})"
+        ));
+        self.emit(format!("{lenptr} = bitcast i8* {out_ptr} to i64*"));
+        self.emit(format!("store i64 {len64}, i64* {lenptr}"));
+
+        // Collect captured free variables from outer scopes in deterministic order.
+        let mut bound = HashSet::new();
+        bound.insert(var.to_string());
+        let mut free_vars = Vec::new();
+        collect_free_vars_block(body, &bound, &mut free_vars);
+
+        let mut captures: Vec<(String, Type, String)> = Vec::new();
+        for name in free_vars {
+            if let Ok(binding) = self.lookup(&name) {
+                let llvm = llvm_type(&binding.typ)?;
+                let loaded = self.fresh_temp();
+                self.emit(format!("{loaded} = load {llvm}, {llvm}* {}", binding.ptr));
+                captures.push((name, binding.typ, loaded));
+            }
+        }
+
+        // Pack stack-allocated capture environment:
+        // slot 0 = out_ptr (i8*), slot 1 = start (i32), slots 2.. = captures.
+        let env_slots = 2 + captures.len();
+        let env_bytes = env_slots * 8;
+        let env_alloca = self.fresh_temp();
+        self.allocas.push_str(&format!(
+            "  {env_alloca} = alloca [{env_bytes} x i8], align 8\n"
+        ));
+        let env_ptr = self.fresh_temp();
+        self.emit(format!(
+            "{env_ptr} = bitcast [{env_bytes} x i8]* {env_alloca} to i8*"
+        ));
+
+        self.compile_composite_store(
+            &env_ptr,
+            0,
+            &Type::MutSlice(Box::new(element_type.clone())),
+            &out_ptr,
+        )?;
+        self.compile_composite_store(&env_ptr, 1, &Type::I32, &start_val.0)?;
+        for (idx, (_, cap_typ, cap_val)) in captures.iter().enumerate() {
+            self.compile_composite_store(&env_ptr, 2 + idx, cap_typ, cap_val)?;
+        }
+
+        // Outline worker function: void @worker(i32 %chunk_start, i32 %chunk_end, i8* %env)
+        self.par_counter += 1;
+        let worker_sym = format!("{}_par_{}", self.fn_symbol, self.par_counter);
+        let mut worker = FunctionCompiler::new(self._module, self.strings);
+        worker.fn_symbol = worker_sym.clone();
+
+        let (w_out, _) = worker.compile_composite_load(
+            "%env",
+            0,
+            &Type::MutSlice(Box::new(element_type.clone())),
+        )?;
+        let (w_base_start, _) = worker.compile_composite_load("%env", 1, &Type::I32)?;
+        for (idx, (cap_name, cap_typ, _)) in captures.iter().enumerate() {
+            let (loaded, _) = worker.compile_composite_load("%env", 2 + idx, cap_typ)?;
+            let slot = worker.fresh_alloca(cap_typ)?;
+            let llvm = llvm_type(cap_typ)?;
+            worker.emit(format!("store {llvm} {loaded}, {llvm}* {slot}"));
+            worker.scopes[0].insert(
+                cap_name.clone(),
+                Binding {
+                    ptr: slot,
+                    typ: cap_typ.clone(),
+                },
+            );
+        }
+
+        let idx_slot = worker.fresh_alloca(&Type::I32)?;
+        worker.emit(format!("store i32 %chunk_start, i32* {idx_slot}"));
+        let loop_cond = worker.fresh_label("par.cond");
+        let loop_body = worker.fresh_label("par.body");
+        let loop_exit = worker.fresh_label("par.exit");
+
+        worker.emit(format!("br label %{loop_cond}"));
+        worker.terminated = true;
+
+        worker.emit_label(&loop_cond);
+        let cur_idx = worker.fresh_temp();
+        let more = worker.fresh_temp();
+        worker.emit(format!("{cur_idx} = load i32, i32* {idx_slot}"));
+        worker.emit(format!("{more} = icmp slt i32 {cur_idx}, %chunk_end"));
+        worker.emit(format!(
+            "br i1 {more}, label %{loop_body}, label %{loop_exit}"
+        ));
+        worker.terminated = true;
+
+        worker.emit_label(&loop_body);
+        worker.scopes.push(HashMap::new());
+        worker.scopes.last_mut().unwrap().insert(
+            var.to_string(),
+            Binding {
+                ptr: idx_slot.clone(),
+                typ: Type::I32,
+            },
+        );
+        let elem_val = worker.compile_block(body)?;
+        worker.scopes.pop();
+        if !worker.terminated {
+            let Some((val_name, val_typ)) = elem_val else {
+                return err("llvm par_map body produced no value");
+            };
+            let converted = worker.compile_conversion((val_name, val_typ), &element_type)?;
+            let out_idx32 = worker.fresh_temp();
+            let out_idx64 = worker.fresh_temp();
+            worker.emit(format!("{out_idx32} = sub i32 {cur_idx}, {w_base_start}"));
+            worker.emit(format!("{out_idx64} = zext i32 {out_idx32} to i64"));
+            worker.compile_array_store(&w_out, &out_idx64, &element_type, &converted.0)?;
+            let next_idx = worker.fresh_temp();
+            worker.emit(format!("{next_idx} = add i32 {cur_idx}, 1"));
+            worker.emit(format!("store i32 {next_idx}, i32* {idx_slot}"));
+            worker.emit(format!("br label %{loop_cond}"));
+            worker.terminated = true;
+        }
+
+        worker.emit_label(&loop_exit);
+        worker.emit("ret void");
+
+        let mut worker_ir = format!(
+            "define internal void @{worker_sym}(i32 %chunk_start, i32 %chunk_end, i8* %env) nounwind {{\nentry:\n"
+        );
+        worker_ir.push_str(&worker.allocas);
+        worker_ir.push_str(&worker.body);
+        worker_ir.push_str("}\n\n");
+        self.extra_functions.extend(worker.extra_functions);
+        self.extra_functions.push(worker_ir);
+
+        self.emit(format!(
+            "call void @heme_rt_par_dispatch(i32 {}, i32 {}, void (i32, i32, i8*)* @{worker_sym}, i8* {env_ptr})",
+            start_val.0, end_val.0
+        ));
+
+        Ok((out_ptr, Type::MutSlice(Box::new(element_type))))
     }
 
     fn compile_block(&mut self, block: &Block) -> Result<Option<(String, Type)>> {
@@ -1278,23 +1745,18 @@ impl<'m> FunctionCompiler<'m> {
                     result = Some(self.compile_expr(expr)?);
                 }
                 Stmt::Return(expr) => {
-                    let value = self.compile_expr(expr)?;
-                    let llvm = llvm_type(&value.1)?;
-                    self.emit(format!("ret {llvm} {}", value.0));
-                    self.terminated = true;
+                    if self.tail_rec.is_some() {
+                        self.compile_tail_expr(expr)?;
+                    } else {
+                        let value = self.compile_expr(expr)?;
+                        let llvm = llvm_type(&value.1)?;
+                        self.emit(format!("ret {llvm} {}", value.0));
+                        self.terminated = true;
+                    }
                 }
                 Stmt::While { cond, body } => self.compile_while(cond, body)?,
                 Stmt::IndexAssign { array, index, expr } => {
-                    let array_value = self.compile_expr(array)?;
-                    let Some(element) = array_element_type(&array_value.1) else {
-                        return err("llvm backend index assignment requires an array");
-                    };
-                    let index_value = self.compile_expr(index)?;
-                    let index_value = self.compile_conversion(index_value, &Type::I32)?;
-                    let value = self.compile_expr(expr)?;
-                    let value = self.compile_conversion(value, &element)?;
-                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
-                    self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
+                    self.compile_index_assign(stmt, array, index, expr)?;
                 }
                 Stmt::Break => {
                     let Some((_, end)) = self.loops.last() else {
@@ -1314,6 +1776,143 @@ impl<'m> FunctionCompiler<'m> {
         }
         self.scopes.pop();
         Ok(result)
+    }
+
+    fn compile_tail_block(&mut self, block: &Block) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        for stmt in block {
+            if self.terminated {
+                self.scopes.pop();
+                return err(
+                    "llvm backend does not yet support unreachable statements after terminating control flow",
+                );
+            }
+            match stmt {
+                Stmt::FinalExpr(expr) => {
+                    self.compile_tail_expr(expr)?;
+                }
+                Stmt::Return(expr) => {
+                    self.compile_tail_expr(expr)?;
+                }
+                Stmt::Let {
+                    name, typ, expr, ..
+                } => {
+                    let value = self.compile_expr(expr)?;
+                    let resolved = typ.clone().unwrap_or(value.1.clone());
+                    let value = self.compile_conversion(value, &resolved)?;
+                    let ptr = self.fresh_alloca(&resolved)?;
+                    let llvm = llvm_type(&resolved)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {ptr}", value.0));
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(name.clone(), Binding { ptr, typ: resolved });
+                }
+                Stmt::Assign { name, expr } => {
+                    let binding = self.lookup(name)?;
+                    let value = self.compile_expr(expr)?;
+                    let value = self.compile_conversion(value, &binding.typ)?;
+                    let llvm = llvm_type(&binding.typ)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {}", value.0, binding.ptr));
+                }
+                Stmt::ExprStmt(expr) => {
+                    self.compile_expr(expr)?;
+                }
+                Stmt::While { cond, body } => self.compile_while(cond, body)?,
+                Stmt::IndexAssign { array, index, expr } => {
+                    self.compile_index_assign(stmt, array, index, expr)?;
+                }
+                Stmt::Break => {
+                    let Some((_, end)) = self.loops.last() else {
+                        return err("break outside loop");
+                    };
+                    self.emit(format!("br label %{end}"));
+                    self.terminated = true;
+                }
+                Stmt::Continue => {
+                    let Some((start, _)) = self.loops.last() else {
+                        return err("continue outside loop");
+                    };
+                    self.emit(format!("br label %{start}"));
+                    self.terminated = true;
+                }
+            }
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn compile_tail_expr(&mut self, expr: &Expr) -> Result<()> {
+        let Some(tail_ctx) = self.tail_rec.as_ref() else {
+            return err("compile_tail_expr called without tail recursion context");
+        };
+        let fn_name = tail_ctx.fn_name.clone();
+        let return_type = tail_ctx.return_type.clone();
+        let param_slots = tail_ctx.param_slots.clone();
+        let loop_label = tail_ctx.loop_label.clone();
+
+        match expr {
+            Expr::Call(name, args) if name == &fn_name && args.len() == param_slots.len() => {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for (arg, (_, param_type)) in args.iter().zip(param_slots.iter()) {
+                    let value = self.compile_expr(arg)?;
+                    let value = self.compile_conversion(value, param_type)?;
+                    evaluated.push((llvm_type(param_type)?, value.0));
+                }
+                for ((slot_ptr, _), (llvm, val)) in param_slots.iter().zip(evaluated.into_iter()) {
+                    self.emit(format!("store {llvm} {val}, {llvm}* {slot_ptr}"));
+                }
+                self.emit(format!("br label %{loop_label}"));
+                self.terminated = true;
+                Ok(())
+            }
+            Expr::If(cond, then_block, else_block) => {
+                let cond_value = self.compile_expr(cond)?;
+                let cond_value = self.compile_conversion(cond_value, &Type::Bool)?;
+                let then_label = self.fresh_label("tail.if.then");
+                let else_label = self.fresh_label("tail.if.else");
+                self.emit(format!(
+                    "br i1 {}, label %{then_label}, label %{else_label}",
+                    cond_value.0
+                ));
+
+                self.emit_label(&then_label);
+                self.compile_tail_block(then_block)?;
+                if !self.terminated {
+                    if return_type == Type::Unit {
+                        self.emit("ret void");
+                        self.terminated = true;
+                    } else {
+                        return err("llvm tail if then-branch has no final value");
+                    }
+                }
+
+                self.emit_label(&else_label);
+                self.compile_tail_block(else_block)?;
+                if !self.terminated {
+                    if return_type == Type::Unit {
+                        self.emit("ret void");
+                        self.terminated = true;
+                    } else {
+                        return err("llvm tail if else-branch has no final value");
+                    }
+                }
+                self.terminated = true;
+                Ok(())
+            }
+            _ => {
+                let value = self.compile_expr(expr)?;
+                if return_type == Type::Unit {
+                    self.emit("ret void");
+                } else {
+                    let value = self.compile_conversion(value, &return_type)?;
+                    let llvm = llvm_type(&return_type)?;
+                    self.emit(format!("ret {llvm} {}", value.0));
+                }
+                self.terminated = true;
+                Ok(())
+            }
+        }
     }
 
     fn compile_if_expr(
@@ -1747,10 +2346,244 @@ impl<'m> FunctionCompiler<'m> {
     }
 
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
+        if self.try_compile_range_versioned_while(cond, body)? {
+            return Ok(());
+        }
+        self.compile_while_loop(cond, body, true)
+    }
+
+    /// Loop versioning for bounds checks: for an innermost `while iv < bound` /
+    /// `while iv <= bound` loop whose induction variable only advances by a final
+    /// `iv = iv + 1`, every body access `a[iv]`, `a[iv + off]`, `a[off + iv]`, or
+    /// `a[iv - off]` (with `a`, `off`, and `bound` loop-invariant) touches indexes
+    /// inside one contiguous interval. A preheader test proves the whole interval
+    /// is in range in exact i64 arithmetic; if it holds, a copy of the loop runs
+    /// without those checks, otherwise the original checked loop runs, so traps
+    /// and their ordering relative to side effects are unchanged.
+    fn try_compile_range_versioned_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
+        let Some(last) = body.last() else {
+            return Ok(false);
+        };
+        let Stmt::Assign { name: iv, expr: step } = last else {
+            return Ok(false);
+        };
+        if !match_increment_by_one(step, iv) {
+            return Ok(false);
+        }
+        let Ok(iv_binding) = self.lookup(iv) else {
+            return Ok(false);
+        };
+        if iv_binding.typ != Type::I32 {
+            return Ok(false);
+        }
+
+        let mut effects = BodyEffects::default();
+        scan_block_effects(&body[..body.len() - 1], &mut effects);
+        if effects.has_loop
+            || effects.assigned.contains(iv.as_str())
+            || effects.bound.contains(iv.as_str())
+        {
+            return Ok(false);
+        }
+        let invariant = |expr: &Expr, effects: &BodyEffects| {
+            let mut vars = HashSet::new();
+            loop_invariant_pure_expr(expr, &mut vars)
+                && vars.iter().all(|var| {
+                    var != iv
+                        && !effects.assigned.contains(var.as_str())
+                        && !effects.bound.contains(var.as_str())
+                })
+        };
+
+        let mut guard = None;
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(cond, &mut conjuncts);
+        for conjunct in conjuncts {
+            let Expr::Binary(op, left, right) = conjunct else {
+                continue;
+            };
+            let (bound, inclusive) = match (op.as_str(), left.as_ref(), right.as_ref()) {
+                ("<", Expr::Var(name), bound) if name == iv => (bound, false),
+                ("<=", Expr::Var(name), bound) if name == iv => (bound, true),
+                (">", bound, Expr::Var(name)) if name == iv => (bound, false),
+                (">=", bound, Expr::Var(name)) if name == iv => (bound, true),
+                _ => continue,
+            };
+            if invariant(bound, &effects) && self.infer_expr(bound).ok() == Some(Type::I32) {
+                guard = Some((bound, inclusive));
+                break;
+            }
+        }
+        let Some((bound, inclusive)) = guard else {
+            return Ok(false);
+        };
+
+        let mut sites = Vec::new();
+        collect_block_index_sites(&body[..body.len() - 1], &mut sites);
+        struct RangeCheck<'e> {
+            array: String,
+            offset: Option<&'e Expr>,
+            negate: bool,
+            is_str: bool,
+        }
+        let mut checks: Vec<RangeCheck> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        let mut proven_exprs = HashSet::new();
+        let mut proven_stmts = HashSet::new();
+        for site in sites {
+            if effects.assigned.contains(site.array)
+                || effects.bound.contains(site.array)
+            {
+                continue;
+            }
+            let Ok(array_binding) = self.lookup(site.array) else {
+                continue;
+            };
+            let is_str = array_binding.typ == Type::Str;
+            if !is_str && array_element_type(&array_binding.typ).is_none() {
+                continue;
+            }
+            if site.is_store && is_str {
+                continue;
+            }
+            let Some((offset, negate)) = split_affine_index(site.index, iv) else {
+                continue;
+            };
+            if let Some(offset) = offset {
+                if !invariant(offset, &effects) || self.infer_expr(offset).ok() != Some(Type::I32) {
+                    continue;
+                }
+            }
+            let key = format!("{}|{:?}|{}", site.array, offset, negate);
+            if !keys.contains(&key) {
+                keys.push(key);
+                checks.push(RangeCheck {
+                    array: site.array.to_string(),
+                    offset,
+                    negate,
+                    is_str,
+                });
+            }
+            if site.is_store {
+                proven_stmts.insert(site.addr);
+            } else {
+                proven_exprs.insert(site.addr);
+            }
+        }
+        if checks.is_empty() {
+            return Ok(false);
+        }
+
+        let lo = self.fresh_temp();
+        let lo64 = self.fresh_temp();
+        self.emit(format!("{lo} = load i32, i32* {}", iv_binding.ptr));
+        self.emit(format!("{lo64} = sext i32 {lo} to i64"));
+        let bound_value = self.compile_expr(bound)?;
+        let bound64 = self.fresh_temp();
+        self.emit(format!("{bound64} = sext i32 {} to i64", bound_value.0));
+        let end64 = if inclusive {
+            let temp = self.fresh_temp();
+            self.emit(format!("{temp} = add i64 {bound64}, 1"));
+            temp
+        } else {
+            bound64.clone()
+        };
+        let last64 = self.fresh_temp();
+        self.emit(format!("{last64} = sub i64 {end64}, 1"));
+        let mut all_ok = "true".to_string();
+        for check in &checks {
+            let array_value = self.compile_expr(&Expr::Var(check.array.clone()))?;
+            let len64 = if check.is_str {
+                let lenptr = self.fresh_temp();
+                let len32 = self.fresh_temp();
+                let len64 = self.fresh_temp();
+                self.emit(format!("{lenptr} = bitcast i8* {} to i32*", array_value.0));
+                self.emit(format!("{len32} = load i32, i32* {lenptr}"));
+                self.emit(format!("{len64} = sext i32 {len32} to i64"));
+                len64
+            } else {
+                let lenptr = self.fresh_temp();
+                let len64 = self.fresh_temp();
+                self.emit(format!("{lenptr} = bitcast i8* {} to i64*", array_value.0));
+                self.emit(format!("{len64} = load i64, i64* {lenptr}"));
+                len64
+            };
+            let (first, last_index) = match check.offset {
+                None => (lo64.clone(), last64.clone()),
+                Some(offset) => {
+                    let offset_value = self.compile_expr(offset)?;
+                    let offset64 = self.fresh_temp();
+                    self.emit(format!("{offset64} = sext i32 {} to i64", offset_value.0));
+                    let instruction = if check.negate { "sub" } else { "add" };
+                    let first = self.fresh_temp();
+                    let last_index = self.fresh_temp();
+                    self.emit(format!("{first} = {instruction} i64 {lo64}, {offset64}"));
+                    self.emit(format!("{last_index} = {instruction} i64 {last64}, {offset64}"));
+                    (first, last_index)
+                }
+            };
+            let lower_ok = self.fresh_temp();
+            let upper_ok = self.fresh_temp();
+            let both = self.fresh_temp();
+            self.emit(format!("{lower_ok} = icmp sge i64 {first}, 0"));
+            self.emit(format!("{upper_ok} = icmp slt i64 {last_index}, {len64}"));
+            self.emit(format!("{both} = and i1 {lower_ok}, {upper_ok}"));
+            let combined = self.fresh_temp();
+            self.emit(format!("{combined} = and i1 {all_ok}, {both}"));
+            all_ok = combined;
+        }
+        if inclusive {
+            // `iv <= i32::MAX` would wrap `iv + 1`, so the interval argument fails.
+            let no_wrap = self.fresh_temp();
+            let combined = self.fresh_temp();
+            self.emit(format!("{no_wrap} = icmp slt i64 {bound64}, 2147483647"));
+            self.emit(format!("{combined} = and i1 {all_ok}, {no_wrap}"));
+            all_ok = combined;
+        }
+        let empty = self.fresh_temp();
+        let use_fast = self.fresh_temp();
+        self.emit(format!("{empty} = icmp sge i64 {lo64}, {end64}"));
+        self.emit(format!("{use_fast} = select i1 {empty}, i1 true, i1 {all_ok}"));
+        let fast_label = self.fresh_label("while.rangeok");
+        let checked_label = self.fresh_label("while.checked");
+        let join_label = self.fresh_label("while.versioned.end");
+        self.emit(format!(
+            "br i1 {use_fast}, label %{fast_label}, label %{checked_label}"
+        ));
+        self.terminated = true;
+
+        self.emit_label(&fast_label);
+        let mut proven_nsw = HashSet::new();
+        proven_nsw.insert(step as *const Expr as usize);
+        let saved_exprs = std::mem::replace(&mut self.proven_index_exprs, proven_exprs);
+        let saved_stmts = std::mem::replace(&mut self.proven_index_stmts, proven_stmts);
+        let saved_nsw = std::mem::replace(&mut self.proven_nsw_add_exprs, proven_nsw);
+        let fast = self.compile_while_loop(cond, body, false);
+        self.proven_index_exprs = saved_exprs;
+        self.proven_index_stmts = saved_stmts;
+        self.proven_nsw_add_exprs = saved_nsw;
+        fast?;
+        if !self.terminated {
+            self.emit(format!("br label %{join_label}"));
+            self.terminated = true;
+        }
+
+        self.emit_label(&checked_label);
+        self.compile_while_loop(cond, body, true)?;
+        if !self.terminated {
+            self.emit(format!("br label %{join_label}"));
+            self.terminated = true;
+        }
+        self.emit_label(&join_label);
+        Ok(true)
+    }
+
+    fn compile_while_loop(&mut self, cond: &Expr, body: &Block, allow_unroll: bool) -> Result<()> {
         let cond_label = self.fresh_label("while.cond");
         let body_label = self.fresh_label("while.body");
         let end_label = self.fresh_label("while.end");
-        let emitted_unroll = self.try_compile_unrolled_affine_while(cond, body, &cond_label)?;
+        let emitted_unroll =
+            allow_unroll && self.try_compile_unrolled_affine_while(cond, body, &cond_label)?;
         if !emitted_unroll {
             self.emit(format!("br label %{cond_label}"));
             self.terminated = true;
@@ -1773,6 +2606,241 @@ impl<'m> FunctionCompiler<'m> {
         }
         self.emit_label(&end_label);
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct BodyEffects {
+    assigned: HashSet<String>,
+    bound: HashSet<String>,
+    has_loop: bool,
+}
+
+fn scan_block_effects(block: &[Stmt], effects: &mut BodyEffects) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { name, expr, .. } => {
+                effects.bound.insert(name.clone());
+                scan_expr_effects(expr, effects);
+            }
+            Stmt::Assign { name, expr } => {
+                effects.assigned.insert(name.clone());
+                scan_expr_effects(expr, effects);
+            }
+            Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                scan_expr_effects(expr, effects)
+            }
+            Stmt::While { cond, body } => {
+                effects.has_loop = true;
+                scan_expr_effects(cond, effects);
+                scan_block_effects(body, effects);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                scan_expr_effects(array, effects);
+                scan_expr_effects(index, effects);
+                scan_expr_effects(expr, effects);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn scan_expr_effects(expr: &Expr, effects: &mut BodyEffects) {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+            scan_expr_effects(inner, effects)
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            scan_expr_effects(left, effects);
+            scan_expr_effects(right, effects);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                scan_expr_effects(arg, effects);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            scan_expr_effects(cond, effects);
+            scan_block_effects(then_block, effects);
+            scan_block_effects(else_block, effects);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                scan_expr_effects(value, effects);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                scan_expr_effects(payload, effects);
+            }
+        }
+        Expr::Match(scrutinee, arms) => {
+            scan_expr_effects(scrutinee, effects);
+            for arm in arms {
+                if let Some(binding) = &arm.binding {
+                    effects.bound.insert(binding.clone());
+                }
+                scan_block_effects(&arm.body, effects);
+            }
+        }
+        Expr::Borrow { target, mutable } => {
+            if *mutable {
+                if let Expr::Var(name) = target.as_ref() {
+                    effects.assigned.insert(name.clone());
+                }
+            }
+            scan_expr_effects(target, effects);
+        }
+        Expr::ParMap { var, start, end, body } => {
+            effects.has_loop = true;
+            effects.bound.insert(var.clone());
+            scan_expr_effects(start, effects);
+            scan_expr_effects(end, effects);
+            scan_block_effects(body, effects);
+        }
+    }
+}
+
+/// Pure, trap-free scalar expressions (plus `len(x)` of a variable, since array
+/// and string lengths are immutable) whose value depends only on `vars`.
+fn loop_invariant_pure_expr(expr: &Expr, vars: &mut HashSet<String>) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+        Expr::Var(name) => {
+            vars.insert(name.clone());
+            true
+        }
+        Expr::Unary(_, inner) => loop_invariant_pure_expr(inner, vars),
+        Expr::Binary(op, left, right) => {
+            !matches!(op.as_str(), "/" | "%" | "&&" | "||")
+                && loop_invariant_pure_expr(left, vars)
+                && loop_invariant_pure_expr(right, vars)
+        }
+        Expr::Call(name, args) if name == "len" && args.len() == 1 => {
+            matches!(&args[0], Expr::Var(_)) && loop_invariant_pure_expr(&args[0], vars)
+        }
+        _ => false,
+    }
+}
+
+fn collect_conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match expr {
+        Expr::Binary(op, left, right) if op == "&&" => {
+            collect_conjuncts(left, out);
+            collect_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Splits `iv`, `iv + off`, `off + iv`, or `iv - off` into `(off, negate)`.
+fn split_affine_index<'e>(index: &'e Expr, iv: &str) -> Option<(Option<&'e Expr>, bool)> {
+    let is_iv = |expr: &Expr| matches!(expr, Expr::Var(name) if name == iv);
+    if is_iv(index) {
+        return Some((None, false));
+    }
+    let Expr::Binary(op, left, right) = index else {
+        return None;
+    };
+    match op.as_str() {
+        "+" if is_iv(left) => Some((Some(right.as_ref()), false)),
+        "+" if is_iv(right) => Some((Some(left.as_ref()), false)),
+        "-" if is_iv(left) => Some((Some(right.as_ref()), true)),
+        _ => None,
+    }
+}
+
+struct IndexSite<'e> {
+    addr: usize,
+    array: &'e str,
+    index: &'e Expr,
+    is_store: bool,
+}
+
+fn collect_block_index_sites<'e>(block: &'e [Stmt], sites: &mut Vec<IndexSite<'e>>) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Return(expr)
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr) => collect_expr_index_sites(expr, sites),
+            Stmt::While { cond, body } => {
+                collect_expr_index_sites(cond, sites);
+                collect_block_index_sites(body, sites);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                if let Expr::Var(name) = array {
+                    sites.push(IndexSite {
+                        addr: stmt as *const Stmt as usize,
+                        array: name,
+                        index,
+                        is_store: true,
+                    });
+                }
+                collect_expr_index_sites(array, sites);
+                collect_expr_index_sites(index, sites);
+                collect_expr_index_sites(expr, sites);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_index_sites<'e>(expr: &'e Expr, sites: &mut Vec<IndexSite<'e>>) {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Index(target, index) => {
+            if let Expr::Var(name) = target.as_ref() {
+                sites.push(IndexSite {
+                    addr: expr as *const Expr as usize,
+                    array: name,
+                    index,
+                    is_store: false,
+                });
+            }
+            collect_expr_index_sites(target, sites);
+            collect_expr_index_sites(index, sites);
+        }
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => collect_expr_index_sites(inner, sites),
+        Expr::Binary(_, left, right) => {
+            collect_expr_index_sites(left, sites);
+            collect_expr_index_sites(right, sites);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                collect_expr_index_sites(arg, sites);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            collect_expr_index_sites(cond, sites);
+            collect_block_index_sites(then_block, sites);
+            collect_block_index_sites(else_block, sites);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                collect_expr_index_sites(value, sites);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                collect_expr_index_sites(payload, sites);
+            }
+        }
+        Expr::Match(scrutinee, arms) => {
+            collect_expr_index_sites(scrutinee, sites);
+            for arm in arms {
+                collect_block_index_sites(&arm.body, sites);
+            }
+        }
+        Expr::ParMap { start, end, .. } => {
+            collect_expr_index_sites(start, sites);
+            collect_expr_index_sites(end, sites);
+        }
     }
 }
 
@@ -1875,9 +2943,26 @@ fn match_increment_by_one(expr: &Expr, var: &str) -> bool {
             && matches!(right.as_ref(), Expr::Var(name) if name == var))
 }
 
-fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlobals, symbol_override: Option<&str>) -> Result<String> {
+fn compile_function(
+    module: &ModuleAst,
+    function: &Function,
+    strings: &StringGlobals,
+    symbol_override: Option<&str>,
+    self_call_target: Option<(String, String)>,
+    fn_attrs: &str,
+) -> Result<String> {
+    let symbol = symbol_override.map(str::to_string).unwrap_or_else(|| {
+        if function.name == "main" {
+            "heme_user_main".to_string()
+        } else {
+            format!("heme_{}", function.name)
+        }
+    });
     let mut compiler = FunctionCompiler::new(module, strings);
+    compiler.self_call_target = self_call_target;
+    compiler.fn_symbol = symbol.clone();
     let mut params = Vec::new();
+    let mut param_slots = Vec::new();
     for param in &function.params {
         let llvm = llvm_type(&param.typ)?;
         params.push(format!("{llvm} %arg_{}", param.name));
@@ -1886,6 +2971,7 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
         let ptr = compiler.fresh_alloca(&param.typ)?;
         let llvm = llvm_type(&param.typ)?;
         compiler.emit(format!("store {llvm} %arg_{}, {llvm}* {ptr}", param.name));
+        param_slots.push((ptr.clone(), param.typ.clone()));
         compiler.scopes.last_mut().unwrap().insert(
             param.name.clone(),
             Binding {
@@ -1894,40 +2980,274 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
             },
         );
     }
-    let result = compiler.compile_block(&function.body)?;
-    if !compiler.terminated {
-        if function.return_type == Type::Unit {
-            compiler.emit("ret void");
-        } else {
-            let Some((value, typ)) = result else {
+    if tail_recursion_candidate(function) {
+        let loop_label = compiler.fresh_label("tail.loop");
+        compiler.emit(format!("br label %{loop_label}"));
+        compiler.emit_label(&loop_label);
+        compiler.tail_rec = Some(TailRecursionContext {
+            fn_name: function.name.clone(),
+            return_type: function.return_type.clone(),
+            param_slots,
+            loop_label,
+        });
+        compiler.compile_tail_block(&function.body)?;
+        if !compiler.terminated {
+            if function.return_type == Type::Unit {
+                compiler.emit("ret void");
+            } else {
                 return err(format!(
                     "llvm function body has no final value: {}",
                     function.name
                 ));
-            };
-            let value = compiler.compile_conversion((value, typ), &function.return_type)?;
-            let llvm = llvm_type(&function.return_type)?;
-            compiler.emit(format!("ret {llvm} {}", value.0));
+            }
+        }
+    } else {
+        let result = compiler.compile_block(&function.body)?;
+        if !compiler.terminated {
+            if function.return_type == Type::Unit {
+                compiler.emit("ret void");
+            } else {
+                let Some((value, typ)) = result else {
+                    return err(format!(
+                        "llvm function body has no final value: {}",
+                        function.name
+                    ));
+                };
+                let value = compiler.compile_conversion((value, typ), &function.return_type)?;
+                let llvm = llvm_type(&function.return_type)?;
+                compiler.emit(format!("ret {llvm} {}", value.0));
+            }
         }
     }
     let result_type = llvm_type(&function.return_type)?;
-    let symbol = symbol_override.map(str::to_string).unwrap_or_else(|| {
-        if function.name == "main" {
-            "heme_user_main".to_string()
-        } else {
-            format!("heme_{}", function.name)
-        }
-    });
     let linkage = "internal ";
+    let attrs_suffix = if fn_attrs.is_empty() {
+        String::new()
+    } else {
+        format!(" {fn_attrs}")
+    };
     let mut text = format!(
-        "define {linkage}{result_type} @{symbol}({}) {{\n",
+        "define {linkage}{result_type} @{symbol}({}){attrs_suffix} {{\n",
         params.join(", ")
     );
     text.push_str("entry:\n");
     text.push_str(&compiler.allocas);
     text.push_str(&compiler.body);
     text.push_str("}\n\n");
+    for extra in compiler.extra_functions {
+        text.push_str(&extra);
+    }
     Ok(text)
+}
+
+fn expr_has_tail_self_call(expr: &Expr, fn_name: &str, arity: usize) -> bool {
+    match expr {
+        Expr::Call(name, args) => name == fn_name && args.len() == arity,
+        Expr::If(_, then_block, else_block) => {
+            block_has_tail_self_call(then_block, fn_name, arity, true)
+                || block_has_tail_self_call(else_block, fn_name, arity, true)
+        }
+        _ => false,
+    }
+}
+
+fn block_has_tail_self_call(block: &Block, fn_name: &str, arity: usize, in_tail: bool) -> bool {
+    for stmt in block {
+        match stmt {
+            Stmt::FinalExpr(expr) if in_tail => {
+                if expr_has_tail_self_call(expr, fn_name, arity) {
+                    return true;
+                }
+            }
+            Stmt::Return(expr) => {
+                if expr_has_tail_self_call(expr, fn_name, arity) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if block_has_tail_self_call(body, fn_name, arity, false) {
+                    return true;
+                }
+            }
+            Stmt::ExprStmt(Expr::If(_, then_block, else_block)) => {
+                if block_has_tail_self_call(then_block, fn_name, arity, false)
+                    || block_has_tail_self_call(else_block, fn_name, arity, false)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_llvm_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i32"
+            | "i64"
+            | "tuple"
+            | "array"
+            | "byte_string"
+            | "bytepack"
+            | "read_file"
+            | "write_file"
+            | "len"
+            | "arg_count"
+            | "arg"
+            | "clock_monotonic_ns"
+            | "sys_is_err"
+            | "sys_errno"
+            | "sys_openat"
+            | "sys_close"
+            | "sys_read"
+            | "sys_write"
+            | "sys_lseek"
+            | "sys_fstat_size"
+            | "sys_clock_gettime_ns"
+            | "print"
+            | "concat"
+            | "substring"
+    )
+}
+
+fn tail_recursion_candidate(function: &Function) -> bool {
+    function.name != "main"
+        && !is_llvm_builtin_name(&function.name)
+        && !function
+            .params
+            .iter()
+            .any(|param| matches!(param.typ, Type::Borrow { .. }))
+        && block_has_tail_self_call(&function.body, &function.name, function.params.len(), true)
+}
+
+#[derive(Default)]
+struct RecursionStats {
+    nodes: usize,
+    non_tail_self_calls: usize,
+    has_while: bool,
+}
+
+fn scan_expr_recursion(
+    expr: &Expr,
+    fn_name: &str,
+    arity: usize,
+    in_tail: bool,
+    stats: &mut RecursionStats,
+) {
+    stats.nodes += 1;
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => {
+            scan_expr_recursion(inner, fn_name, arity, false, stats);
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            scan_expr_recursion(left, fn_name, arity, false, stats);
+            scan_expr_recursion(right, fn_name, arity, false, stats);
+        }
+        Expr::Call(name, args) => {
+            let is_tail_self = in_tail && name == fn_name && args.len() == arity;
+            if name == fn_name && !is_tail_self {
+                stats.non_tail_self_calls += 1;
+            }
+            for arg in args {
+                scan_expr_recursion(arg, fn_name, arity, false, stats);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            scan_expr_recursion(cond, fn_name, arity, false, stats);
+            scan_block_recursion(then_block, fn_name, arity, in_tail, stats);
+            scan_block_recursion(else_block, fn_name, arity, in_tail, stats);
+        }
+        Expr::ArrayLit(items) => {
+            for item in items {
+                scan_expr_recursion(item, fn_name, arity, false, stats);
+            }
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                scan_expr_recursion(value, fn_name, arity, false, stats);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                scan_expr_recursion(payload, fn_name, arity, false, stats);
+            }
+        }
+        Expr::Match(target, arms) => {
+            scan_expr_recursion(target, fn_name, arity, false, stats);
+            for arm in arms {
+                scan_block_recursion(&arm.body, fn_name, arity, false, stats);
+            }
+        }
+        Expr::ParMap { start, end, body, .. } => {
+            scan_expr_recursion(start, fn_name, arity, false, stats);
+            scan_expr_recursion(end, fn_name, arity, false, stats);
+            scan_block_recursion(body, fn_name, arity, false, stats);
+        }
+    }
+}
+
+fn scan_block_recursion(
+    block: &Block,
+    fn_name: &str,
+    arity: usize,
+    in_tail: bool,
+    stats: &mut RecursionStats,
+) {
+    for stmt in block {
+        stats.nodes += 1;
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::ExprStmt(expr) => {
+                scan_expr_recursion(expr, fn_name, arity, false, stats);
+            }
+            Stmt::FinalExpr(expr) => {
+                scan_expr_recursion(expr, fn_name, arity, in_tail, stats);
+            }
+            Stmt::Return(expr) => {
+                scan_expr_recursion(expr, fn_name, arity, true, stats);
+            }
+            Stmt::While { cond, body } => {
+                stats.has_while = true;
+                scan_expr_recursion(cond, fn_name, arity, false, stats);
+                scan_block_recursion(body, fn_name, arity, false, stats);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                scan_expr_recursion(array, fn_name, arity, false, stats);
+                scan_expr_recursion(index, fn_name, arity, false, stats);
+                scan_expr_recursion(expr, fn_name, arity, false, stats);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn recursive_inline_depth(function: &Function) -> usize {
+    if function.name == "main"
+        || is_llvm_builtin_name(&function.name)
+        || function
+            .params
+            .iter()
+            .any(|param| matches!(param.typ, Type::Borrow { .. }))
+    {
+        return 0;
+    }
+    let mut stats = RecursionStats::default();
+    scan_block_recursion(&function.body, &function.name, function.params.len(), true, &mut stats);
+    if stats.has_while || stats.non_tail_self_calls == 0 {
+        return 0;
+    }
+    if stats.nodes <= 30 && stats.non_tail_self_calls <= 3 {
+        2
+    } else if stats.nodes <= 45 && stats.non_tail_self_calls <= 4 {
+        1
+    } else {
+        0
+    }
 }
 
 
@@ -1961,6 +3281,11 @@ fn expr_calls_function(expr: &Expr, name: &str) -> bool {
             expr_calls_function(target, name)
                 || arms.iter().any(|arm| block_calls_function(&arm.body, name))
         }
+        Expr::ParMap { start, end, body, .. } => {
+            expr_calls_function(start, name)
+                || expr_calls_function(end, name)
+                || block_calls_function(body, name)
+        }
     }
 }
 
@@ -1992,41 +3317,249 @@ fn memoization_candidate(function: &Function) -> bool {
         && block_calls_function(&function.body, &function.name)
 }
 
+fn visit_block_exprs(block: &Block, visit: &mut dyn FnMut(&Expr)) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Return(expr)
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr) => visit_expr(expr, visit),
+            Stmt::While { cond, body } => {
+                visit_expr(cond, visit);
+                visit_block_exprs(body, visit);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                visit_expr(array, visit);
+                visit_expr(index, visit);
+                visit_expr(expr, visit);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => visit_expr(inner, visit),
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            visit_expr(left, visit);
+            visit_expr(right, visit);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            visit_expr(cond, visit);
+            visit_block_exprs(then_block, visit);
+            visit_block_exprs(else_block, visit);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                visit_expr(value, visit);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                visit_expr(payload, visit);
+            }
+        }
+        Expr::Match(target, arms) => {
+            visit_expr(target, visit);
+            for arm in arms {
+                visit_block_exprs(&arm.body, visit);
+            }
+        }        Expr::ParMap { start, end, body, .. } => {
+            visit_expr(start, visit);
+            visit_expr(end, visit);
+            visit_block_exprs(body, visit);
+        }
+    }
+}
+
+/// True when no heap pointer can be stored into a value of this type after it
+/// is built: tuples, records and enums are immutable, and the only mutable
+/// containers allowed hold scalars.
+fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut HashSet<String>) -> bool {
+    match typ {
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => true,
+        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
+            matches!(**elem, Type::I32 | Type::I64 | Type::Bool)
+        }
+        Type::Borrow { elem, .. } => pointer_store_free(elem, enums, seen),
+        Type::Tuple(items) => items.iter().all(|item| pointer_store_free(item, enums, seen)),
+        Type::Record(fields) => fields.iter().all(|(_, field)| pointer_store_free(field, enums, seen)),
+        Type::Enum(name) => {
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let Some(decl) = enums.get(name.as_str()) else {
+                return false;
+            };
+            decl.variants.iter().all(|variant| {
+                variant
+                    .payload
+                    .as_ref()
+                    .map_or(true, |payload| pointer_store_free(payload, enums, seen))
+            })
+        }
+    }
+}
+
+/// Functions whose heap allocations provably die when they return, so the
+/// bump pointer can be rolled back to its entry value.
+///
+/// Heme has no globals and no field assignment, so a heap pointer created
+/// during a call can only outlive it through the return value or through an
+/// index store into memory reachable from a parameter. Both are ruled out by
+/// types: the result must be a scalar or unit, and every parameter type must be
+/// `pointer_store_free`. Memoized functions keep their own wrapper and are
+/// skipped. A function is only scoped when it may allocate without an inner
+/// scoped call already resetting that memory.
+fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<String>) -> HashSet<String> {
+    let enums: HashMap<&str, &EnumDecl> =
+        module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect();
+    let user: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut safe = HashSet::new();
+    let mut allocates = HashSet::new();
+    let mut callees: HashMap<&str, HashSet<String>> = HashMap::new();
+    for function in &module.functions {
+        let name = function.name.as_str();
+        if name != "main"
+            && !memoized.contains(name)
+            && matches!(function.return_type, Type::I32 | Type::I64 | Type::Bool | Type::Unit)
+            && function
+                .params
+                .iter()
+                .all(|param| pointer_store_free(&param.typ, &enums, &mut HashSet::new()))
+        {
+            safe.insert(name);
+        }
+        let mut direct = false;
+        let mut called = HashSet::new();
+        visit_block_exprs(&function.body, &mut |expr| match expr {
+            Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
+                direct = true
+            }
+            Expr::Call(callee, _) if user.contains(callee.as_str()) => {
+                called.insert(callee.clone());
+            }
+            Expr::Call(callee, _) => {
+                if !matches!(
+                    callee.as_str(),
+                    "i32" | "i64" | "len" | "arg_count" | "clock_monotonic_ns" | "print"
+                ) {
+                    direct = true;
+                }
+            }
+            _ => {}
+        });
+        if direct {
+            allocates.insert(name);
+        }
+        callees.insert(name, called);
+    }
+    loop {
+        let mut changed = false;
+        for function in &module.functions {
+            let name = function.name.as_str();
+            if allocates.contains(name) {
+                continue;
+            }
+            if callees[name]
+                .iter()
+                .any(|callee| allocates.contains(callee.as_str()) && !safe.contains(callee.as_str()))
+            {
+                allocates.insert(name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    safe.intersection(&allocates).map(|name| name.to_string()).collect()
+}
+
+fn compile_heap_scope_wrapper(function: &Function, inner_symbol: &str) -> Result<String> {
+    let result_type = llvm_type(&function.return_type)?;
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    for param in &function.params {
+        let llvm = llvm_type(&param.typ)?;
+        params.push(format!("{llvm} %arg_{}", param.name));
+        args.push(format!("{llvm} %arg_{}", param.name));
+    }
+    let call = format!("@{inner_symbol}({})", args.join(", "));
+    let (call_line, ret_line) = if function.return_type == Type::Unit {
+        (format!("  call void {call}"), "  ret void".to_string())
+    } else {
+        (
+            format!("  %result = call {result_type} {call}"),
+            format!("  ret {result_type} %result"),
+        )
+    };
+    Ok(format!(
+        "define internal {result_type} @heme_{name}({params}) nounwind {{\nentry:\n  %heapmark = call {{ i8*, i64 }} @heme_rt_heap_mark()\n  %heapbase = extractvalue {{ i8*, i64 }} %heapmark, 0\n  %heapoffset = extractvalue {{ i8*, i64 }} %heapmark, 1\n{call_line}\n  call void @heme_rt_heap_reset(i8* %heapbase, i64 %heapoffset)\n{ret_line}\n}}\n\n",
+        name = function.name,
+        params = params.join(", "),
+    ))
+}
+
 fn compile_memo_wrapper(function: &Function) -> String {
     let name = &function.name;
     format!(
-        r#"@heme_memo_{name} = internal global [3072 x i32] zeroinitializer
+        r#"@heme_memo_{name} = internal global [3072 x i32] zeroinitializer, align 64
 
 define internal i32 @heme_{name}(i32 %arg_value) {{
 entry:
   %masked = and i32 %arg_value, 1023
   %slotbase = mul i32 %masked, 3
   %base64 = zext i32 %slotbase to i64
-  %validptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %base64
-  %keyindex = add i64 %base64, 1
-  %keyptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %keyindex
-  %valid = load i32, i32* %validptr
-  %hasvalue = icmp ne i32 %valid, 0
-  br i1 %hasvalue, label %checkkey, label %miss
+  %stateptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %base64
+  %keyindex = add nuw nsw i64 %base64, 1
+  %keyptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %keyindex
+  %state = load atomic i32, i32* %stateptr acquire, align 4
+  %isvalid = icmp eq i32 %state, 2
+  br i1 %isvalid, label %checkkey, label %miss
 
 checkkey:
-  %key = load i32, i32* %keyptr
+  %key = load i32, i32* %keyptr, align 4
   %samekey = icmp eq i32 %key, %arg_value
-  br i1 %samekey, label %hit, label %miss
+  br i1 %samekey, label %hit, label %collision
 
 hit:
-  %valueindex = add i64 %base64, 2
-  %valueptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %valueindex
-  %cached = load i32, i32* %valueptr
+  %valueindex = add nuw nsw i64 %base64, 2
+  %valueptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %valueindex
+  %cached = load i32, i32* %valueptr, align 4
   ret i32 %cached
+
+collision:
+  %collresult = call i32 @heme_impl_{name}(i32 %arg_value)
+  ret i32 %collresult
 
 miss:
   %result = call i32 @heme_impl_{name}(i32 %arg_value)
-  store i32 1, i32* %validptr
-  store i32 %arg_value, i32* %keyptr
-  %resultindex = add i64 %base64, 2
-  %resultptr = getelementptr [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %resultindex
-  store i32 %result, i32* %resultptr
+  %claim = cmpxchg i32* %stateptr, i32 0, i32 1 acq_rel monotonic
+  %won = extractvalue {{ i32, i1 }} %claim, 1
+  br i1 %won, label %publish, label %done
+
+publish:
+  store i32 %arg_value, i32* %keyptr, align 4
+  %resultindex = add nuw nsw i64 %base64, 2
+  %resultptr = getelementptr inbounds [3072 x i32], [3072 x i32]* @heme_memo_{name}, i64 0, i64 %resultindex
+  store i32 %result, i32* %resultptr, align 4
+  store atomic i32 2, i32* %stateptr release, align 4
+  br label %done
+
+done:
   ret i32 %result
 }}
 
@@ -2077,6 +3610,11 @@ fn collect_expr_strings(expr: &Expr, literals: &mut Vec<String>) {
             for arm in arms {
                 collect_block_strings(&arm.body, literals);
             }
+        }
+        Expr::ParMap { start, end, body, .. } => {
+            collect_expr_strings(start, literals);
+            collect_expr_strings(end, literals);
+            collect_block_strings(body, literals);
         }
     }
 }
@@ -2138,6 +3676,18 @@ module asm ".globl _start\0A_start:\0A  movq (%rsp), %rdi\0A  leaq 8(%rsp), %rsi
 
 define void @heme_start(i64 %argc64, i8** %argv) {
 entry:
+  %tls0 = getelementptr [32 x [8 x i64]], [32 x [8 x i64]]* @heme_tls_slabs, i64 0, i64 0, i64 0
+  %tls0_int = ptrtoint i64* %tls0 to i64
+  store i64 %tls0_int, i64* %tls0
+  %arch = call i64 @heme_rt_syscall(i64 158, i64 4098, i64 %tls0_int, i64 0, i64 0, i64 0, i64 0)
+  %arch_bad = icmp ne i64 %arch, 0
+  br i1 %arch_bad, label %tls_fail, label %tls_ok
+
+tls_fail:
+  call void @abort()
+  unreachable
+
+tls_ok:
   %argc = trunc i64 %argc64 to i32
   store i32 %argc, i32* @heme_argc
   store i8** %argv, i8*** @heme_argv
@@ -2149,11 +3699,25 @@ entry:
 "#;
 
 const LLVM_RUNTIME_IR: &str = r#"
+module asm ".globl heme_rt_clone_thread\0Aheme_rt_clone_thread:\0A  subq $16, %rdi\0A  movq %rsi, 0(%rdi)\0A  movq %rdx, 8(%rdi)\0A  movq %rdi, %rsi\0A  movq $0x50f00, %rdi\0A  xorq %rdx, %rdx\0A  xorq %r10, %r10\0A  xorq %r8, %r8\0A  movq $56, %rax\0A  syscall\0A  testq %rax, %rax\0A  jnz .Lheme_clone_parent\0A  xorq %rbp, %rbp\0A  popq %rax\0A  popq %rdi\0A  call *%rax\0A  xorq %rdi, %rdi\0A  movq $60, %rax\0A  syscall\0A.Lheme_clone_parent:\0A  ret\0A"
+
+declare i64 @heme_rt_clone_thread(i8*, void (i8*)*, i8*)
+declare i64 @llvm.ctpop.i64(i64)
+
 @heme_argc = internal global i32 0
 @heme_argv = internal global i8** null
-@heme_heap_base = internal global i8* null
-@heme_heap_offset = internal global i64 0
-@heme_heap_end = internal global i64 0
+@heme_tls_slabs = internal global [32 x [8 x i64]] zeroinitializer, align 64
+
+@heme_par_active = internal global i32 0, align 4
+@heme_par_initialized = internal global i32 0, align 4
+@heme_par_num_workers = internal global i32 0, align 4
+@heme_par_epoch = internal global i32 0, align 4
+@heme_par_remaining = internal global i32 0, align 4
+@heme_par_fn = internal global void (i32, i32, i8*)* null, align 8
+@heme_par_env = internal global i8* null, align 8
+@heme_par_end = internal global i64 0, align 8
+@heme_par_next = internal global i64 0, align 8
+@heme_par_chunk = internal global i64 1, align 8
 
 define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {
 entry:
@@ -2167,32 +3731,357 @@ entry:
   unreachable
 }
 
-define internal i8* @heme_rt_malloc(i64 %size) {
+define internal noalias i8* @heme_rt_malloc(i64 %size) noinline nounwind {
 entry:
-  %aligned0 = add i64 %size, 15
+  %nonzero = icmp eq i64 %size, 0
+  %effective = select i1 %nonzero, i64 16, i64 %size
+  %aligned0 = add i64 %effective, 15
   %aligned = and i64 %aligned0, -16
-  %offset = load i64, i64* @heme_heap_offset
-  %end = load i64, i64* @heme_heap_end
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %end_slot = getelementptr i64, i64* %slab, i64 3
+  %offset = load i64, i64* %off_slot
+  %end = load i64, i64* %end_slot
   %remaining = sub i64 %end, %offset
   %fits = icmp uge i64 %remaining, %aligned
   br i1 %fits, label %current, label %grow
 
 current:
-  %base = load i8*, i8** @heme_heap_base
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
   %ptr = getelementptr i8, i8* %base, i64 %offset
   %newoffset = add i64 %offset, %aligned
-  store i64 %newoffset, i64* @heme_heap_offset
+  store i64 %newoffset, i64* %off_slot
+  %dirty_slot = getelementptr i64, i64* %slab, i64 4
+  %dirty = load i64, i64* %dirty_slot
+  %reused = icmp ult i64 %offset, %dirty
+  br i1 %reused, label %rezero, label %done
+
+rezero:
+  %dirtyleft = sub i64 %dirty, %offset
+  %rezerofits = icmp ult i64 %aligned, %dirtyleft
+  %rezerolen = select i1 %rezerofits, i64 %aligned, i64 %dirtyleft
+  %zeroed = call i8* @memset(i8* %ptr, i32 0, i64 %rezerolen)
+  br label %done
+
+done:
   ret i8* %ptr
 
 grow:
   %big = icmp ugt i64 %aligned, 1048576
-  %capacity = select i1 %big, i64 %aligned, i64 1048576
+  %hugeround0 = add i64 %aligned, 2097151
+  %hugeround = and i64 %hugeround0, -2097152
+  %capacity = select i1 %big, i64 %hugeround, i64 1048576
   %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)
+  %bad = icmp uge i64 %mapint, -4095
+  br i1 %bad, label %oom, label %check_huge
+
+oom:
+  call void @abort()
+  unreachable
+
+check_huge:
+  br i1 %big, label %hugepages, label %mapped
+
+hugepages:
+  %advised = call i64 @heme_rt_syscall(i64 28, i64 %mapint, i64 %capacity, i64 14, i64 0, i64 0, i64 0)
+  br label %mapped
+
+mapped:
   %map = inttoptr i64 %mapint to i8*
-  store i8* %map, i8** @heme_heap_base
-  store i64 %aligned, i64* @heme_heap_offset
-  store i64 %capacity, i64* @heme_heap_end
+  store i64 %mapint, i64* %base_slot
+  store i64 %aligned, i64* %off_slot
+  store i64 %capacity, i64* %end_slot
+  %newdirty_slot = getelementptr i64, i64* %slab, i64 4
+  store i64 0, i64* %newdirty_slot
   ret i8* %map
+}
+
+; Entry mark for heap_scoped_functions wrappers: the calling thread's bump
+; chunk base and offset from its TLS slab (slot 1 base, 2 offset, 3 end,
+; 4 dirty high-water mark).
+define internal { i8*, i64 } @heme_rt_heap_mark() {
+entry:
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %offset = load i64, i64* %off_slot
+  %withbase = insertvalue { i8*, i64 } undef, i8* %base, 0
+  %mark = insertvalue { i8*, i64 } %withbase, i64 %offset, 1
+  ret { i8*, i64 } %mark
+}
+
+; Rolls the calling thread's bump pointer back to a heap_scoped_functions entry
+; mark. Only this thread's slab is touched, so other workers' memory is never
+; reset. Bytes of the current chunk below the dirty mark may hold dead data;
+; heme_rt_malloc zeroes them again before reuse.
+define internal void @heme_rt_heap_reset(i8* %savedbase, i64 %savedoffset) {
+entry:
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %dirty_slot = getelementptr i64, i64* %slab, i64 4
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %offset = load i64, i64* %off_slot
+  %dirty = load i64, i64* %dirty_slot
+  %same = icmp eq i8* %base, %savedbase
+  %start = select i1 %same, i64 %savedoffset, i64 0
+  %grew = icmp ugt i64 %offset, %dirty
+  %newdirty = select i1 %grew, i64 %offset, i64 %dirty
+  store i64 %newdirty, i64* %dirty_slot
+  store i64 %start, i64* %off_slot
+  ret void
+}
+
+define internal i32 @heme_rt_detect_cpus() {
+entry:
+  %mask = alloca [16 x i64], align 8
+  %maski8 = bitcast [16 x i64]* %mask to i8*
+  %zero = call i8* @memset(i8* %maski8, i32 0, i64 128)
+  %maskint = ptrtoint i8* %maski8 to i64
+  %ret = call i64 @heme_rt_syscall(i64 204, i64 0, i64 128, i64 %maskint, i64 0, i64 0, i64 0)
+  %ok = icmp sgt i64 %ret, 0
+  br i1 %ok, label %count_init, label %fallback
+
+count_init:
+  br label %count_loop
+
+count_loop:
+  %i = phi i64 [ 0, %count_init ], [ %next_i, %count_body ]
+  %acc = phi i64 [ 0, %count_init ], [ %next_acc, %count_body ]
+  %more = icmp ult i64 %i, 16
+  br i1 %more, label %count_body, label %count_done
+
+count_body:
+  %elem_ptr = getelementptr [16 x i64], [16 x i64]* %mask, i64 0, i64 %i
+  %word = load i64, i64* %elem_ptr
+  %bits = call i64 @llvm.ctpop.i64(i64 %word)
+  %next_acc = add i64 %acc, %bits
+  %next_i = add i64 %i, 1
+  br label %count_loop
+
+count_done:
+  %at_least_one = icmp sgt i64 %acc, 0
+  %clamped_lo = select i1 %at_least_one, i64 %acc, i64 1
+  %too_many = icmp sgt i64 %clamped_lo, 32
+  %clamped = select i1 %too_many, i64 32, i64 %clamped_lo
+  %res = trunc i64 %clamped to i32
+  ret i32 %res
+
+fallback:
+  ret i32 1
+}
+
+define internal void @heme_rt_par_work_loop() {
+entry:
+  %fn = load void (i32, i32, i8*)*, void (i32, i32, i8*)** @heme_par_fn
+  %env = load i8*, i8** @heme_par_env
+  %end = load i64, i64* @heme_par_end
+  %chunk = load i64, i64* @heme_par_chunk
+  br label %steal
+
+steal:
+  %lo = atomicrmw add i64* @heme_par_next, i64 %chunk monotonic
+  %done = icmp sge i64 %lo, %end
+  br i1 %done, label %exit, label %run_chunk
+
+run_chunk:
+  %hi_raw = add i64 %lo, %chunk
+  %over = icmp sgt i64 %hi_raw, %end
+  %hi = select i1 %over, i64 %end, i64 %hi_raw
+  %lo32 = trunc i64 %lo to i32
+  %hi32 = trunc i64 %hi to i32
+  call void %fn(i32 %lo32, i32 %hi32, i8* %env)
+  br label %steal
+
+exit:
+  ret void
+}
+
+define internal void @heme_rt_par_worker(i8* %tls_ptr) {
+entry:
+  %tls_int = ptrtoint i8* %tls_ptr to i64
+  %tls_slot0 = bitcast i8* %tls_ptr to i64*
+  store i64 %tls_int, i64* %tls_slot0
+  %arch = call i64 @heme_rt_syscall(i64 158, i64 4098, i64 %tls_int, i64 0, i64 0, i64 0, i64 0)
+  %arch_bad = icmp ne i64 %arch, 0
+  br i1 %arch_bad, label %tls_fail, label %sleep_loop
+
+tls_fail:
+  call void @abort()
+  unreachable
+
+sleep_loop:
+  %seen = phi i32 [ 0, %entry ], [ %seen, %sleep_wait ], [ %seen, %sleep_pause ], [ %cur_epoch, %run_job ], [ %cur_epoch, %wake_main ]
+  %cur_epoch = load atomic i32, i32* @heme_par_epoch acquire, align 4
+  %changed = icmp ne i32 %cur_epoch, %seen
+  br i1 %changed, label %run_job, label %sleep_wait
+
+sleep_wait:
+  %epoch_addr = ptrtoint i32* @heme_par_epoch to i64
+  %seen64 = zext i32 %seen to i64
+  %fw = call i64 @heme_rt_syscall(i64 202, i64 %epoch_addr, i64 128, i64 %seen64, i64 0, i64 0, i64 0)
+  %fw_err = icmp slt i64 %fw, 0
+  br i1 %fw_err, label %sleep_pause, label %sleep_loop
+
+sleep_pause:
+  call void asm sideeffect "pause", "~{memory}"()
+  br label %sleep_loop
+
+run_job:
+  call void @heme_rt_par_work_loop()
+  %prev_rem = atomicrmw sub i32* @heme_par_remaining, i32 1 acq_rel
+  %is_last = icmp eq i32 %prev_rem, 1
+  br i1 %is_last, label %wake_main, label %sleep_loop
+
+wake_main:
+  %rem_addr = ptrtoint i32* @heme_par_remaining to i64
+  %wake = call i64 @heme_rt_syscall(i64 202, i64 %rem_addr, i64 129, i64 1, i64 0, i64 0, i64 0)
+  br label %sleep_loop
+}
+
+define internal void @heme_rt_par_init_pool() {
+entry:
+  %ncpus = call i32 @heme_rt_detect_cpus()
+  %target_workers = sub i32 %ncpus, 1
+  br label %spawn_loop
+
+spawn_loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %spawn_continue ]
+  %spawned = phi i32 [ 0, %entry ], [ %next_spawned, %spawn_continue ]
+  %more = icmp slt i32 %i, %target_workers
+  br i1 %more, label %spawn_one, label %spawn_done
+
+spawn_one:
+  %stack_int = call i64 @heme_rt_syscall(i64 9, i64 0, i64 8392704, i64 3, i64 34, i64 -1, i64 0)
+  %stack_bad = icmp uge i64 %stack_int, -4095
+  br i1 %stack_bad, label %spawn_fail, label %do_clone
+
+do_clone:
+  %guard = call i64 @heme_rt_syscall(i64 10, i64 %stack_int, i64 4096, i64 0, i64 0, i64 0, i64 0)
+  %stack_top_int = add i64 %stack_int, 8392704
+  %stack_top = inttoptr i64 %stack_top_int to i8*
+  %worker_slot_idx32 = add i32 %spawned, 1
+  %worker_slot_idx = zext i32 %worker_slot_idx32 to i64
+  %worker_tls_i64 = getelementptr [32 x [8 x i64]], [32 x [8 x i64]]* @heme_tls_slabs, i64 0, i64 %worker_slot_idx, i64 0
+  %worker_tls = bitcast i64* %worker_tls_i64 to i8*
+  %tid = call i64 @heme_rt_clone_thread(i8* %stack_top, void (i8*)* @heme_rt_par_worker, i8* %worker_tls)
+  %clone_ok = icmp sgt i64 %tid, 0
+  br i1 %clone_ok, label %spawn_ok, label %spawn_fail_unmap
+
+spawn_ok:
+  %inc_spawned = add i32 %spawned, 1
+  br label %spawn_continue
+
+spawn_fail_unmap:
+  %unmap = call i64 @heme_rt_syscall(i64 11, i64 %stack_int, i64 8392704, i64 0, i64 0, i64 0, i64 0)
+  br label %spawn_fail
+
+spawn_fail:
+  br label %spawn_continue
+
+spawn_continue:
+  %next_spawned = phi i32 [ %inc_spawned, %spawn_ok ], [ %spawned, %spawn_fail ]
+  %next_i = add i32 %i, 1
+  br label %spawn_loop
+
+spawn_done:
+  store i32 %spawned, i32* @heme_par_num_workers
+  store i32 1, i32* @heme_par_initialized
+  ret void
+}
+
+define internal void @heme_rt_par_dispatch(i32 %start, i32 %end, void (i32, i32, i8*)* %fn, i8* %env) {
+entry:
+  %start64 = sext i32 %start to i64
+  %end64 = sext i32 %end to i64
+  %count = sub i64 %end64, %start64
+  %empty = icmp sle i64 %count, 0
+  br i1 %empty, label %done, label %check_trivial
+
+check_trivial:
+  %single = icmp eq i64 %count, 1
+  br i1 %single, label %run_seq_unlocked, label %try_acquire
+
+try_acquire:
+  %acq = cmpxchg i32* @heme_par_active, i32 0, i32 1 acq_rel monotonic
+  %got = extractvalue { i32, i1 } %acq, 1
+  br i1 %got, label %ensure_init, label %run_seq_unlocked
+
+run_seq_unlocked:
+  call void %fn(i32 %start, i32 %end, i8* %env)
+  ret void
+
+ensure_init:
+  %inited = load i32, i32* @heme_par_initialized
+  %need_init = icmp eq i32 %inited, 0
+  br i1 %need_init, label %do_init, label %check_workers
+
+do_init:
+  call void @heme_rt_par_init_pool()
+  br label %check_workers
+
+check_workers:
+  %nworkers = load i32, i32* @heme_par_num_workers
+  %no_workers = icmp sle i32 %nworkers, 0
+  br i1 %no_workers, label %run_seq_locked, label %dispatch_par
+
+run_seq_locked:
+  call void %fn(i32 %start, i32 %end, i8* %env)
+  store atomic i32 0, i32* @heme_par_active release, align 4
+  ret void
+
+dispatch_par:
+  %total_threads32 = add i32 %nworkers, 1
+  %total_threads = sext i32 %total_threads32 to i64
+  %target_chunks = mul i64 %total_threads, 512
+  %raw_chunk = sdiv i64 %count, %target_chunks
+  %chunk_gt0 = icmp sgt i64 %raw_chunk, 0
+  %chunk = select i1 %chunk_gt0, i64 %raw_chunk, i64 1
+
+  store void (i32, i32, i8*)* %fn, void (i32, i32, i8*)** @heme_par_fn
+  store i8* %env, i8** @heme_par_env
+  store i64 %end64, i64* @heme_par_end
+  store i64 %chunk, i64* @heme_par_chunk
+  store atomic i64 %start64, i64* @heme_par_next monotonic, align 8
+  store atomic i32 %nworkers, i32* @heme_par_remaining monotonic, align 4
+
+  %old_epoch = atomicrmw add i32* @heme_par_epoch, i32 1 release
+  %epoch_addr = ptrtoint i32* @heme_par_epoch to i64
+  %wake = call i64 @heme_rt_syscall(i64 202, i64 %epoch_addr, i64 129, i64 2147483647, i64 0, i64 0, i64 0)
+
+  call void @heme_rt_par_work_loop()
+  br label %wait_workers
+
+wait_workers:
+  %rem = load atomic i32, i32* @heme_par_remaining acquire, align 4
+  %all_done = icmp eq i32 %rem, 0
+  br i1 %all_done, label %release_active, label %wait_futex
+
+wait_futex:
+  %rem_addr = ptrtoint i32* @heme_par_remaining to i64
+  %rem64 = zext i32 %rem to i64
+  %fw = call i64 @heme_rt_syscall(i64 202, i64 %rem_addr, i64 128, i64 %rem64, i64 0, i64 0, i64 0)
+  %fw_err = icmp slt i64 %fw, 0
+  br i1 %fw_err, label %wait_pause, label %wait_workers
+
+wait_pause:
+  call void asm sideeffect "pause", "~{memory}"()
+  br label %wait_workers
+
+release_active:
+  store atomic i32 0, i32* @heme_par_active release, align 4
+  ret void
+
+done:
+  ret void
 }
 
 define i8* @memcpy(i8* %dst, i8* %src, i64 %len) {
@@ -2312,11 +4201,11 @@ equal:
   ret i32 0
 }
 
-define internal i8* @heme_rt_alloc_string(i32 %len) {
+define internal noalias i8* @heme_rt_alloc_string(i32 %len) {
 entry:
   %wide = zext i32 %len to i64
   %size = add i64 %wide, 5
-  %raw = call i8* @heme_rt_malloc(i64 %size)
+  %raw = call noalias i8* @heme_rt_malloc(i64 %size)
   %lenptr = bitcast i8* %raw to i32*
   store i32 %len, i32* %lenptr
   ret i8* %raw
@@ -2326,6 +4215,20 @@ define internal i32 @heme_rt_arg_count() {
 entry:
   %count = load i32, i32* @heme_argc
   ret i32 %count
+}
+
+define internal i64 @heme_rt_clock_monotonic_ns() {
+entry:
+  %ns = call i64 @heme_rt_sys_clock_gettime_ns(i32 1)
+  %failed = icmp uge i64 %ns, -4095
+  br i1 %failed, label %fail, label %ok
+
+fail:
+  call void @abort()
+  unreachable
+
+ok:
+  ret i64 %ns
 }
 
 define internal i8* @heme_rt_arg(i32 %index) {
@@ -2357,29 +4260,9 @@ invalid:
 
 define internal void @heme_rt_print(i8* %text) {
 entry:
-  %lenptr = bitcast i8* %text to i32*
-  %len32 = load i32, i32* %lenptr
-  %len64 = zext i32 %len32 to i64
-  %data = getelementptr i8, i8* %text, i64 4
-  br label %printloop
-
-printloop:
-  %offset = phi i64 [ 0, %entry ], [ %nextoffset, %printcheck ]
-  %remaining = sub i64 %len64, %offset
-  %dest = getelementptr i8, i8* %data, i64 %offset
-  %destint = ptrtoint i8* %dest to i64
-  %chunk = call i64 @heme_rt_syscall(i64 1, i64 1, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
-  %printfailed = icmp sle i64 %chunk, 0
-  br i1 %printfailed, label %printcheckzero, label %printcheck
-
-printcheckzero:
-  %emptywrite = icmp eq i64 %remaining, 0
-  br i1 %emptywrite, label %printdone, label %printfail
-
-printcheck:
-  %nextoffset = add i64 %offset, %chunk
-  %atend = icmp eq i64 %nextoffset, %len64
-  br i1 %atend, label %printdone, label %printloop
+  %rc = call i64 @heme_rt_sys_write(i32 1, i8* %text)
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %printfail, label %printdone
 
 printdone:
   ret void
@@ -2515,7 +4398,7 @@ entry:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %size = add i64 %len64, 1
-  %raw = call i8* @heme_rt_malloc(i64 %size)
+  %raw = call noalias i8* @heme_rt_malloc(i64 %size)
   %src = getelementptr i8, i8* %text, i64 4
   call void @heme_rt_memcpy(i8* %raw, i8* %src, i64 %len64)
   %nul = getelementptr i8, i8* %raw, i64 %len64
@@ -2525,31 +4408,38 @@ entry:
 
 define internal i8* @heme_rt_read_file(i8* %path) {
 entry:
-  %cpath = call i8* @heme_rt_cstring(i8* %path)
-  %cpathint = ptrtoint i8* %cpath to i64
-  %fd = call i64 @heme_rt_syscall(i64 257, i64 -100, i64 %cpathint, i64 0, i64 0, i64 0, i64 0)
-  %opened = icmp sge i64 %fd, 0
+  %fd = call i64 @heme_rt_sys_openat(i32 -100, i8* %path, i32 0, i32 0)
+  %opened = icmp ult i64 %fd, -4095
   br i1 %opened, label %openedfile, label %failed
 
 openedfile:
-  %end = call i64 @heme_rt_syscall(i64 8, i64 %fd, i64 0, i64 2, i64 0, i64 0, i64 0)
-  %validend = icmp sge i64 %end, 0
-  br i1 %validend, label %readblock, label %closefailed
+  %fd32 = trunc i64 %fd to i32
+  %st_size = call i64 @heme_rt_sys_fstat_size(i32 %fd32)
+  %valid_stat = icmp ult i64 %st_size, -4095
+  br i1 %valid_stat, label %readblock, label %closefailed
 
 readblock:
-  %start = call i64 @heme_rt_syscall(i64 8, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
-  %len32 = trunc i64 %end to i32
-  %out = call i8* @heme_rt_alloc_string(i32 %len32)
+  %use_min = icmp slt i64 %st_size, 1048576
+  %cap = select i1 %use_min, i64 1048576, i64 %st_size
+  %cap32 = trunc i64 %cap to i32
+  %out = call i8* @heme_rt_alloc_string(i32 %cap32)
   %data = getelementptr i8, i8* %out, i64 4
   br label %readloop
 
 readloop:
-  %offset = phi i64 [ 0, %readblock ], [ %nextoffset, %readmore ]
-  %remaining = sub i64 %end, %offset
+  %offset = phi i64 [ 0, %readblock ], [ %nextoffset, %readmore ], [ %offset, %readeintr ]
+  %remaining = sub i64 %cap, %offset
   %dest = getelementptr i8, i8* %data, i64 %offset
   %destint = ptrtoint i8* %dest to i64
   %chunk = call i64 @heme_rt_syscall(i64 0, i64 %fd, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
-  %readfailed = icmp slt i64 %chunk, 0
+  %is_eintr = icmp eq i64 %chunk, -4
+  br i1 %is_eintr, label %readeintr, label %check_err
+
+readeintr:
+  br label %readloop
+
+check_err:
+  %readfailed = icmp uge i64 %chunk, -4095
   br i1 %readfailed, label %closefailed, label %readcheck
 
 readcheck:
@@ -2558,7 +4448,7 @@ readcheck:
 
 readmore:
   %nextoffset = add i64 %offset, %chunk
-  %atend = icmp eq i64 %nextoffset, %end
+  %atend = icmp eq i64 %nextoffset, %cap
   br i1 %atend, label %readdone, label %readloop
 
 readdone:
@@ -2568,11 +4458,11 @@ readdone:
   store i32 %final32, i32* %outlenptr
   %finalnul = getelementptr i8, i8* %data, i64 %finaloffset
   store i8 0, i8* %finalnul
-  %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
+  %closed = call i64 @heme_rt_sys_close(i32 %fd32)
   ret i8* %out
 
 closefailed:
-  %closedbad = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
+  %closedbad = call i64 @heme_rt_sys_close(i32 %fd32)
   call void @abort()
   unreachable
 
@@ -2583,49 +4473,505 @@ failed:
 
 define internal void @heme_rt_write_file(i8* %path, i8* %text) {
 entry:
-  %cpath = call i8* @heme_rt_cstring(i8* %path)
-  %cpathint = ptrtoint i8* %cpath to i64
-  %fd = call i64 @heme_rt_syscall(i64 257, i64 -100, i64 %cpathint, i64 577, i64 420, i64 0, i64 0)
-  %opened = icmp sge i64 %fd, 0
+  %fd = call i64 @heme_rt_sys_openat(i32 -100, i8* %path, i32 577, i32 420)
+  %opened = icmp ult i64 %fd, -4095
   br i1 %opened, label %writeblock, label %failed
 
 writeblock:
-  %lenptr = bitcast i8* %text to i32*
-  %len32 = load i32, i32* %lenptr
-  %len64 = zext i32 %len32 to i64
-  %data = getelementptr i8, i8* %text, i64 4
-  br label %writeloop
-
-writeloop:
-  %offset = phi i64 [ 0, %writeblock ], [ %nextoffset, %writecheck ]
-  %remaining = sub i64 %len64, %offset
-  %dest = getelementptr i8, i8* %data, i64 %offset
-  %destint = ptrtoint i8* %dest to i64
-  %chunk = call i64 @heme_rt_syscall(i64 1, i64 %fd, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
-  %writefailed = icmp sle i64 %chunk, 0
-  br i1 %writefailed, label %writecheckzero, label %writecheck
-
-writecheckzero:
-  %emptywrite = icmp eq i64 %remaining, 0
-  br i1 %emptywrite, label %writedone, label %closewritefailed
-
-writecheck:
-  %nextoffset = add i64 %offset, %chunk
-  %atend = icmp eq i64 %nextoffset, %len64
-  br i1 %atend, label %writedone, label %writeloop
+  %fd32 = trunc i64 %fd to i32
+  %written = call i64 @heme_rt_sys_write(i32 %fd32, i8* %text)
+  %closed = call i64 @heme_rt_sys_close(i32 %fd32)
+  %writefailed = icmp uge i64 %written, -4095
+  br i1 %writefailed, label %failed, label %writedone
 
 writedone:
-  %closed = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
   ret void
-
-closewritefailed:
-  %closedbadwrite = call i64 @heme_rt_syscall(i64 3, i64 %fd, i64 0, i64 0, i64 0, i64 0, i64 0)
-  call void @abort()
-  unreachable
 
 failed:
   call void @abort()
   unreachable
+}
+"#;
+
+const LLVM_SYSCALL_RUNTIME_IR: &str = r#"
+@heme_vdso_clock_gettime = internal global i8* null, align 8
+@heme_vdso_probed = internal global i32 0, align 4
+@.vdso_cg_name = private constant [21 x i8] c"__vdso_clock_gettime\00"
+
+define internal i1 @heme_rt_cstr_eq_vdso_cg(i8* %s) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %p1 = getelementptr i8, i8* %s, i64 %i
+  %b1 = load i8, i8* %p1
+  %p2 = getelementptr [21 x i8], [21 x i8]* @.vdso_cg_name, i64 0, i64 %i
+  %b2 = load i8, i8* %p2
+  %eq = icmp eq i8 %b1, %b2
+  br i1 %eq, label %check_end, label %mismatch
+
+check_end:
+  %done = icmp eq i64 %i, 20
+  br i1 %done, label %matched, label %cont
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+matched:
+  ret i1 true
+
+mismatch:
+  ret i1 false
+}
+
+define internal i8* @heme_rt_vdso_resolve_clock_gettime() noinline {
+entry:
+  %probed = load atomic i32, i32* @heme_vdso_probed acquire, align 4
+  %ready = icmp eq i32 %probed, 2
+  br i1 %ready, label %cached, label %try_claim
+
+cached:
+  %fn_cached = load atomic i8*, i8** @heme_vdso_clock_gettime monotonic, align 8
+  ret i8* %fn_cached
+
+try_claim:
+  %claim = cmpxchg i32* @heme_vdso_probed, i32 0, i32 1 acq_rel acquire
+  %won = extractvalue { i32, i1 } %claim, 1
+  br i1 %won, label %probe, label %contended
+
+contended:
+  %prev = extractvalue { i32, i1 } %claim, 0
+  %now_ready = icmp eq i32 %prev, 2
+  br i1 %now_ready, label %cached, label %fallback_now
+
+fallback_now:
+  ret i8* null
+
+probe:
+  %argv = load i8**, i8*** @heme_argv
+  %argv_null = icmp eq i8** %argv, null
+  br i1 %argv_null, label %fail, label %walk_env
+
+walk_env:
+  %argc32 = load i32, i32* @heme_argc
+  %argc64 = sext i32 %argc32 to i64
+  %env_idx0 = add i64 %argc64, 1
+  %env0 = getelementptr i8*, i8** %argv, i64 %env_idx0
+  br label %env_loop
+
+env_loop:
+  %ep = phi i8** [ %env0, %walk_env ], [ %ep_next, %env_cont ]
+  %ev = load i8*, i8** %ep
+  %ev_null = icmp eq i8* %ev, null
+  br i1 %ev_null, label %auxv_start, label %env_cont
+
+env_cont:
+  %ep_next = getelementptr i8*, i8** %ep, i64 1
+  br label %env_loop
+
+auxv_start:
+  %aux_raw = getelementptr i8*, i8** %ep, i64 1
+  %aux0 = bitcast i8** %aux_raw to i64*
+  br label %auxv_loop
+
+auxv_loop:
+  %ap = phi i64* [ %aux0, %auxv_start ], [ %ap_next, %auxv_cont ]
+  %atype = load i64, i64* %ap
+  %at_null = icmp eq i64 %atype, 0
+  br i1 %at_null, label %fail, label %auxv_check
+
+auxv_check:
+  %is_ehdr = icmp eq i64 %atype, 33
+  br i1 %is_ehdr, label %auxv_found, label %auxv_cont
+
+auxv_cont:
+  %ap_next = getelementptr i64, i64* %ap, i64 2
+  br label %auxv_loop
+
+auxv_found:
+  %val_ptr = getelementptr i64, i64* %ap, i64 1
+  %vdso_base = load i64, i64* %val_ptr
+  %vdso_zero = icmp eq i64 %vdso_base, 0
+  br i1 %vdso_zero, label %fail, label %parse_ehdr
+
+parse_ehdr:
+  %ehdr = inttoptr i64 %vdso_base to i8*
+  %magic_ptr = bitcast i8* %ehdr to i32*
+  %magic = load i32, i32* %magic_ptr
+  %magic_ok = icmp eq i32 %magic, 1179403647
+  br i1 %magic_ok, label %read_phdrs, label %fail
+
+read_phdrs:
+  %phoff_b = getelementptr i8, i8* %ehdr, i64 32
+  %phoff_p = bitcast i8* %phoff_b to i64*
+  %phoff = load i64, i64* %phoff_p
+  %phent_b = getelementptr i8, i8* %ehdr, i64 54
+  %phent_p = bitcast i8* %phent_b to i16*
+  %phent16 = load i16, i16* %phent_p
+  %phent = zext i16 %phent16 to i64
+  %phnum_b = getelementptr i8, i8* %ehdr, i64 56
+  %phnum_p = bitcast i8* %phnum_b to i16*
+  %phnum16 = load i16, i16* %phnum_p
+  %phnum = zext i16 %phnum16 to i64
+  br label %phdr_loop
+
+phdr_loop:
+  %pi = phi i64 [ 0, %read_phdrs ], [ %pi_next, %phdr_step ]
+  %bias = phi i64 [ %vdso_base, %read_phdrs ], [ %bias_next, %phdr_step ]
+  %bias_set = phi i1 [ false, %read_phdrs ], [ %bias_set_next, %phdr_step ]
+  %dyn_va = phi i64 [ 0, %read_phdrs ], [ %dyn_va_next, %phdr_step ]
+  %pdone = icmp uge i64 %pi, %phnum
+  br i1 %pdone, label %phdr_done, label %phdr_body
+
+phdr_body:
+  %poff_mul = mul i64 %pi, %phent
+  %poff = add i64 %phoff, %poff_mul
+  %phdr = getelementptr i8, i8* %ehdr, i64 %poff
+  %ptype_p = bitcast i8* %phdr to i32*
+  %ptype = load i32, i32* %ptype_p
+  %p_offset_b = getelementptr i8, i8* %phdr, i64 8
+  %p_offset_p = bitcast i8* %p_offset_b to i64*
+  %p_offset = load i64, i64* %p_offset_p
+  %p_vaddr_b = getelementptr i8, i8* %phdr, i64 16
+  %p_vaddr_p = bitcast i8* %p_vaddr_b to i64*
+  %p_vaddr = load i64, i64* %p_vaddr_p
+  %is_load = icmp eq i32 %ptype, 1
+  %off_zero = icmp eq i64 %p_offset, 0
+  %not_set = xor i1 %bias_set, true
+  %take_bias0 = and i1 %is_load, %off_zero
+  %take_bias = and i1 %take_bias0, %not_set
+  %cand_bias = sub i64 %vdso_base, %p_vaddr
+  %bias_next = select i1 %take_bias, i64 %cand_bias, i64 %bias
+  %bias_set_next = or i1 %bias_set, %take_bias
+  %is_dyn = icmp eq i32 %ptype, 2
+  %dyn_va_next = select i1 %is_dyn, i64 %p_vaddr, i64 %dyn_va
+  br label %phdr_step
+
+phdr_step:
+  %pi_next = add i64 %pi, 1
+  br label %phdr_loop
+
+phdr_done:
+  %no_dyn = icmp eq i64 %dyn_va, 0
+  br i1 %no_dyn, label %fail, label %dyn_init
+
+dyn_init:
+  %dyn_addr = add i64 %bias, %dyn_va
+  %dyn0 = inttoptr i64 %dyn_addr to i64*
+  br label %dyn_loop
+
+dyn_loop:
+  %dp = phi i64* [ %dyn0, %dyn_init ], [ %dp_next, %dyn_step ]
+  %strtab = phi i64 [ 0, %dyn_init ], [ %strtab_next, %dyn_step ]
+  %symtab = phi i64 [ 0, %dyn_init ], [ %symtab_next, %dyn_step ]
+  %hashtab = phi i64 [ 0, %dyn_init ], [ %hashtab_next, %dyn_step ]
+  %dtag = load i64, i64* %dp
+  %ddone = icmp eq i64 %dtag, 0
+  br i1 %ddone, label %dyn_done, label %dyn_body
+
+dyn_body:
+  %dval_p = getelementptr i64, i64* %dp, i64 1
+  %dval = load i64, i64* %dval_p
+  %is_hash = icmp eq i64 %dtag, 4
+  %is_str = icmp eq i64 %dtag, 5
+  %is_sym = icmp eq i64 %dtag, 6
+  %hashtab_next = select i1 %is_hash, i64 %dval, i64 %hashtab
+  %strtab_next = select i1 %is_str, i64 %dval, i64 %strtab
+  %symtab_next = select i1 %is_sym, i64 %dval, i64 %symtab
+  br label %dyn_step
+
+dyn_step:
+  %dp_next = getelementptr i64, i64* %dp, i64 2
+  br label %dyn_loop
+
+dyn_done:
+  %no_str = icmp eq i64 %strtab, 0
+  %no_sym = icmp eq i64 %symtab, 0
+  %no_hash = icmp eq i64 %hashtab, 0
+  %miss0 = or i1 %no_str, %no_sym
+  %miss = or i1 %miss0, %no_hash
+  br i1 %miss, label %fail, label %sym_init
+
+sym_init:
+  %str_addr = add i64 %bias, %strtab
+  %sym_addr = add i64 %bias, %symtab
+  %hash_addr = add i64 %bias, %hashtab
+  %str_ptr = inttoptr i64 %str_addr to i8*
+  %sym_ptr = inttoptr i64 %sym_addr to i8*
+  %hash_ptr = inttoptr i64 %hash_addr to i32*
+  %nchains_p = getelementptr i32, i32* %hash_ptr, i64 1
+  %nchains32 = load i32, i32* %nchains_p
+  %nchains = zext i32 %nchains32 to i64
+  br label %sym_loop
+
+sym_loop:
+  %si = phi i64 [ 0, %sym_init ], [ %si_next, %sym_cont ]
+  %sdone = icmp uge i64 %si, %nchains
+  br i1 %sdone, label %fail, label %sym_body
+
+sym_body:
+  %soff = mul i64 %si, 24
+  %sym = getelementptr i8, i8* %sym_ptr, i64 %soff
+  %st_name_p = bitcast i8* %sym to i32*
+  %st_name32 = load i32, i32* %st_name_p
+  %st_name = zext i32 %st_name32 to i64
+  %st_val_b = getelementptr i8, i8* %sym, i64 8
+  %st_val_p = bitcast i8* %st_val_b to i64*
+  %st_val = load i64, i64* %st_val_p
+  %val_ok = icmp ne i64 %st_val, 0
+  br i1 %val_ok, label %sym_cmp, label %sym_cont
+
+sym_cmp:
+  %name_ptr = getelementptr i8, i8* %str_ptr, i64 %st_name
+  %is_match = call i1 @heme_rt_cstr_eq_vdso_cg(i8* %name_ptr)
+  br i1 %is_match, label %sym_found, label %sym_cont
+
+sym_cont:
+  %si_next = add i64 %si, 1
+  br label %sym_loop
+
+sym_found:
+  %fn_addr = add i64 %bias, %st_val
+  %fn_ptr = inttoptr i64 %fn_addr to i8*
+  store atomic i8* %fn_ptr, i8** @heme_vdso_clock_gettime monotonic, align 8
+  store atomic i32 2, i32* @heme_vdso_probed release, align 4
+  ret i8* %fn_ptr
+
+fail:
+  store atomic i32 2, i32* @heme_vdso_probed release, align 4
+  ret i8* null
+}
+
+define internal i64 @heme_rt_sys_clock_gettime_ns(i32 %clock_id) {
+entry:
+  %ts = alloca [2 x i64], align 8
+  %tsptr = bitcast [2 x i64]* %ts to i8*
+  %probed = load atomic i32, i32* @heme_vdso_probed acquire, align 4
+  %ready = icmp eq i32 %probed, 2
+  br i1 %ready, label %load_cached, label %do_resolve
+
+load_cached:
+  %fn_fast = load atomic i8*, i8** @heme_vdso_clock_gettime monotonic, align 8
+  br label %dispatch
+
+do_resolve:
+  %fn_slow = call i8* @heme_rt_vdso_resolve_clock_gettime()
+  br label %dispatch
+
+dispatch:
+  %vdso_raw = phi i8* [ %fn_fast, %load_cached ], [ %fn_slow, %do_resolve ]
+  %has_vdso = icmp ne i8* %vdso_raw, null
+  br i1 %has_vdso, label %call_vdso, label %call_syscall
+
+call_vdso:
+  %vdso_fn = bitcast i8* %vdso_raw to i32 (i32, i8*)*
+  %vrc32 = call i32 %vdso_fn(i32 %clock_id, i8* %tsptr)
+  %vrc64 = sext i32 %vrc32 to i64
+  br label %check_rc
+
+call_syscall:
+  %cid64 = sext i32 %clock_id to i64
+  %tsint = ptrtoint i8* %tsptr to i64
+  %src64 = call i64 @heme_rt_syscall(i64 228, i64 %cid64, i64 %tsint, i64 0, i64 0, i64 0, i64 0)
+  br label %check_rc
+
+check_rc:
+  %rc = phi i64 [ %vrc64, %call_vdso ], [ %src64, %call_syscall ]
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %ret_err, label %ret_ok
+
+ret_err:
+  ret i64 %rc
+
+ret_ok:
+  %secptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 0
+  %nsecptr = getelementptr [2 x i64], [2 x i64]* %ts, i64 0, i64 1
+  %sec = load i64, i64* %secptr, align 8
+  %nsec = load i64, i64* %nsecptr, align 8
+  %sec_ns = mul i64 %sec, 1000000000
+  %total = add i64 %sec_ns, %nsec
+  ret i64 %total
+}
+
+define internal i64 @heme_rt_sys_openat(i32 %dirfd, i8* %path, i32 %flags, i32 %mode) {
+entry:
+  %dirfd64 = sext i32 %dirfd to i64
+  %cpath = getelementptr i8, i8* %path, i64 4
+  %cpathint = ptrtoint i8* %cpath to i64
+  %flags64 = sext i32 %flags to i64
+  %mode64 = zext i32 %mode to i64
+  br label %loop
+
+loop:
+  %rc = call i64 @heme_rt_syscall(i64 257, i64 %dirfd64, i64 %cpathint, i64 %flags64, i64 %mode64, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %rc, -4
+  br i1 %is_eintr, label %loop, label %done
+
+done:
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_close(i32 %fd) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %rc = call i64 @heme_rt_syscall(i64 3, i64 %fd64, i64 0, i64 0, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_lseek(i32 %fd, i64 %offset, i32 %whence) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %whence64 = sext i32 %whence to i64
+  %rc = call i64 @heme_rt_syscall(i64 8, i64 %fd64, i64 %offset, i64 %whence64, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_fstat_size(i32 %fd) {
+entry:
+  %st = alloca [18 x i64], align 8
+  %stptr = bitcast [18 x i64]* %st to i8*
+  %stint = ptrtoint i8* %stptr to i64
+  %fd64 = sext i32 %fd to i64
+  %rc = call i64 @heme_rt_syscall(i64 5, i64 %fd64, i64 %stint, i64 0, i64 0, i64 0, i64 0)
+  %failed = icmp uge i64 %rc, -4095
+  br i1 %failed, label %err, label %ok
+
+err:
+  ret i64 %rc
+
+ok:
+  %szptr = getelementptr [18 x i64], [18 x i64]* %st, i64 0, i64 6
+  %sz = load i64, i64* %szptr, align 8
+  ret i64 %sz
+}
+
+define internal i64 @heme_rt_sys_write(i32 %fd, i8* %text) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %lenptr = bitcast i8* %text to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %is_empty = icmp eq i64 %len64, 0
+  br i1 %is_empty, label %ret_zero, label %start
+
+ret_zero:
+  ret i64 0
+
+start:
+  %data = getelementptr i8, i8* %text, i64 4
+  br label %loop
+
+loop:
+  %offset = phi i64 [ 0, %start ], [ %nextoffset, %advance ], [ %offset, %retry ]
+  %remaining = sub i64 %len64, %offset
+  %dest = getelementptr i8, i8* %data, i64 %offset
+  %destint = ptrtoint i8* %dest to i64
+  %chunk = call i64 @heme_rt_syscall(i64 1, i64 %fd64, i64 %destint, i64 %remaining, i64 0, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %chunk, -4
+  br i1 %is_eintr, label %retry, label %check_err
+
+retry:
+  br label %loop
+
+check_err:
+  %is_err = icmp uge i64 %chunk, -4095
+  br i1 %is_err, label %ret_err, label %check_zero
+
+check_zero:
+  %is_zero = icmp eq i64 %chunk, 0
+  br i1 %is_zero, label %ret_partial, label %advance
+
+advance:
+  %nextoffset = add i64 %offset, %chunk
+  %done = icmp eq i64 %nextoffset, %len64
+  br i1 %done, label %ret_done, label %loop
+
+ret_err:
+  ret i64 %chunk
+
+ret_partial:
+  ret i64 %offset
+
+ret_done:
+  ret i64 %nextoffset
+}
+
+define internal i8* @heme_rt_sys_read(i32 %fd, i32 %max_bytes) {
+entry:
+  %rec = call noalias i8* @heme_rt_malloc(i64 16)
+  %neg = icmp slt i32 %max_bytes, 0
+  br i1 %neg, label %invalid, label %check_zero
+
+invalid:
+  %empty_inv = call i8* @heme_rt_alloc_string(i32 0)
+  %inv_nul = getelementptr i8, i8* %empty_inv, i64 4
+  store i8 0, i8* %inv_nul
+  %rec_d0 = bitcast i8* %rec to i8**
+  store i8* %empty_inv, i8** %rec_d0
+  %rec_e0b = getelementptr i8, i8* %rec, i64 8
+  %rec_e0 = bitcast i8* %rec_e0b to i32*
+  store i32 22, i32* %rec_e0
+  ret i8* %rec
+
+check_zero:
+  %zero = icmp eq i32 %max_bytes, 0
+  br i1 %zero, label %ret_empty, label %alloc_buf
+
+ret_empty:
+  %empty_z = call i8* @heme_rt_alloc_string(i32 0)
+  %z_nul = getelementptr i8, i8* %empty_z, i64 4
+  store i8 0, i8* %z_nul
+  %rec_dz = bitcast i8* %rec to i8**
+  store i8* %empty_z, i8** %rec_dz
+  %rec_ezb = getelementptr i8, i8* %rec, i64 8
+  %rec_ez = bitcast i8* %rec_ezb to i32*
+  store i32 0, i32* %rec_ez
+  ret i8* %rec
+
+alloc_buf:
+  %buf = call i8* @heme_rt_alloc_string(i32 %max_bytes)
+  %data = getelementptr i8, i8* %buf, i64 4
+  %dataint = ptrtoint i8* %data to i64
+  %fd64 = sext i32 %fd to i64
+  %max64 = zext i32 %max_bytes to i64
+  br label %loop
+
+loop:
+  %chunk = call i64 @heme_rt_syscall(i64 0, i64 %fd64, i64 %dataint, i64 %max64, i64 0, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %chunk, -4
+  br i1 %is_eintr, label %loop, label %check_err
+
+check_err:
+  %is_err = icmp uge i64 %chunk, -4095
+  br i1 %is_err, label %ret_err, label %ret_ok
+
+ret_err:
+  %blen0 = bitcast i8* %buf to i32*
+  store i32 0, i32* %blen0
+  store i8 0, i8* %data
+  %neg_err = sub i64 0, %chunk
+  %errno32 = trunc i64 %neg_err to i32
+  %rec_de = bitcast i8* %rec to i8**
+  store i8* %buf, i8** %rec_de
+  %rec_eeb = getelementptr i8, i8* %rec, i64 8
+  %rec_ee = bitcast i8* %rec_eeb to i32*
+  store i32 %errno32, i32* %rec_ee
+  ret i8* %rec
+
+ret_ok:
+  %n32 = trunc i64 %chunk to i32
+  %blen1 = bitcast i8* %buf to i32*
+  store i32 %n32, i32* %blen1
+  %nul = getelementptr i8, i8* %data, i64 %chunk
+  store i8 0, i8* %nul
+  %rec_do = bitcast i8* %rec to i8**
+  store i8* %buf, i8** %rec_do
+  %rec_eob = getelementptr i8, i8* %rec, i64 8
+  %rec_eo = bitcast i8* %rec_eob to i32*
+  store i32 0, i32* %rec_eo
+  ret i8* %rec
 }
 "#;
 
@@ -2645,6 +4991,7 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
         .filter(|function| memoization_candidate(function))
         .map(|function| function.name.clone())
         .collect();
+    let heap_scoped = heap_scoped_functions(module, &memoized);
     for function in &module.functions {
         if memoized.contains(&function.name) {
             out.push_str(&compile_memo_wrapper(function));
@@ -2655,12 +5002,85 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
                 &implementation,
                 &strings,
                 Some(&format!("heme_impl_{}", function.name)),
+                None,
+                "nounwind",
             )?);
         } else {
-            out.push_str(&compile_function(module, function, &strings, None)?);
+            let depth = recursive_inline_depth(function);
+            let scoped = heap_scoped.contains(&function.name);
+            let base_symbol = if scoped {
+                format!("heme.scoped.{}", function.name)
+            } else {
+                format!("heme_{}", function.name)
+            };
+            let final_symbol = scoped.then(|| base_symbol.clone());
+            // Keeping the scoped body out of line means every access to memory it
+            // allocated happens before the wrapper's heme_rt_heap_reset, so the
+            // `noalias` results of later heme_rt_malloc calls cannot be reordered
+            // against them.
+            let body_attrs = if scoped { "noinline nounwind" } else { "nounwind" };
+            if scoped {
+                out.push_str(&compile_heap_scope_wrapper(function, &base_symbol)?);
+            }
+            if depth == 2 {
+                let inline1 = format!("heme.inline1.{}", function.name);
+                let inline2 = format!("heme.inline2.{}", function.name);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    Some(&inline1),
+                    Some((function.name.clone(), base_symbol.clone())),
+                    "alwaysinline nounwind",
+                )?);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    Some(&inline2),
+                    Some((function.name.clone(), inline1)),
+                    "alwaysinline nounwind",
+                )?);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    final_symbol.as_deref(),
+                    Some((function.name.clone(), inline2)),
+                    body_attrs,
+                )?);
+            } else if depth == 1 {
+                let inline1 = format!("heme.inline1.{}", function.name);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    Some(&inline1),
+                    Some((function.name.clone(), base_symbol)),
+                    "alwaysinline nounwind",
+                )?);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    final_symbol.as_deref(),
+                    Some((function.name.clone(), inline1)),
+                    body_attrs,
+                )?);
+            } else {
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    final_symbol.as_deref(),
+                    scoped.then(|| (function.name.clone(), base_symbol.clone())),
+                    body_attrs,
+                )?);
+            }
         }
     }
     out.push_str(LLVM_RUNTIME_IR);
+    out.push_str(LLVM_SYSCALL_RUNTIME_IR);
     out.push_str(MAIN_WRAPPER_IR);
     Ok(out)
 }

@@ -1,0 +1,188 @@
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn levenshtein_distance(s1: str, s2: str) -> i32 {
+  let mt = len(s1);
+  let nt = len(s2);
+  let str1 = if mt <= nt { s1 } else { s2 };
+  let str2 = if mt <= nt { s2 } else { s1 };
+  let m = len(str1);
+  let n = len(str2);
+
+  let mut prev = array(m + 1, 0);
+  let mut init = 0;
+  while init <= m {
+    prev[init] = init;
+    init = init + 1;
+  }
+
+  let mut row = 0;
+  while row < n {
+    let c2 = str2[row];
+    let mut prev_diag = row;
+    let mut left = row + 1;
+    prev[0] = left;
+    let mut col = 0;
+    while col < m {
+      let up = prev[col + 1];
+      let sub = if str1[col] == c2 { prev_diag } else { prev_diag + 1 };
+      let del = up + 1;
+      let ins = left + 1;
+      let mut best = del;
+      if ins < best { best = ins; } else {};
+      if sub < best { best = sub; } else {};
+      prev[col + 1] = best;
+      prev_diag = up;
+      left = best;
+      col = col + 1;
+    }
+    row = row + 1;
+  }
+
+  prev[m]
+}
+
+fn split_lines(content: str) -> [mut str] {
+  let n = len(content);
+  let mut count = 0;
+  let mut i = 0;
+  let mut start = 0;
+  while i <= n {
+    let at_end = if i == n { true } else { content[i] == 10 };
+    if at_end {
+      let mut end = i;
+      if end > start {
+        if content[end - 1] == 13 {
+          end = end - 1;
+        } else {};
+      } else {};
+      if end > start {
+        count = count + 1;
+      } else {};
+      start = i + 1;
+    } else {};
+    i = i + 1;
+  }
+
+  let mut words = array(count, "");
+  let mut idx = 0;
+  i = 0;
+  start = 0;
+  while i <= n {
+    let at_end = if i == n { true } else { content[i] == 10 };
+    if at_end {
+      let mut end = i;
+      if end > start {
+        if content[end - 1] == 13 {
+          end = end - 1;
+        } else {};
+      } else {};
+      if end > start {
+        words[idx] = substring(content, start, end - start);
+        idx = idx + 1;
+      } else {};
+      start = i + 1;
+    } else {};
+    i = i + 1;
+  }
+  words
+}
+
+fn sort_words_desc(input: [str]) -> [mut str] {
+  let count = len(input);
+  let mut words = array(count, "");
+  let mut c = 0;
+  while c < count {
+    words[c] = input[c];
+    c = c + 1;
+  }
+  let mut i = 1;
+  while i < count {
+    let key = words[i];
+    let key_len = len(key);
+    let mut j = i;
+    while j > 0 && len(words[j - 1]) < key_len {
+      words[j] = words[j - 1];
+      j = j - 1;
+    }
+    words[j] = key;
+    i = i + 1;
+  }
+  words
+}
+
+fn distances(words: [str]) -> [mut i32] {
+  let word_count = len(words);
+  let pair_count = (word_count * (word_count - 1)) / 2;
+  let mut left_idx = array(pair_count, 0);
+  let mut right_idx = array(pair_count, 0);
+  let mut k = 0;
+  let mut i = 0;
+  while i < word_count {
+    let mut j = i + 1;
+    while j < word_count {
+      left_idx[k] = i;
+      right_idx[k] = j;
+      k = k + 1;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  par_map idx in 0..pair_count {
+    levenshtein_distance(words[left_idx[idx]], words[right_idx[idx]])
+  }
+}
+
+fn format_i32(value: i32) -> str {
+  if value == 0 {
+    "0"
+  } else {
+    let mut v = value;
+    let mut digits = array(16, 0);
+    let mut count = 0;
+    while v > 0 {
+      digits[count] = 48 + (v % 10);
+      v = v / 10;
+      count = count + 1;
+    }
+    let mut out = "";
+    let mut i = count - 1;
+    while i >= 0 {
+      out = concat(out, byte_string(digits[i]));
+      i = i - 1;
+    }
+    out
+  }
+}
+
+fn main() -> i32 with args, fs, console {
+  if arg_count() < 3 {
+    1
+  } else {
+    let passes = parse_i32(arg(1));
+    let content = read_file(arg(2));
+    let words = sort_words_desc(split_lines(content));
+    let mut last_sum = 0;
+    let mut p = 0;
+    while p < passes {
+      let ds = distances(words);
+      let mut sum = 0;
+      let mut i = 0;
+      while i < len(ds) {
+        sum = sum + ds[i];
+        i = i + 1;
+      }
+      last_sum = sum;
+      p = p + 1;
+    }
+    print(format_i32(last_sum));
+    0
+  }
+}

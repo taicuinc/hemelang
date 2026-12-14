@@ -119,7 +119,7 @@ WORKLOADS: list[Workload] = [
         category="arrays",
         arg="3000000",
         wasm_supported=True,
-        wasm_note="in-process instantiation + run(3000000) (12 MB array; dynamic linear-memory growth)",
+        wasm_note="in-process instantiation + run(3000000) (12 MB array uses dynamically grown WASM linear memory)",
         description="Runtime argv allocate 3,000,000 i32 (12 MB), fill (i & 7) + 1, and sum.",
     ),
     Workload(

@@ -11,5 +11,7 @@ fn main() -> i32 {
   if big / 2i64 == 2147483650i64 && big % 7i64 == 4i64 { acc = acc + 4; } else { };
   if mix(9i64, 0i64 - 4i64) < 0i64 { acc = acc + 8; } else { };
   if -big != big && big >= big && 0i64 - 1i64 <= 0i64 { acc = acc + 16; } else { };
+  let i64_min: i64 = 0i64 - 9223372036854775807i64 - 1i64;
+  if ((0i64 - 1i64) >>> 1i64) == 9223372036854775807i64 && (i64_min >>> 63i64) == 1i64 && ((0i64 - 1i64) >>> 64i64) == (0i64 - 1i64) { acc = acc + 32; } else { };
   acc + i32(mix(3i64, 5i64) % 100i64)
 }

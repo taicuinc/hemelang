@@ -3,19 +3,21 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use heme::artifact;
 use heme::codebase;
-use heme::compiler::{self, compile_wasm, load_module, typecheck};
+use heme::compiler::{self, compile_wasm_with_target, load_module, typecheck, WasmTarget};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
-use heme::native::write_native_executable;
+use heme::native::write_native_executable_with_manifest;
 
 fn usage() {
     eprintln!("heme bootstrap compiler");
     eprintln!("usage:");
     eprintln!("  heme check <input.heme>");
-    eprintln!("  heme compile <input.heme> [-o output.wasm]");
+    eprintln!("  heme compile <input.heme> [-o output.wasm] [--target wasm32|wasm64]");
     eprintln!("  heme native <input.heme> [-o output]");
     eprintln!("  heme llvm <input.heme> [-o output]");
     eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
+    eprintln!("  heme artifact observe <elf-path> [--range <range-id>] [--pretty]");
     eprintln!("  heme ingest <input.heme> [--db .heme/codebase.db]");
     eprintln!("  heme worktree create <name> [--parent main] [--db .heme/codebase.db]");
     eprintln!("  heme worktree list [--db .heme/codebase.db]");
@@ -46,63 +48,128 @@ fn flag_value(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<u8, (u8, String)> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() < 2 {
         usage();
-        return Err("missing command or input".into());
+        return Err((1, "missing command or input".into()));
     }
     let command = args[0].as_str();
+    if command == "artifact" {
+        return run_artifact_command(&args);
+    }
     if command == "worktree" || command == "merge" {
-        return run_codebase_command(&args);
+        return run_codebase_command(&args).map(|()| 0).map_err(|e| (1, e));
     }
     let input = args[1].as_str();
     match command {
         "check" => {
-            let module = parse_checked(input)?;
+            let module = parse_checked(input).map_err(|e| (1, e))?;
             println!("ok: {} function(s)", module.functions.len());
         }
         "compile" => {
-            let module = parse_checked(input)?;
-            let wasm = compile_wasm(&module).map_err(|e| e.to_string())?;
+            let target = match flag_value(&args, "--target", "wasm32").as_str() {
+                "wasm32" => WasmTarget::Wasm32,
+                "wasm64" => WasmTarget::Wasm64,
+                other => return Err((1, format!("unknown wasm target \"{other}\" (expected wasm32 or wasm64)"))),
+            };
+            let module = parse_checked(input).map_err(|e| (1, e))?;
+            let wasm = compile_wasm_with_target(&module, target).map_err(|e| (1, e.to_string()))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension("wasm"));
-            fs::write(&out, &wasm).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            fs::write(&out, &wasm)
+                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
             println!("wrote {} ({} bytes)", out.display(), wasm.len());
         }
         "native" => {
-            let module = parse_checked(input)?;
+            let module = parse_checked(input).map_err(|e| (1, e))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension(""));
-            write_native_executable(&module, &out).map_err(|e| e.to_string())?;
-            let size = fs::metadata(&out).map_err(|e| e.to_string())?.len();
+            write_native_executable_with_manifest(&module, &out, Some(input))
+                .map_err(|e| (1, e.to_string()))?;
+            let size = fs::metadata(&out).map_err(|e| (1, e.to_string()))?.len();
             println!("wrote {} ({size} bytes)", out.display());
         }
         "llvm" => {
-            let module = parse_checked(input)?;
+            let module = parse_checked(input).map_err(|e| (1, e))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension(""));
-            write_llvm_executable(&module, &out).map_err(|e| e.to_string())?;
-            let size = fs::metadata(&out).map_err(|e| e.to_string())?.len();
+            write_llvm_executable(&module, &out).map_err(|e| (1, e.to_string()))?;
+            let size = fs::metadata(&out).map_err(|e| (1, e.to_string()))?.len();
             println!("wrote {} ({size} bytes)", out.display());
         }
         "llvm-ir" => {
-            let module = parse_checked(input)?;
-            let ir = compile_llvm_ir(&module).map_err(|e| e.to_string())?;
+            let module = parse_checked(input).map_err(|e| (1, e))?;
+            let ir = compile_llvm_ir(&module).map_err(|e| (1, e.to_string()))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension("ll"));
-            fs::write(&out, &ir).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+            fs::write(&out, &ir)
+                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
             println!("wrote {} ({} bytes)", out.display(), ir.len());
         }
         "ingest" => {
             let db = PathBuf::from(flag_value(&args, "--db", ".heme/codebase.db"));
-            let conn = codebase::connect(&db).map_err(|e| e.to_string())?;
-            let source = read_input(input)?;
-            let hashes = codebase::ingest_source(&conn, &PathBuf::from(input), &source).map_err(|e| e.to_string())?;
+            let conn = codebase::connect(&db).map_err(|e| (1, e.to_string()))?;
+            let source = read_input(input).map_err(|e| (1, e))?;
+            let hashes = codebase::ingest_source(&conn, &PathBuf::from(input), &source)
+                .map_err(|e| (1, e.to_string()))?;
             for hash in hashes { println!("{hash}"); }
         }
         _ => {
             usage();
-            return Err(format!("unknown command {command:?}"));
+            return Err((1, format!("unknown command {command:?}")));
         }
     }
-    Ok(())
+    Ok(0)
+}
+
+fn run_artifact_command(args: &[String]) -> Result<u8, (u8, String)> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    if sub != "observe" {
+        return Err((
+            2,
+            format!("unsupported artifact subcommand {sub:?} (only \"observe\" is implemented)"),
+        ));
+    }
+    let mut target_path: Option<PathBuf> = None;
+    let mut range_filter: Option<String> = None;
+    let mut pretty = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pretty" => {
+                pretty = true;
+                i += 1;
+            }
+            "--artifact" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (2, "--artifact requires a file path".to_string()))?;
+                target_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--range" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (2, "--range requires a range id".to_string()))?;
+                range_filter = Some(val.clone());
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err((2, format!("unknown artifact observe flag {flag:?}")));
+            }
+            positional => {
+                if target_path.is_some() {
+                    return Err((2, format!("unexpected extra positional argument {positional:?}")));
+                }
+                target_path = Some(PathBuf::from(positional));
+                i += 1;
+            }
+        }
+    }
+    let path = target_path.ok_or_else(|| {
+        (2, "usage: heme artifact observe <elf-path> [--range <range-id>] [--pretty]".to_string())
+    })?;
+    let obs = artifact::observe_elf_file(&path, range_filter.as_deref())
+        .map_err(|e| (2, format!("failed to read {}: {e}", path.display())))?;
+    println!("{}", obs.to_json(pretty));
+    Ok(if obs.ok { 0 } else { 1 })
 }
 
 fn run_codebase_command(args: &[String]) -> Result<(), String> {
@@ -148,10 +215,10 @@ fn run_codebase_command(args: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Ok(code) => ExitCode::from(code),
+        Err((code, e)) => {
             eprintln!("heme: error: {e}");
-            ExitCode::from(1)
+            ExitCode::from(code)
         }
     }
 }

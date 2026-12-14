@@ -1,12 +1,15 @@
-# TIR -> WebAssembly emitter (milestone W1: scalars).
+# TIR -> WebAssembly emitter (W1 scalars + W2 strings/arrays + W3 aggregates/enums/match).
 #
-# Consumes the elaborated TIR from elab.heme instead of the AST. W1 covers
+# Consumes the elaborated TIR from elab.heme instead of the AST. Covers
 # i32/i64/bool, unit, locals, calls, `if`, `while`, `break`/`continue`
-# (resolved through each loop's LoopId), `&&`/`||`, unary/binary operators and
-# the i32/i64 conversions. Anything else is rejected with a "tir-wasm W1"
-# error; strings, data and host imports arrive with W2. This sits beside
-# wasm_backend.heme and does not replace it; it only reuses that file's byte
-# buffer and section helpers.
+# (resolved through each loop's LoopId), `&&`/`||`, unary/binary operators,
+# i32/i64 conversions, strings, fixed arrays and slices laid out as tir.heme
+# specifies, bounds-trapping index loads and stores, `array(n, x)`, `len`,
+# `concat`, `substring`, `byte_string`, `bytepack`, string equality, tuples,
+# records (canonical layout, source eval order), recursive enums, exhaustive
+# `match`, and host intrinsics (`print`, `read_file`, `write_file`, `arg`,
+# `arg_count`, `clock_monotonic_ns`). Pointer width is read from
+# `tir_module_target` so wasm64 can reuse the same lowering layer.
 import "elab";
 import "wasm_backend";
 
@@ -15,16 +18,28 @@ enum TwEmit {
   TwError(str)
 }
 
-# slots: wasm local index per TIR LocalId (-1 = no wasm local, e.g. unit).
+# slots: wasm local index per TIR LocalId (-1 = no wasm local, e.g. unit);
+# slots[elab_local_count(b)] holds the current function's match-scrutinee local.
 # brk/cont: label depth of each LoopId's exit block and loop header.
+# strs: data address per string id. imports: number of host imports (the
+# function index offset of user functions). rt: index of the first runtime helper.
+# clock_idx: function index of env.clock_monotonic_ns (-1 if not imported).
+# ptr_bytes: target pointer width (4 for wasm32, 8 for wasm64).
 enum TwState {
-  TwS({ b: Builder, slots: [mut i32], brk: [mut i32], cont: [mut i32] })
+  TwS({ b: Builder, brk: [mut i32], clock_idx: i32, cont: [mut i32], imports: i32, ptr_bytes: i32, rt: i32, slots: [mut i32], strs: [mut i32] })
 }
 
 fn tw_b(st: TwState) -> Builder { match st { TwState::TwS(s) => { s.b } } }
 fn tw_slot(st: TwState, local: i32) -> i32 { match st { TwState::TwS(s) => { s.slots[local] } } }
 fn tw_brk(st: TwState, loop_id: i32) -> i32 { match st { TwState::TwS(s) => { s.brk[loop_id] } } }
 fn tw_cont(st: TwState, loop_id: i32) -> i32 { match st { TwState::TwS(s) => { s.cont[loop_id] } } }
+fn tw_slots(st: TwState) -> [mut i32] { match st { TwState::TwS(s) => { s.slots } } }
+fn tw_imports(st: TwState) -> i32 { match st { TwState::TwS(s) => { s.imports } } }
+fn tw_clock_idx(st: TwState) -> i32 { match st { TwState::TwS(s) => { s.clock_idx } } }
+fn tw_rt(st: TwState) -> i32 { match st { TwState::TwS(s) => { s.rt } } }
+fn tw_ptr_bytes(st: TwState) -> i32 { match st { TwState::TwS(s) => { s.ptr_bytes } } }
+fn tw_scrut_slot(st: TwState) -> i32 { tw_slot(st, elab_local_count(tw_b(st))) }
+fn tw_str_addr(st: TwState, id: i32) -> i32 { match st { TwState::TwS(s) => { s.strs[id] } } }
 
 fn tw_set_loop(st: TwState, loop_id: i32, brk: i32, cont: i32) -> i32 {
   match st {
@@ -38,28 +53,76 @@ fn tw_set_loop(st: TwState, loop_id: i32, brk: i32, cont: i32) -> i32 {
   }
 }
 
-fn tw_unsupported(what: str) -> TwEmit { TwEmit::TwError(concat("tir-wasm W1: unsupported ", what)) }
+fn tw_unsupported(what: str) -> TwEmit { TwEmit::TwError(concat("tir-wasm: unsupported ", what)) }
 
-# Host imports come before user functions in the function index space; W1 has none.
-fn tw_import_count() -> i32 { 0 }
+# All core TIR types: scalars, str, arrays/slices, tuples, records, enums.
+fn tw_supported(m: TirModule, ty: i32) -> bool {
+  if ty >= 0 && ty <= 5 { return true; } else {
+  };
+  let t = tir_type(m, ty);
+  let k = tir_kind(t);
+  if k == 6 || k == 7 {
+    let elem = tir_ty_elem(t);
+    elem != tir_ty_unit() && elem != tir_ty_never() && tw_supported(m, elem)
+  } else {
+    k == 8 || k == 9 || k == 10
+  }
+}
 
-fn tw_scalar(ty: i32) -> bool { ty >= 0 && ty <= 5 && ty != tir_ty_str() }
+# Element class of an array/slice type: 0 = 4-byte i32/bool slot, 1 = 8-byte
+# i64 slot, 2 = pointer (str/array) kept zero-extended in an 8-byte slot.
+fn tw_elem_class(b: Builder, arr_ty: i32) -> i32 {
+  let m = elab_module(b);
+  let elem = tir_ty_elem(tir_type(m, arr_ty));
+  if tir_elem_stride(m, elem) == 4 { 0 } else { if elem == tir_ty_i64() { 1 } else { 2 } }
+}
 
-# 0 = no wasm value (unit, never).
+fn tw_i32c(buf: [mut i32], value: i32) -> [mut i32] { push_sleb32(wbuf_push(buf, 65), value) }
+fn tw_ptrc(buf: [mut i32], value: i32, is64: bool) -> [mut i32] {
+  if is64 { push_sleb64(wbuf_push(buf, 66), i64(value)) } else { tw_i32c(buf, value) }
+}
+fn tw_ext(buf: [mut i32], is64: bool) -> [mut i32] { if is64 { wbuf_push(buf, 173) } else { buf } }
+fn tw_padd(is64: bool) -> i32 { if is64 { 124 } else { 106 } }
+fn tw_psub(is64: bool) -> i32 { if is64 { 125 } else { 107 } }
+fn tw_pmul(is64: bool) -> i32 { if is64 { 126 } else { 108 } }
+fn tw_pand(is64: bool) -> i32 { if is64 { 131 } else { 113 } }
+fn tw_pshr(is64: bool) -> i32 { if is64 { 136 } else { 118 } }
+fn tw_peq(is64: bool) -> i32 { if is64 { 81 } else { 70 } }
+fn tw_pltu(is64: bool) -> i32 { if is64 { 84 } else { 73 } }
+fn tw_pgtu(is64: bool) -> i32 { if is64 { 86 } else { 75 } }
+fn tw_call(buf: [mut i32], index: i32) -> [mut i32] { push_uleb(wbuf_push(buf, 16), index) }
+fn tw_call_rt(buf: [mut i32], st: TwState, helper: i32) -> [mut i32] { tw_call(buf, tw_rt(st) + helper) }
+
+# 0 = no wasm value (unit, never). Pointer types map to i32 (127) on wasm32
+# and i64 (126) on wasm64.
+fn tw_ptr_valtype(ptr_bytes: i32) -> i32 {
+  if ptr_bytes == 8 { 126 } else { 127 }
+}
+
+fn tw_valtype_for(ty: i32, ptr_bytes: i32) -> i32 {
+  if ty == tir_ty_i64() { 126 } else {
+  if ty == tir_ty_unit() || ty == tir_ty_never() { 0 } else {
+  if ty == tir_ty_i32() || ty == tir_ty_bool() { 127 } else { tw_ptr_valtype(ptr_bytes) } } }
+}
+
 fn tw_valtype(ty: i32) -> i32 {
-  if ty == tir_ty_i64() { 126 } else { if ty == tir_ty_unit() || ty == tir_ty_never() { 0 } else { 127 } }
+  tw_valtype_for(ty, 4)
+}
+
+fn tw_blocktype_for(ty: i32, ptr_bytes: i32) -> i32 {
+  let v = tw_valtype_for(ty, ptr_bytes);
+  if v == 0 { 64 } else { v }
 }
 
 fn tw_blocktype(ty: i32) -> i32 {
-  let v = tw_valtype(ty);
-  if v == 0 { 64 } else { v }
+  tw_blocktype_for(ty, 4)
 }
 
 # Binary opcode = base * 4 + class (elab.heme); bool reuses the i32 instructions.
 fn tw_binary_opcode(code: i32) -> i32 {
   let base = code / 4;
-  let i32_ops = [106, 107, 108, 109, 111, 113, 114, 115, 116, 117, 72, 76, 74, 78, 70, 71];
-  let i64_ops = [124, 125, 126, 127, 129, 131, 132, 133, 134, 135, 83, 87, 85, 89, 81, 82];
+  let i32_ops = [106, 107, 108, 109, 111, 113, 114, 115, 116, 117, 118, 72, 76, 74, 78, 70, 71];
+  let i64_ops = [124, 125, 126, 127, 129, 131, 132, 133, 134, 135, 136, 83, 87, 85, 89, 81, 82];
   if code % 4 == 1 { i64_ops[base] } else { i32_ops[base] }
 }
 
@@ -124,7 +187,7 @@ fn tw_if(buf: [mut i32], st: TwState, x: { cond: i32, then_b: i32, else_b: i32 }
   match tw_expr(buf, st, x.cond, depth) {
     TwEmit::TwError(message) => { TwEmit::TwError(message) }
     TwEmit::TwOk(out) => {
-      match tw_block(wbuf_bytes(out, [4, tw_blocktype(ty)], 0), st, x.then_b, depth + 1) {
+      match tw_block(wbuf_bytes(out, [4, tw_blocktype_for(ty, tw_ptr_bytes(st))], 0), st, x.then_b, depth + 1) {
         TwEmit::TwError(message) => { TwEmit::TwError(message) }
         TwEmit::TwOk(then_out) => {
           let done = tw_then(tw_block(wbuf_push(then_out, 5), st, x.else_b, depth + 1), [11]);
@@ -139,7 +202,7 @@ fn tw_if(buf: [mut i32], st: TwState, x: { cond: i32, then_b: i32, else_b: i32 }
 fn tw_expr(buf: [mut i32], st: TwState, id: i32, depth: i32) -> TwEmit {
   let b = tw_b(st);
   let ty = elab_expr_ty(b, id);
-  if !tw_scalar(ty) {
+  if !tw_supported(elab_module(b), ty) {
     return tw_unsupported(concat("type ", tir_type_text(elab_module(b), ty)));
   } else {
   };
@@ -147,7 +210,7 @@ fn tw_expr(buf: [mut i32], st: TwState, id: i32, depth: i32) -> TwEmit {
     TExprKind::KI32(v) => { TwEmit::TwOk(push_sleb32(wbuf_push(buf, 65), v)) }
     TExprKind::KI64(v) => { TwEmit::TwOk(push_sleb64(wbuf_push(buf, 66), v)) }
     TExprKind::KBool(v) => { TwEmit::TwOk(wbuf_bytes(buf, [65, if v { 1 } else { 0 }], 0)) }
-    TExprKind::KStr(s) => { tw_unsupported("string literal") }
+    TExprKind::KStr(s) => { TwEmit::TwOk(tw_ptrc(buf, tw_str_addr(st, s), tw_ptr_bytes(st) == 8)) }
     TExprKind::KLocal(local) => {
       let slot = tw_slot(st, local);
       if slot < 0 { TwEmit::TwOk(buf) } else { TwEmit::TwOk(push_uleb(wbuf_push(buf, 32), slot)) }
@@ -158,25 +221,28 @@ fn tw_expr(buf: [mut i32], st: TwState, id: i32, depth: i32) -> TwEmit {
         tw_then(tw_expr(wbuf_bytes(buf, [65, 0], 0), st, x.arg, depth), [107]) } }
     }
     TExprKind::KBinary(x) => { tw_pair(buf, st, x.lhs, x.rhs, depth, tw_binary_opcode(x.op)) }
-    TExprKind::KStrEq(x) => { tw_unsupported("string equality") }
+    TExprKind::KStrEq(x) => {
+      let eq = tw_rt_args(buf, st, [x.lhs, x.rhs], depth, 11);
+      if x.negate { tw_then(eq, [69]) } else { eq }
+    }
     TExprKind::KAndThen(x) => { tw_logic(buf, st, x.lhs, x.rhs, depth, true) }
     TExprKind::KOrElse(x) => { tw_logic(buf, st, x.lhs, x.rhs, depth, false) }
     TExprKind::KCall(x) => {
       match tw_list(buf, st, x.args, depth) {
         TwEmit::TwError(message) => { TwEmit::TwError(message) }
-        TwEmit::TwOk(out) => { TwEmit::TwOk(push_uleb(wbuf_push(out, 16), x.func + tw_import_count())) }
+        TwEmit::TwOk(out) => { TwEmit::TwOk(tw_call(out, x.func + tw_imports(st))) }
       }
     }
-    TExprKind::KIntrinsic(x) => { tw_convert(buf, st, x.op, x.args, depth) }
-    TExprKind::KCoerce(x) => { tw_unsupported("coercion") }
+    TExprKind::KIntrinsic(x) => { tw_intrinsic(buf, st, x.op, x.args, depth) }
+    TExprKind::KCoerce(x) => { tw_expr(buf, st, x.arg, depth) }
     TExprKind::KIf(x) => { tw_if(buf, st, x, ty, depth) }
-    TExprKind::KAggregate(x) => { tw_unsupported("aggregate") }
-    TExprKind::KProject(x) => { tw_unsupported("projection") }
-    TExprKind::KArrayLit(x) => { tw_unsupported("array literal") }
-    TExprKind::KArrayNew(x) => { tw_unsupported("array allocation") }
-    TExprKind::KIndex(x) => { tw_unsupported("index") }
-    TExprKind::KVariant(x) => { tw_unsupported("enum variant") }
-    TExprKind::KMatch(x) => { tw_unsupported("match") }
+    TExprKind::KAggregate(x) => { tw_aggregate(buf, st, x, ty, depth) }
+    TExprKind::KProject(x) => { tw_project(buf, st, x, ty, depth) }
+    TExprKind::KArrayLit(x) => { tw_array_lit(buf, st, x, ty, depth) }
+    TExprKind::KArrayNew(x) => { tw_array_new(buf, st, x, ty, depth) }
+    TExprKind::KIndex(x) => { tw_index(buf, st, x, depth) }
+    TExprKind::KVariant(x) => { tw_variant(buf, st, x, ty, depth) }
+    TExprKind::KMatch(x) => { tw_match(buf, st, x, ty, depth) }
   }
 }
 
@@ -225,7 +291,7 @@ fn tw_stmt(buf: [mut i32], st: TwState, id: i32, depth: i32) -> TwEmit {
     TStmt::TWhile(x) => { tw_while(buf, st, x, depth) }
     TStmt::TBreak(x) => { TwEmit::TwOk(push_uleb(wbuf_push(buf, 12), depth - tw_brk(st, x.loop_id))) }
     TStmt::TContinue(x) => { TwEmit::TwOk(push_uleb(wbuf_push(buf, 12), depth - tw_cont(st, x.loop_id))) }
-    TStmt::TStore(x) => { tw_unsupported("index store") }
+    TStmt::TStore(x) => { tw_store(buf, st, x, depth) }
   }
 }
 
@@ -245,27 +311,249 @@ fn tw_block(buf: [mut i32], st: TwState, id: i32, depth: i32) -> TwEmit {
   if tail >= 0 { tw_expr(out, st, tail, depth) } else { TwEmit::TwOk(out) }
 }
 
-fn tw_func_type(b: Builder, func: i32) -> TwEmit {
+fn tw_func_type(b: Builder, func: i32, ptr_bytes: i32) -> TwEmit {
   let params = elab_func_params(b, func);
   let mut valtypes = wbuf_new(16);
   let mut i = 0;
   while i < len(params) {
     let ty = elab_local_ty(b, params[i]);
-    if !tw_scalar(ty) {
+    if !tw_supported(elab_module(b), ty) {
       return tw_unsupported(concat(concat("parameter type in ", elab_func_name(b, func)), concat(": ", tir_type_text(elab_module(b), ty))));
     } else {
     };
-    if tw_valtype(ty) != 0 { valtypes = wbuf_push(valtypes, tw_valtype(ty)); } else {
+    let vt = tw_valtype_for(ty, ptr_bytes);
+    if vt != 0 { valtypes = wbuf_push(valtypes, vt); } else {
     };
     i = i + 1;
   }
   let out = append_buf(push_uleb(wbuf_push(wbuf_new(16), 96), wbuf_len(valtypes)), valtypes);
   let ret = elab_func_ret(b, func);
-  if !tw_scalar(ret) {
+  if !tw_supported(elab_module(b), ret) {
     return tw_unsupported(concat(concat("return type of ", elab_func_name(b, func)), concat(": ", tir_type_text(elab_module(b), ret))));
   } else {
   };
-  if tw_valtype(ret) == 0 { TwEmit::TwOk(wbuf_push(out, 0)) } else { TwEmit::TwOk(wbuf_bytes(out, [1, tw_valtype(ret)], 0)) }
+  let rvt = tw_valtype_for(ret, ptr_bytes);
+  if rvt == 0 { TwEmit::TwOk(wbuf_push(out, 0)) } else { TwEmit::TwOk(wbuf_bytes(out, [1, rvt], 0)) }
+}
+
+fn tw_rt_args(buf: [mut i32], st: TwState, ids: [i32], depth: i32, helper: i32) -> TwEmit {
+  match tw_list(buf, st, ids, depth) {
+    TwEmit::TwError(message) => { TwEmit::TwError(message) }
+    TwEmit::TwOk(out) => { TwEmit::TwOk(tw_call_rt(out, st, helper)) }
+  }
+}
+
+fn tw_widen(result: TwEmit, class: i32, is64: bool) -> TwEmit {
+  if class == 2 && !is64 { tw_then(result, [173]) } else { result }
+}
+
+# Allocate the array (length header written), then store each item in source order.
+fn tw_array_lit(buf: [mut i32], st: TwState, items: [mut i32], ty: i32, depth: i32) -> TwEmit {
+  let is64 = tw_ptr_bytes(st) == 8;
+  let class = tw_elem_class(tw_b(st), ty);
+  let stride = if class == 0 { 4 } else { 8 };
+  let mut out = tw_call_rt(wbuf_bytes(tw_i32c(buf, len(items)), [65, stride, 65, stride], 0), st, 1);
+  let mut i = 0;
+  while i < len(items) {
+    match tw_widen(tw_expr(tw_i32c(out, i), st, items[i], depth), class, is64) {
+      TwEmit::TwError(message) => { return TwEmit::TwError(message); }
+      TwEmit::TwOk(next) => { out = tw_call_rt(next, st, if class == 0 { 9 } else { 10 }); }
+    };
+    i = i + 1;
+  }
+  TwEmit::TwOk(out)
+}
+
+fn tw_array_new(buf: [mut i32], st: TwState, x: { init: i32, len: i32 }, ty: i32, depth: i32) -> TwEmit {
+  let is64 = tw_ptr_bytes(st) == 8;
+  let class = tw_elem_class(tw_b(st), ty);
+  match tw_expr(buf, st, x.len, depth) {
+    TwEmit::TwError(message) => { TwEmit::TwError(message) }
+    TwEmit::TwOk(out) => {
+      match tw_widen(tw_expr(out, st, x.init, depth), class, is64) {
+        TwEmit::TwError(message) => { TwEmit::TwError(message) }
+        TwEmit::TwOk(done) => { TwEmit::TwOk(tw_call_rt(done, st, if class == 0 { 2 } else { 3 })) }
+      }
+    }
+  }
+}
+
+fn tw_index(buf: [mut i32], st: TwState, x: { base: i32, index: i32 }, depth: i32) -> TwEmit {
+  let b = tw_b(st);
+  let is64 = tw_ptr_bytes(st) == 8;
+  let base_ty = elab_expr_ty(b, x.base);
+  if base_ty == tir_ty_str() {
+    return tw_rt_args(buf, st, [x.base, x.index], depth, 6);
+  } else {
+  };
+  let class = tw_elem_class(b, base_ty);
+  let loaded = tw_rt_args(buf, st, [x.base, x.index], depth, if class == 0 { 4 } else { 5 });
+  if class == 2 && !is64 { tw_then(loaded, [167]) } else { loaded }
+}
+
+# base, index and value are all evaluated before the bounds check, as in the AST backends.
+fn tw_store(buf: [mut i32], st: TwState, x: { base: i32, index: i32, value: i32 }, depth: i32) -> TwEmit {
+  let is64 = tw_ptr_bytes(st) == 8;
+  let class = tw_elem_class(tw_b(st), elab_expr_ty(tw_b(st), x.base));
+  match tw_list(buf, st, [x.base, x.index], depth) {
+    TwEmit::TwError(message) => { TwEmit::TwError(message) }
+    TwEmit::TwOk(out) => {
+      match tw_widen(tw_expr(out, st, x.value, depth), class, is64) {
+        TwEmit::TwError(message) => { TwEmit::TwError(message) }
+        TwEmit::TwOk(done) => { TwEmit::TwOk(tw_call_rt(done, st, if class == 0 { 7 } else { 8 })) }
+      }
+    }
+  }
+}
+
+fn tw_load_slot(buf: [mut i32], m: TirModule, ty: i32, offset: i32) -> [mut i32] {
+  if tir_slot_size(m, ty) == 8 {
+    push_uleb(wbuf_bytes(buf, [41, 3], 0), offset)
+  } else {
+    push_uleb(wbuf_bytes(buf, [40, 2], 0), offset)
+  }
+}
+
+# Allocate tuple/record heap object with arity header, then evaluate and store
+# fields in source order (`x.order`) while keeping `ptr` on top of the stack.
+fn tw_aggregate(buf: [mut i32], st: TwState, x: { fields: [mut i32], order: [mut i32] }, ty: i32, depth: i32) -> TwEmit {
+  let b = tw_b(st);
+  let m = elab_module(b);
+  let layout = tir_layout(m, ty);
+  let offsets = tir_layout_offsets(layout);
+  let mut out = tw_call_rt(tw_i32c(tw_i32c(buf, tir_layout_heap_size(layout)), len(x.fields)), st, 16);
+  let mut i = 0;
+  while i < len(x.order) {
+    let slot = x.order[i];
+    let fexpr = x.fields[slot];
+    let fty = elab_expr_ty(b, fexpr);
+    if tw_valtype_for(fty, tw_ptr_bytes(st)) == 0 {
+      match tw_expr(out, st, fexpr, depth) {
+        TwEmit::TwError(message) => { return TwEmit::TwError(message); }
+        TwEmit::TwOk(next) => { out = next; }
+      };
+    } else {
+      match tw_expr(tw_i32c(out, offsets[slot]), st, fexpr, depth) {
+        TwEmit::TwError(message) => { return TwEmit::TwError(message); }
+        TwEmit::TwOk(next) => {
+          out = tw_call_rt(next, st, if tir_slot_size(m, fty) == 8 { 18 } else { 17 });
+        }
+      };
+    };
+    i = i + 1;
+  }
+  TwEmit::TwOk(out)
+}
+
+fn tw_project(buf: [mut i32], st: TwState, x: { base: i32, index: i32 }, ty: i32, depth: i32) -> TwEmit {
+  let b = tw_b(st);
+  let m = elab_module(b);
+  let offset = tir_layout_offsets(tir_layout(m, elab_expr_ty(b, x.base)))[x.index];
+  match tw_expr(buf, st, x.base, depth) {
+    TwEmit::TwError(message) => { TwEmit::TwError(message) }
+    TwEmit::TwOk(out) => {
+      if tw_valtype_for(ty, tw_ptr_bytes(st)) == 0 {
+        TwEmit::TwOk(wbuf_push(out, 26))
+      } else {
+        TwEmit::TwOk(tw_load_slot(out, m, ty, offset))
+      }
+    }
+  }
+}
+
+fn tw_variant(buf: [mut i32], st: TwState, x: { enum_id: i32, payload: i32, tag: i32 }, ty: i32, depth: i32) -> TwEmit {
+  let b = tw_b(st);
+  let m = elab_module(b);
+  let layout = tir_layout(m, ty);
+  let mut out = tw_call_rt(tw_i32c(tw_i32c(buf, tir_layout_heap_size(layout)), x.tag), st, 16);
+  if x.payload >= 0 {
+    let pty = elab_expr_ty(b, x.payload);
+    if tw_valtype_for(pty, tw_ptr_bytes(st)) == 0 {
+      return tw_expr(out, st, x.payload, depth);
+    } else {
+      match tw_expr(tw_i32c(out, tir_layout_payload_offset(layout)), st, x.payload, depth) {
+        TwEmit::TwError(message) => { return TwEmit::TwError(message); }
+        TwEmit::TwOk(next) => {
+          out = tw_call_rt(next, st, if tir_slot_size(m, pty) == 8 { 18 } else { 17 });
+        }
+      };
+    };
+  } else {
+  };
+  TwEmit::TwOk(out)
+}
+
+fn tw_match_arms(buf: [mut i32], st: TwState, info: { arms: [mut TArm], payload_offset: i32, ty: i32 }, idx: i32, depth: i32) -> TwEmit {
+  if idx >= len(info.arms) { return TwEmit::TwOk(wbuf_push(buf, 0)); } else {
+  };
+  let b = tw_b(st);
+  let m = elab_module(b);
+  let scrut = tw_scrut_slot(st);
+  match info.arms[idx] {
+    TArm::TA(a) => {
+      let mut out = push_uleb(wbuf_push(buf, 32), scrut);
+      out = tw_i32c(wbuf_bytes(out, [40, 2, 0], 0), a.tag);
+      out = wbuf_bytes(out, [70, 4, tw_blocktype_for(info.ty, tw_ptr_bytes(st))], 0);
+      if a.binding >= 0 {
+        let bslot = tw_slot(st, a.binding);
+        if bslot >= 0 {
+          let bty = elab_local_ty(b, a.binding);
+          out = push_uleb(wbuf_push(tw_load_slot(push_uleb(wbuf_push(out, 32), scrut), m, bty, info.payload_offset), 33), bslot);
+        } else {
+        };
+      } else {
+      };
+      match tw_block(out, st, a.body, depth + 1) {
+        TwEmit::TwError(message) => { TwEmit::TwError(message) }
+        TwEmit::TwOk(then_out) => {
+          match tw_match_arms(wbuf_push(then_out, 5), st, info, idx + 1, depth + 1) {
+            TwEmit::TwError(message) => { TwEmit::TwError(message) }
+            TwEmit::TwOk(else_out) => { TwEmit::TwOk(wbuf_push(else_out, 11)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn tw_match(buf: [mut i32], st: TwState, x: { arms: [mut TArm], scrut: i32 }, ty: i32, depth: i32) -> TwEmit {
+  let b = tw_b(st);
+  let m = elab_module(b);
+  let payload_offset = tir_layout_payload_offset(tir_layout(m, elab_expr_ty(b, x.scrut)));
+  match tw_expr(buf, st, x.scrut, depth) {
+    TwEmit::TwError(message) => { TwEmit::TwError(message) }
+    TwEmit::TwOk(out) => {
+      let saved = push_uleb(wbuf_push(out, 33), tw_scrut_slot(st));
+      tw_match_arms(saved, st, { arms: x.arms, payload_offset: payload_offset, ty: ty }, 0, depth)
+    }
+  }
+}
+
+# Host imports use the existing backend's order: print, read_file, write_file, arg_count, arg, plus optional clock_monotonic_ns.
+fn tw_intrinsic(buf: [mut i32], st: TwState, op: i32, args: [mut i32], depth: i32) -> TwEmit {
+  if op == 5 || op == 6 {
+    return tw_convert(buf, st, op, args, depth);
+  } else {
+  };
+  match tw_list(buf, st, args, depth) {
+    TwEmit::TwError(message) => { TwEmit::TwError(message) }
+    TwEmit::TwOk(out) => {
+      if op == 0 {
+        TwEmit::TwOk(wbuf_bytes(out, [40, 2, 0], 0))
+      } else {
+        if op <= 4 {
+          TwEmit::TwOk(tw_call_rt(out, st, op + 11))
+        } else {
+          if op == 12 {
+            TwEmit::TwOk(tw_call(out, tw_clock_idx(st)))
+          } else {
+            let host = [0, 1, 2, 4, 3];
+            TwEmit::TwOk(tw_call(out, host[op - 7]))
+          }
+        }
+      }
+    }
+  }
 }
 
 # Value params take wasm locals 0..n-1; the function's other value locals follow
@@ -281,41 +569,59 @@ fn tw_is_param(params: [mut i32], local: i32) -> bool {
   false
 }
 
-fn tw_func_code(b: Builder, func: i32, shared_slots: [mut i32], brk: [mut i32], cont: [mut i32]) -> TwEmit {
-  let locals = elab_local_count(b);
-  let mut slots = shared_slots;
-  let params = elab_func_params(b, func);
+fn tw_bind_params(b: Builder, slots: [mut i32], params: [mut i32]) -> i32 {
+  let mut s = slots;
   let mut nparams = 0;
   let mut i = 0;
   while i < len(params) {
     if tw_valtype(elab_local_ty(b, params[i])) != 0 {
-      slots[params[i]] = nparams;
+      s[params[i]] = nparams;
       nparams = nparams + 1;
     } else {
     };
     i = i + 1;
   }
+  nparams
+}
+
+fn tw_add_scrut(st: TwState, locals: i32, next_slot: i32, decls: [mut i32]) -> [mut i32] {
+  let mut slots = tw_slots(st);
+  slots[locals] = next_slot;
+  wbuf_bytes(decls, [1, tw_ptr_valtype(tw_ptr_bytes(st))], 0)
+}
+
+fn tw_func_code(st: TwState, func: i32) -> TwEmit {
+  let b = tw_b(st);
+  let locals = elab_local_count(b);
+  let mut slots = tw_slots(st);
+  let params = elab_func_params(b, func);
+  let nparams = tw_bind_params(b, slots, params);
   let mut decls = wbuf_new(16);
   let mut extra = 0;
-  i = 0;
+  let mut i = 0;
   while i < locals {
     if elab_local_func(b, i) == func && !tw_is_param(params, i) {
       let ty = elab_local_ty(b, i);
-      if !tw_scalar(ty) {
+      if !tw_supported(elab_module(b), ty) {
         return tw_unsupported(concat(concat("local type in ", elab_func_name(b, func)), concat(": ", tir_type_text(elab_module(b), ty))));
       } else {
       };
-      if tw_valtype(ty) != 0 {
+      let vt = tw_valtype_for(ty, tw_ptr_bytes(st));
+      if vt != 0 {
         slots[i] = nparams + extra;
         extra = extra + 1;
-        decls = wbuf_bytes(decls, [1, tw_valtype(ty)], 0);
+        decls = wbuf_bytes(decls, [1, vt], 0);
       } else {
       };
     } else {
     };
     i = i + 1;
   }
-  let st = TwState::TwS({ b: b, brk: brk, cont: cont, slots: slots });
+  if elab_count(b, 7) > 0 {
+    decls = tw_add_scrut(st, locals, nparams + extra, decls);
+    extra = extra + 1;
+  } else {
+  };
   match tw_block(append_buf(push_uleb(wbuf_new(64), extra), decls), st, elab_func_body(b, func), 0) {
     TwEmit::TwError(message) => { TwEmit::TwError(concat(concat(message, " in "), elab_func_name(b, func))) }
     TwEmit::TwOk(body) => {
@@ -325,33 +631,353 @@ fn tw_func_code(b: Builder, func: i32, shared_slots: [mut i32], brk: [mut i32], 
   }
 }
 
-# Linear memory is the allocation boundary. W1 code never allocates, so this
-# declares the same growable one-page memory (no maximum) that the existing
-# backend emits for a program without static data. W2 adds the heap-pointer
-# data entry and the memory.grow bump allocator here without touching the rest.
-fn tw_memory_section() -> [mut i32] {
-  wasm_section(5, wasm_vec_of(wbuf_bytes(wbuf_new(4), [0, 1], 0)))
+# ---- runtime helpers (W2) ----
+#
+# Allocation and data primitives are emitted once per module as internal
+# functions at index rt + k:
+#   0 alloc(size) -> ptr             8-aligned bump allocation; memory.grow on demand, trap on failure
+#   1 array_alloc(count, stride, payload) -> ptr   length header written; trap on bad count
+#   2 array_new32(count, init)       3 array_new64(count, init: i64)   (fill skipped when init is 0)
+#   4 load32(arr, i)  5 load64(arr, i)  6 load8(str, i)                trap unless 0 <= i < len
+#   7 store32(arr, i, v)  8 store64(arr, i, v: i64)                    trap unless 0 <= i < len
+#   9 init32(arr, i, v) -> arr  10 init64(arr, i, v: i64) -> arr       array-literal stores
+#  11 str_eq  12 concat  13 substring (trap unless 0 <= start, 0 <= n, start + n <= len)
+#  14 byte_string  15 bytepack
+#  16 agg_alloc(size, header) -> ptr
+#  17 put32(ptr, offset, v) -> ptr  18 put64(ptr, offset, v: i64) -> ptr
+# The heap pointer lives at address 0 (as in the existing backend); fresh heap
+# memory is never reused, so it is already zero.
+fn tw_rt_count() -> i32 { 19 }
+
+fn tw_rt_entry(locals: [i32], body: [mut i32]) -> [mut i32] {
+  let content = wbuf_push(append_buf(wbuf_bytes(wbuf_new(64), locals, 0), body), 11);
+  append_buf(push_uleb(wbuf_new(16), wbuf_len(content)), content)
+}
+
+fn tw_rt_type(k: i32, is64: bool) -> [mut i32] {
+  let e = wbuf_new(8);
+  let p = if is64 { 126 } else { 127 };
+  if k == 0 || k == 14 { return wbuf_bytes(e, [96, 1, 127, 1, p], 0); } else {
+  };
+  if k == 1 { return wbuf_bytes(e, [96, 3, 127, 127, 127, 1, p], 0); } else {
+  };
+  if k == 2 || k == 16 { return wbuf_bytes(e, [96, 2, 127, 127, 1, p], 0); } else {
+  };
+  if k == 3 { return wbuf_bytes(e, [96, 2, 127, 126, 1, p], 0); } else {
+  };
+  if k == 4 || k == 6 { return wbuf_bytes(e, [96, 2, p, 127, 1, 127], 0); } else {
+  };
+  if k == 5 { return wbuf_bytes(e, [96, 2, p, 127, 1, 126], 0); } else {
+  };
+  if k == 7 { return wbuf_bytes(e, [96, 3, p, 127, 127, 0], 0); } else {
+  };
+  if k == 8 { return wbuf_bytes(e, [96, 3, p, 127, 126, 0], 0); } else {
+  };
+  if k == 9 || k == 17 { return wbuf_bytes(e, [96, 3, p, 127, 127, 1, p], 0); } else {
+  };
+  if k == 10 || k == 18 { return wbuf_bytes(e, [96, 3, p, 127, 126, 1, p], 0); } else {
+  };
+  if k == 11 { return wbuf_bytes(e, [96, 2, p, p, 1, 127], 0); } else {
+  };
+  if k == 12 { return wbuf_bytes(e, [96, 2, p, p, 1, p], 0); } else {
+  };
+  if k == 13 { return wbuf_bytes(e, [96, 3, p, 127, 127, 1, p], 0); } else {
+  };
+  wbuf_bytes(e, [96, 1, p, 1, p], 0)
+}
+
+# size = param 0 (i32), ptr = local 1 (ptr), end = local 2 (ptr).
+fn tw_rt_alloc(e: [mut i32], is64: bool) -> [mut i32] {
+  let load_cur = if is64 { [66, 0, 41, 3, 0] } else { [65, 0, 40, 2, 0] };
+  let store_cur = if is64 { [55, 3, 0] } else { [54, 2, 0] };
+  let a = tw_ptrc(wbuf_push(tw_ptrc(wbuf_bytes(e, load_cur, 0), 7, is64), tw_padd(is64)), 0 - 8, is64);
+  let b = wbuf_bytes(wbuf_push(a, tw_pand(is64)), [33, 1, 32, 1, 32, 0], 0);
+  let c = wbuf_bytes(tw_ext(b, is64), [tw_padd(is64), 33, 2, 32, 2], 0);
+  let d = wbuf_bytes(wbuf_bytes(c, load_cur, 0), [tw_pltu(is64), 4, 64, 0, 11], 0);
+  let n1 = wbuf_push(tw_ptrc(wbuf_push(tw_ptrc(wbuf_push(tw_ptrc(wbuf_bytes(d, [32, 2], 0), 1, is64), tw_psub(is64)), 16, is64), tw_pshr(is64)), 1, is64), tw_padd(is64));
+  let f = wbuf_bytes(n1, [63, 0, tw_pgtu(is64), 4, 64], 0);
+  let n2 = wbuf_push(tw_ptrc(wbuf_push(tw_ptrc(wbuf_push(tw_ptrc(wbuf_bytes(f, [32, 2], 0), 1, is64), tw_psub(is64)), 16, is64), tw_pshr(is64)), 1, is64), tw_padd(is64));
+  let g = tw_ptrc(wbuf_bytes(n2, [63, 0, tw_psub(is64), 64, 0], 0), 0 - 1, is64);
+  let h = wbuf_bytes(g, [tw_peq(is64), 4, 64, 0, 11, 11], 0);
+  wbuf_bytes(wbuf_bytes(wbuf_bytes(tw_ptrc(h, 0, is64), [32, 2], 0), store_cur, 0), [32, 1], 0)
+}
+
+# count = param 0 (i32), init = param 1, ptr = local 2 (ptr), i = local 3 (i32).
+fn tw_rt_new(e: [mut i32], rt: i32, wide: bool, is64: bool) -> [mut i32] {
+  let stride = if wide { 8 } else { 4 };
+  let a = wbuf_bytes(tw_call(wbuf_bytes(e, [32, 0, 65, stride, 65, stride], 0), rt + 1), [33, 2, 32, 1], 0);
+  let test = if wide { wbuf_bytes(a, [66, 0, 82], 0) } else { a };
+  let head = wbuf_bytes(test, [4, 64, 2, 64, 3, 64, 32, 3, 32, 0, 79, 13, 1, 32, 2, 32, 3], 0);
+  let addr = wbuf_bytes(tw_ptrc(tw_ext(head, is64), stride, is64), [tw_pmul(is64), tw_padd(is64), 32, 1], 0);
+  let stored = if wide { wbuf_bytes(addr, [55, 3, 8], 0) } else { wbuf_bytes(addr, [54, 2, 4], 0) };
+  wbuf_bytes(stored, [32, 3, 65, 1, 106, 33, 3, 12, 0, 11, 11, 11, 32, 2], 0)
+}
+
+fn tw_rt_bounds(e: [mut i32]) -> [mut i32] { wbuf_bytes(e, [32, 1, 32, 0, 40, 2, 0, 79, 4, 64, 0, 11], 0) }
+fn tw_rt_addr(buf: [mut i32], stride: i32, is64: bool) -> [mut i32] {
+  wbuf_bytes(tw_ptrc(tw_ext(wbuf_bytes(buf, [32, 0, 32, 1], 0), is64), stride, is64), [tw_pmul(is64), tw_padd(is64)], 0)
+}
+
+fn tw_rt_strings(k: i32, rt: i32, e: [mut i32], is64: bool) -> [mut i32] {
+  let p = if is64 { 126 } else { 127 };
+  if k == 11 {
+    let a = wbuf_bytes(e, [32, 0, 32, 1, tw_peq(is64), 4, 64, 65, 1, 15, 11, 32, 0, 40, 2, 0, 34, 2, 32, 1, 40, 2, 0, 71, 4, 64, 65, 0, 15, 11], 0);
+    let b = wbuf_bytes(tw_ext(wbuf_bytes(a, [2, 64, 3, 64, 32, 3, 32, 2, 79, 13, 1, 32, 0, 32, 3], 0), is64), [tw_padd(is64), 45, 0, 4, 32, 1, 32, 3], 0);
+    let c = wbuf_bytes(tw_ext(b, is64), [tw_padd(is64), 45, 0, 4, 71, 4, 64, 65, 0, 15, 11], 0);
+    return tw_rt_entry([1, 2, 127], wbuf_bytes(c, [32, 3, 65, 1, 106, 33, 3, 12, 0, 11, 11, 65, 1], 0));
+  } else {
+  };
+  if k == 12 {
+    let a = wbuf_bytes(e, [32, 0, 40, 2, 0, 33, 2, 32, 1, 40, 2, 0, 33, 3, 32, 2, 32, 3, 106, 34, 4, 32, 2, 73, 4, 64, 0, 11, 32, 4], 0);
+    let c = tw_call(wbuf_bytes(tw_i32c(a, 2147483642), [75, 4, 64, 0, 11, 32, 4, 65, 5, 106], 0), rt);
+    let d1 = wbuf_push(tw_ptrc(wbuf_bytes(c, [34, 5, 32, 4, 54, 2, 0, 32, 5], 0), 4, is64), tw_padd(is64));
+    let d2 = wbuf_push(tw_ptrc(wbuf_bytes(d1, [32, 0], 0), 4, is64), tw_padd(is64));
+    let d3 = wbuf_bytes(tw_ext(wbuf_bytes(d2, [32, 2], 0), is64), [252, 10, 0, 0, 32, 5], 0);
+    let e1 = wbuf_push(tw_ext(wbuf_bytes(wbuf_push(tw_ptrc(d3, 4, is64), tw_padd(is64)), [32, 2], 0), is64), tw_padd(is64));
+    let e2 = wbuf_push(tw_ptrc(wbuf_bytes(e1, [32, 1], 0), 4, is64), tw_padd(is64));
+    let e3 = wbuf_bytes(tw_ext(wbuf_bytes(e2, [32, 3], 0), is64), [252, 10, 0, 0, 32, 5], 0);
+    return tw_rt_entry([2, 3, 127, 1, p], e3);
+  } else {
+  };
+  if k == 13 {
+    let a = wbuf_bytes(e, [32, 1, 65, 0, 72, 32, 2, 65, 0, 72, 114, 32, 1, 32, 2, 106, 32, 0, 40, 2, 0, 75, 114, 4, 64, 0, 11, 32, 2, 65, 5, 106], 0);
+    let c1 = wbuf_push(tw_ptrc(wbuf_bytes(tw_call(a, rt), [34, 3, 32, 2, 54, 2, 0, 32, 3], 0), 4, is64), tw_padd(is64));
+    let c2 = wbuf_push(tw_ext(wbuf_bytes(wbuf_push(tw_ptrc(wbuf_bytes(c1, [32, 0], 0), 4, is64), tw_padd(is64)), [32, 1], 0), is64), tw_padd(is64));
+    let c3 = wbuf_bytes(tw_ext(wbuf_bytes(c2, [32, 2], 0), is64), [252, 10, 0, 0, 32, 3], 0);
+    return tw_rt_entry([1, 1, p], c3);
+  } else {
+  };
+  if k == 14 {
+    return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(wbuf_bytes(e, [65, 6], 0), rt), [34, 1, 65, 1, 54, 2, 0, 32, 1, 32, 0, 58, 0, 4, 32, 1], 0));
+  } else {
+  };
+  let a = tw_i32c(wbuf_bytes(e, [32, 0, 40, 2, 0, 34, 1], 0), 2147483642);
+  let c = tw_call(wbuf_bytes(a, [75, 4, 64, 0, 11, 32, 1, 65, 5, 106], 0), rt);
+  let d = wbuf_bytes(tw_ext(wbuf_bytes(c, [34, 2, 32, 1, 54, 2, 0, 2, 64, 3, 64, 32, 3, 32, 1, 79, 13, 1, 32, 2, 32, 3], 0), is64), [tw_padd(is64), 32, 0, 32, 3], 0);
+  let f = wbuf_bytes(tw_ptrc(tw_ext(d, is64), 4, is64), [tw_pmul(is64), tw_padd(is64), 40, 2, 4, 58, 0, 4, 32, 3, 65, 1, 106, 33, 3, 12, 0, 11, 11, 32, 2], 0);
+  tw_rt_entry([3, 1, 127, 1, p, 1, 127], f)
+}
+
+fn tw_rt_code(k: i32, rt: i32, is64: bool) -> [mut i32] {
+  let e = wbuf_new(64);
+  let p = if is64 { 126 } else { 127 };
+  if k == 0 { return tw_rt_entry([1, 2, p], tw_rt_alloc(e, is64)); } else {
+  };
+  if k == 1 {
+    let a = wbuf_bytes(tw_i32c(wbuf_bytes(e, [32, 0], 0), 2147483647), [32, 2, 107, 32, 1, 110, 75, 4, 64, 0, 11, 32, 2, 32, 0, 32, 1, 108, 106], 0);
+    return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(a, rt), [34, 3, 32, 0, 54, 2, 0, 32, 3], 0));
+  } else {
+  };
+  if k == 2 || k == 3 { return tw_rt_entry([2, 1, p, 1, 127], tw_rt_new(e, rt, k == 3, is64)); } else {
+  };
+  if k == 4 { return tw_rt_entry([0], wbuf_bytes(tw_rt_addr(tw_rt_bounds(e), 4, is64), [40, 2, 4], 0)); } else {
+  };
+  if k == 5 { return tw_rt_entry([0], wbuf_bytes(tw_rt_addr(tw_rt_bounds(e), 8, is64), [41, 3, 8], 0)); } else {
+  };
+  if k == 6 { return tw_rt_entry([0], wbuf_bytes(tw_ext(wbuf_bytes(tw_rt_bounds(e), [32, 0, 32, 1], 0), is64), [tw_padd(is64), 45, 0, 4], 0)); } else {
+  };
+  if k == 7 { return tw_rt_entry([0], wbuf_bytes(tw_rt_addr(tw_rt_bounds(e), 4, is64), [32, 2, 54, 2, 4], 0)); } else {
+  };
+  if k == 8 { return tw_rt_entry([0], wbuf_bytes(tw_rt_addr(tw_rt_bounds(e), 8, is64), [32, 2, 55, 3, 8], 0)); } else {
+  };
+  if k == 9 { return tw_rt_entry([0], wbuf_bytes(tw_rt_addr(e, 4, is64), [32, 2, 54, 2, 4, 32, 0], 0)); } else {
+  };
+  if k == 10 { return tw_rt_entry([0], wbuf_bytes(tw_rt_addr(e, 8, is64), [32, 2, 55, 3, 8, 32, 0], 0)); } else {
+  };
+  if k == 16 {
+    return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(wbuf_bytes(e, [32, 0], 0), rt), [34, 2, 32, 1, 54, 2, 0, 32, 2], 0));
+  } else {
+  };
+  if k == 17 { return tw_rt_entry([0], wbuf_bytes(tw_ext(wbuf_bytes(e, [32, 0, 32, 1], 0), is64), [tw_padd(is64), 32, 2, 54, 2, 0, 32, 0], 0)); } else {
+  };
+  if k == 18 { return tw_rt_entry([0], wbuf_bytes(tw_ext(wbuf_bytes(e, [32, 0, 32, 1], 0), is64), [tw_padd(is64), 32, 2, 55, 3, 0, 32, 0], 0)); } else {
+  };
+  tw_rt_strings(k, rt, e, is64)
+}
+
+# bit 1: heap/data used (runtime helpers + data segment); bit 2: standard host
+# intrinsics (print/fs/args); bit 4: clock_monotonic_ns.
+fn tw_needs(b: Builder) -> i32 {
+  let mut runtime = false;
+  let mut host = false;
+  let mut clock = false;
+  let mut i = 0;
+  while i < elab_expr_count(b) {
+    match elab_expr_kind(b, i) {
+      TExprKind::KI32(v) => { }
+      TExprKind::KI64(v) => { }
+      TExprKind::KBool(v) => { }
+      TExprKind::KStr(s) => { runtime = true; }
+      TExprKind::KLocal(local) => { }
+      TExprKind::KUnary(x) => { }
+      TExprKind::KBinary(x) => { }
+      TExprKind::KStrEq(x) => { runtime = true; }
+      TExprKind::KAndThen(x) => { }
+      TExprKind::KOrElse(x) => { }
+      TExprKind::KCall(x) => { }
+      TExprKind::KIntrinsic(x) => {
+        if x.op <= 4 || (x.op >= 7 && x.op <= 11) { runtime = true; } else {
+        };
+        if x.op >= 7 && x.op <= 11 { host = true; } else {
+        };
+        if x.op == 12 { clock = true; } else {
+        };
+      }
+      TExprKind::KCoerce(x) => { runtime = true; }
+      TExprKind::KIf(x) => { }
+      TExprKind::KAggregate(x) => { runtime = true; }
+      TExprKind::KProject(x) => { runtime = true; }
+      TExprKind::KArrayLit(x) => { runtime = true; }
+      TExprKind::KArrayNew(x) => { runtime = true; }
+      TExprKind::KIndex(x) => { runtime = true; }
+      TExprKind::KVariant(x) => { runtime = true; }
+      TExprKind::KMatch(x) => { runtime = true; }
+    };
+    i = i + 1;
+  }
+  i = 0;
+  while i < elab_stmt_count(b) {
+    match elab_stmt(b, i) {
+      TStmt::TLet(x) => { }
+      TStmt::TAssign(x) => { }
+      TStmt::TEval(x) => { }
+      TStmt::TReturn(x) => { }
+      TStmt::TWhile(x) => { }
+      TStmt::TBreak(x) => { }
+      TStmt::TContinue(x) => { }
+      TStmt::TStore(x) => { runtime = true; }
+    };
+    i = i + 1;
+  }
+  (if runtime { 1 } else { 0 }) + (if host { 2 } else { 0 }) + (if clock { 4 } else { 0 })
+}
+
+# String literals are laid out from address 8 as [len: i32][bytes][NUL], each
+# 4-aligned. The last entry is the end of static data.
+fn tw_string_addrs(b: Builder) -> [mut i32] {
+  let n = elab_count(b, 5);
+  let names = elab_strings(b);
+  let mut addrs = array(n + 1, 0);
+  let mut addr = 8;
+  let mut i = 0;
+  while i < n {
+    addrs[i] = addr;
+    addr = tir_align_up(addr + 5 + len(names[i]), 4);
+    i = i + 1;
+  }
+  addrs[n] = addr;
+  addrs
+}
+
+fn tw_heap_data_entry(heap_start: i32, is64: bool) -> [mut i32] {
+  if !is64 { return wasm_heap_data_entry(heap_start); } else {
+  };
+  let mut out = wbuf_bytes(wbuf_new(20), [0, 66, 0, 11], 0);
+  out = push_uleb(out, 8);
+  out = wasm_push_i32_le(out, heap_start);
+  wasm_push_i32_le(out, 0)
+}
+
+fn tw_string_data_entry(addr: i32, value: str, is64: bool) -> [mut i32] {
+  if !is64 { return wasm_string_data_entry(addr, value); } else {
+  };
+  let mut out = wbuf_push(wbuf_new(len(value) + 20), 0);
+  out = push_sleb64(wbuf_push(out, 66), i64(addr));
+  out = wbuf_push(out, 11);
+  out = push_uleb(out, len(value) + 5);
+  out = wasm_push_i32_le(out, len(value));
+  wasm_append_string_bytes(out, value, 0)
+}
+
+fn tw_data_section(b: Builder, strs: [mut i32], heap_start: i32, is64: bool) -> [mut i32] {
+  let n = elab_count(b, 5);
+  let names = elab_strings(b);
+  let mut payload = append_buf(push_uleb(wbuf_new(64), n + 1), tw_heap_data_entry(heap_start, is64));
+  let mut i = 0;
+  while i < n {
+    payload = append_buf(payload, tw_string_data_entry(strs[i], names[i], is64));
+    i = i + 1;
+  }
+  wasm_section(11, payload)
+}
+
+# Linear memory is the allocation boundary. Scalar-only modules declare the
+# same growable one-page memory (no maximum) as the existing backend; modules
+# with data size the initial memory to their static data and grow on demand.
+fn tw_memory_section(pages: i32, is64: bool) -> [mut i32] {
+  let flag = if is64 { 4 } else { 0 };
+  wasm_section(5, wasm_vec_of(push_uleb(wbuf_push(wbuf_new(4), flag), pages)))
+}
+
+fn tw_host_imports(has_std: bool, has_clock: bool) -> [mut i32] {
+  let count = (if has_std { 5 } else { 0 }) + (if has_clock { 1 } else { 0 });
+  let mut out = push_uleb(wbuf_new(64), count);
+  if has_std {
+    out = append_buf(out, wasm_import_func("print", 0));
+    out = append_buf(out, wasm_import_func("read_file", 1));
+    out = append_buf(out, wasm_import_func("write_file", 2));
+    out = append_buf(out, wasm_import_func("arg_count", 3));
+    out = append_buf(out, wasm_import_func("arg", 4));
+  } else {
+  };
+  if has_clock {
+    out = append_buf(out, wasm_import_func("clock_monotonic_ns", if has_std { 5 } else { 0 }));
+  } else {
+  };
+  out
 }
 
 fn compile_tir_wasm(b: Builder) -> WasmResult {
   let count = elab_func_count(b);
-  let mut types = push_uleb(wbuf_new(64), count);
-  let mut funcs = push_uleb(wbuf_new(64), count);
-  let mut codes = push_uleb(wbuf_new(256), count);
+  let needs = tw_needs(b);
+  let runtime = needs % 2 == 1;
+  let has_std = (needs / 2) % 2 == 1;
+  let has_clock = (needs / 4) % 2 == 1;
+  let imports = (if has_std { 5 } else { 0 }) + (if has_clock { 1 } else { 0 });
+  let clock_idx = if has_clock { if has_std { 5 } else { 0 } } else { 0 - 1 };
+  let helpers = if runtime { tw_rt_count() } else { 0 };
+  let rt = imports + count;
+  let ptr_bytes = tir_target_ptr_bytes(tir_module_target(elab_module(b)));
+  let is64 = ptr_bytes == 8;
+  let pvt = tw_ptr_valtype(ptr_bytes);
+  let mut types = push_uleb(wbuf_new(64), imports + count + helpers);
+  if has_std {
+    types = append_buf(types, wbuf_bytes(wbuf_new(8), [96, 1, pvt, 0], 0));
+    types = append_buf(types, wbuf_bytes(wbuf_new(8), [96, 1, pvt, 1, pvt], 0));
+    types = append_buf(types, wbuf_bytes(wbuf_new(8), [96, 2, pvt, pvt, 0], 0));
+    types = append_buf(types, wbuf_bytes(wbuf_new(8), [96, 0, 1, 127], 0));
+    types = append_buf(types, wbuf_bytes(wbuf_new(8), [96, 1, 127, 1, pvt], 0));
+  } else {
+  };
+  if has_clock {
+    types = append_buf(types, wbuf_bytes(wbuf_new(8), [96, 0, 1, 126], 0));
+  } else {
+  };
+  let mut funcs = push_uleb(wbuf_new(64), count + helpers);
+  let mut codes = push_uleb(wbuf_new(256), count + helpers);
   let mut main_index = 0 - 1;
-  let slots = array(elab_local_count(b), 0 - 1);
-  let brk = array(elab_loop_count(b) + 1, 0);
-  let cont = array(elab_loop_count(b) + 1, 0);
+  let strs = tw_string_addrs(b);
+  let st = TwState::TwS({
+    b: b,
+    brk: array(elab_loop_count(b) + 1, 0),
+    clock_idx: clock_idx,
+    cont: array(elab_loop_count(b) + 1, 0),
+    imports: imports,
+    ptr_bytes: ptr_bytes,
+    rt: rt,
+    slots: array(elab_local_count(b) + 1, 0 - 1),
+    strs: strs
+  });
   let mut i = 0;
   while i < count {
     if elab_func_name(b, i) == "main" { main_index = i; } else {
     };
-    match tw_func_type(b, i) {
+    match tw_func_type(b, i, ptr_bytes) {
       TwEmit::TwError(message) => { return WasmResult::WasmError(message); }
       TwEmit::TwOk(entry) => { types = append_buf(types, entry); }
     };
-    funcs = push_uleb(funcs, i);
-    match tw_func_code(b, i, slots, brk, cont) {
+    funcs = push_uleb(funcs, imports + i);
+    match tw_func_code(st, i) {
       TwEmit::TwError(message) => { return WasmResult::WasmError(message); }
       TwEmit::TwOk(code) => { codes = append_buf(codes, code); }
     };
@@ -361,20 +987,40 @@ fn compile_tir_wasm(b: Builder) -> WasmResult {
     return WasmResult::WasmError("missing main function");
   } else {
   };
-  let main_export = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index + tw_import_count()));
+  let mut k = 0;
+  while k < helpers {
+    types = append_buf(types, tw_rt_type(k, is64));
+    funcs = push_uleb(funcs, imports + count + k);
+    codes = append_buf(codes, tw_rt_code(k, rt, is64));
+    k = k + 1;
+  }
+  let heap_start = tir_align_up(strs[elab_count(b, 5)], 8);
+  let pages = if runtime { (heap_start + 65535) / 65536 } else { 1 };
+  let main_export = append_buf(wasm_name("main"), push_uleb(wbuf_push(wbuf_new(8), 0), main_index + imports));
   let memory_export = append_buf(wasm_name("memory"), wbuf_bytes(wbuf_new(4), [2, 0], 0));
   let exports = append_buf(append_buf(push_uleb(wbuf_new(32), 2), main_export), memory_export);
   let mut out = wbuf_bytes(wbuf_new(256), [0, 97, 115, 109, 1, 0, 0, 0], 0);
   out = append_buf(out, wasm_section(1, types));
+  if imports > 0 { out = append_buf(out, wasm_section(2, tw_host_imports(has_std, has_clock))); } else {
+  };
   out = append_buf(out, wasm_section(3, funcs));
-  out = append_buf(out, tw_memory_section());
+  out = append_buf(out, tw_memory_section(pages, is64));
   out = append_buf(out, wasm_section(7, exports));
   out = append_buf(out, wasm_section(10, codes));
+  if runtime { out = append_buf(out, tw_data_section(b, strs, heap_start, is64)); } else {
+  };
   WasmResult::WasmOk(wbuf_finish(out))
 }
 
 fn compile_tir_wasm_module(module: ModuleNode) -> WasmResult {
   match elaborate_module(module, tir_target_wasm32()) {
+    TirResult::TirError(message) => { WasmResult::WasmError(message) }
+    TirResult::TirOk(b) => { compile_tir_wasm(b) }
+  }
+}
+
+fn compile_tir_wasm64_module(module: ModuleNode) -> WasmResult {
+  match elaborate_module(module, tir_target_wasm64()) {
     TirResult::TirError(message) => { WasmResult::WasmError(message) }
     TirResult::TirOk(b) => { compile_tir_wasm(b) }
   }
