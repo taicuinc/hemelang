@@ -37,6 +37,8 @@ fn benchmark_fixtures_validate_and_match_expected_outputs() {
         ("sum_argv", Some("100"), 86),     // sum(0..100) = 4950; 4950 & 127 = 86
         ("lcg_mix_argv", Some("100"), 101), // verified against C ground truth
         ("levenshtein_argv", Some("16"), 14), // first 16 bytes have edit distance 14
+        ("levenshtein_bitparallel_argv", Some("16"), 14), // exact Myers matches classical DP on first 16 bytes
+        ("levenshtein_bitparallel_argv", Some("4096"), 92), // full 4096-byte distance 348; 348 & 127 = 92
         ("sieve_argv", Some("100"), 25),    // 25 primes < 100
         ("array_sum_argv", Some("16"), 72), // 2 * (1+2+3+4+5+6+7+8) = 72
         ("str_scan_argv", Some("2"), 1),    // verified against C ground truth

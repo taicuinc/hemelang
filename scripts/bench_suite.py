@@ -107,6 +107,14 @@ WORKLOADS: list[Workload] = [
         description="Runtime argv Levenshtein edit distance over two deterministic 4096-byte strings using rolling rows.",
     ),
     Workload(
+        name="levenshtein_bitparallel_argv",
+        category="dynamic programming",
+        arg="4096",
+        wasm_supported=True,
+        wasm_note="in-process instantiation + run(4096)",
+        description="Runtime argv exact Levenshtein edit distance over the same 4096-byte strings using banded multiword 64-bit Myers with Ukkonen doubling.",
+    ),
+    Workload(
         name="sieve_argv",
         category="arrays",
         arg="200000",
