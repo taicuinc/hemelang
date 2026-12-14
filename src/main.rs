@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use heme::artifact;
 use heme::codebase;
-use heme::compiler::{self, compile_wasm, load_module, typecheck};
+use heme::compiler::{self, compile_wasm_with_target, load_module, typecheck, WasmTarget};
 use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::native::write_native_executable_with_manifest;
 
@@ -13,7 +13,7 @@ fn usage() {
     eprintln!("heme bootstrap compiler");
     eprintln!("usage:");
     eprintln!("  heme check <input.heme>");
-    eprintln!("  heme compile <input.heme> [-o output.wasm]");
+    eprintln!("  heme compile <input.heme> [-o output.wasm] [--target wasm32|wasm64]");
     eprintln!("  heme native <input.heme> [-o output]");
     eprintln!("  heme llvm <input.heme> [-o output]");
     eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
@@ -68,8 +68,13 @@ fn run() -> Result<u8, (u8, String)> {
             println!("ok: {} function(s)", module.functions.len());
         }
         "compile" => {
+            let target = match flag_value(&args, "--target", "wasm32").as_str() {
+                "wasm32" => WasmTarget::Wasm32,
+                "wasm64" => WasmTarget::Wasm64,
+                other => return Err((1, format!("unknown wasm target \"{other}\" (expected wasm32 or wasm64)"))),
+            };
             let module = parse_checked(input).map_err(|e| (1, e))?;
-            let wasm = compile_wasm(&module).map_err(|e| (1, e.to_string()))?;
+            let wasm = compile_wasm_with_target(&module, target).map_err(|e| (1, e.to_string()))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension("wasm"));
             fs::write(&out, &wasm)
                 .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
