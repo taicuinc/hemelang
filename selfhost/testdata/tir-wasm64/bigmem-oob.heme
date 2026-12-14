@@ -1,0 +1,8 @@
+# The high-element store must not make the one-past-the-end index valid.
+fn main() -> i32 {
+  let n = 536870912;
+  let mut xs = array(n, 0i64);
+  xs[n - 1] = 1i64;
+  xs[n] = 1i64;
+  0
+}

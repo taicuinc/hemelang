@@ -1,0 +1,13 @@
+# 2^30 i32 elements occupy exactly 4 GiB of element bytes plus the header.
+# Zero-fill is skipped because fresh linear memory is already zero; the writes
+# below touch only the first and last pages; the small second array also
+# verifies allocation and nonzero initialization above a 4 GiB heap cursor.
+fn main() -> i32 {
+  let n = 1073741824;
+  let mut xs = array(n, 0);
+  xs[0] = 3;
+  xs[n - 1] = 7;
+  let mut ys = array(2, 6);
+  ys[0] = 5;
+  xs[0] + xs[n - 1] + ys[0] + ys[1] - 11
+}
