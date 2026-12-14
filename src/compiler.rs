@@ -934,6 +934,15 @@ pub fn array_element_type(typ: &Type) -> Option<Type> {
     }
 }
 
+fn composite_type_contains_i64x4(typ: &Type) -> bool {
+    match typ {
+        Type::I64x4 => true,
+        Type::Tuple(items) => items.iter().any(composite_type_contains_i64x4),
+        Type::Record(fields) => fields.iter().any(|(_, item)| composite_type_contains_i64x4(item)),
+        _ => false,
+    }
+}
+
 fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>, allow_borrow: bool) -> Result<()> {
     match typ {
         Type::Borrow { elem, .. } => {
@@ -949,10 +958,16 @@ fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>, allow_borrow: bo
             validate_type(elem, enums, false)?;
         }
         Type::Tuple(items) => {
+            if items.iter().any(composite_type_contains_i64x4) {
+                return err(format!("type error: tuple {} cannot contain i64x4 because composite vector layout is not implemented", typ.canonical_name()));
+            }
             for item in items { validate_type(item, enums, false)?; }
         }
         Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => validate_type(elem, enums, false)?,
         Type::Record(fields) => {
+            if fields.iter().any(|(_, item)| composite_type_contains_i64x4(item)) {
+                return err(format!("type error: record {} cannot contain i64x4 because composite vector layout is not implemented", typ.canonical_name()));
+            }
             for (_, item) in fields { validate_type(item, enums, false)?; }
         }
         Type::Enum(name) if !enums.contains_key(name) => {
@@ -1070,6 +1085,12 @@ impl<'a> TypeChecker<'a> {
         for declaration in &module.enums {
             for variant in &declaration.variants {
                 if let Some(payload) = &variant.payload {
+                    if composite_type_contains_i64x4(payload) {
+                        return err(format!(
+                            "type error: enum variant {}::{} cannot contain i64x4 because composite vector layout is not implemented",
+                            declaration.name, variant.name
+                        ));
+                    }
                     validate_type(payload, &enums, false)?;
                 }
             }
@@ -1287,6 +1308,49 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn check_array_write_target(
+        &self,
+        array: &Expr,
+        array_type: &Type,
+        env: &[HashMap<String, (Type, bool)>],
+        borrows: &[Vec<ActiveBorrow>],
+        f: &Function,
+    ) -> Result<Type> {
+        if self.expr_projects_through_shared_borrow(array, env) {
+            if let Some(place) = self.extract_place(array, env) {
+                return err(format!("type error in {}: cannot mutate elements through immutable borrow {}", f.name, place.root));
+            }
+            return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
+        }
+        let element_type = match array_type {
+            Type::Borrow { mutable: false, .. } => {
+                return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
+            }
+            Type::Borrow { elem, mutable: true } => {
+                let Some(elem_type) = array_element_type(elem).filter(|_| matches!(elem.as_ref(), Type::Array(_, _) | Type::MutSlice(_))) else {
+                    return err(format!("type error in {}: write target must be mutable array memory, got {}", f.name, array_type.canonical_name()));
+                };
+                elem_type
+            }
+            Type::Array(_, _) | Type::MutSlice(_) => {
+                if let Expr::Var(name) = array {
+                    if let Some((_, false)) = self.lookup(env, name) {
+                        return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
+                    }
+                }
+                array_element_type(array_type).unwrap()
+            }
+            _ => {
+                return err(format!("type error in {}: write target must be mutable array memory, got {}", f.name, array_type.as_str()));
+            }
+        };
+        if let Some(mut place) = self.extract_place(array, env) {
+            place.path.push(PathElem::Index);
+            self.check_can_mutate(&place, borrows, f)?;
+        }
+        Ok(element_type)
+    }
+
     fn check_block(
         &self,
         block: &Block,
@@ -1391,38 +1455,7 @@ impl<'a> TypeChecker<'a> {
                     borrows.push(Vec::new());
                     let assign_res = (|| -> Result<()> {
                         let array_type = self.check_expr_mode(array, env, borrows, f, false)?;
-                        if self.expr_projects_through_shared_borrow(array, env) {
-                            if let Some(place) = self.extract_place(array, env) {
-                                return err(format!("type error in {}: cannot mutate elements through immutable borrow {}", f.name, place.root));
-                            }
-                            return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
-                        }
-                        let element_type = match &array_type {
-                            Type::Borrow { mutable: false, .. } => {
-                                return err(format!("type error in {}: cannot mutate elements through immutable borrow", f.name));
-                            }
-                            Type::Borrow { elem, mutable: true } => {
-                                let Some(elem_type) = array_element_type(elem).filter(|_| matches!(elem.as_ref(), Type::Array(_, _) | Type::MutSlice(_))) else {
-                                    return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.canonical_name()));
-                                };
-                                elem_type
-                            }
-                            Type::Array(_, _) | Type::MutSlice(_) => {
-                                if let Expr::Var(name) = array {
-                                    if let Some((_, false)) = self.lookup(env, name) {
-                                        return err(format!("type error in {}: cannot mutate elements of immutable array {name}", f.name));
-                                    }
-                                }
-                                array_element_type(&array_type).unwrap()
-                            }
-                            _ => {
-                                return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.as_str()));
-                            }
-                        };
-                        if let Some(mut place) = self.extract_place(array, env) {
-                            place.path.push(PathElem::Index);
-                            self.check_can_mutate(&place, borrows, f)?;
-                        }
+                        let element_type = self.check_array_write_target(array, &array_type, env, borrows, f)?;
                         borrows.push(Vec::new());
                         let index_type_res = self.check_expr(index, env, borrows, f);
                         borrows.pop();
@@ -1602,6 +1635,9 @@ impl<'a> TypeChecker<'a> {
                     if matches!(typ, Type::Borrow { .. }) {
                         return err(format!("type error in {}: second-class borrow cannot be stored in record field {name}", f.name));
                     }
+                    if composite_type_contains_i64x4(&typ) {
+                        return err(format!("type error in {}: record field {name} cannot contain i64x4 because composite vector layout is not implemented", f.name));
+                    }
                     typed_fields.push((name.clone(), typ));
                 }
                 typed_fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1777,6 +1813,9 @@ impl<'a> TypeChecker<'a> {
                 if matches!(item, Type::Borrow { .. }) {
                     return err(format!("type error in {}: second-class borrow cannot be stored in a tuple", f.name));
                 }
+                if composite_type_contains_i64x4(&item) {
+                    return err(format!("type error in {}: tuple elements cannot contain i64x4 because composite vector layout is not implemented", f.name));
+                }
                 items.push(item);
             }
             return Ok(Type::Tuple(items));
@@ -1911,15 +1950,8 @@ impl<'a> TypeChecker<'a> {
                 return err(format!("type error in {}: i64x4_store expects mutable array, i32 index, and i64x4 value arguments", f.name));
             }
             let arr_type = self.check_expr(&args[0], env, borrows, f)?;
-            let writable = match &arr_type {
-                Type::MutSlice(elem) | Type::Array(elem, _) => **elem == Type::I64,
-                Type::Borrow { elem, mutable: true } => match elem.as_ref() {
-                    Type::MutSlice(inner) | Type::Array(inner, _) => **inner == Type::I64,
-                    _ => false,
-                },
-                _ => false,
-            };
-            if !writable {
+            let element_type = self.check_array_write_target(&args[0], &arr_type, env, borrows, f)?;
+            if element_type != Type::I64 {
                 return err(format!("type error in {}: i64x4_store first argument must be a mutable i64 array or slice, got {}", f.name, arr_type.canonical_name()));
             }
             let idx_type = self.check_expr(&args[1], env, borrows, f)?;

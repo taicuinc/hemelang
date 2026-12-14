@@ -2229,6 +2229,16 @@ impl<'m> FunctionCompiler<'m> {
             &mut indirect_tables,
         );
 
+        if !indirect_tables.is_empty() && self.mutations_may_include_i32_arrays(&mutated_arrays, &reassigned) {
+            // Heme arrays and slices are reference-like: a copy under another local name
+            // denotes the same backing store. The scan below therefore cannot prove that
+            // an index array stays frozen merely because its own spelling is not mutated.
+            // Keep direct affine versioning (it depends only on immutable lengths), but
+            // fall back to checked indirect accesses whenever any possibly-i32 array
+            // memory may be written in the loop.
+            indirect_tables.clear();
+        }
+
         if direct_affine.is_empty() && direct_inv.is_empty() && indirect_tables.is_empty() {
             return Ok(false);
         }
@@ -2605,6 +2615,22 @@ impl<'m> FunctionCompiler<'m> {
 
         self.emit_label(&end_label);
         Ok(true)
+    }
+
+    fn mutations_may_include_i32_arrays(
+        &self,
+        mutated_arrays: &HashSet<String>,
+        reassigned: &HashSet<String>,
+    ) -> bool {
+        mutated_arrays.iter().any(|name| {
+            if reassigned.contains(name) {
+                return true;
+            }
+            let Ok(binding) = self.lookup(name) else {
+                return true;
+            };
+            type_may_contain_i32_array(&binding.typ, &self.enums)
+        })
     }
 
     fn collect_range_version_accesses_block<'a>(
@@ -3286,6 +3312,100 @@ fn expr_assigns_or_shadows_var(expr: &Expr, var: &str) -> bool {
     }
 }
 
+fn type_may_contain_i32_array(typ: &Type, enums: &HashMap<String, EnumDecl>) -> bool {
+    fn go(typ: &Type, enums: &HashMap<String, EnumDecl>, seen: &mut HashSet<String>) -> bool {
+        match peel_borrow(typ) {
+            Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
+                **elem == Type::I32 || go(elem, enums, seen)
+            }
+            Type::Tuple(items) => items.iter().any(|item| go(item, enums, seen)),
+            Type::Record(fields) => fields.iter().any(|(_, item)| go(item, enums, seen)),
+            Type::Enum(name) => {
+                if !seen.insert(name.clone()) {
+                    return false;
+                }
+                let Some(decl) = enums.get(name) else {
+                    return true;
+                };
+                decl.variants.iter().any(|variant| {
+                    variant
+                        .payload
+                        .as_ref()
+                        .is_some_and(|payload| go(payload, enums, seen))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    go(typ, enums, &mut HashSet::new())
+}
+
+fn collect_root_vars_expr(expr: &Expr, vars: &mut HashSet<String>) {
+    match expr {
+        Expr::Var(name) => {
+            vars.insert(name.clone());
+        }
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => collect_root_vars_expr(inner, vars),
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            collect_root_vars_expr(left, vars);
+            collect_root_vars_expr(right, vars);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                collect_root_vars_expr(arg, vars);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            collect_root_vars_expr(cond, vars);
+            collect_root_vars_block(then_block, vars);
+            collect_root_vars_block(else_block, vars);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                collect_root_vars_expr(value, vars);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                collect_root_vars_expr(payload, vars);
+            }
+        }
+        Expr::Match(target, arms) => {
+            collect_root_vars_expr(target, vars);
+            for arm in arms {
+                collect_root_vars_block(&arm.body, vars);
+            }
+        }
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) => {}
+    }
+}
+
+fn collect_root_vars_block(block: &Block, vars: &mut HashSet<String>) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr)
+            | Stmt::Return(expr) => collect_root_vars_expr(expr, vars),
+            Stmt::While { cond, body } => {
+                collect_root_vars_expr(cond, vars);
+                collect_root_vars_block(body, vars);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                collect_root_vars_expr(array, vars);
+                collect_root_vars_expr(index, vars);
+                collect_root_vars_expr(expr, vars);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
 fn collect_loop_mutations(
     block: &Block,
     reassigned: &mut HashSet<String>,
@@ -3305,9 +3425,7 @@ fn collect_loop_mutations(
                 collect_loop_mutations(body, reassigned, mutated_arrays);
             }
             Stmt::IndexAssign { array, index, expr } => {
-                if let Expr::Var(a) = array {
-                    mutated_arrays.insert(a.clone());
-                }
+                collect_root_vars_expr(array, mutated_arrays);
                 collect_expr_mutations(array, reassigned, mutated_arrays);
                 collect_expr_mutations(index, reassigned, mutated_arrays);
                 collect_expr_mutations(expr, reassigned, mutated_arrays);
@@ -3324,9 +3442,7 @@ fn collect_expr_mutations(
 ) {
     match expr {
         Expr::Borrow { mutable: true, target } => {
-            if let Expr::Var(a) = target.as_ref() {
-                mutated_arrays.insert(a.clone());
-            }
+            collect_root_vars_expr(target, mutated_arrays);
             collect_expr_mutations(target, reassigned, mutated_arrays);
         }
         Expr::Borrow { mutable: false, target }
@@ -3341,22 +3457,12 @@ fn collect_expr_mutations(
         }
         Expr::Call(name, args) => {
             if name == "i64x4_store" {
-                if let Some(Expr::Var(a)) = args.first() {
-                    mutated_arrays.insert(a.clone());
+                if let Some(target) = args.first() {
+                    collect_root_vars_expr(target, mutated_arrays);
                 }
             } else if !is_llvm_builtin_name(name) && !name.starts_with("i64x4_") {
                 for arg in args {
-                    match arg {
-                        Expr::Var(a) => {
-                            mutated_arrays.insert(a.clone());
-                        }
-                        Expr::Borrow { target, .. } => {
-                            if let Expr::Var(a) = target.as_ref() {
-                                mutated_arrays.insert(a.clone());
-                            }
-                        }
-                        _ => {}
-                    }
+                    collect_root_vars_expr(arg, mutated_arrays);
                 }
             }
             for arg in args {
