@@ -3978,6 +3978,252 @@ impl<'a> WasmFunctionCompiler<'a> {
         out
     }
 
+    fn expr_is_pure_scalar_no_trap(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+            Expr::Var(name) => {
+                let (_, typ, _) = self.lookup(name);
+                matches!(typ, Type::I32 | Type::I64 | Type::Bool)
+            }
+            Expr::Unary(_, inner) => self.expr_is_pure_scalar_no_trap(inner),
+            Expr::Binary(op, left, right) => {
+                op != "/"
+                    && op != "%"
+                    && op != "&&"
+                    && op != "||"
+                    && self.expr_is_pure_scalar_no_trap(left)
+                    && self.expr_is_pure_scalar_no_trap(right)
+            }
+            _ => false,
+        }
+    }
+
+    // Exact affine-recurrence-aware unrolling for canonical scalar loops.
+    // The accepted slice is deliberately small: continue-free straight-line
+    // assignments, a final `i = i + 1`, and literal coefficients in
+    // `x = x*A + C`. Recurrences are composed modulo 2^32 for eight steps,
+    // exposing independent multiplies to the Wasm JIT while leaving all other
+    // statements in their original order. Any other shape falls through to
+    // the ordinary loop encoder below.
+    fn try_encode_unrolled_affine_while(&mut self, cond: &Expr, body: &Block) -> Option<Vec<u8>> {
+        const UNROLL: usize = 8;
+
+        let Expr::Binary(op, left, right) = cond else {
+            return None;
+        };
+        if op != "<" {
+            return None;
+        }
+        let Expr::Var(counter) = left.as_ref() else {
+            return None;
+        };
+        let (counter_index, counter_type, _) = self.lookup(counter);
+        if counter_type != Type::I32 {
+            return None;
+        }
+
+        enum Limit {
+            Var(String, usize),
+            Const(i32),
+        }
+        let limit = match right.as_ref() {
+            Expr::Var(limit_name) => {
+                if limit_name == counter {
+                    return None;
+                }
+                let (index, typ, _) = self.lookup(limit_name);
+                if typ != Type::I32 {
+                    return None;
+                }
+                Limit::Var(limit_name.clone(), index)
+            }
+            Expr::IntLit(value) => Limit::Const(*value),
+            _ => return None,
+        };
+
+        if body.len() < 2 || body.len() > 12 {
+            return None;
+        }
+        let Stmt::Assign { name: last_name, expr: last_expr } = &body[body.len() - 1] else {
+            return None;
+        };
+        if last_name != counter || !wasm_match_increment_by_one(last_expr, counter) {
+            return None;
+        }
+
+        let inner = &body[..body.len() - 1];
+        for stmt in inner {
+            let Stmt::Assign { name, expr } = stmt else {
+                return None;
+            };
+            if name == counter || !self.expr_is_pure_scalar_no_trap(expr) {
+                return None;
+            }
+            if let Limit::Var(limit_name, _) = &limit {
+                if name == limit_name {
+                    return None;
+                }
+            }
+        }
+
+        let mut recurrences: Vec<(usize, String, usize, [(i32, i32); UNROLL])> = Vec::new();
+        for (idx, stmt) in inner.iter().enumerate() {
+            let Stmt::Assign { name, expr } = stmt else {
+                continue;
+            };
+            let (_, typ, _) = self.lookup(name);
+            if typ != Type::I32 {
+                continue;
+            }
+            let Some((a, b)) = wasm_match_affine_i32_step(expr, name) else {
+                continue;
+            };
+            let used_before = inner[..idx].iter().any(|prev| {
+                let Stmt::Assign { name: prev_name, expr: prev_expr } = prev else {
+                    return true;
+                };
+                prev_name == name || wasm_expr_reads_var(prev_expr, name)
+            });
+            let written_after = inner[idx + 1..].iter().any(|next| {
+                matches!(next, Stmt::Assign { name: next_name, .. } if next_name == name)
+            });
+            if used_before || written_after {
+                continue;
+            }
+            let mut coeffs = [(0i32, 0i32); UNROLL];
+            let mut ak = a;
+            let mut bk = b;
+            for slot in &mut coeffs {
+                *slot = (ak, bk);
+                ak = ak.wrapping_mul(a);
+                bk = bk.wrapping_mul(a).wrapping_add(b);
+            }
+            let (index, _, _) = self.lookup(name);
+            recurrences.push((idx, name.clone(), index, coeffs));
+        }
+        if recurrences.is_empty() {
+            return None;
+        }
+
+        let counter_read_in_inner = inner.iter().enumerate().any(|(idx, stmt)| {
+            if recurrences.iter().any(|(ridx, _, _, _)| *ridx == idx) {
+                return false;
+            }
+            matches!(stmt, Stmt::Assign { expr, .. } if wasm_expr_reads_var(expr, counter))
+        });
+
+        struct RecTemps {
+            stmt_index: usize,
+            var_index: usize,
+            base_temp: usize,
+            value_temps: Vec<usize>,
+            coeffs: [(i32, i32); UNROLL],
+        }
+        let mut rec_temps = Vec::new();
+        for (stmt_index, _, var_index, coeffs) in &recurrences {
+            let base_temp = self.alloc_temp();
+            let value_temps = (0..UNROLL).map(|_| self.alloc_temp()).collect::<Vec<_>>();
+            rec_temps.push(RecTemps {
+                stmt_index: *stmt_index,
+                var_index: *var_index,
+                base_temp,
+                value_temps,
+                coeffs: *coeffs,
+            });
+        }
+
+        let cur64_temp = self.alloc_typed_temp(&Type::I64);
+        let limit_m64_temp = self.alloc_typed_temp(&Type::I64);
+        let mut out = Vec::new();
+
+        out.extend(Self::local_get(counter_index));
+        out.push(0xac); // i64.extend_i32_s
+        out.extend(Self::local_set(cur64_temp));
+        match &limit {
+            Limit::Var(_, index) => out.extend(Self::local_get(*index)),
+            Limit::Const(value) => out.extend(Self::i32_const(*value)),
+        }
+        out.push(0xac); // i64.extend_i32_s
+        out.extend(Self::i64_const(UNROLL as i64));
+        out.push(0x7d); // i64.sub
+        out.extend(Self::local_set(limit_m64_temp));
+
+        out.extend(Self::local_get(cur64_temp));
+        out.extend(Self::local_get(limit_m64_temp));
+        out.push(0x57); // i64.le_s: at least UNROLL signed iterations remain
+        out.extend([0x04, 0x40]); // if void
+        out.extend([0x03, 0x40]); // loop void
+
+        for rec in &rec_temps {
+            out.extend(Self::local_get(rec.var_index));
+            out.extend(Self::local_set(rec.base_temp));
+            for (value_temp, (ak, bk)) in rec.value_temps.iter().zip(&rec.coeffs) {
+                out.extend(Self::local_get(rec.base_temp));
+                out.extend(Self::i32_const(*ak));
+                out.push(0x6c); // i32.mul (wrapping)
+                if *bk != 0 {
+                    out.extend(Self::i32_const(*bk));
+                    out.push(0x6a); // i32.add (wrapping)
+                }
+                out.extend(Self::local_set(*value_temp));
+            }
+        }
+
+        for step in 0..UNROLL {
+            if counter_read_in_inner {
+                out.extend(Self::local_get(cur64_temp));
+                out.push(0xa7); // i32.wrap_i64
+                if step != 0 {
+                    out.extend(Self::i32_const(step as i32));
+                    out.push(0x6a); // i32.add
+                }
+                out.extend(Self::local_set(counter_index));
+            }
+            for (idx, stmt) in inner.iter().enumerate() {
+                if let Some(rec) = rec_temps.iter().find(|rec| rec.stmt_index == idx) {
+                    out.extend(Self::local_get(rec.value_temps[step]));
+                    out.extend(Self::local_set(rec.var_index));
+                } else if let Stmt::Assign { name, expr } = stmt {
+                    let (index, _, _) = self.lookup(name);
+                    out.extend(self.encode_expr(expr));
+                    out.extend(Self::local_set(index));
+                }
+            }
+        }
+
+        out.extend(Self::local_get(cur64_temp));
+        out.extend(Self::i64_const(UNROLL as i64));
+        out.push(0x7c); // i64.add
+        out.extend(Self::local_set(cur64_temp));
+        out.extend(Self::local_get(cur64_temp));
+        out.extend(Self::local_get(limit_m64_temp));
+        out.push(0x57); // i64.le_s
+        out.extend([0x0d, 0x00]); // br_if loop
+        out.push(0x0b); // end loop
+
+        out.extend(Self::local_get(cur64_temp));
+        out.push(0xa7); // i32.wrap_i64
+        out.extend(Self::local_set(counter_index));
+        out.push(0x0b); // end if
+
+        out.extend(self.encode_normal_while_loop(cond, body));
+        Some(out)
+    }
+
+    fn encode_normal_while_loop(&mut self, cond: &Expr, body: &Block) -> Vec<u8> {
+        let mut out = vec![0x02, 0x40, 0x03, 0x40];
+        out.extend(self.encode_expr(cond));
+        out.extend([0x45, 0x0d, 0x01]);
+        let base = self.structured_depth + 2;
+        self.structured_depth += 2;
+        self.loop_bases.push(base);
+        out.extend(self.encode_block(body));
+        self.loop_bases.pop();
+        self.structured_depth -= 2;
+        out.extend([0x0c, 0x00, 0x0b, 0x0b]);
+        out
+    }
+
     // Exact wrapping-i32 closed form for the canonical loop
     // `while i < limit { acc = acc + i; i = i + 1; }`.
     // The signed 64-bit recurrence count is exact for every wrapping start/limit
@@ -4195,17 +4441,10 @@ impl<'a> WasmFunctionCompiler<'a> {
                 if let Some(fast) = self.try_encode_arithmetic_progression_while(cond, body) {
                     return fast;
                 }
-                let mut out = vec![0x02, 0x40, 0x03, 0x40];
-                out.extend(self.encode_expr(cond));
-                out.extend([0x45, 0x0d, 0x01]);
-                let base = self.structured_depth + 2;
-                self.structured_depth += 2;
-                self.loop_bases.push(base);
-                out.extend(self.encode_block(body));
-                self.loop_bases.pop();
-                self.structured_depth -= 2;
-                out.extend([0x0c, 0x00, 0x0b, 0x0b]);
-                out
+                if let Some(fast) = self.try_encode_unrolled_affine_while(cond, body) {
+                    return fast;
+                }
+                self.encode_normal_while_loop(cond, body)
             }
             Stmt::Break | Stmt::Continue => {
                 let Some(base) = self.loop_bases.last() else {
@@ -4247,6 +4486,97 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(code);
         out
     }
+}
+
+fn wasm_expr_reads_var(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Var(name) => name == target,
+        Expr::Unary(_, inner) => wasm_expr_reads_var(inner, target),
+        Expr::Binary(_, left, right) => {
+            wasm_expr_reads_var(left, target) || wasm_expr_reads_var(right, target)
+        }
+        _ => false,
+    }
+}
+
+fn wasm_match_i32_const(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::IntLit(value) => Some(*value),
+        Expr::Unary(op, inner) if op == "-" => {
+            wasm_match_i32_const(inner).map(|value| value.wrapping_neg())
+        }
+        _ => None,
+    }
+}
+
+fn wasm_match_var_mul_const(expr: &Expr, var: &str) -> Option<i32> {
+    let Expr::Binary(op, left, right) = expr else {
+        return None;
+    };
+    if op != "*" {
+        return None;
+    }
+    if matches!(left.as_ref(), Expr::Var(name) if name == var) {
+        return wasm_match_i32_const(right);
+    }
+    if matches!(right.as_ref(), Expr::Var(name) if name == var) {
+        return wasm_match_i32_const(left);
+    }
+    None
+}
+
+fn wasm_match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
+    let (a, b) = if let Some(a) = wasm_match_var_mul_const(expr, var) {
+        (a, 0)
+    } else if let Expr::Binary(op, left, right) = expr {
+        match op.as_str() {
+            "+" => {
+                if let (Some(a), Some(b)) = (
+                    wasm_match_var_mul_const(left, var),
+                    wasm_match_i32_const(right),
+                ) {
+                    (a, b)
+                } else if let (Some(b), Some(a)) = (
+                    wasm_match_i32_const(left),
+                    wasm_match_var_mul_const(right, var),
+                ) {
+                    (a, b)
+                } else {
+                    return None;
+                }
+            }
+            "-" => {
+                if let (Some(a), Some(b)) = (
+                    wasm_match_var_mul_const(left, var),
+                    wasm_match_i32_const(right),
+                ) {
+                    (a, b.wrapping_neg())
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if a == 0 || a == 1 {
+        return None;
+    }
+    Some((a, b))
+}
+
+fn wasm_match_increment_by_one(expr: &Expr, var: &str) -> bool {
+    let Expr::Binary(op, left, right) = expr else {
+        return false;
+    };
+    if op != "+" {
+        return false;
+    }
+    (matches!(left.as_ref(), Expr::Var(name) if name == var)
+        && wasm_match_i32_const(right) == Some(1))
+        || (wasm_match_i32_const(left) == Some(1)
+            && matches!(right.as_ref(), Expr::Var(name) if name == var))
 }
 
 pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
