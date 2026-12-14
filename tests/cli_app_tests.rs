@@ -406,14 +406,35 @@ fn cli_apps_report_stdout_write_failures() {
             "hcat/{backend} did not report stdout write failure"
         );
     }
+    let wc_path = temp_path("hwc-full-input");
+    fs::write(&wc_path, b"alpha beta\n").unwrap();
+    let wc_path_str = wc_path.to_string_lossy().to_string();
     for (backend, bin) in &hwc {
         let actual = run_cli_with_stdout_path(bin, &[], b"one two\n", "/dev/full");
         assert_eq!(
             actual,
             (1, b"hwc: write failed: errno 28\n".to_vec()),
-            "hwc/{backend} did not report stdout write failure"
+            "hwc/{backend} did not report stdin stdout write failure"
+        );
+
+        let actual = run_cli_with_stdout_path(bin, &[&wc_path_str], b"", "/dev/full");
+        assert_eq!(
+            actual,
+            (1, b"hwc: write failed: errno 28\n".to_vec()),
+            "hwc/{backend} did not report per-file stdout write failure"
+        );
+
+        let actual = run_cli_with_stdout_path(bin, &[&wc_path_str, &wc_path_str], b"", "/dev/full");
+        assert_eq!(
+            actual,
+            (
+                1,
+                b"hwc: write failed: errno 28\nhwc: write failed: errno 28\nhwc: write failed: errno 28\n".to_vec()
+            ),
+            "hwc/{backend} did not report per-file and total stdout write failures"
         );
     }
+    let _ = fs::remove_file(&wc_path);
     for (backend, bin) in &hgrep {
         let actual = run_cli_with_stdout_path(bin, &["alpha", "-"], b"alpha\n", "/dev/full");
         assert_eq!(

@@ -673,3 +673,87 @@ fn reject_noncanonical_slot_ordering_contiguity_and_first_position() {
     assert!(!obs_entry_offset.ok);
     assert!(obs_entry_offset.diagnostics.iter().any(|d| d.code == "noncanonical-slot-layout"));
 }
+
+#[test]
+fn reject_incomplete_slotted_function_tables() {
+    let module = parse("fn id(x: i32) -> i32 { x }\nfn main() -> i32 with args { id(arg_count()) }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    assert_eq!(meta.functions.len(), 2);
+    let canonical_json = serialize_embedded_metadata(&meta);
+    let canonical = observe_elf_bytes_with_sidecar(&elf, Some(&canonical_json), None);
+    assert!(canonical.ok, "compiler-generated slots must remain canonical: {:?}", canonical.diagnostics);
+
+    let mut missing_tail = meta.clone();
+    missing_tail.functions.pop();
+    let missing_tail_json = serialize_embedded_metadata(&missing_tail);
+    let obs_tail = observe_elf_bytes_with_sidecar(&elf, Some(&missing_tail_json), None);
+    assert!(!obs_tail.ok);
+    assert!(obs_tail.diagnostics.iter().any(|d| d.code == "incomplete-function-table"));
+
+    let mut cleared = meta.clone();
+    cleared.functions.clear();
+    let cleared_json = serialize_embedded_metadata(&cleared);
+    let obs_cleared = observe_elf_bytes_with_sidecar(&elf, Some(&cleared_json), None);
+    assert!(!obs_cleared.ok);
+    assert!(obs_cleared.diagnostics.iter().any(|d| d.code == "incomplete-function-table"));
+
+    let mut slotted_flag_tampered = meta.clone();
+    slotted_flag_tampered.slotted = false;
+    let slotted_flag_json = serialize_embedded_metadata(&slotted_flag_tampered);
+    let obs_unslotted = observe_elf_bytes_with_sidecar(&elf, Some(&slotted_flag_json), None);
+    assert!(!obs_unslotted.ok);
+    assert!(obs_unslotted.diagnostics.iter().any(|d| d.code == "incomplete-function-table" || d.code == "noncanonical-slot-layout"));
+}
+
+#[test]
+fn reject_noncanonical_location_metadata() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let canonical_json = serialize_embedded_metadata(&meta);
+    let canonical = observe_elf_bytes_with_sidecar(&elf, Some(&canonical_json), None);
+    assert!(canonical.ok, "compiler-generated location metadata must remain canonical: {:?}", canonical.diagnostics);
+
+    let mut bad_envelope_file = meta.clone();
+    bad_envelope_file.envelope.file_offset = 1;
+    let json = serialize_embedded_metadata(&bad_envelope_file);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+
+    let mut bad_code_offset = meta.clone();
+    bad_code_offset.envelope.code_offset += 1;
+    let json = serialize_embedded_metadata(&bad_code_offset);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+
+    let mut bad_base = meta.clone();
+    bad_base.base_vaddr += 1;
+    let json = serialize_embedded_metadata(&bad_base);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+
+    let mut bad_vaddr = meta.clone();
+    bad_vaddr.functions[0].vaddr += 1;
+    let json = serialize_embedded_metadata(&bad_vaddr);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+
+    let mut bad_relative = meta.clone();
+    bad_relative.functions[0].image_relative_va += 1;
+    let json = serialize_embedded_metadata(&bad_relative);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+
+    let mut impossible_envelope = meta.clone();
+    impossible_envelope.envelope.entry_length = u64::MAX;
+    let json = serialize_embedded_metadata(&impossible_envelope);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+}
