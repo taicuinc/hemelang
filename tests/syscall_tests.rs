@@ -16,6 +16,18 @@ fn temp_bin_path(prefix: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("heme-syscall-{prefix}-{}-{ts}-{seq}", std::process::id()))
 }
 
+fn exec_output_retry(cmd: &mut Command) -> std::process::Output {
+    for attempt in 0..50 {
+        match cmd.output() {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 49 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            res => return res.expect("exec should succeed"),
+        }
+    }
+    unreachable!()
+}
+
 fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool) -> (i32, String) {
     let module = parse(source).expect("parse should succeed");
     typecheck(&module).expect("typecheck should succeed");
@@ -36,7 +48,7 @@ fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool)
     if piped_stdin {
         native_cmd.stdin(Stdio::piped());
     }
-    let native_out = native_cmd.output().expect("native exec should succeed");
+    let native_out = exec_output_retry(&mut native_cmd);
     let _ = fs::remove_file(&native_path);
     let native_code = native_out.status.code().unwrap_or(-1);
     let native_stdout = String::from_utf8_lossy(&native_out.stdout).to_string();
@@ -49,7 +61,7 @@ fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool)
     if piped_stdin {
         llvm_cmd.stdin(Stdio::piped());
     }
-    let llvm_out = llvm_cmd.output().expect("llvm exec should succeed");
+    let llvm_out = exec_output_retry(&mut llvm_cmd);
     let _ = fs::remove_file(&llvm_path);
     let _ = fs::remove_file(llvm_path.with_extension("ll"));
     let llvm_code = llvm_out.status.code().unwrap_or(-1);

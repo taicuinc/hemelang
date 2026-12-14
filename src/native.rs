@@ -2819,25 +2819,32 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_vdso_probe_clock_gettime(&mut self) {
-        // Lazily probes auxv AT_SYSINFO_EHDR (33) once per process and caches
-        // __vdso_clock_gettime at [0x500010]. Sets [0x500018] = 1.
+        // Lazily probes auxv AT_SYSINFO_EHDR (33) once per process using a
+        // 3-state atomic write-once protocol at [0x500018]:
+        //   0 = unprobed, 1 = probing (in progress), 2 = ready (published).
+        // Caches __vdso_clock_gettime at [0x500010] before releasing state = 2.
+        // Fast path on x86-64 TSO is a single plain compare (zero lock overhead).
         // Preserves rbx, r12, r13, r14, rbp, r15.
-        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x500018], 0
+        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x500018], 2 (TSO acquire load)
         self.emit(&(0x500018u32).to_le_bytes());
-        self.emit(b"\x00");
-        self.emit(b"\x0f\x85"); // jne already_probed
+        self.emit(b"\x02");
+        self.emit(b"\x0f\x84"); // je already_probed
         let already_probed_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Atomically claim probe ownership: 0 -> 1.
+        self.emit(b"\x31\xc0"); // xor eax,eax
+        self.emit(b"\xb9\x01\x00\x00\x00"); // mov ecx,1
+        self.emit(b"\xf0\x0f\xb1\x0c\x25"); // lock cmpxchg dword [ABS 0x500018], ecx
+        self.emit(&(0x500018u32).to_le_bytes());
+        self.emit(b"\x0f\x85"); // jne already_probed (lost race: state is 1 or 2)
+        let lost_race_patch = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
 
         self.emit_push_reg(Reg::Rbx);
         self.emit_push_reg(Reg::R12);
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
-
-        // [0x500018] = 1
-        self.emit(b"\xc7\x04\x25"); // mov dword [ABS 0x500018], 1
-        self.emit(&(0x500018u32).to_le_bytes());
-        self.emit(&1u32.to_le_bytes());
 
         // rbx = argv, rax = argc; if argv == 0 -> done
         self.emit(b"\x48\x8b\x1c\x25"); // mov rbx,[ABS 0x500008]
@@ -3060,6 +3067,10 @@ impl<'a> FunctionEmitter<'a> {
         for p in [fail0, fail1, fail2, fail3, fail4, fail5, fail6, fail7, fail8, found_done] {
             self.patch_rel32(p, probe_done);
         }
+        // Release-publish state = 2 (x86-64 TSO orders [0x500010] store before this store)
+        self.emit(b"\xc7\x04\x25"); // mov dword [ABS 0x500018], 2
+        self.emit(&(0x500018u32).to_le_bytes());
+        self.emit(&2u32.to_le_bytes());
         self.emit_pop_reg(Reg::R14);
         self.emit_pop_reg(Reg::R13);
         self.emit_pop_reg(Reg::R12);
@@ -3067,6 +3078,7 @@ impl<'a> FunctionEmitter<'a> {
 
         let already_probed = self.buf.len();
         self.patch_rel32(already_probed_patch, already_probed);
+        self.patch_rel32(lost_race_patch, already_probed);
     }
 
     fn emit_sys_clock_gettime_ns(&mut self) {
@@ -3079,6 +3091,15 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x48\x83\xec\x20"); // sub rsp,32
         self.emit(b"\x48\x83\xe4\xf0"); // and rsp,-16 (16-byte align for vDSO SysV call)
         self.emit(b"\x48\x89\x44\x24\x10"); // mov [rsp+16],rax (save orig_rsp)
+
+        // Only read [0x500010] once state == 2 (TSO acquire); concurrent callers
+        // seeing state == 1 fall back cleanly to SYS_clock_gettime without racing.
+        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x500018], 2
+        self.emit(&(0x500018u32).to_le_bytes());
+        self.emit(b"\x02");
+        self.emit(b"\x0f\x85"); // jne use_syscall
+        let not_ready_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
 
         self.emit(b"\x48\x8b\x04\x25"); // mov rax,[ABS 0x500010] (vdso fn ptr)
         self.emit(&(0x500010u32).to_le_bytes());
@@ -3097,6 +3118,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x00\x00\x00\x00");
 
         let use_syscall = self.buf.len();
+        self.patch_rel32(not_ready_patch, use_syscall);
         self.patch_rel32(use_syscall_patch, use_syscall);
         self.emit(b"\x48\x63\xfb"); // movsxd rdi,ebx (clock_id)
         self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
