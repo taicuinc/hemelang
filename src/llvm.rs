@@ -3106,7 +3106,7 @@ fn compile_heap_scope_wrapper(function: &Function, inner_symbol: &str) -> Result
         )
     };
     Ok(format!(
-        "define internal {result_type} @heme_{name}({params}) nounwind {{\nentry:\n  %heapbase = load i8*, i8** @heme_heap_base\n  %heapoffset = load i64, i64* @heme_heap_offset\n{call_line}\n  call void @heme_rt_heap_reset(i8* %heapbase, i64 %heapoffset)\n{ret_line}\n}}\n\n",
+        "define internal {result_type} @heme_{name}({params}) nounwind {{\nentry:\n  %heapmark = call {{ i8*, i64 }} @heme_rt_heap_mark()\n  %heapbase = extractvalue {{ i8*, i64 }} %heapmark, 0\n  %heapoffset = extractvalue {{ i8*, i64 }} %heapmark, 1\n{call_line}\n  call void @heme_rt_heap_reset(i8* %heapbase, i64 %heapoffset)\n{ret_line}\n}}\n\n",
         name = function.name,
         params = params.join(", "),
     ))
@@ -3338,6 +3338,17 @@ mapped:
   store i64 %capacity, i64* @heme_heap_end
   store i64 0, i64* @heme_heap_dirty
   ret i8* %map
+}
+
+; Entry mark for heap_scoped_functions wrappers. The wrappers only use this
+; and heme_rt_heap_reset, so the allocator state behind them can change shape.
+define internal { i8*, i64 } @heme_rt_heap_mark() {
+entry:
+  %base = load i8*, i8** @heme_heap_base
+  %offset = load i64, i64* @heme_heap_offset
+  %withbase = insertvalue { i8*, i64 } undef, i8* %base, 0
+  %mark = insertvalue { i8*, i64 } %withbase, i64 %offset, 1
+  ret { i8*, i64 } %mark
 }
 
 ; Rolls the bump pointer back to a heap_scoped_functions entry mark. Bytes of
