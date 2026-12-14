@@ -1151,6 +1151,11 @@ pub fn sys_statx_result_type() -> Type {
     ])
 }
 
+pub fn is_intrinsic_function_name(name: &str) -> bool {
+    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64" | "sys_is_err" | "sys_errno")
+        || all_host_import_specs().iter().any(|spec| spec.name == name)
+}
+
 pub fn insert_host_import_signatures(functions: &mut HashMap<String, Signature>) {
     for spec in all_host_import_specs() {
         functions.insert(spec.name.to_string(), Signature {
@@ -1225,6 +1230,12 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for foreign in &module.foreigns {
+            if is_intrinsic_function_name(&foreign.name) {
+                return err(format!(
+                    "type error in foreign {}: foreign declarations may not capture intrinsic function names",
+                    foreign.name
+                ));
+            }
             let mut param_names = HashSet::new();
             for param in &foreign.params {
                 if !param_names.insert(param.name.clone()) {
@@ -4802,9 +4813,27 @@ pub fn canonical_enum(declaration: &EnumDecl) -> String {
     format!("{{\"name\":{},\"variants\":[{}]}}", json_quote(&declaration.name), variants)
 }
 
-pub fn canonical_module(module: &ModuleAst) -> String {
+pub fn canonical_foreign(foreign: &ForeignFunction) -> String {
+    let params = foreign.params.iter().map(|p| format!("[{},{}]", json_quote(&p.name), json_quote(&p.typ.canonical_name()))).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"enums\":[{}],\"functions\":[{}]}}",
+        "{{\"abi\":\"C\",\"name\":{},\"params\":[{}],\"return_type\":{},\"effects\":[\"ffi\"]}}",
+        json_quote(&foreign.name),
+        params,
+        json_quote(&foreign.return_type.canonical_name())
+    )
+}
+
+pub fn canonical_module(module: &ModuleAst) -> String {
+    let foreigns = if module.foreigns.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ",\"foreigns\":[{}]",
+            module.foreigns.iter().map(canonical_foreign).collect::<Vec<_>>().join(",")
+        )
+    };
+    format!(
+        "{{\"enums\":[{}],\"functions\":[{}]{foreigns}}}",
         module.enums.iter().map(canonical_enum).collect::<Vec<_>>().join(","),
         module.functions.iter().map(canonical_function).collect::<Vec<_>>().join(",")
     )

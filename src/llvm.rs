@@ -5790,7 +5790,51 @@ missing:
 }
 "#;
 
+fn is_generated_par_worker_symbol(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("heme_") else { return false };
+    let Some((worker, digits)) = rest.rsplit_once("_par_") else { return false };
+    !worker.is_empty() && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn validate_foreign_symbols(module: &ModuleAst) -> Result<()> {
+    let mut seen = HashSet::new();
+    for foreign in &module.foreigns {
+        if !seen.insert(foreign.name.clone()) {
+            return err(format!("llvm backend duplicate foreign symbol {}", foreign.name));
+        }
+        if matches!(foreign.name.as_str(), "_start" | "abort" | "memcpy" | "memset" | "memmove" | "heme_user_main" | "heme_start" | "heme_argc" | "heme_argv" | "heme_tls_slabs")
+            || foreign.name.starts_with("heme_rt_")
+            || foreign.name.starts_with("heme_memo_")
+            || foreign.name.starts_with("heme_impl_")
+            || foreign.name.starts_with("heme_par_")
+            || foreign.name.starts_with("heme_vdso_")
+            || is_generated_par_worker_symbol(&foreign.name)
+        {
+            return err(format!(
+                "llvm backend foreign symbol {} collides with a reserved runtime/generated symbol",
+                foreign.name
+            ));
+        }
+        for function in &module.functions {
+            let generated = if function.name == "main" {
+                "heme_user_main".to_string()
+            } else {
+                format!("heme_{}", function.name)
+            };
+            if foreign.name == generated {
+                return err(format!(
+                    "llvm backend foreign symbol {} collides with generated symbol for Heme function {}",
+                    foreign.name,
+                    function.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn compile_foreign_declarations(module: &ModuleAst) -> Result<String> {
+    validate_foreign_symbols(module)?;
     let mut out = String::new();
     for foreign in &module.foreigns {
         let mut params = Vec::new();

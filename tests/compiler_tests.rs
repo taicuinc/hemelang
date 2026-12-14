@@ -1792,9 +1792,12 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let _ = fs::remove_file(&negative_path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("EXPECTED ").count(), 9);
+    assert_eq!(stdout.matches("EXPECTED ").count(), 12);
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
+    assert!(stdout.contains("foreign declarations are not yet supported by the self-hosted parser"));
+    assert!(stdout.contains("ptr is not yet supported by the self-hosted parser"));
+    assert!(stdout.contains("ffi effects are not yet supported by the self-hosted typechecker"));
 }
 
 

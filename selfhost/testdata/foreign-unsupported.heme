@@ -1,0 +1,2 @@
+foreign "C" fn heme_add(a: i32, b: i32) -> i32;
+fn main() -> i32 with ffi { heme_add(1, 2) }

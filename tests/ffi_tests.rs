@@ -4,7 +4,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use heme::artifact::observe_elf_file;
-use heme::compiler::{compile_wasm, load_module, parse, typecheck, WasmTarget};
+use heme::codebase::{connect, ingest_source, merge_sources};
+use heme::compiler::{canonical_module, compile_wasm, load_module, parse, typecheck, WasmTarget};
 use heme::component::compile_component_with_target;
 use heme::llvm::{compile_llvm_ir, write_llvm_executable_with_objects};
 use heme::native::compile_native_elf;
@@ -23,10 +24,11 @@ fn clang_available() -> bool {
     Command::new("clang").arg("--version").output().is_ok()
 }
 
-fn build_fixture_archive() -> Option<PathBuf> {
-    if !clang_available() {
-        return None;
-    }
+fn build_fixture_archive() -> PathBuf {
+    assert!(
+        clang_available(),
+        "FFI execution tests require clang in PATH; install clang rather than treating these tests as skipped"
+    );
     let root = temp_path("fixture");
     fs::create_dir_all(&root).unwrap();
     let c_path = root.join("fixture.c");
@@ -42,6 +44,16 @@ long long heme_strlen64(const char *s) {
 static int cell = 9;
 void *heme_cell_ptr(void) { return &cell; }
 int heme_read_cell(void *p) { return *(int *)p; }
+int heme_neg8sum(int a, int b, int c, int d, int e, int f, int g, int h) {
+  return -a - b - c - d - e - f - g - h;
+}
+void heme_unit(void) {}
+void *memcpy(void *dst, const void *src, unsigned long n);
+int heme_memcpy_probe(void) {
+  static char dst[4];
+  memcpy(dst, "abc", 4);
+  return (unsigned char)dst[0] + (unsigned char)dst[1] + (unsigned char)dst[2] + (unsigned char)dst[3];
+}
 "#).unwrap();
     let compiled = Command::new("clang")
         .arg("-O2")
@@ -61,7 +73,7 @@ int heme_read_cell(void *p) { return *(int *)p; }
         .status()
         .unwrap();
     assert!(archived.success());
-    Some(archive)
+    archive
 }
 
 fn exec_output_retry(cmd: &mut Command) -> std::process::Output {
@@ -76,9 +88,14 @@ fn exec_output_retry(cmd: &mut Command) -> std::process::Output {
     unreachable!()
 }
 
+fn cleanup_binary(binary: &PathBuf) {
+    let _ = fs::remove_file(binary);
+    let _ = fs::remove_file(binary.with_extension("ll"));
+}
+
 #[test]
 fn llvm_foreign_calls_scalar_string_and_pointer_archive() {
-    let Some(archive) = build_fixture_archive() else { return };
+    let archive = build_fixture_archive();
     let source = r#"
 foreign "C" fn heme_add(a: i32, b: i32) -> i32;
 foreign "C" fn heme_strlen64(text: str) -> i64;
@@ -106,13 +123,12 @@ fn main() -> i32 with ffi {
     assert_eq!(output.status.code(), Some(37));
     let observation = observe_elf_file(&binary, None).unwrap();
     assert!(observation.ok, "linked FFI output must remain a static non-dynamic ELF: {:?}", observation.diagnostics);
-    let _ = fs::remove_file(&binary);
-    let _ = fs::remove_file(binary.with_extension("ll"));
+    cleanup_binary(&binary);
 }
 
 #[test]
 fn foreign_strings_reject_embedded_nul_at_runtime() {
-    let Some(archive) = build_fixture_archive() else { return };
+    let archive = build_fixture_archive();
     let source = r#"
 foreign "C" fn heme_strlen64(text: str) -> i64;
 fn main() -> i32 with ffi {
@@ -125,8 +141,45 @@ fn main() -> i32 with ffi {
     write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
     let output = exec_output_retry(&mut Command::new(&binary));
     assert!(!output.status.success(), "embedded NUL must trap before the foreign call");
-    let _ = fs::remove_file(&binary);
-    let _ = fs::remove_file(binary.with_extension("ll"));
+    cleanup_binary(&binary);
+}
+
+#[test]
+fn foreign_high_arity_signed_args_and_unit_return_execute() {
+    let archive = build_fixture_archive();
+    let source = r#"
+foreign "C" fn heme_neg8sum(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32;
+foreign "C" fn heme_unit() -> unit;
+fn main() -> i32 with ffi {
+  heme_unit();
+  heme_neg8sum(-1, -2, -3, -4, -5, -6, -7, -8)
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let binary = temp_path("arity-unit");
+    write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
+    let output = exec_output_retry(&mut Command::new(&binary));
+    assert_eq!(output.status.code(), Some(36));
+    cleanup_binary(&binary);
+}
+
+#[test]
+fn foreign_objects_use_runtime_memcpy_without_redefining_it() {
+    let archive = build_fixture_archive();
+    let source = r#"
+foreign "C" fn heme_memcpy_probe() -> i32;
+fn main() -> i32 with ffi { heme_memcpy_probe() }
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("define i8* @memcpy"), "Heme must provide memcpy for compiler-generated and foreign object references");
+    let binary = temp_path("memcpy-contract");
+    write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
+    let output = exec_output_retry(&mut Command::new(&binary));
+    assert_eq!(output.status.code(), Some(38));
+    cleanup_binary(&binary);
 }
 
 #[test]
@@ -169,6 +222,76 @@ fn main() -> i32 with ffi { 0 }
     let module = parse(bad_return).unwrap();
     let error = typecheck(&module).unwrap_err().to_string();
     assert!(error.contains("unsupported C ABI return type str"), "unexpected error: {error}");
+}
+
+#[test]
+fn foreign_declarations_cannot_capture_intrinsic_names_or_bypass_ffi() {
+    let capture_source = r#"
+foreign "C" fn i32(x: i64) -> i32;
+fn main() -> i32 { i32(7i64) }
+"#;
+    let module = parse(capture_source).unwrap();
+    let error = typecheck(&module).unwrap_err().to_string();
+    assert!(error.contains("may not capture intrinsic function names"), "unexpected error: {error}");
+
+    for name in ["i64", "len", "array", "concat", "substring", "byte_string", "bytepack", "print", "sys_openat"] {
+        let source = format!("foreign \"C\" fn {name}() -> i32;\nfn main() -> i32 with ffi {{ 0 }}\n");
+        let module = parse(&source).unwrap();
+        let error = typecheck(&module).unwrap_err().to_string();
+        assert!(error.contains("may not capture intrinsic function names"), "{name}: unexpected error: {error}");
+    }
+    assert!(parse("foreign \"C\" fn tuple() -> i32;\n").is_err(), "keyword intrinsics must not even parse as foreign names");
+}
+
+#[test]
+fn canonical_module_identity_includes_foreign_signatures() {
+    let base = parse("foreign \"C\" fn heme_add(a: i32, b: i32) -> i32;\nfn main() -> i32 with ffi { heme_add(1, 2) }\n").unwrap();
+    let changed_param = parse("foreign \"C\" fn heme_add(a: i64, b: i32) -> i32;\nfn main() -> i32 with ffi { heme_add(1i64, 2) }\n").unwrap();
+    let changed_return = parse("foreign \"C\" fn heme_add(a: i32, b: i32) -> i64;\nfn main() -> i32 with ffi { i32(heme_add(1, 2)) }\n").unwrap();
+    let canonical = canonical_module(&base);
+    assert!(canonical.contains("\"foreigns\""), "foreigns must be represented: {canonical}");
+    assert!(canonical.contains("\"abi\":\"C\""), "foreign ABI must be represented: {canonical}");
+    assert_ne!(canonical, canonical_module(&changed_param));
+    assert_ne!(canonical, canonical_module(&changed_return));
+}
+
+#[test]
+fn codebase_ingestion_and_semantic_merge_reject_foreign_declarations() {
+    let foreign_source = "foreign \"C\" fn heme_add(a: i32, b: i32) -> i32;\nfn main() -> i32 with ffi { heme_add(1, 2) }\n";
+    let db = temp_path("foreign-codebase.db");
+    let conn = connect(&db).unwrap();
+    let error = ingest_source(&conn, &PathBuf::from("foreign.heme"), foreign_source)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("does not yet support foreign declarations"), "unexpected error: {error}");
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM defs", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0, "rejected foreign modules must not be partially ingested");
+    let _ = fs::remove_file(&db);
+
+    let error = merge_sources("", foreign_source, "").unwrap_err().to_string();
+    assert!(error.contains("does not yet support modules containing foreign declarations"), "unexpected error: {error}");
+}
+
+#[test]
+fn llvm_rejects_foreign_generated_symbol_collisions_before_linking() {
+    let cases = [
+        ("heme_helper", "fn helper() -> i32 { 1 }\n", "collides with generated symbol"),
+        ("heme_user_main", "", "reserved runtime/generated symbol"),
+        ("heme_rt_malloc", "", "reserved runtime/generated symbol"),
+        ("memcpy", "", "reserved runtime/generated symbol"),
+        ("memset", "", "reserved runtime/generated symbol"),
+        ("memmove", "", "reserved runtime/generated symbol"),
+        ("abort", "", "reserved runtime/generated symbol"),
+    ];
+    for (foreign_name, helper, expected) in cases {
+        let source = format!(
+            "foreign \"C\" fn {foreign_name}() -> ptr;\n{helper}fn main() -> i32 with ffi {{ 0 }}\n"
+        );
+        let module = parse(&source).unwrap();
+        typecheck(&module).unwrap();
+        let error = compile_llvm_ir(&module).unwrap_err().to_string();
+        assert!(error.contains(expected), "{foreign_name}: unexpected error: {error}");
+    }
 }
 
 #[test]

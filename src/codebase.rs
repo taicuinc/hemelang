@@ -251,6 +251,12 @@ fn type_dependencies(f: &Function) -> HashSet<String> {
 
 pub fn ingest_source(conn: &Connection, source_name: &Path, source: &str) -> Result<Vec<String>> {
     let module = parse(source)?;
+    if !module.foreigns.is_empty() {
+        return Err(CompileError(format!(
+            "codebase ingestion does not yet support foreign declarations in {}",
+            source_name.display()
+        )));
+    }
     let mut hashes = Vec::new();
     for declaration in &module.enums {
         let sem = semantic_enum_hash(declaration);
@@ -714,6 +720,11 @@ pub fn merge_sources(base_source: &str, ours_source: &str, theirs_source: &str) 
     let base = parse(base_source)?;
     let ours = parse(ours_source)?;
     let theirs = parse(theirs_source)?;
+    if !base.foreigns.is_empty() || !ours.foreigns.is_empty() || !theirs.foreigns.is_empty() {
+        return Err(CompileError(
+            "semantic merge does not yet support modules containing foreign declarations".to_string(),
+        ));
+    }
     let base_map = function_map(&base);
     let ours_map = function_map(&ours);
     let theirs_map = function_map(&theirs);

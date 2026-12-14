@@ -93,7 +93,11 @@ Current constraints, deliberately small and explicit:
 - Heme strings containing embedded NUL bytes trap before the call rather than being silently truncated;
 - foreign code must not free Heme memory and must not retain a `str` pointer after the call returns; the allocator may reuse temporary memory after heap-scoped functions;
 - `ptr` is opaque in Heme: no arithmetic, comparison, dereference, provenance, lifetime, or null literal is currently exposed;
-- linking stays `-nostdlib -static`; foreign objects must be freestanding or bring compatible object/archive implementations of any symbols they need. Heme is not linking libc for the foreign code.
+- foreign declarations may not capture intrinsic/host names such as `i32`, `i64`, `len`, `array`, `concat`, `substring`, `byte_string`, `bytepack`, `tuple`, `print`, or the `sys_*` primitives, and the LLVM backend rejects foreign symbols colliding with generated/runtime names such as `heme_user_main`, `heme_rt_malloc`, `heme_<user-function>`, `_start`, `abort`, `memcpy`, `memset`, or `memmove` before invoking clang;
+- Heme provides global freestanding `memcpy`/`memset`/`memmove` implementations in every LLVM-generated object because LLVM lowering can introduce references to them even when source code never names them. Foreign objects may reference these symbols, but must not define strong symbols with those names; duplicate foreign definitions are outside Heme's declaration-time collision detection and will be rejected by the linker. Other standard or compiler-runtime symbols must still be supplied by the foreign objects/archives;
+- linking stays `-nostdlib -static`; foreign objects must be freestanding or bring compatible object/archive implementations of any symbols they need. Heme is not linking libc for the foreign code;
+- SQLite codebase ingestion and semantic merge currently reject whole modules containing foreign declarations rather than silently dropping them or omitting them from content identity;
+- the self-hosted parser/typechecker do not yet implement FFI parity and explicitly reject `foreign` declarations, `ptr` types, and `ffi` effects instead of accidentally diverging.
 
 ## Codebase database prototype
 
