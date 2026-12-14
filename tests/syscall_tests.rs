@@ -438,6 +438,9 @@ fn main() -> i32 with args, fs, memory {
     let pfd_rc = sys_openat2_ptr(dirfd, rawname, 0, 0, 0i64);
     if sys_is_err(pfd_rc) { return 26; } else {};
     if sys_close(i32(pfd_rc)) != 0i64 { return 27; } else {};
+    let ofd_rc = sys_openat_ptr(dirfd, rawname, 0, 0);
+    if sys_is_err(ofd_rc) { return 28; } else {};
+    if sys_close(i32(ofd_rc)) != 0i64 { return 29; } else {};
 
     let entries = sys_getdents64(dirfd, 4096);
     if entries.errno != 0 || len(entries.data) == 0 { return 16; } else {};

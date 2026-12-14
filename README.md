@@ -52,6 +52,22 @@ cargo test
 
 The resulting native executable is not a Heme bytecode interpreter or wrapper binary. It contains x86-64 machine code emitted by the Heme compiler and exits through the Linux syscall interface directly.
 
+## Pure-Heme CLI tools
+
+The `examples/` directory contains command-line tools implemented in Heme itself, not host-language wrappers: `hgrep` (parallel fixed-string grep), `hfd` (parallel find), `hdu` (parallel disk usage), `hawk` (integer-field awk benchmark subset), and `hjq` (select/projection jq benchmark subset). Install them with:
+
+```sh
+scripts/install_cli_tools.sh
+# or install elsewhere / choose the direct-native backend
+PREFIX=/opt/heme-tools HEME_BACKEND=native scripts/install_cli_tools.sh
+```
+
+The installer builds the temporary Rust bootstrap compiler, compiles each `.heme` tool to a standalone executable, and installs `hgrep`, `hfd`, `hdu`, `hawk`, and `hjq` atomically in `$PREFIX` (default `~/.local/bin`). The default `best` mode uses the fastest validated Heme backend per tool; `HEME_BACKEND=llvm` or `HEME_BACKEND=native` forces one backend for all tools. The tools are useful benchmark implementations with explicit feature subsets; they are not yet drop-in replacements for the complete POSIX/GNU, jq, or awk surfaces. Reproduce correctness-gated comparisons against Blood and system tools with:
+
+```sh
+python3 scripts/bench_cli_tools.py --rounds 5
+```
+
 ### Machine-artifact slot layout v1
 
 Direct-native emission places each function body in a fixed-capacity executable slot after `_start`, in final lowered module order. The first slot starts immediately after the fixed 43-byte `_start` trampoline; slots are contiguous, are never reordered, and have capacity `max(16, align_up(used_bytes + 8, 16))`; every unused slack byte is deterministic `0xCC` (`int3`) trap padding. This guarantees 8–23 slack bytes per function while keeping padding overhead below 24 bytes per function. Equal-length machine-code patches therefore preserve every function offset, capacity boundary, relative-call target, digest input, and observer range identity. Byte editing is intentionally not implemented yet.

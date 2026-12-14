@@ -322,6 +322,7 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "i64"
                     || name == "clock_monotonic_ns"
                     || name == "sys_openat"
+                    || name == "sys_openat_ptr"
                     || name == "sys_close"
                     || name == "sys_write"
                     || name == "sys_lseek"
@@ -1343,6 +1344,20 @@ impl<'m> FunctionCompiler<'m> {
                             "{temp} = call i64 @heme_rt_sys_openat(i32 {}, i8* {}, i32 {}, i32 {})",
                             dirfd.0, path.0, flags.0, mode.0
                         ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_openat_ptr" => {
+                        if args.len() != 4 { return err("sys_openat_ptr expects (dirfd, pathptr, flags, mode)"); }
+                        let dirfd_raw = self.compile_expr(&args[0])?;
+                        let dirfd = self.compile_conversion(dirfd_raw, &Type::I32)?;
+                        let path = self.compile_expr(&args[1])?;
+                        if path.1 != Type::Ptr { return err("sys_openat_ptr path must be ptr"); }
+                        let flags_raw = self.compile_expr(&args[2])?;
+                        let flags = self.compile_conversion(flags_raw, &Type::I32)?;
+                        let mode_raw = self.compile_expr(&args[3])?;
+                        let mode = self.compile_conversion(mode_raw, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_openat_ptr(i32 {}, i8* {}, i32 {}, i32 {})", dirfd.0, path.0, flags.0, mode.0));
                         return Ok((temp, Type::I64));
                     }
                     "sys_close" => {
@@ -3724,6 +3739,7 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "sys_is_err"
             | "sys_errno"
             | "sys_openat"
+            | "sys_openat_ptr"
             | "sys_close"
             | "sys_read"
             | "sys_write"
@@ -6068,6 +6084,23 @@ invalid_path:
 valid_path:
   %dirfd64 = sext i32 %dirfd to i64
   %cpath = getelementptr i8, i8* %path, i64 4
+  %cpathint = ptrtoint i8* %cpath to i64
+  %flags64 = sext i32 %flags to i64
+  %mode64 = zext i32 %mode to i64
+  br label %loop
+
+loop:
+  %rc = call i64 @heme_rt_syscall(i64 257, i64 %dirfd64, i64 %cpathint, i64 %flags64, i64 %mode64, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %rc, -4
+  br i1 %is_eintr, label %loop, label %done
+
+done:
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_openat_ptr(i32 %dirfd, i8* %cpath, i32 %flags, i32 %mode) {
+entry:
+  %dirfd64 = sext i32 %dirfd to i64
   %cpathint = ptrtoint i8* %cpath to i64
   %flags64 = sext i32 %flags to i64
   %mode64 = zext i32 %mode to i64

@@ -91,24 +91,46 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heme-bin", default=str(ROOT / "target" / "release" / "heme"))
     ap.add_argument("--blood-dir", default="/tmp/blood-tools")
+    ap.add_argument("--bgrep", default="/tmp/bgrep-install/bgrep")
     ap.add_argument("--rounds", type=int, default=7)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
+    hgrep = Path("/tmp/hgrep")
     hfd = Path("/tmp/hfd")
     hdu = Path("/tmp/hdu")
     hawk = Path("/tmp/hawk")
     hjq = Path("/tmp/hjq")
     # Prefer binaries already built by the caller; build missing ones with the Heme compiler.
-    for source, output in [("examples/hfd.heme", hfd), ("examples/hdu.heme", hdu), ("examples/hawk.heme", hawk), ("examples/hjq.heme", hjq)]:
+    # Use the fastest validated Heme backend for each tool when building missing binaries.
+    # LLVM currently wins scan/parser-heavy workloads; direct-native wins hdu's syscall-heavy traversal.
+    for source, output, backend in [
+        ("examples/hgrep.heme", hgrep, "llvm"),
+        ("examples/hfd.heme", hfd, "llvm"),
+        ("examples/hdu.heme", hdu, "native"),
+        ("examples/hawk.heme", hawk, "llvm"),
+        ("examples/hjq.heme", hjq, "llvm"),
+    ]:
         if not output.exists():
-            subprocess.run([args.heme_bin, "llvm", str(ROOT / source), "-o", str(output)], check=True)
+            subprocess.run([args.heme_bin, backend, str(ROOT / source), "-o", str(output)], check=True)
 
     blood = Path(args.blood_dir)
     bfd = blood / "bfd"
     bdu = blood / "bdu"
     cargo = "/home/ubuntu/.cargo/registry/src"
     cases = []
+    grep_cases = [
+        ("hgrep-cargo-files-with-matches", None, {
+            "hgrep": [str(hgrep), "-l", "fn ", cargo],
+            "bgrep": [args.bgrep, "-l", "fn ", cargo],
+            "rg": ["rg", "-l", "-F", "fn ", cargo],
+        }),
+        ("hgrep-cargo-count", None, {
+            "hgrep": [str(hgrep), "-c", "fn ", cargo],
+            "bgrep": [args.bgrep, "-c", "fn ", cargo],
+            "rg": ["rg", "-c", "-F", "fn ", cargo],
+        }),
+    ]
     fd_cases = [
         ("hfd-synthetic-all", "/tmp", {
             "hfd": [str(hfd), "-H", "-I", "", "fdtree"],
@@ -166,7 +188,7 @@ def main():
         }),
     ]
 
-    for name, cwd, commands in fd_cases:
+    for name, cwd, commands in grep_cases + fd_cases:
         check_case(name, commands, cwd, lines_bytes)
     for name, cwd, commands in du_cases:
         check_case(name, commands, cwd, lambda p: p.stdout.strip())
@@ -175,7 +197,7 @@ def main():
     for name, cwd, commands in jq_cases:
         check_case(name, commands, cwd, lambda p: p.stdout.strip())
 
-    for name, cwd, commands in fd_cases + du_cases + awk_cases + jq_cases:
+    for name, cwd, commands in grep_cases + fd_cases + du_cases + awk_cases + jq_cases:
         cases.append(bench_case(name, commands, cwd, args.rounds))
 
     result = {"rounds": args.rounds, "cases": cases}

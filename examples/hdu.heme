@@ -124,7 +124,7 @@ fn hdu_scan_fd(dirfd: i32, stats0: [mut i64], shared: ptr, apparent: bool, count
             };
             if depth <= splitdepth && !pre_emit && dtype != 0 {
               if pre_recurse {
-                let childdir_rc = sys_openat2_ptr(dirfd, nameptr, 589824, 0, 0i64);
+                let childdir_rc = sys_openat_ptr(dirfd, nameptr, 589824, 0);
                 if sys_is_err(childdir_rc) {
                   stats[5] = stats[5] + 1i64;
                 } else {
@@ -162,7 +162,7 @@ fn hdu_scan_fd(dirfd: i32, stats0: [mut i64], shared: ptr, apparent: bool, count
                   hdu_count_entry(stats, st, kind, apparent);
                 } else {};
                 if recurse {
-                  let childdir_rc = sys_openat2_ptr(dirfd, nameptr, 589824, 0, 0i64);
+                  let childdir_rc = sys_openat_ptr(dirfd, nameptr, 589824, 0);
                   if sys_is_err(childdir_rc) {
                     stats[5] = stats[5] + 1i64;
                   } else {
@@ -186,7 +186,7 @@ fn hdu_scan_fd(dirfd: i32, stats0: [mut i64], shared: ptr, apparent: bool, count
 }
 
 fn hdu_root_dir_count(root: str) -> i32 with fs {
-  let dir_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+  let dir_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
   if sys_is_err(dir_rc) {
     0
   } else {
@@ -261,7 +261,7 @@ fn hdu_write_task(shared: ptr, index: i32, path: str) -> i32 with memory {
 fn hdu_enum_single_root(root: str, shared: ptr, stats0: [mut i64], apparent: bool, countlinks: bool) -> i32 with fs, memory, process {
   let mut stats = stats0;
   sys_ptr_write_i64(shared, 16i64, 9000000i64);
-  let root_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+  let root_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
   if sys_is_err(root_rc) {
     0 - 1
   } else {
@@ -311,7 +311,7 @@ fn hdu_enum_single_root(root: str, shared: ptr, stats0: [mut i64], apparent: boo
     } else {
       hdu_count_entry(stats, dirstat, 16384, apparent);
       let childpath = hdu_join(if len(root) == 0 { "." } else { root }, dirname);
-      let child_rc = sys_openat2(0 - 100, childpath, 589824, 0, 0i64);
+      let child_rc = sys_openat(0 - 100, childpath, 589824, 0);
       if sys_is_err(child_rc) {
         stats[5] = stats[5] + 1i64;
         0 - 1
@@ -346,7 +346,7 @@ fn hdu_enum_single_root(root: str, shared: ptr, stats0: [mut i64], apparent: boo
                       let taskpath = hdu_join(dirname, name);
                       if hdu_write_task(shared, tasks, taskpath) != 0 { status = 90; } else { tasks = tasks + 1; };
                     } else {
-                      let overflow_rc = sys_openat2_ptr(childfd, nameptr, 589824, 0, 0i64);
+                      let overflow_rc = sys_openat_ptr(childfd, nameptr, 589824, 0);
                       if sys_is_err(overflow_rc) {
                         stats[5] = stats[5] + 1i64;
                       } else {
@@ -383,7 +383,7 @@ fn hdu_worker(root: str, shared: ptr, apparent: bool, countlinks: bool, worker: 
     }
   } else {};
   let errno = if dynamic {
-    let root_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+    let root_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
     if sys_is_err(root_rc) {
       sys_errno(root_rc)
     } else {
@@ -398,7 +398,7 @@ fn hdu_worker(root: str, shared: ptr, apparent: bool, countlinks: bool, worker: 
         } else {
           let pos = sys_ptr_read_i64(shared, 8400000i64 + ticket * 8i64);
           let taskpath = sys_memory_str(shared, pos);
-          let childdir_rc = sys_openat2(rootfd, taskpath, 589824, 0, 0i64);
+          let childdir_rc = sys_openat(rootfd, taskpath, 589824, 0);
           if sys_is_err(childdir_rc) {
             stats[5] = stats[5] + 1i64;
           } else {
@@ -413,7 +413,7 @@ fn hdu_worker(root: str, shared: ptr, apparent: bool, countlinks: bool, worker: 
       status
     }
   } else {
-    let dir_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+    let dir_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
     if sys_is_err(dir_rc) {
       sys_errno(dir_rc)
     } else {
