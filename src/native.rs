@@ -325,7 +325,7 @@ impl<'a> FunctionEmitter<'a> {
                 Type::I32
             } else if name == "array" {
                 Type::MutSlice(Box::new(self.infer_expr_type(&args[1])))
-            } else if name == "i64" {
+            } else if name == "i64" || name == "clock_monotonic_ns" {
                 Type::I64
             } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" {
                 Type::Str
@@ -1082,6 +1082,21 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(&(0x500000u32).to_le_bytes());
     }
 
+    fn emit_clock_monotonic_ns(&mut self) {
+        self.emit(b"\x48\x83\xec\x10"); // sub rsp,16 (struct timespec)
+        self.emit(b"\xb8\xe4\x00\x00\x00"); // mov eax,228 (SYS_clock_gettime)
+        self.emit(b"\xbf\x01\x00\x00\x00"); // mov edi,1 (CLOCK_MONOTONIC)
+        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x74\x02"); // jz +2
+        self.emit(b"\x0f\x0b"); // ud2
+        self.emit(b"\x48\x8b\x04\x24"); // mov rax,[rsp] (tv_sec)
+        self.emit(b"\x48\x69\xc0\x00\xca\x9a\x3b"); // imul rax,rax,1000000000
+        self.emit(b"\x48\x03\x44\x24\x08"); // add rax,[rsp+8] (tv_nsec)
+        self.emit(b"\x48\x83\xc4\x10"); // add rsp,16
+    }
+
     fn emit_arg(&mut self) {
         self.emit(b"\x89\xc1"); // mov ecx,eax (index)
         self.emit(b"\x85\xc9"); // test ecx,ecx
@@ -1551,6 +1566,13 @@ impl<'a> FunctionEmitter<'a> {
                     }
                     self.encode_expr(&args[0])?;
                     self.emit_arg();
+                    return Ok(());
+                }
+                if name == "clock_monotonic_ns" {
+                    if !args.is_empty() {
+                        return err("native clock_monotonic_ns expects no arguments");
+                    }
+                    self.emit_clock_monotonic_ns();
                     return Ok(());
                 }
                 if name == "bytepack" {
