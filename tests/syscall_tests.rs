@@ -248,8 +248,8 @@ fn direct_native_exit42_preserves_minimal_binary_size() {
     let elf = compile_native_elf(&module).unwrap();
     assert_eq!(
         elf.len(),
-        283,
-        "exit42 direct-native static ELF must stay 283 bytes (zero unused syscall/vDSO bloat)"
+        291,
+        "exit42 direct-native static ELF grows only by 8 bytes of deterministic slot slack"
     );
 }
 

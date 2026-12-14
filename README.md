@@ -46,6 +46,12 @@ cargo test
 
 The resulting native executable is not a Heme bytecode interpreter or wrapper binary. It contains x86-64 machine code emitted by the Heme compiler and exits through the Linux syscall interface directly.
 
+### Machine-artifact slot layout v1
+
+Direct-native emission places each function body in a fixed-capacity executable slot after `_start`, in final lowered module order. The first slot starts immediately after the fixed 43-byte `_start` trampoline; slots are contiguous, are never reordered, and have capacity `max(16, align_up(used_bytes + 8, 16))`; every unused slack byte is deterministic `0xCC` (`int3`) trap padding. This guarantees 8–23 slack bytes per function while keeping padding overhead below 24 bytes per function. Equal-length machine-code patches therefore preserve every function offset, capacity boundary, relative-call target, digest input, and observer range identity. Byte editing is intentionally not implemented yet.
+
+`heme artifact observe` reports `slotted`, `capacity_bytes`, `used_bytes`, `slack_bytes`, trap-padding statistics, source spans, effects, and source/backend provenance from embedded metadata or the sidecar manifest. For a slotted function, the range digest covers the exact fixed-capacity slot including trap padding; `def_hash` remains the source-level function identity.
+
 ## Codebase database prototype
 
 ```sh
