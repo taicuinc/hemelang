@@ -484,6 +484,65 @@ fn levenshtein_par_benchmark_fixture_matches_expected_sum() {
 }
 
 #[test]
+fn llvm_scoped_heap_reset_is_per_thread_under_par_map() {
+    let source = r#"
+fn work(n: i32, seed: i32) -> i32 {
+    let mut a = array(n, 0);
+    let mut bad = 0;
+    let mut i = 0;
+    while i < n {
+        if a[i] != 0 { bad = bad + 1; } else {};
+        a[i] = seed + i;
+        i = i + 1;
+    }
+    bad * 1000 + a[n - 1] - seed
+}
+
+fn par_total(n: i32) -> i32 {
+    let xs = par_map k in 0..n {
+        work(64 + (k & 15), k)
+    };
+    let mut t = 0;
+    let mut i = 0;
+    while i < len(xs) {
+        t = t + xs[i];
+        i = i + 1;
+    }
+    t
+}
+
+fn main() -> i32 {
+    let rows = par_map k in 0..256 {
+        let mut r = array(32, 0);
+        r[0] = work(40 + (k & 7), k);
+        r[1] = k;
+        r
+    };
+    let mut wrong = 0;
+    let mut rep = 0;
+    while rep < 40 {
+        if par_total(512) != 36096 { wrong = wrong + 1; } else {};
+        rep = rep + 1;
+    }
+    let mut k = 0;
+    while k < 256 {
+        let r = rows[k];
+        if r[0] != 39 + (k & 7) || r[1] != k || r[2] != 0 { wrong = wrong + 1; } else {};
+        k = k + 1;
+    }
+    wrong + 42
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    for scoped in ["work", "par_total"] {
+        assert!(ir.contains(&format!("@heme.scoped.{scoped}(")), "{scoped} should be heap-scoped");
+    }
+    assert_all_backends(source, 42, "par-scoped-heap");
+}
+
+#[test]
 fn par_map_concurrent_memoized_recursion_and_hash_collisions() {
     let source = r#"
 fn fib(n: i32) -> i32 {
@@ -661,4 +720,140 @@ fn main() -> i32 {
         let _ = fs::remove_file(bin.with_extension("ll"));
         assert_eq!(code, 0, "deep recursion inside par_map failed on 8 MiB worker stacks");
     }
+}
+
+#[test]
+fn llvm_scoped_heap_reset_never_reclaims_pointers_stored_into_reachable_memory() {
+    // Every function below except `row_sum` can write a freshly allocated
+    // pointer into memory reachable from a parameter (through records, tuples,
+    // enums, mutable borrows, nested arrays or string arrays), so none of them
+    // may be scoped. Each stored array is read back after `row_sum` has reused
+    // the heap, on the main thread and inside `par_map` workers whose
+    // results land in the shared output array.
+    let source = r#"
+enum Holder { Hold([mut [mut i64]]), Empty }
+
+fn row_sum(row: [i64], k: i32) -> i32 {
+    let mut tmp = array(64, i64(0));
+    let mut bad = 0;
+    let mut i = 0;
+    while i < 64 {
+        if tmp[i] != 0i64 { bad = bad + 1; } else {};
+        tmp[i] = i64(k + 99);
+        i = i + 1;
+    }
+    let mut s = 0i64;
+    let mut j = 0;
+    while j < len(row) {
+        s = s + row[j];
+        j = j + 1;
+    }
+    i32(s) + bad * 1000
+}
+
+fn rec_store(r: { slots: [mut [mut i64]], k: i32 }, n: i32) -> i32 {
+    let mut s = r.slots;
+    s[0] = array(n, i64(r.k));
+    n
+}
+
+fn tup_store(p: ([mut [mut i64]], i32), n: i32) -> i32 {
+    let mut s = p.0;
+    s[0] = array(n, i64(p.1));
+    n
+}
+
+fn enum_store(h: Holder, n: i32) -> i32 {
+    match h {
+        Holder::Hold(slots) => { let mut s = slots; s[0] = array(n, i64(3)); n }
+        Holder::Empty => { 0 }
+    }
+}
+
+fn borrow_store(xs: &mut [mut [mut i64]], n: i32) -> i32 {
+    xs[0] = array(n, i64(4));
+    n
+}
+
+fn nested_store(xs: [mut [mut [mut i64]]], n: i32) -> i32 {
+    let mut inner = xs[0];
+    inner[0] = array(n, i64(5));
+    n
+}
+
+fn str_store(xs: [mut str], n: i32) -> i32 {
+    let mut s = xs;
+    s[0] = concat("ab", "cd");
+    n
+}
+
+fn main() -> i32 {
+    let mut grid = array(64, array(4, i64(0)));
+    let mut k = 0;
+    while k < 64 {
+        grid[k] = array(4, i64(k));
+        k = k + 1;
+    }
+    let out = par_map k in 0..64 {
+        let a = row_sum(grid[k], k);
+        let mut s1 = array(1, array(1, i64(0)));
+        let n1 = rec_store({ slots: s1, k: k }, 8);
+        let mut s2 = array(1, array(1, i64(0)));
+        let n2 = tup_store(tuple(s2, k + 100), 8);
+        let mut s3 = array(1, array(1, i64(0)));
+        let n3 = enum_store(Holder::Hold(s3), 8);
+        let b = row_sum(grid[k], k);
+        let mut res = array(8, i64(0));
+        res[0] = i64(a + b);
+        res[1] = s1[0][7];
+        res[2] = s2[0][7];
+        res[3] = s3[0][7];
+        res[4] = i64(n1 + n2 + n3);
+        let c = row_sum(grid[(k + 1) & 63], k);
+        res[5] = i64(c);
+        res
+    };
+    let mut wrong = 0;
+    let mut slots = array(1, array(1, i64(0)));
+    let nb = borrow_store(&mut slots, 6);
+    let mut cube = array(1, array(1, array(1, i64(0))));
+    let nn = nested_store(cube, 6);
+    let mut names = array(1, "x");
+    let ns = str_store(names, 6);
+    let mut r = 0;
+    while r < 50 {
+        if row_sum(grid[r], r) != 4 * r { wrong = wrong + 1; } else {};
+        r = r + 1;
+    }
+    if slots[0][5] != 4i64 || cube[0][0][5] != 5i64 || names[0] != "abcd" || nb + nn + ns != 18 {
+        wrong = wrong + 100;
+    } else {};
+    let mut k2 = 0;
+    while k2 < 64 {
+        let res = out[k2];
+        if res[0] != i64(8 * k2) || res[1] != i64(k2) || res[2] != i64(k2 + 100) || res[3] != 3i64
+            || res[4] != 24i64 || res[5] != i64(4 * ((k2 + 1) & 63)) || res[6] != 0i64 {
+            wrong = wrong + 1;
+        } else {};
+        k2 = k2 + 1;
+    }
+    wrong + 42
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("@heme.scoped.row_sum("), "row_sum should be heap-scoped");
+    for escaping in ["rec_store", "tup_store", "enum_store", "borrow_store", "nested_store", "str_store"] {
+        assert!(!ir.contains(&format!("@heme.scoped.{escaping}(")), "{escaping} must not be heap-scoped");
+    }
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let bin = temp_path("par-scoped-escape-audit-llvm");
+    write_llvm_executable(&module, &bin).unwrap();
+    let code = run_status(&bin, &[]);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(bin.with_extension("ll"));
+    assert_eq!(code, 42, "llvm exit mismatch for par-scoped-escape-audit");
 }

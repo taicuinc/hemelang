@@ -1010,9 +1010,9 @@ impl<'m> FunctionCompiler<'m> {
                             let body_label = self.fresh_label("array.init.body");
                             let end_label = self.fresh_label("array.init.end");
                             if matches!(element, Type::I32 | Type::I64 | Type::Bool) {
-                                // heme_rt_malloc only hands out never-reused bytes of fresh
-                                // anonymous mappings, which the kernel zero-fills; skipping
-                                // the fill also leaves untouched pages unfaulted.
+                                // heme_rt_malloc always returns zeroed bytes (fresh mappings,
+                                // or reused ones it re-zeroes); skipping the fill also leaves
+                                // untouched pages unfaulted.
                                 let llvm = llvm_type(&element)?;
                                 let is_zero = self.fresh_temp();
                                 self.emit(format!("{is_zero} = icmp eq {llvm} {}, 0", initial.0));
@@ -3153,6 +3153,202 @@ fn memoization_candidate(function: &Function) -> bool {
         && block_calls_function(&function.body, &function.name)
 }
 
+fn visit_block_exprs(block: &Block, visit: &mut dyn FnMut(&Expr)) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Return(expr)
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr) => visit_expr(expr, visit),
+            Stmt::While { cond, body } => {
+                visit_expr(cond, visit);
+                visit_block_exprs(body, visit);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                visit_expr(array, visit);
+                visit_expr(index, visit);
+                visit_expr(expr, visit);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => visit_expr(inner, visit),
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            visit_expr(left, visit);
+            visit_expr(right, visit);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                visit_expr(arg, visit);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            visit_expr(cond, visit);
+            visit_block_exprs(then_block, visit);
+            visit_block_exprs(else_block, visit);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                visit_expr(value, visit);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                visit_expr(payload, visit);
+            }
+        }
+        Expr::Match(target, arms) => {
+            visit_expr(target, visit);
+            for arm in arms {
+                visit_block_exprs(&arm.body, visit);
+            }
+        }        Expr::ParMap { start, end, body, .. } => {
+            visit_expr(start, visit);
+            visit_expr(end, visit);
+            visit_block_exprs(body, visit);
+        }
+    }
+}
+
+/// True when no heap pointer can be stored into a value of this type after it
+/// is built: tuples, records and enums are immutable, and the only mutable
+/// containers allowed hold scalars.
+fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut HashSet<String>) -> bool {
+    match typ {
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => true,
+        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
+            matches!(**elem, Type::I32 | Type::I64 | Type::Bool)
+        }
+        Type::Borrow { elem, .. } => pointer_store_free(elem, enums, seen),
+        Type::Tuple(items) => items.iter().all(|item| pointer_store_free(item, enums, seen)),
+        Type::Record(fields) => fields.iter().all(|(_, field)| pointer_store_free(field, enums, seen)),
+        Type::Enum(name) => {
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let Some(decl) = enums.get(name.as_str()) else {
+                return false;
+            };
+            decl.variants.iter().all(|variant| {
+                variant
+                    .payload
+                    .as_ref()
+                    .map_or(true, |payload| pointer_store_free(payload, enums, seen))
+            })
+        }
+    }
+}
+
+/// Functions whose heap allocations provably die when they return, so the
+/// bump pointer can be rolled back to its entry value.
+///
+/// Heme has no globals and no field assignment, so a heap pointer created
+/// during a call can only outlive it through the return value or through an
+/// index store into memory reachable from a parameter. Both are ruled out by
+/// types: the result must be a scalar or unit, and every parameter type must be
+/// `pointer_store_free`. Memoized functions keep their own wrapper and are
+/// skipped. A function is only scoped when it may allocate without an inner
+/// scoped call already resetting that memory.
+fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<String>) -> HashSet<String> {
+    let enums: HashMap<&str, &EnumDecl> =
+        module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect();
+    let user: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut safe = HashSet::new();
+    let mut allocates = HashSet::new();
+    let mut callees: HashMap<&str, HashSet<String>> = HashMap::new();
+    for function in &module.functions {
+        let name = function.name.as_str();
+        if name != "main"
+            && !memoized.contains(name)
+            && matches!(function.return_type, Type::I32 | Type::I64 | Type::Bool | Type::Unit)
+            && function
+                .params
+                .iter()
+                .all(|param| pointer_store_free(&param.typ, &enums, &mut HashSet::new()))
+        {
+            safe.insert(name);
+        }
+        let mut direct = false;
+        let mut called = HashSet::new();
+        visit_block_exprs(&function.body, &mut |expr| match expr {
+            Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
+                direct = true
+            }
+            Expr::Call(callee, _) if user.contains(callee.as_str()) => {
+                called.insert(callee.clone());
+            }
+            Expr::Call(callee, _) => {
+                if !matches!(
+                    callee.as_str(),
+                    "i32" | "i64" | "len" | "arg_count" | "clock_monotonic_ns" | "print"
+                ) {
+                    direct = true;
+                }
+            }
+            _ => {}
+        });
+        if direct {
+            allocates.insert(name);
+        }
+        callees.insert(name, called);
+    }
+    loop {
+        let mut changed = false;
+        for function in &module.functions {
+            let name = function.name.as_str();
+            if allocates.contains(name) {
+                continue;
+            }
+            if callees[name]
+                .iter()
+                .any(|callee| allocates.contains(callee.as_str()) && !safe.contains(callee.as_str()))
+            {
+                allocates.insert(name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    safe.intersection(&allocates).map(|name| name.to_string()).collect()
+}
+
+fn compile_heap_scope_wrapper(function: &Function, inner_symbol: &str) -> Result<String> {
+    let result_type = llvm_type(&function.return_type)?;
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    for param in &function.params {
+        let llvm = llvm_type(&param.typ)?;
+        params.push(format!("{llvm} %arg_{}", param.name));
+        args.push(format!("{llvm} %arg_{}", param.name));
+    }
+    let call = format!("@{inner_symbol}({})", args.join(", "));
+    let (call_line, ret_line) = if function.return_type == Type::Unit {
+        (format!("  call void {call}"), "  ret void".to_string())
+    } else {
+        (
+            format!("  %result = call {result_type} {call}"),
+            format!("  ret {result_type} %result"),
+        )
+    };
+    Ok(format!(
+        "define internal {result_type} @heme_{name}({params}) nounwind {{\nentry:\n  %heapmark = call {{ i8*, i64 }} @heme_rt_heap_mark()\n  %heapbase = extractvalue {{ i8*, i64 }} %heapmark, 0\n  %heapoffset = extractvalue {{ i8*, i64 }} %heapmark, 1\n{call_line}\n  call void @heme_rt_heap_reset(i8* %heapbase, i64 %heapoffset)\n{ret_line}\n}}\n\n",
+        name = function.name,
+        params = params.join(", "),
+    ))
+}
+
 fn compile_memo_wrapper(function: &Function) -> String {
     let name = &function.name;
     format!(
@@ -3394,6 +3590,19 @@ current:
   %ptr = getelementptr i8, i8* %base, i64 %offset
   %newoffset = add i64 %offset, %aligned
   store i64 %newoffset, i64* %off_slot
+  %dirty_slot = getelementptr i64, i64* %slab, i64 4
+  %dirty = load i64, i64* %dirty_slot
+  %reused = icmp ult i64 %offset, %dirty
+  br i1 %reused, label %rezero, label %done
+
+rezero:
+  %dirtyleft = sub i64 %dirty, %offset
+  %rezerofits = icmp ult i64 %aligned, %dirtyleft
+  %rezerolen = select i1 %rezerofits, i64 %aligned, i64 %dirtyleft
+  %zeroed = call i8* @memset(i8* %ptr, i32 0, i64 %rezerolen)
+  br label %done
+
+done:
   ret i8* %ptr
 
 grow:
@@ -3421,7 +3630,50 @@ mapped:
   store i64 %mapint, i64* %base_slot
   store i64 %aligned, i64* %off_slot
   store i64 %capacity, i64* %end_slot
+  %newdirty_slot = getelementptr i64, i64* %slab, i64 4
+  store i64 0, i64* %newdirty_slot
   ret i8* %map
+}
+
+; Entry mark for heap_scoped_functions wrappers: the calling thread's bump
+; chunk base and offset from its TLS slab (slot 1 base, 2 offset, 3 end,
+; 4 dirty high-water mark).
+define internal { i8*, i64 } @heme_rt_heap_mark() {
+entry:
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %offset = load i64, i64* %off_slot
+  %withbase = insertvalue { i8*, i64 } undef, i8* %base, 0
+  %mark = insertvalue { i8*, i64 } %withbase, i64 %offset, 1
+  ret { i8*, i64 } %mark
+}
+
+; Rolls the calling thread's bump pointer back to a heap_scoped_functions entry
+; mark. Only this thread's slab is touched, so other workers' memory is never
+; reset. Bytes of the current chunk below the dirty mark may hold dead data;
+; heme_rt_malloc zeroes them again before reuse.
+define internal void @heme_rt_heap_reset(i8* %savedbase, i64 %savedoffset) {
+entry:
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %dirty_slot = getelementptr i64, i64* %slab, i64 4
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %offset = load i64, i64* %off_slot
+  %dirty = load i64, i64* %dirty_slot
+  %same = icmp eq i8* %base, %savedbase
+  %start = select i1 %same, i64 %savedoffset, i64 0
+  %grew = icmp ugt i64 %offset, %dirty
+  %newdirty = select i1 %grew, i64 %offset, i64 %dirty
+  store i64 %newdirty, i64* %dirty_slot
+  store i64 %start, i64* %off_slot
+  ret void
 }
 
 define internal i32 @heme_rt_detect_cpus() {
@@ -4141,6 +4393,7 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
         .filter(|function| memoization_candidate(function))
         .map(|function| function.name.clone())
         .collect();
+    let heap_scoped = heap_scoped_functions(module, &memoized);
     for function in &module.functions {
         if memoized.contains(&function.name) {
             out.push_str(&compile_memo_wrapper(function));
@@ -4156,7 +4409,21 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
             )?);
         } else {
             let depth = recursive_inline_depth(function);
-            let base_symbol = format!("heme_{}", function.name);
+            let scoped = heap_scoped.contains(&function.name);
+            let base_symbol = if scoped {
+                format!("heme.scoped.{}", function.name)
+            } else {
+                format!("heme_{}", function.name)
+            };
+            let final_symbol = scoped.then(|| base_symbol.clone());
+            // Keeping the scoped body out of line means every access to memory it
+            // allocated happens before the wrapper's heme_rt_heap_reset, so the
+            // `noalias` results of later heme_rt_malloc calls cannot be reordered
+            // against them.
+            let body_attrs = if scoped { "noinline nounwind" } else { "nounwind" };
+            if scoped {
+                out.push_str(&compile_heap_scope_wrapper(function, &base_symbol)?);
+            }
             if depth == 2 {
                 let inline1 = format!("heme.inline1.{}", function.name);
                 let inline2 = format!("heme.inline2.{}", function.name);
@@ -4180,9 +4447,9 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
                     module,
                     function,
                     &strings,
-                    None,
+                    final_symbol.as_deref(),
                     Some((function.name.clone(), inline2)),
-                    "nounwind",
+                    body_attrs,
                 )?);
             } else if depth == 1 {
                 let inline1 = format!("heme.inline1.{}", function.name);
@@ -4198,18 +4465,18 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
                     module,
                     function,
                     &strings,
-                    None,
+                    final_symbol.as_deref(),
                     Some((function.name.clone(), inline1)),
-                    "nounwind",
+                    body_attrs,
                 )?);
             } else {
                 out.push_str(&compile_function(
                     module,
                     function,
                     &strings,
-                    None,
-                    None,
-                    "nounwind",
+                    final_symbol.as_deref(),
+                    scoped.then(|| (function.name.clone(), base_symbol.clone())),
+                    body_attrs,
                 )?);
             }
         }
