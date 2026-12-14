@@ -1,0 +1,14 @@
+# Unit functions without a final value: the self-hosted AST backend rejects
+# these ("wasm function body has no final value"), so this fixture is compared
+# against the bootstrap WASM backend and native only.
+fn touch(x: i32) -> unit { let y = x; }
+
+fn bump(n: i32) -> unit {
+  if n > 0 { touch(n); } else { };
+}
+
+fn main() -> i32 {
+  touch(1);
+  bump(2);
+  42
+}

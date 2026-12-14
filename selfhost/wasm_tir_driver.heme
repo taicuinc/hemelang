@@ -1,0 +1,28 @@
+import "pipeline";
+import "wasm_tir_backend";
+
+fn compile_file(path: str) -> WasmResult with fs {
+  match compile_frontend_file(path) {
+    FrontendResult::FrontendError(message) => { WasmResult::WasmError(message) }
+    FrontendResult::FrontendOk(module) => { compile_tir_wasm_module(module) }
+  }
+}
+
+fn main() -> i32 with args, fs, console {
+  if arg_count() < 3 {
+    print("usage: heme-wasm-tir <input.heme> <output.wasm>\n");
+    1
+  } else {
+    match compile_file(arg(1)) {
+      WasmResult::WasmError(message) => {
+        print(concat(concat("error: ", message), "\n"));
+        1
+      }
+      WasmResult::WasmOk(bytes) => {
+        write_file(arg(2), bytes);
+        print(concat(concat("wrote ", arg(2)), "\n"));
+        0
+      }
+    }
+  }
+}

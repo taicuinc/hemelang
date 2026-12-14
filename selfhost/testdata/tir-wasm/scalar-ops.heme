@@ -1,0 +1,20 @@
+# i32/bool operators, wraparound, signed division/shifts and short-circuit evaluation.
+fn crash(d: i32) -> bool { 100 / d == 1 }
+
+fn check(ok: bool, bit: i32) -> i32 { if ok { 1 << bit } else { 0 } }
+
+fn main() -> i32 {
+  let zero = 0;
+  let mut acc = 0;
+  acc = acc + check(0 - 7 / 2 == 0 - 3, 0);
+  acc = acc + check(0 - 7 % 3 == 0 - 1, 1);
+  acc = acc + check(0 - 16 >> 2 == 0 - 4, 2);
+  acc = acc + check(2147483647 + 1 < 0, 3);
+  acc = acc + check((5 ^ 3) == 6 && (5 | 3) == 7 && (5 & 3) == 1, 4);
+  acc = acc + check(!(1 > 2) && 2 >= 2 && 1 <= 1 && 1 != 2, 5);
+  acc = acc + check(!(false && crash(zero)), 6);
+  acc = acc + check(true || crash(zero), 7);
+  acc = acc + check(-(0 - 5) == 5, 8);
+  acc = acc + check((true == true) != false, 9);
+  acc
+}
