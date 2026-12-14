@@ -1168,7 +1168,7 @@ pub fn sys_wait_result_type() -> Type {
 }
 
 pub fn is_intrinsic_function_name(name: &str) -> bool {
-    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64" | "sys_is_err" | "sys_errno")
+    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "str_find_byte" | "str_find" | "tuple" | "i32" | "i64" | "sys_is_err" | "sys_errno")
         || all_host_import_specs().iter().any(|spec| spec.name == name)
 }
 
@@ -1285,7 +1285,7 @@ impl<'a> TypeChecker<'a> {
         }
         for f in &module.functions {
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "clock" | "console" | "env" | "entropy" | "ffi" | "fs" | "pipe" | "process") {
+                if !matches!(effect.as_str(), "args" | "clock" | "console" | "env" | "entropy" | "ffi" | "fs" | "memory" | "pipe" | "process") {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -2092,6 +2092,38 @@ impl<'a> TypeChecker<'a> {
                 return err(format!("type error in {}: byte_string argument must be i32, got {}", f.name, actual.as_str()));
             }
             return Ok(Type::Str);
+        }
+        if name == "str_find_byte" {
+            if args.len() != 3 {
+                return err(format!("type error in {}: str_find_byte expects string, byte, and start arguments", f.name));
+            }
+            let string_type = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&string_type) != Type::Str {
+                return err(format!("type error in {}: str_find_byte first argument must be str, got {}", f.name, string_type.as_str()));
+            }
+            for (index, arg) in args[1..].iter().enumerate() {
+                let actual = self.check_expr(arg, env, borrows, f)?;
+                if *peel_borrow(&actual) != Type::I32 {
+                    return err(format!("type error in {}: str_find_byte argument {} must be i32, got {}", f.name, index + 2, actual.as_str()));
+                }
+            }
+            return Ok(Type::I32);
+        }
+        if name == "str_find" {
+            if args.len() != 3 {
+                return err(format!("type error in {}: str_find expects haystack, needle, and start arguments", f.name));
+            }
+            for (index, arg) in args[0..2].iter().enumerate() {
+                let actual = self.check_expr(arg, env, borrows, f)?;
+                if *peel_borrow(&actual) != Type::Str {
+                    return err(format!("type error in {}: str_find argument {} must be str, got {}", f.name, index + 1, actual.as_str()));
+                }
+            }
+            let actual = self.check_expr(&args[2], env, borrows, f)?;
+            if *peel_borrow(&actual) != Type::I32 {
+                return err(format!("type error in {}: str_find start must be i32, got {}", f.name, actual.as_str()));
+            }
+            return Ok(Type::I32);
         }
         if name == "bytepack" {
             if args.len() != 1 {
@@ -5092,6 +5124,7 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
     vec![
         HostImportSpec { name: "print", interface: "console", effect: "console", params: vec![hp("message", Type::Str)], result: Type::Unit },
         HostImportSpec { name: "read_file", interface: "fs", effect: "fs", params: vec![hp("path", Type::Str)], result: Type::Str },
+        HostImportSpec { name: "read_file_at", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Str)], result: Type::Str },
         HostImportSpec { name: "write_file", interface: "fs", effect: "fs", params: vec![hp("path", Type::Str), hp("contents", Type::Str)], result: Type::Unit },
         HostImportSpec { name: "arg_count", interface: "args", effect: "args", params: vec![], result: Type::I32 },
         HostImportSpec { name: "arg", interface: "args", effect: "args", params: vec![hp("index", Type::I32)], result: Type::Str },
@@ -5139,6 +5172,8 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "sys_dup", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32)], result: Type::I64 },
         HostImportSpec { name: "sys_dup3", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32), hp("newfd", Type::I32), hp("dup_flags", Type::I32)], result: Type::I64 },
         HostImportSpec { name: "sys_fork", interface: "process", effect: "process", params: vec![], result: Type::I64 },
+        HostImportSpec { name: "sys_sched_yield", interface: "process", effect: "process", params: vec![], result: Type::Unit },
+        HostImportSpec { name: "sys_exit", interface: "process", effect: "process", params: vec![hp("status", Type::I32)], result: Type::Unit },
         HostImportSpec {
             name: "sys_execve",
             interface: "process",
@@ -5166,6 +5201,19 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         },
         HostImportSpec { name: "sys_envp_count", interface: "env", effect: "env", params: vec![], result: Type::I32 },
         HostImportSpec { name: "sys_envp", interface: "env", effect: "env", params: vec![hp("index", Type::I32)], result: Type::Str },
+        HostImportSpec { name: "sys_mmap_shared", interface: "memory", effect: "memory", params: vec![hp("bytes", Type::I64)], result: Type::Ptr },
+        HostImportSpec { name: "sys_mmap_private", interface: "memory", effect: "memory", params: vec![hp("bytes", Type::I64)], result: Type::Ptr },
+        HostImportSpec { name: "sys_mmap_file", interface: "memory", effect: "memory", params: vec![hp("fd", Type::I32), hp("offset", Type::I64), hp("bytes", Type::I64)], result: Type::Ptr },
+        HostImportSpec { name: "sys_memory_str", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::Str },
+        HostImportSpec { name: "sys_str_ptr", interface: "memory", effect: "memory", params: vec![hp("text", Type::Str), hp("offset", Type::I32)], result: Type::Ptr },
+        HostImportSpec { name: "sys_atomic_add", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("delta", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_ptr_write_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("byte", Type::I32)], result: Type::Unit },
+        HostImportSpec { name: "sys_ptr_read_i64", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_ptr_read_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::I32 },
+        HostImportSpec { name: "sys_ptr_write_i64", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("value", Type::I64)], result: Type::Unit },
+        HostImportSpec { name: "sys_ptr_write_str", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("text", Type::Str)], result: Type::Unit },
+        HostImportSpec { name: "sys_ptr_write_str_range", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("text", Type::Str), hp("start", Type::I32), hp("count", Type::I32)], result: Type::Unit },
+        HostImportSpec { name: "sys_write_ptr", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("address", Type::Ptr), hp("offset", Type::I64), hp("count", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_auxv", interface: "env", effect: "env", params: vec![hp("key", Type::I64)], result: Type::I64 },
     ]
 }

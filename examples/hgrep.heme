@@ -1,143 +1,1166 @@
 import "lib/cli";
 
-fn hgrep_contains(haystack: str, needle: str) -> bool {
-  if len(needle) == 0 {
-    true
-  } else {
-    let mut found = false;
-    let mut start = 0;
-    while !found && start + len(needle) <= len(haystack) {
-      let mut offset = 0;
-      let mut same = true;
-      while same && offset < len(needle) {
-        if haystack[start + offset] != needle[offset] {
-          same = false;
-        } else {};
-        offset = offset + 1;
-      }
-      if same {
-        found = true;
-      } else {
-        start = start + 1;
-      };
-    }
-    found
-  }
-}
+# hgrep: a recursive fixed-string grep written in Heme.
+# Modes: default printing, -l, -c, and --files. The search language is
+# intentionally byte-oriented; paths and file contents are Heme byte strings.
 
-fn hgrep_emit_if_match(line: str, needle: str) -> i32 with fs {
-  if hgrep_contains(line, needle) {
-    let write_errno = cli_write_stdout(concat(line, "\n"));
-    if write_errno == 0 { 1 } else { 0 - write_errno }
+fn hgrep_join(dir: str, name: str) -> str {
+  if dir == "/" {
+    concat("/", name)
   } else {
-    0
-  }
-}
-
-fn hgrep_stream(fd: i32, needle: str) -> { errno: i32, matched: bool } with fs {
-  let mut done = false;
-  let mut errno = 0;
-  let mut matched = false;
-  let mut line = "";
-  while !done {
-    let chunk = sys_read(fd, 8192);
-    if chunk.errno != 0 {
-      errno = chunk.errno;
-      done = true;
+    if dir == "." {
+      name
     } else {
-      if len(chunk.data) == 0 {
+      concat(concat(dir, "/"), name)
+    }
+  }
+}
+
+fn hgrep_u16le(data: str, pos: i32) -> i32 {
+  data[pos] + data[pos + 1] * 256
+}
+
+fn hgrep_dirent_name_end(data: str, pos: i32, end: i32) -> i32 {
+  let mut cursor = pos;
+  while cursor < end {
+    if data[cursor] == 0 {
+      return cursor;
+    } else {};
+    cursor = cursor + 1;
+  }
+  end
+}
+
+fn hgrep_match_at(data: str, pos: i32, needle: str) -> bool {
+  let mut offset = 1;
+  let mut same = true;
+  while same && offset < len(needle) {
+    if data[pos + offset] != needle[offset] {
+      same = false;
+    } else {};
+    offset = offset + 1;
+  }
+  same
+}
+
+# First-byte-filtered substring search over the complete byte string.
+# Returns the first index at or after start, or -1.
+fn hgrep_find(data: str, needle: str, start: i32) -> i32 {
+  if len(needle) == 0 {
+    if start <= len(data) { start } else { -1 }
+  } else {
+    let first = needle[0];
+    let mut pos = start;
+    let mut result = -1;
+    let mut done = false;
+    while !done && result < 0 {
+      if pos + len(needle) > len(data) {
         done = true;
       } else {
-        let mut index = 0;
-        let mut segment_start = 0;
-        while index < len(chunk.data) {
-          if chunk.data[index] == 10 {
-            if index > segment_start {
-              line = concat(line, substring(chunk.data, segment_start, index - segment_start));
-            } else {};
-            let emitted = hgrep_emit_if_match(line, needle);
-            if emitted > 0 {
-              matched = true;
-            } else {};
-            if emitted < 0 {
-              errno = 0 - emitted;
-              done = true;
-              break;
-            } else {};
-            line = "";
-            index = index + 1;
-            segment_start = index;
+        let hit = str_find_byte(data, first, pos);
+        if hit < 0 || hit + len(needle) > len(data) {
+          done = true;
+        } else {
+          if len(needle) == 1 || hgrep_match_at(data, hit, needle) {
+            result = hit;
           } else {
-            index = index + 1;
+            pos = hit + 1;
           };
-        }
-        if segment_start < len(chunk.data) {
-          line = concat(line, substring(chunk.data, segment_start, len(chunk.data) - segment_start));
-        } else {};
+        };
       };
-    };
-  }
-  if errno == 0 && len(line) > 0 {
-    let emitted = hgrep_emit_if_match(line, needle);
-    if emitted > 0 {
-      matched = true;
-    } else {};
-    if emitted < 0 {
-      errno = 0 - emitted;
-    } else {};
-  } else {};
-  { errno: errno, matched: matched }
-}
-
-fn hgrep_file(path: str, needle: str) -> { errno: i32, matched: bool } with fs {
-  let fd_result = cli_open_input(path);
-  if sys_is_err(fd_result) {
-    cli_report_error("hgrep", path, sys_errno(fd_result));
-    { errno: sys_errno(fd_result), matched: false }
-  } else {
-    let fd = i32(fd_result);
-    let result = hgrep_stream(fd, needle);
-    cli_close_input(fd);
-    if result.errno != 0 {
-      cli_report_error("hgrep", path, result.errno);
-    } else {};
+    }
     result
   }
 }
 
-fn hgrep_write_usage() -> unit with fs {
+fn hgrep_has_match(data: str, needle: str) -> bool {
+  len(data) > 0 && str_find(data, needle, 0) >= 0
+}
+
+fn hgrep_count_lines(data: str, needle: str) -> i32 {
+  let mut pos = 0;
+  let mut count = 0;
+  let mut done = false;
+  while !done {
+    let hit = str_find(data, needle, pos);
+    if hit < 0 || hit >= len(data) {
+      done = true;
+    } else {
+      count = count + 1;
+      let cursor = str_find_byte(data, 10, hit + len(needle));
+      if cursor < 0 {
+        done = true;
+      } else {
+        pos = cursor + 1;
+      };
+    };
+  }
+  count
+}
+
+fn hgrep_pack_result(errno: i32, matched: bool, count: i32) -> i64 {
+  i64(errno) + (if matched { 4096i64 } else { 0i64 }) + i64(count) * 8192i64
+}
+
+fn hgrep_result_errno(result: i64) -> i32 {
+  i32(result % 4096i64)
+}
+
+fn hgrep_result_matched(result: i64) -> bool {
+  (result / 4096i64) % 2i64 == 1i64
+}
+
+fn hgrep_result_count(result: i64) -> i32 {
+  i32(result / 8192i64)
+}
+
+fn hgrep_write_match_line(buf: ptr, path: str, data: str, hit: i32, prefix: bool, minstart: i32) -> i32 with fs, memory {
+  let mut start = hit;
+  while start > minstart && data[start - 1] != 10 {
+    start = start - 1;
+  }
+  let found_end = str_find_byte(data, 10, hit);
+  let end = if found_end < 0 { len(data) } else { found_end };
+  let linelen = end - start;
+  let needed = linelen + (if prefix { len(path) + 2 } else { 1 });
+  if needed <= hgrep_obuf_capacity() {
+    let errno = hgrep_obuf_reserve(buf, needed);
+    if errno == 0 {
+      let mut e = 0;
+      if prefix {
+        e = hgrep_obuf_str(buf, path);
+        if e == 0 { e = hgrep_obuf_byte(buf, 58); } else {};
+      } else {};
+      if e == 0 { e = hgrep_obuf_str_range(buf, data, start, linelen); } else {};
+      if e == 0 { e = hgrep_obuf_byte(buf, 10); } else {};
+      e
+    } else { errno }
+  } else {
+    let line = substring(data, start, linelen);
+    let text = if prefix { concat(concat(concat(path, ":"), line), "\n") } else { concat(line, "\n") };
+    cli_write_stdout(text)
+  }
+}
+
+fn hgrep_print_matches(buf: ptr, path: str, data: str, needle: str, prefix: bool) -> i64 with fs, memory {
+  let mut pos = 0;
+  let mut errno = 0;
+  let mut matched = false;
+  let mut done = false;
+  while !done {
+    let hit = str_find(data, needle, pos);
+    if hit < 0 || hit >= len(data) {
+      done = true;
+    } else {
+      matched = true;
+      let write_errno = hgrep_write_match_line(buf, path, data, hit, prefix, 0);
+      if write_errno != 0 {
+        errno = write_errno;
+        done = true;
+      } else {
+        let cursor = str_find_byte(data, 10, hit + len(needle));
+        if cursor < 0 {
+          done = true;
+        } else {
+          pos = cursor + 1;
+        };
+      };
+    };
+  }
+  hgrep_pack_result(errno, matched, 0)
+}
+
+fn hgrep_read_stdin() -> str with fs {
+  let mut data = "";
+  let mut done = false;
+  while !done {
+    let chunk = sys_read(0, 65536);
+    if chunk.errno != 0 || len(chunk.data) == 0 {
+      done = true;
+    } else {
+      data = concat(data, chunk.data);
+    };
+  }
+  data
+}
+
+fn hgrep_scan_data(buf: ptr, path: str, data: str, needle: str, prefix: bool, mode: i32) -> i64 with fs, memory {
+  if mode == 1 {
+    let found = hgrep_has_match(data, needle);
+    hgrep_pack_result(0, found, 0)
+  } else {
+    if mode == 2 {
+      let count = hgrep_count_lines(data, needle);
+      hgrep_pack_result(0, count > 0, count)
+    } else {
+      hgrep_print_matches(buf, path, data, needle, prefix)
+    }
+  }
+}
+
+fn hgrep_scan_owned_data(path: str, data: str, needle: str, prefix: bool, mode: i32) -> i64 with fs, memory {
+  let buf = sys_mmap_private(hgrep_obuf_map_size());
+  let result = hgrep_scan_data(buf, path, data, needle, prefix, mode);
+  let flush_errno = hgrep_obuf_flush(buf);
+  if hgrep_result_errno(result) != 0 {
+    cli_report_error("hgrep", path, hgrep_result_errno(result));
+    result
+  } else {
+    if flush_errno == 0 {
+      result
+    } else {
+      cli_report_error("hgrep", path, flush_errno);
+      hgrep_pack_result(flush_errno, hgrep_result_matched(result), hgrep_result_count(result))
+    }
+  }
+}
+
+fn hgrep_scan_file(path: str, needle: str, prefix: bool, mode: i32, checked: bool) -> i64 with fs, memory {
+  if path == "-" {
+    let data = hgrep_read_stdin();
+    hgrep_scan_owned_data(path, data, needle, prefix, mode)
+  } else {
+    let mut valid = checked;
+    let mut open_errno = 0;
+    if !checked {
+      let st = sys_statx(0 - 100, path, 256, 4095);
+      if st.errno != 0 {
+        open_errno = st.errno;
+      } else {
+        valid = (st.mode & 61440) == 32768;
+        if !valid { open_errno = 2; } else {};
+      };
+    } else {};
+    if !valid {
+      cli_report_error("hgrep", path, open_errno);
+      hgrep_pack_result(open_errno, false, 0)
+    } else {
+      let data = read_file(path);
+      hgrep_scan_owned_data(path, data, needle, prefix, mode)
+    }
+  }
+}
+
+fn hgrep_scan_file_at(dirfd: i32, display_path: str, name: str, needle: str, mode: i32, buf: ptr) -> i64 with fs, memory {
+  let data = read_file_at(dirfd, name);
+  hgrep_scan_data(buf, display_path, data, needle, true, mode)
+}
+
+# Linux statx mode bits: type mask 0170000, directory 0040000,
+# regular file 0100000. statx is called with AT_SYMLINK_NOFOLLOW (256),
+# so symlinks are skipped rather than followed, matching rg's default.
+fn hgrep_path_mode(path: str) -> i32 with fs {
+  let st = sys_statx(0 - 100, path, 256, 4095);
+  if st.errno != 0 { 0 } else { st.mode & 61440 }
+}
+
+# Fixed-size per-worker output buffer. Chunks are at most PIPE_BUF bytes and
+# are flushed only at line boundaries, so concurrent worker writes cannot tear
+# ordinary output lines apart on pipes or regular files. Metadata lives in the
+# mapping itself: offset 0 is occupied length, offset 8 is sticky errno, and
+# output bytes start at offset 16.
+fn hgrep_obuf_capacity() -> i32 {
+  4096
+}
+
+fn hgrep_obuf_map_size() -> i64 {
+  4112i64
+}
+
+fn hgrep_obuf_pos(buf: ptr) -> i32 with memory {
+  i32(sys_ptr_read_i64(buf, 0i64) / 1i64)
+}
+
+fn hgrep_obuf_errno(buf: ptr) -> i32 with memory {
+  i32(sys_ptr_read_i64(buf, 8i64) / 1i64)
+}
+
+fn hgrep_obuf_set_errno(buf: ptr, errno: i32) -> unit with memory {
+  sys_ptr_write_i64(buf, 8i64, i64(errno))
+}
+
+fn hgrep_write_ptr_all(fd: i32, buf: ptr, count: i32) -> i32 with fs {
+  let mut offset = 0i64;
+  let mut errno = 0;
+  let total = i64(count);
+  while errno == 0 && offset < total {
+    let written = sys_write_ptr(fd, buf, 16i64 + offset, total - offset);
+    if sys_is_err(written) {
+      errno = sys_errno(written);
+    } else {
+      let n = written;
+      if n <= 0i64 {
+        errno = 5;
+      } else {
+        offset = offset + n;
+      };
+    };
+  }
+  errno
+}
+
+fn hgrep_obuf_flush(buf: ptr) -> i32 with fs, memory {
+  let count64 = sys_ptr_read_i64(buf, 0i64);
+  if count64 == 0i64 {
+    hgrep_obuf_errno(buf)
+  } else {
+    sys_ptr_write_i64(buf, 0i64, 0i64);
+    let errno = hgrep_write_ptr_all(1, buf, i32(count64));
+    if errno != 0 { hgrep_obuf_set_errno(buf, errno); } else {};
+    hgrep_obuf_errno(buf)
+  }
+}
+
+fn hgrep_obuf_reserve(buf: ptr, bytes: i32) -> i32 with fs, memory {
+  let pos = hgrep_obuf_pos(buf);
+  if hgrep_obuf_capacity() - pos < bytes {
+    hgrep_obuf_flush(buf)
+  } else {
+    hgrep_obuf_errno(buf)
+  }
+}
+
+fn hgrep_obuf_byte(buf: ptr, byte: i32) -> i32 with fs, memory {
+  let errno = hgrep_obuf_reserve(buf, 1);
+  if errno == 0 {
+    let pos = hgrep_obuf_pos(buf);
+    sys_ptr_write_byte(buf, 16i64 + i64(pos), byte);
+    sys_ptr_write_i64(buf, 0i64, i64(pos + 1));
+  } else {};
+  errno
+}
+
+fn hgrep_obuf_str(buf: ptr, text: str) -> i32 with fs, memory {
+  let errno = hgrep_obuf_reserve(buf, len(text));
+  if errno == 0 {
+    if len(text) <= hgrep_obuf_capacity() {
+      let pos = hgrep_obuf_pos(buf);
+      sys_ptr_write_str(buf, 16i64 + i64(pos), text);
+      sys_ptr_write_i64(buf, 0i64, i64(pos + len(text)));
+    } else {
+      hgrep_obuf_set_errno(buf, 90);
+    };
+  } else {};
+  errno
+}
+
+fn hgrep_obuf_str_range(buf: ptr, text: str, start: i32, count: i32) -> i32 with fs, memory {
+  let errno = hgrep_obuf_reserve(buf, count);
+  if errno == 0 {
+    let pos = hgrep_obuf_pos(buf);
+    sys_ptr_write_str_range(buf, 16i64 + i64(pos), text, start, count);
+    sys_ptr_write_i64(buf, 0i64, i64(pos + count));
+  } else {};
+  errno
+}
+
+fn hgrep_obuf_file_result(buf: ptr, child: str, result: i64, mode: i32) -> i32 with fs, memory {
+  if mode == 1 {
+    if hgrep_result_matched(result) {
+      let errno = hgrep_obuf_reserve(buf, len(child) + 1);
+      if errno == 0 {
+        let e1 = hgrep_obuf_str(buf, child);
+        if e1 == 0 { hgrep_obuf_byte(buf, 10) } else { e1 }
+      } else { errno }
+    } else { hgrep_obuf_errno(buf) }
+  } else {
+    if mode == 2 {
+      let count = hgrep_result_count(result);
+      if count > 0 {
+        let digits = cli_int_to_string(count);
+        let errno = hgrep_obuf_reserve(buf, len(child) + len(digits) + 2);
+        if errno == 0 {
+          let mut e = hgrep_obuf_str(buf, child);
+          if e == 0 { e = hgrep_obuf_byte(buf, 58); } else {};
+          if e == 0 { e = hgrep_obuf_str(buf, digits); } else {};
+          if e == 0 { e = hgrep_obuf_byte(buf, 10); } else {};
+          e
+        } else { errno }
+      } else { hgrep_obuf_errno(buf) }
+    } else { hgrep_obuf_errno(buf) }
+  }
+}
+
+fn hgrep_process_child(parentfd: i32, path: str, name: str, dtype: i32, needle: str, mode: i32, files_only: bool, buf: ptr, outpos: [mut i32], shared: ptr, dynamic: bool, worker: i32, workers: i32, depth: i32) -> i64 with fs, memory {
+  let child = hgrep_join(path, name);
+  let mut kind = dtype;
+  if dtype == 0 {
+    let st = sys_statx(parentfd, name, 256, 4095);
+    if st.errno != 0 { kind = 0; } else { kind = st.mode & 61440; };
+  } else {
+    if dtype == 4 { kind = 16384; } else { if dtype == 8 { kind = 32768; } else { kind = 0; }; };
+  };
+  if kind == 16384 {
+    let childdir_rc = sys_openat2(parentfd, name, 589824, 0, 0i64);
+    if sys_is_err(childdir_rc) {
+      cli_report_error("hgrep", child, sys_errno(childdir_rc));
+      hgrep_pack_result(sys_errno(childdir_rc), false, 0)
+    } else {
+      let childfd = i32(childdir_rc);
+      let result = hgrep_walk_fd(childfd, child, needle, mode, files_only, buf, outpos, shared, dynamic, if depth >= 1 { 0 } else { worker }, if depth >= 1 { 1 } else { workers }, depth + 1);
+      let _ = sys_close(childfd);
+      result
+    }
+  } else {
+    if kind == 32768 {
+      if files_only {
+        let mut write_errno = hgrep_obuf_reserve(buf, len(child) + 1);
+        if write_errno == 0 { write_errno = hgrep_obuf_str(buf, child); } else {};
+        if write_errno == 0 { write_errno = hgrep_obuf_byte(buf, 10); } else {};
+        hgrep_pack_result(write_errno, false, 0)
+      } else {
+        let result = hgrep_scan_file_at(parentfd, child, name, needle, mode, buf);
+        let write_errno = hgrep_obuf_file_result(buf, child, result, mode);
+        hgrep_pack_result(if hgrep_result_errno(result) != 0 { hgrep_result_errno(result) } else { write_errno }, hgrep_result_matched(result), hgrep_result_count(result))
+      }
+    } else {
+      0i64
+    }
+  }
+}
+
+# Walk an already-open directory fd. File and child-directory opens are
+# relative to that fd, so the kernel does not repeatedly resolve long absolute
+# path prefixes for every file in a deep tree.
+fn hgrep_walk_fd(dirfd: i32, path: str, needle: str, mode: i32, files_only: bool, buf: ptr, outpos: [mut i32], shared: ptr, dynamic: bool, worker: i32, workers: i32, depth: i32) -> i64 with fs, memory {
+  let mut done = false;
+  let mut status = 0;
+  let mut any_match = false;
+  let mut total = 0;
+  let mut entry_index = 0;
+  let mut dir_index = 0i64;
+  let mut next_ticket = 0i64 - 1i64;
+  let use_dynamic = dynamic && depth == 1 && workers > 1;
+  if use_dynamic {
+    next_ticket = sys_atomic_add(shared, 1i64);
+  } else {};
+  while !done {
+    let entries = sys_getdents64(dirfd, 32768);
+    if entries.errno != 0 {
+      status = entries.errno;
+      done = true;
+    } else {
+      if len(entries.data) == 0 {
+        done = true;
+      } else {
+        let mut pos = 0;
+        while pos + 19 <= len(entries.data) {
+          let reclen = hgrep_u16le(entries.data, pos + 16);
+          if reclen < 19 || pos + reclen > len(entries.data) {
+            pos = len(entries.data);
+          } else {
+            let dtype = entries.data[pos + 18];
+            let name_start = pos + 19;
+            let name_end = hgrep_dirent_name_end(entries.data, name_start, pos + reclen);
+            let name = substring(entries.data, name_start, name_end - name_start);
+            if name != "." && name != ".." && name[0] != 46 && (dtype == 4 || dtype == 8 || dtype == 0) {
+              let mut assigned = false;
+              if dtype == 4 {
+                if use_dynamic {
+                  assigned = dir_index == next_ticket;
+                  dir_index = dir_index + 1i64;
+                } else {
+                  assigned = depth < 1 || workers == 1 || entry_index % workers == worker;
+                };
+              } else {
+                assigned = entry_index % workers == worker;
+              };
+              if assigned {
+                let child_result = hgrep_process_child(dirfd, path, name, dtype, needle, mode, files_only, buf, outpos, shared, dynamic, worker, workers, depth);
+                let child_errno = hgrep_result_errno(child_result);
+                if child_errno != 0 { status = child_errno; } else {};
+                if hgrep_result_matched(child_result) { any_match = true; } else {};
+                total = total + hgrep_result_count(child_result);
+                if use_dynamic && dtype == 4 {
+                  next_ticket = sys_atomic_add(shared, 1i64);
+                } else {};
+              } else {};
+              entry_index = entry_index + 1;
+            } else {};
+            pos = pos + reclen;
+          };
+        }
+      };
+    };
+  }
+  hgrep_pack_result(status, any_match, total)
+}
+
+
+# Dynamic depth-one distribution. Every worker first performs the cheap
+# directory-entry scan, handles ordinary files by a deterministic modulo rule,
+# and counts child directories. Workers then claim stable directory indexes
+# from a shared atomic ticket counter and rescan only the directory listing to
+# locate the claimed entry. The expensive recursive file scan happens exactly
+# once for each ticket, independently of worker timing.
+fn hgrep_dynamic_prescan(dirfd: i32, path: str, needle: str, mode: i32, files_only: bool, buf: ptr, outpos: [mut i32], shared: ptr, dynamic: bool, worker: i32, workers: i32, depth: i32) -> i64 with fs, memory {
+  let mut done = false;
+  let mut status = 0;
+  let mut dirs = 0;
+  let mut entry_index = 0;
+  while !done {
+    let entries = sys_getdents64(dirfd, 32768);
+    if entries.errno != 0 {
+      status = entries.errno;
+      done = true;
+    } else {
+      if len(entries.data) == 0 {
+        done = true;
+      } else {
+        let mut pos = 0;
+        while pos + 19 <= len(entries.data) {
+          let reclen = hgrep_u16le(entries.data, pos + 16);
+          if reclen < 19 || pos + reclen > len(entries.data) {
+            pos = len(entries.data);
+          } else {
+            let dtype = entries.data[pos + 18];
+            let name_start = pos + 19;
+            let name_end = hgrep_dirent_name_end(entries.data, name_start, pos + reclen);
+            let name = substring(entries.data, name_start, name_end - name_start);
+            if name != "." && name != ".." && len(name) > 0 && name[0] != 46 && (dtype == 4 || dtype == 8 || dtype == 0) {
+              if dtype == 4 {
+                dirs = dirs + 1;
+              } else {
+                if entry_index % workers == worker {
+                  let child_result = hgrep_process_child(dirfd, path, name, dtype, needle, mode, files_only, buf, outpos, shared, dynamic, worker, workers, depth);
+                  let child_errno = hgrep_result_errno(child_result);
+                  if child_errno != 0 { status = child_errno; } else {};
+                } else {};
+              };
+              entry_index = entry_index + 1;
+            } else {};
+            pos = pos + reclen;
+          };
+        }
+      };
+    };
+  }
+  i64(status) + i64(dirs) * 4096i64
+}
+
+fn hgrep_dynamic_run_ticket(path: str, ticket: i64, needle: str, mode: i32, files_only: bool, buf: ptr, outpos: [mut i32], shared: ptr, dynamic: bool, worker: i32, workers: i32, depth: i32) -> i64 with fs, memory {
+  let dir_rc = sys_openat2(0 - 100, path, 589824, 0, 0i64);
+  if sys_is_err(dir_rc) {
+    hgrep_pack_result(sys_errno(dir_rc), false, 0)
+  } else {
+    let dirfd = i32(dir_rc);
+    let mut done = false;
+    let mut result = 0i64;
+    let mut dir_index = 0i64;
+    while !done {
+      let entries = sys_getdents64(dirfd, 32768);
+      if entries.errno != 0 || len(entries.data) == 0 {
+        done = true;
+      } else {
+        let mut pos = 0;
+        while !done && pos + 19 <= len(entries.data) {
+          let reclen = hgrep_u16le(entries.data, pos + 16);
+          if reclen < 19 || pos + reclen > len(entries.data) {
+            pos = len(entries.data);
+          } else {
+            let dtype = entries.data[pos + 18];
+            let name_start = pos + 19;
+            let name_end = hgrep_dirent_name_end(entries.data, name_start, pos + reclen);
+            let name = substring(entries.data, name_start, name_end - name_start);
+            if name != "." && name != ".." && len(name) > 0 && name[0] != 46 && dtype == 4 {
+              if dir_index == ticket {
+                result = hgrep_process_child(dirfd, path, name, dtype, needle, mode, files_only, buf, outpos, shared, dynamic, worker, workers, depth);
+                done = true;
+              } else {};
+              dir_index = dir_index + 1i64;
+            } else {};
+            pos = pos + reclen;
+          };
+        }
+      };
+    }
+    let _ = sys_close(dirfd);
+    result
+  }
+}
+
+fn hgrep_walk_dynamic(dirfd: i32, path: str, needle: str, mode: i32, files_only: bool, buf: ptr, outpos: [mut i32], shared: ptr, worker: i32, workers: i32, depth: i32) -> i64 with fs, memory {
+  let pre = hgrep_dynamic_prescan(dirfd, path, needle, mode, files_only, buf, outpos, shared, true, worker, workers, depth);
+  let mut status = i32(pre % 4096i64);
+  let dir_count = i32(pre / 4096i64);
+  let mut any_match = false;
+  let mut total = 0;
+  let mut claiming = true;
+  while claiming {
+    let ticket = sys_atomic_add(shared, 1i64);
+    if ticket >= i64(dir_count) {
+      claiming = false;
+    } else {
+      let result = hgrep_dynamic_run_ticket(path, ticket, needle, mode, files_only, buf, outpos, shared, true, worker, workers, depth);
+      let errno = hgrep_result_errno(result);
+      if errno != 0 { status = errno; } else {};
+      if hgrep_result_matched(result) { any_match = true; } else {};
+      total = total + hgrep_result_count(result);
+    };
+  }
+  hgrep_pack_result(status, any_match, total)
+}
+
+fn hgrep_walk(path: str, needle: str, mode: i32, files_only: bool, buf: ptr, outpos: [mut i32], shared: ptr, dynamic: bool, worker: i32, workers: i32, depth: i32) -> i64 with fs, memory {
+  let kind = hgrep_path_mode(path);
+  if kind == 16384 {
+    let dir_rc = sys_openat2(0 - 100, path, 589824, 0, 0i64);
+    if sys_is_err(dir_rc) {
+      cli_report_error("hgrep", path, sys_errno(dir_rc));
+      hgrep_pack_result(sys_errno(dir_rc), false, 0)
+    } else {
+      let dirfd = i32(dir_rc);
+      let use_dynamic = dynamic && depth == 1 && workers > 1;
+      let result = if use_dynamic {
+        hgrep_walk_dynamic(dirfd, path, needle, mode, files_only, buf, outpos, shared, worker, workers, depth)
+      } else {
+        hgrep_walk_fd(dirfd, path, needle, mode, files_only, buf, outpos, shared, dynamic, worker, workers, depth)
+      };
+      let _ = sys_close(dirfd);
+      result
+    }
+  } else {
+    if kind == 32768 {
+      if files_only {
+        let mut write_errno = hgrep_obuf_reserve(buf, len(path) + 1);
+        if write_errno == 0 { write_errno = hgrep_obuf_str(buf, path); } else {};
+        if write_errno == 0 { write_errno = hgrep_obuf_byte(buf, 10); } else {};
+        hgrep_pack_result(write_errno, false, 0)
+      } else {
+        let result = hgrep_scan_file(path, needle, true, mode, false);
+        let write_errno = hgrep_obuf_file_result(buf, path, result, mode);
+        hgrep_pack_result(if hgrep_result_errno(result) != 0 { hgrep_result_errno(result) } else { write_errno }, hgrep_result_matched(result), hgrep_result_count(result))
+      }
+    } else {
+      if path == "-" {
+        hgrep_scan_file(path, needle, false, mode, false)
+      } else {
+        cli_report_error("hgrep", path, 2);
+        hgrep_pack_result(2, false, 0)
+      }
+    }
+  }
+}
+
+fn hgrep_result_exit(result: i64, files_only: bool) -> i32 {
+  if hgrep_result_errno(result) != 0 {
+    2
+  } else {
+    if files_only || hgrep_result_matched(result) { 0 } else { 1 }
+  }
+}
+
+fn hgrep_wait_status_code(status: i32) -> i32 {
+  if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
+}
+
+
+# Returns the number of visible directory entries directly below path, or a
+# large value when the shape is unknown. Dynamic ticket distribution is only
+# used when exactly one such branch exists, so one shared ticket counter has a
+# single unambiguous directory ordering.
+fn hgrep_root_dir_shape(path: str) -> i32 with fs {
+  let dir_rc = sys_openat2(0 - 100, path, 589824, 0, 0i64);
+  if sys_is_err(dir_rc) {
+    9999
+  } else {
+    let dirfd = i32(dir_rc);
+    let mut dirs = 0;
+    let mut unknown = false;
+    let mut done = false;
+    while !done {
+      let entries = sys_getdents64(dirfd, 32768);
+      if entries.errno != 0 || len(entries.data) == 0 {
+        done = true;
+      } else {
+        let mut pos = 0;
+        while pos + 19 <= len(entries.data) {
+          let reclen = hgrep_u16le(entries.data, pos + 16);
+          if reclen < 19 || pos + reclen > len(entries.data) {
+            pos = len(entries.data);
+          } else {
+            let dtype = entries.data[pos + 18];
+            let name_start = pos + 19;
+            let name_end = hgrep_dirent_name_end(entries.data, name_start, pos + reclen);
+            let name = substring(entries.data, name_start, name_end - name_start);
+            if name != "." && name != ".." && len(name) > 0 && name[0] != 46 {
+              if dtype == 4 {
+                dirs = dirs + 1;
+              } else {
+                if dtype == 0 { unknown = true; } else {};
+              };
+            } else {};
+            pos = pos + reclen;
+          };
+        }
+      };
+    }
+    let _ = sys_close(dirfd);
+    if unknown { 9999 } else { dirs }
+  }
+}
+
+# Forked workers walk the same directory tree but scan a disjoint modulo
+# partition of regular files. That keeps work distribution independent of the
+# shape of the top-level directory while requiring no shared-memory work queue.
+fn hgrep_parallel_walk(path: str, needle: str, mode: i32, files_only: bool) -> i32 with fs, memory, process {
+  let buf = sys_mmap_private(hgrep_obuf_map_size());
+  let outpos = array(2, 0);
+  let shared = sys_mmap_shared(4096i64);
+  let dynamic = hgrep_root_dir_shape(path) == 1;
+  let workers = 8;
+  let mut worker = 1;
+  let mut spawn_failed = false;
+  while worker < workers && !spawn_failed {
+    let pid = sys_fork();
+    if sys_is_err(pid) {
+      spawn_failed = true;
+    } else {
+      if pid == 0i64 {
+        let child_result = hgrep_walk(path, needle, mode, files_only, buf, outpos, shared, dynamic, worker, workers, 0);
+        let flush_errno = hgrep_obuf_flush(buf);
+        sys_exit(if hgrep_result_exit(child_result, files_only) == 2 || flush_errno != 0 { 2 } else { hgrep_result_exit(child_result, files_only) });
+      } else {};
+    };
+    worker = worker + 1;
+  }
+  let result = hgrep_walk(path, needle, mode, files_only, buf, outpos, shared, dynamic, 0, workers, 0);
+  let flush_errno = hgrep_obuf_flush(buf);
+  let mut code = hgrep_result_exit(result, files_only);
+  if flush_errno != 0 { code = 2; } else {};
+  let mut waits = 1;
+  while waits < worker {
+    let w = sys_wait4(0 - 1, 0);
+    if w.errno == 0 {
+      let child_code = hgrep_wait_status_code(w.status);
+      if child_code == 2 {
+        code = 2;
+      } else {
+        if code == 1 && child_code == 0 { code = 0; } else {};
+      };
+    } else {};
+    waits = waits + 1;
+  }
+  code
+}
+
+
+
+# Read exactly the requested prefix of a regular file after seeking to start.
+# Regular-file reads are normally one syscall; the loop preserves correctness
+# if the kernel returns a short count.
+fn hgrep_read_range(fd: i32, start: i64, bytes: i32) -> { data: str, errno: i32 } with fs {
+  let seek = sys_lseek(fd, start, 0);
+  if sys_is_err(seek) {
+    { data: "", errno: sys_errno(seek) }
+  } else {
+    let mut data = "";
+    let mut errno = 0;
+    let mut done = false;
+    while !done {
+      if len(data) >= bytes {
+        done = true;
+      } else {
+        let chunk = sys_read(fd, bytes - len(data));
+        if chunk.errno != 0 {
+          errno = chunk.errno;
+          done = true;
+        } else {
+          if len(chunk.data) == 0 {
+            errno = 5;
+            done = true;
+          } else {
+            data = concat(data, chunk.data);
+          };
+        };
+      };
+    }
+    { data: data, errno: errno }
+  }
+}
+
+# Scan the aligned line-owned region [startpos,endpos) inside one large chunk.
+# For ordinary output, workers record compact line-position metadata instead
+# of copying match text. The ordered flush then writes contiguous matching
+# runs directly from the input, avoiding a second copy of large outputs.
+# startpos/endpos are line boundaries, so overlapping worker ownership is
+# exact even for lines that cross the original fixed-size split point.
+fn hgrep_scan_ordered_range(buf: ptr, baseout: i64, capacity: i64, path: str, data: str, needle: str, prefix: bool, mode: i32, startpos: i32, endpos: i32) -> { result: i64, outpos: i64 } with fs, memory {
+  let mut pos = startpos;
+  let mut outpos = baseout;
+  let mut errno = 0;
+  let mut matched = false;
+  let mut count = 0;
+  let mut done = false;
+  while !done {
+    let hit = str_find(data, needle, pos);
+    if hit < 0 || hit >= endpos || hit >= len(data) {
+      done = true;
+    } else {
+      matched = true;
+      count = count + 1;
+      if mode == 0 {
+        let mut start = hit;
+        while start > startpos && data[start - 1] != 10 {
+          start = start - 1;
+        }
+        let found_end = str_find_byte(data, 10, hit);
+        let end = if found_end < 0 { len(data) } else { found_end };
+        let linelen = end - start;
+        if outpos + 8i64 > capacity {
+          errno = 90;
+          done = true;
+        } else {
+          sys_ptr_write_i64(buf, outpos, i64(start) + i64(linelen) * 4294967296i64);
+          outpos = outpos + 8i64;
+        };
+      } else {};
+      if !done {
+        let cursor = str_find_byte(data, 10, hit + len(needle));
+        if cursor < 0 {
+          done = true;
+        } else {
+          pos = cursor + 1;
+        };
+      } else {};
+    };
+  }
+  { result: hgrep_pack_result(errno, matched, count), outpos: outpos }
+}
+
+fn hgrep_write_data_range(fd: i32, data: str, start: i32, count: i32) -> i32 with fs, memory {
+  let address = sys_str_ptr(data, start);
+  let total = i64(count);
+  let mut offset = 0i64;
+  let mut errno = 0;
+  while errno == 0 && offset < total {
+    let written = sys_write_ptr(fd, address, offset, total - offset);
+    if sys_is_err(written) {
+      errno = sys_errno(written);
+    } else {
+      if written <= 0i64 {
+        errno = 5;
+      } else {
+        offset = offset + written;
+      };
+    };
+  }
+  errno
+}
+
+fn hgrep_ordered_flush(fd: i32, buf: ptr, count: i64, worker: i32, shared: ptr, data: str) -> i32 with fs, memory, process {
+  while sys_ptr_read_i64(shared, 8i64) != i64(worker) {
+    sys_sched_yield();
+  }
+  let entries = count / 8i64;
+  let mut index = 0i64;
+  let mut errno = 0;
+  let mut runactive = false;
+  let mut runstart = 0;
+  let mut runend = 0;
+  while errno == 0 && index < entries {
+    let packed = sys_ptr_read_i64(buf, index * 8i64);
+    let linestart = i32(packed % 4294967296i64);
+    let linelen = i32(packed / 4294967296i64);
+    let lineend = linestart + linelen;
+    let hasnewline = lineend < len(data) && data[lineend] == 10;
+    let writeend = if hasnewline { lineend + 1 } else { lineend };
+    if !runactive {
+      runactive = true;
+      runstart = linestart;
+      runend = writeend;
+    } else {
+      if linestart == runend {
+        runend = writeend;
+      } else {
+        errno = hgrep_write_data_range(fd, data, runstart, runend - runstart);
+        runstart = linestart;
+        runend = writeend;
+      };
+    };
+    if errno == 0 && !hasnewline {
+      errno = hgrep_write_data_range(fd, data, runstart, runend - runstart);
+      runactive = false;
+      if errno == 0 {
+        errno = cli_write_all(fd, "\n");
+      } else {};
+    } else {};
+    index = index + 1i64;
+  }
+  if errno == 0 && runactive {
+    errno = hgrep_write_data_range(fd, data, runstart, runend - runstart);
+  } else {};
+  sys_ptr_write_i64(shared, 8i64, i64(worker + 1));
+  errno
+}
+
+fn hgrep_big_boundary(size: i64, worker: i32, workers: i32) -> i64 {
+  let units = i64(workers * 6 - 5);
+  if worker == 0 { 0i64 } else { size * i64(worker * 6 - 5) / units }
+}
+
+fn hgrep_bigfile_worker(path: str, needle: str, mode: i32, prefix: bool, size: i64, worker: i32, workers: i32, buf: ptr, shared: ptr) -> i64 with fs, memory, process {
+  let open_rc = sys_openat2(0 - 100, path, 524288, 0, 0i64);
+  if sys_is_err(open_rc) {
+    hgrep_pack_result(sys_errno(open_rc), false, 0)
+  } else {
+    let fd = i32(open_rc);
+    let start = hgrep_big_boundary(size, worker, workers);
+    let end = hgrep_big_boundary(size, worker + 1, workers);
+    let mut overlap = 65536i64;
+    let mut done_loading = false;
+    let mut data = "";
+    let mut startpos = 0;
+    let mut endpos = 0;
+    let mut errno = 0;
+    let mut prevbyte = 0;
+    while !done_loading {
+      let available = size - start;
+      let wanted64 = if end + overlap > size { available } else { end + overlap - start };
+      let wanted = i32(wanted64);
+      if start >= 4i64 {
+        let mapstart = ((start - 4i64) / 4096i64) * 4096i64;
+        let maplen = i64(wanted) + (start - mapstart);
+        let map = sys_mmap_file(fd, mapstart, maplen);
+        let headerpos = start - 4i64 - mapstart;
+        prevbyte = sys_ptr_read_byte(map, headerpos + 3i64);
+        sys_ptr_write_byte(map, headerpos, wanted % 256);
+        sys_ptr_write_byte(map, headerpos + 1i64, (wanted / 256) % 256);
+        sys_ptr_write_byte(map, headerpos + 2i64, (wanted / 65536) % 256);
+        sys_ptr_write_byte(map, headerpos + 3i64, (wanted / 16777216) % 256);
+        data = sys_memory_str(map, headerpos);
+      } else {
+        let read = hgrep_read_range(fd, start, wanted);
+        if read.errno != 0 {
+          errno = read.errno;
+          done_loading = true;
+        } else {
+          data = read.data;
+        };
+      };
+      if errno == 0 {
+        if worker == 0 {
+          startpos = 0;
+        } else {
+          if prevbyte == 10 {
+            startpos = 0;
+          } else {
+            let first_nl = str_find_byte(data, 10, 0);
+            startpos = if first_nl < 0 { len(data) } else { first_nl + 1 };
+          };
+        };
+        let endrel = i32(end - start);
+        if end >= size {
+          endpos = len(data);
+          done_loading = true;
+        } else {
+          let end_nl = str_find_byte(data, 10, endrel - 1);
+          if end_nl >= 0 {
+            endpos = end_nl + 1;
+            done_loading = true;
+          } else {
+            if len(data) < wanted {
+              endpos = len(data);
+              done_loading = true;
+            } else {
+              if overlap >= size {
+                endpos = len(data);
+                done_loading = true;
+              } else {
+                overlap = overlap * 2i64;
+              };
+            };
+          };
+        };
+      } else {};
+    }
+    let _ = sys_close(fd);
+    if errno != 0 {
+      hgrep_pack_result(errno, false, 0)
+    } else {
+      let region = size + 4096i64;
+      let scan = hgrep_scan_ordered_range(buf, 0i64, region, path, data, needle, prefix, mode, startpos, endpos);
+      let result = scan.result;
+      let flush_errno = if mode == 0 { hgrep_ordered_flush(1, buf, scan.outpos, worker, shared, data) } else { 0 };
+      if hgrep_result_errno(result) != 0 {
+        result
+      } else {
+        if flush_errno == 0 {
+          result
+        } else {
+          hgrep_pack_result(flush_errno, hgrep_result_matched(result), hgrep_result_count(result))
+        }
+      }
+    }
+  }
+}
+
+
+# Parallel large-file scan. Workers independently open the same file, read
+# disjoint byte ranges plus enough overlap to reach line boundaries, and own
+# exactly the lines whose starts fall in their aligned ranges. Worker zero
+# receives a smaller range because its first chunk still uses copying reads;
+# later workers use file mappings directly. Ordered output is streamed in
+# worker order after scanning, using source ranges rather than staged copies.
+fn hgrep_parallel_file(path: str, needle: str, mode: i32, prefix: bool, size: i64) -> i32 with fs, memory, process {
+  let region = size * 8i64 + 4096i64;
+  let buf = sys_mmap_private(region);
+  let shared = sys_mmap_shared(4096i64);
+  let workers = 8;
+  let mut worker = 1;
+  let mut spawn_failed = false;
+  while worker < workers && !spawn_failed {
+    let pid = sys_fork();
+    if sys_is_err(pid) {
+      spawn_failed = true;
+    } else {
+      if pid == 0i64 {
+        let result = hgrep_bigfile_worker(path, needle, mode, prefix, size, worker, workers, buf, shared);
+        let count = hgrep_result_count(result);
+        if count > 0 { let _ = sys_atomic_add(shared, i64(count)); } else {};
+        sys_exit(if hgrep_result_errno(result) != 0 { 2 } else { 0 });
+      } else {};
+    };
+    worker = worker + 1;
+  }
+  let result = hgrep_bigfile_worker(path, needle, mode, prefix, size, 0, workers, buf, shared);
+  let count = hgrep_result_count(result);
+  if count > 0 { let _ = sys_atomic_add(shared, i64(count)); } else {};
+  let mut code = if hgrep_result_errno(result) != 0 { 2 } else { 0 };
+  let mut waits = 1;
+  while waits < worker {
+    let w = sys_wait4(0 - 1, 0);
+    if w.errno == 0 {
+      let child_code = hgrep_wait_status_code(w.status);
+      if child_code == 2 { code = 2; } else {};
+    } else {};
+    waits = waits + 1;
+  }
+  if code == 2 {
+    2
+  } else {
+    let total = sys_ptr_read_i64(shared, 0i64);
+    if mode == 1 {
+      if total > 0i64 {
+        let write_errno = cli_write_stdout(concat(path, "\n"));
+        if write_errno != 0 { 2 } else { 0 }
+      } else { 1 }
+    } else {
+      if mode == 2 {
+        if total > 0i64 {
+          let digits = cli_int_to_string(i32(total));
+          let text = if prefix { concat(concat(path, ":"), digits) } else { digits };
+          let write_errno = cli_write_stdout(concat(text, "\n"));
+          if write_errno != 0 { 2 } else { 0 }
+        } else { 1 }
+      } else {
+        if total > 0i64 { 0 } else { 1 }
+      }
+    }
+  }
+}
+
+fn hgrep_write_single_result(path: str, result: i64, prefix: bool, mode: i32) -> i32 with fs {
+  if mode == 1 {
+    if hgrep_result_matched(result) { cli_write_stdout(concat(path, "\n")) } else { 0 }
+  } else {
+    if mode == 2 {
+      let count = hgrep_result_count(result);
+      if count > 0 {
+        let text = if prefix { concat(concat(path, ":"), cli_int_to_string(count)) } else { cli_int_to_string(count) };
+        cli_write_stdout(concat(text, "\n"))
+      } else { 0 }
+    } else { 0 }
+  }
+}
+
+fn hgrep_usage() -> unit with fs {
   let _ = cli_write_stderr("usage: hgrep FIXED_STRING [FILE...]\n");
 }
 
-fn main() -> i32 with args, fs {
+fn hgrep_usage_files() -> unit with fs {
+  let _ = cli_write_stderr("usage: hgrep --files [PATH...]\n");
+}
+
+fn main() -> i32 with args, fs, memory, process {
   if arg_count() < 2 {
-    hgrep_write_usage();
+    hgrep_usage();
     2
   } else {
-    let needle = arg(1);
-    let mut matched = false;
-    let mut had_error = false;
-    if arg_count() == 2 {
-      let result = hgrep_file("-", needle);
-      matched = result.matched;
-      had_error = result.errno != 0;
-    } else {
-      let mut index = 2;
-      while index < arg_count() {
-        let result = hgrep_file(arg(index), needle);
-        if result.matched {
-          matched = true;
-        } else {};
-        if result.errno != 0 {
-          had_error = true;
-        } else {};
-        index = index + 1;
+    let first = arg(1);
+    if first == "--files" {
+      if arg_count() < 3 {
+        hgrep_parallel_walk(".", "", 3, true)
+      } else {
+        let mut index = 2;
+        let mut status = 0;
+        while index < arg_count() {
+          let code = hgrep_parallel_walk(arg(index), "", 3, true);
+          if code != 0 { status = 2; } else {};
+          index = index + 1;
+        }
+        if status != 0 { 2 } else { 0 }
       }
-    };
-    if had_error {
-      2
     } else {
-      if matched { 0 } else { 1 }
+      let mut mode = 0;
+      let mut pattern_index = 1;
+      if first == "-l" || first == "--files-with-matches" {
+        mode = 1;
+        pattern_index = 2;
+      } else {
+        if first == "-c" || first == "--count" {
+          mode = 2;
+          pattern_index = 2;
+        } else {};
+      };
+      if arg_count() <= pattern_index {
+        hgrep_usage();
+        2
+      } else {
+        let needle = arg(pattern_index);
+        let mut index = pattern_index + 1;
+        let mut status = 0;
+        let mut matched = false;
+        if arg_count() == index {
+          # No path means stdin for the original hgrep interface. A literal "."
+          # argument selects recursive repository search explicitly.
+          let result = hgrep_scan_file("-", needle, false, mode, true);
+          let write_errno = hgrep_write_single_result("-", result, false, mode);
+          matched = hgrep_result_matched(result);
+          status = hgrep_result_errno(result);
+          if write_errno != 0 { status = write_errno; } else {};
+        } else {
+          let multiple = arg_count() - index > 1;
+          while index < arg_count() {
+            let path = arg(index);
+            if path == "." || hgrep_path_mode(path) == 16384 {
+              let code = hgrep_parallel_walk(path, needle, mode, false);
+              if code == 2 { status = 2; } else {};
+              if code == 0 { matched = true; } else {};
+            } else {
+              let st = sys_statx(0 - 100, path, 256, 4095);
+              if st.errno == 0 && (st.mode & 61440) == 32768 && st.size >= 8388608i64 && !multiple {
+                let code = hgrep_parallel_file(path, needle, mode, multiple, st.size);
+                if code == 2 { status = 2; } else {};
+                if code == 0 { matched = true; } else {};
+              } else {
+                let result = hgrep_scan_file(path, needle, multiple, mode, false);
+                let write_errno = hgrep_write_single_result(path, result, multiple, mode);
+                let errno = hgrep_result_errno(result);
+                if errno != 0 { status = errno; } else {};
+                if write_errno != 0 { status = write_errno; } else {};
+                if hgrep_result_matched(result) { matched = true; } else {};
+              };
+            };
+            index = index + 1;
+          };
+        };
+        if status != 0 {
+          2
+        } else {
+          if matched { 0 } else { 1 }
+        }
+      }
     }
   }
 }

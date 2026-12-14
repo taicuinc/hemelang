@@ -305,6 +305,56 @@ fn cli_apps_compile_and_validate_on_direct_native_and_llvm() {
         ),
     );
 
+    // Large explicit files use the parallel mmap scanner. Put matches exactly
+    // on worker split boundaries and at a page-aligned unterminated EOF: these
+    // cover ownership, header placement, and vectorized tail behavior.
+    let big_path = temp_path("hgrep-big-input");
+    let big_size = 8 * 1024 * 1024;
+    let mut big = vec![b'a'; big_size];
+    for worker in 1..8usize {
+        let start = big_size * (worker * 6 - 5) / (8 * 6 - 5);
+        big[start - 1] = b'\n';
+        let marker = format!("needleW{worker}\n");
+        big[start..start + marker.len()].copy_from_slice(marker.as_bytes());
+    }
+    big[big_size - 5] = b'\n';
+    big[big_size - 4..].copy_from_slice(b"zzzz");
+    fs::write(&big_path, &big).unwrap();
+    let big_path_str = big_path.to_string_lossy().to_string();
+    for worker in [1usize, 2, 7] {
+        let needle_text = format!("needleW{worker}");
+        let expected = format!("needleW{worker}\n").into_bytes();
+        assert_case(
+            &hgrep,
+            "hgrep",
+            &[&needle_text, &big_path_str],
+            b"",
+            (0, expected, b"".to_vec()),
+        );
+    }
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["-c", "needle", &big_path_str],
+        b"",
+        (0, b"7\n".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["zzzz", &big_path_str],
+        b"",
+        (0, b"zzzz\n".to_vec(), b"".to_vec()),
+    );
+    assert_case(
+        &hgrep,
+        "hgrep",
+        &["absent-needle", &big_path_str],
+        b"",
+        (1, b"".to_vec(), b"".to_vec()),
+    );
+
+    let _ = fs::remove_file(&big_path);
     let _ = fs::remove_file(&cat_path);
     let _ = fs::remove_file(&cat_extra);
     let _ = fs::remove_file(&wc_path);
