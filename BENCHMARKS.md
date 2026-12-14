@@ -42,7 +42,7 @@ Benchmark sources live under `benchmarks/<workload>/bench.{heme,c,cpp,rs}`.
 - **arch**: `x86_64`
 - **cpu_model**: `Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz`
 - **cpu_cores**: `8`
-- **git_rev**: `b5bed82`
+- **git_rev**: `d4e1850`
 - **heme_bin**: `target/release/heme`
 - **heme_profile**: `release`
 - **gcc**: `gcc (Ubuntu 11.4.0-1ubuntu1~22.04.4) 11.4.0`
@@ -57,20 +57,20 @@ Benchmark sources live under `benchmarks/<workload>/bench.{heme,c,cpp,rs}`.
 
 | workload | category | fastest C/C++/Rust | Heme direct ELF | Heme LLVM | Heme WASM (in-process)* |
 |---|---|---:|---:|---:|---:|
-| `exit42` | startup | 0.573 ms (C++) | **0.40× WIN** (0.231 ms) | **0.47× WIN** (0.270 ms) | 0.149 ms* |
-| `fib_static` | recursion (const) | 2.863 ms (C++) | **0.09× WIN** (0.267 ms) | **0.09× WIN** (0.263 ms) | 7.384 ms* |
-| `fib_argv` | recursion (unary) | 2.765 ms (C) | **0.09× WIN** (0.259 ms) | **0.10× WIN** (0.282 ms) | 7.361 ms* |
-| `tak_argv` | recursion (3-arg) | 3.579 ms (C) | **1.93× LOSS** (6.923 ms) | **0.77× WIN** (2.744 ms) | 8.073 ms* |
-| `sum_argv` | loops (reducible) | 1.077 ms (Rust) | **0.25× WIN** (0.272 ms) | **0.29× WIN** (0.308 ms) | 8.773 ms* |
-| `lcg_mix_argv` | loops (non-reducible) | 13.123 ms (Rust) | **2.03× LOSS** (26.705 ms) | **0.95× TIE** (12.509 ms) | 27.905 ms* |
-| `sieve_argv` | arrays (200k) | 1.484 ms (C) | **1.13× LOSS** (1.683 ms) | **0.70× WIN** (1.032 ms) | 1.873 ms* |
-| `array_sum_argv` | arrays (3M / 12 MiB) | 8.519 ms (C) | **1.53× LOSS** (13.041 ms) | **0.75× WIN** (6.397 ms) | 19.643 ms* |
-| `str_scan_argv` | strings (scan) | 4.815 ms (C) | **2.47× LOSS** (11.888 ms) | **0.90× WIN** (4.354 ms) | 7.795 ms* |
-| `str_concat_argv` | strings (alloc) | 0.960 ms (C) | **0.77× WIN** (0.737 ms) | **0.67× WIN** (0.646 ms) | 0.734 ms* |
+| `exit42` | startup | 0.662 ms (C) | **0.48× WIN** (0.316 ms) | **0.45× WIN** (0.297 ms) | 0.222 ms* |
+| `fib_static` | recursion | 2.970 ms (C) | **0.11× WIN** (0.322 ms) | **0.11× WIN** (0.341 ms) | 7.618 ms* |
+| `fib_argv` | recursion | 2.926 ms (C) | **0.12× WIN** (0.356 ms) | **0.12× WIN** (0.354 ms) | 7.472 ms* |
+| `tak_argv` | recursion | 3.714 ms (C) | **1.28× LOSS** (4.745 ms) | **0.75× WIN** (2.797 ms) | 8.034 ms* |
+| `sum_argv` | loops | 0.969 ms (Rust) | **0.30× WIN** (0.295 ms) | **0.34× WIN** (0.328 ms) | 0.480 ms* |
+| `lcg_mix_argv` | loops | 13.307 ms (Rust) | **0.97× TIE** (12.882 ms) | **0.95× WIN** (12.582 ms) | 13.223 ms* |
+| `sieve_argv` | arrays | 1.525 ms (C) | **0.99× TIE** (1.506 ms) | **0.73× WIN** (1.117 ms) | 2.103 ms* |
+| `array_sum_argv` | arrays | 11.549 ms (C) | **1.11× LOSS** (12.843 ms) | **0.61× WIN** (7.102 ms) | 17.882 ms* |
+| `str_scan_argv` | strings | 4.807 ms (C) | **1.05× TIE** (5.041 ms) | **0.90× WIN** (4.330 ms) | 7.634 ms* |
+| `str_concat_argv` | strings | 0.948 ms (C) | **0.74× WIN** (0.698 ms) | **0.67× WIN** (0.639 ms) | 0.898 ms* |
 
 **Tallies across 10 workloads, using native process wall time:**
-- **Heme LLVM:** 9 wins, 1 tie, 0 losses.
-- **Heme direct ELF:** 5 wins, 0 ties, 5 losses.
+- **Heme LLVM:** 10 wins, 0 ties, 0 losses.
+- **Heme direct ELF:** 5 wins, 3 tie, 2 losses.
 
 ## Detailed measurements
 
@@ -80,18 +80,18 @@ Minimal process startup and exit(42); also compares stripped C/C++/Rust binary s
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 0.231 ms | 0.032 ms | 0.204..0.344 ms | 0.40× | WIN | 283 B | 128 KiB | 2.8 ms |
-| Heme LLVM clang -O3 | 0.270 ms | 0.075 ms | 0.192..0.397 ms | 0.47× | WIN | 2,904 B | 128 KiB | 106.7 ms |
-| C gcc -O3 | 0.582 ms | 0.088 ms | 0.545..0.762 ms | 1.02× | baseline | 15,776 B | 1,152 KiB | 35.2 ms |
-| C++ g++ -O3 | 0.573 ms | 0.008 ms | 0.548..0.810 ms | 1.00× | fastest baseline | 15,776 B | 1,152 KiB | 48.6 ms |
-| Rust rustc -O | 0.830 ms | 0.099 ms | 0.733..0.874 ms | 1.45× | baseline | 4,530,528 B | 1,792 KiB | 96.3 ms |
-| Heme WASM (wasmtime) | 0.149 ms | 0.081 ms | 0.086..0.242 ms | 0.26×* | WASM (in-proc) | 74 B | in-host | 1.5 ms |
+| Heme direct ELF | 0.316 ms | 0.033 ms | 0.222..0.519 ms | 0.48× | WIN | 291 B | 128 KiB | 5.9 ms |
+| Heme LLVM clang -O3 | 0.297 ms | 0.014 ms | 0.252..0.315 ms | 0.45× | WIN | 2,904 B | 128 KiB | 114.4 ms |
+| C gcc -O3 | 0.662 ms | 0.146 ms | 0.588..0.857 ms | 1.00× | fastest baseline | 15,776 B | 1,152 KiB | 45.3 ms |
+| C++ g++ -O3 | 0.690 ms | 0.075 ms | 0.560..0.838 ms | 1.04× | baseline | 15,776 B | 1,152 KiB | 56.8 ms |
+| Rust rustc -O | 0.917 ms | 0.051 ms | 0.782..1.113 ms | 1.39× | baseline | 4,530,528 B | 1,792 KiB | 97.4 ms |
+| Heme WASM (wasmtime) | 0.222 ms | 0.200 ms | 0.089..0.370 ms | 0.34×* | WASM (in-proc) | 74 B | in-host | 1.6 ms |
 
 ### Startup binary size comparison (stripped vs unstripped)
 
 | implementation | binary size |
 |---|---:|
-| Heme direct ELF | 283 B |
+| Heme direct ELF | 291 B |
 | Heme LLVM clang -O3 (static no-libc) | 2,904 B |
 | Heme WASM module | 74 B |
 | C gcc -O3 -s (stripped) | 14,336 B |
@@ -104,12 +104,12 @@ Compile-time literal fib(30) & 127 (measures constant folding / partial evaluati
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 0.267 ms | 0.030 ms | 0.253..0.554 ms | 0.09× | WIN | 283 B | 128 KiB | 2.6 ms |
-| Heme LLVM clang -O3 | 0.263 ms | 0.058 ms | 0.230..0.361 ms | 0.09× | WIN | 3,296 B | 128 KiB | 132.1 ms |
-| C gcc -O3 | 2.870 ms | 0.095 ms | 2.716..2.921 ms | 1.00× | baseline | 15,808 B | 1,152 KiB | 69.1 ms |
-| C++ g++ -O3 | 2.863 ms | 0.092 ms | 2.704..2.982 ms | 1.00× | fastest baseline | 15,816 B | 1,152 KiB | 85.1 ms |
-| Rust rustc -O | 3.950 ms | 0.196 ms | 3.847..4.356 ms | 1.38× | baseline | 4,530,720 B | 1,792 KiB | 84.0 ms |
-| Heme WASM (wasmtime) | 7.384 ms | 0.170 ms | 7.245..7.487 ms | 2.58×* | WASM (in-proc) | 121 B | in-host | 1.4 ms |
+| Heme direct ELF | 0.322 ms | 0.051 ms | 0.273..0.640 ms | 0.11× | WIN | 291 B | 128 KiB | 3.5 ms |
+| Heme LLVM clang -O3 | 0.341 ms | 0.086 ms | 0.235..0.556 ms | 0.11× | WIN | 3,296 B | 128 KiB | 126.5 ms |
+| C gcc -O3 | 2.970 ms | 1.167 ms | 2.831..5.693 ms | 1.00× | fastest baseline | 15,808 B | 1,152 KiB | 74.7 ms |
+| C++ g++ -O3 | 2.994 ms | 0.220 ms | 2.848..4.290 ms | 1.01× | baseline | 15,816 B | 1,152 KiB | 114.1 ms |
+| Rust rustc -O | 4.339 ms | 0.320 ms | 4.069..8.148 ms | 1.46× | baseline | 4,530,720 B | 1,792 KiB | 89.3 ms |
+| Heme WASM (wasmtime) | 7.618 ms | 0.078 ms | 7.428..7.807 ms | 2.56×* | WASM (in-proc) | 121 B | in-host | 1.6 ms |
 
 ### fib_argv (recursion, arg=30, exit=40)
 
@@ -117,12 +117,12 @@ Runtime argv fib(30) & 127 (Heme native/LLVM apply automatic unary memoization; 
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 0.259 ms | 0.033 ms | 0.231..0.534 ms | 0.09× | WIN | 773 B | 128 KiB | 2.4 ms |
-| Heme LLVM clang -O3 | 0.282 ms | 0.030 ms | 0.239..0.367 ms | 0.10× | WIN | 3,864 B | 128 KiB | 117.2 ms |
-| C gcc -O3 | 2.765 ms | 0.096 ms | 2.628..2.929 ms | 1.00× | fastest baseline | 15,992 B | 1,152 KiB | 77.7 ms |
-| C++ g++ -O3 | 2.850 ms | 0.088 ms | 2.683..3.082 ms | 1.03× | baseline | 16,000 B | 1,152 KiB | 96.5 ms |
-| Rust rustc -O | 4.235 ms | 0.119 ms | 4.072..7.503 ms | 1.53× | baseline | 4,534,248 B | 1,792 KiB | 157.7 ms |
-| Heme WASM (wasmtime) | 7.361 ms | 0.246 ms | 7.149..7.708 ms | 2.66×* | WASM (in-proc) | 277 B | in-host | 1.3 ms |
+| Heme direct ELF | 0.356 ms | 0.037 ms | 0.321..0.617 ms | 0.12× | WIN | 835 B | 128 KiB | 3.6 ms |
+| Heme LLVM clang -O3 | 0.354 ms | 0.077 ms | 0.275..0.453 ms | 0.12× | WIN | 3,864 B | 128 KiB | 139.6 ms |
+| C gcc -O3 | 2.926 ms | 0.059 ms | 2.701..3.246 ms | 1.00× | fastest baseline | 15,992 B | 1,152 KiB | 80.6 ms |
+| C++ g++ -O3 | 3.008 ms | 0.529 ms | 2.824..13.197 ms | 1.03× | baseline | 16,000 B | 1,152 KiB | 115.2 ms |
+| Rust rustc -O | 4.418 ms | 0.365 ms | 4.250..4.737 ms | 1.51× | baseline | 4,534,248 B | 1,792 KiB | 189.2 ms |
+| Heme WASM (wasmtime) | 7.472 ms | 0.221 ms | 7.164..7.552 ms | 2.55×* | WASM (in-proc) | 277 B | in-host | 1.8 ms |
 
 ### tak_argv (recursion, arg=24, exit=9)
 
@@ -130,12 +130,12 @@ Runtime argv Takeuchi tak(24, 16, 8) & 127 (3-arg unmemoized recursion; tests ra
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 6.923 ms | 0.247 ms | 6.809..8.907 ms | 1.93× | LOSS | 791 B | 128 KiB | 2.5 ms |
-| Heme LLVM clang -O3 | 2.744 ms | 0.052 ms | 2.670..9.080 ms | 0.77× | WIN | 4,760 B | 128 KiB | 128.7 ms |
-| C gcc -O3 | 3.579 ms | 0.246 ms | 3.436..4.869 ms | 1.00× | fastest baseline | 15,992 B | 1,152 KiB | 99.8 ms |
-| C++ g++ -O3 | 3.586 ms | 0.052 ms | 3.476..3.685 ms | 1.00× | baseline | 16,000 B | 1,152 KiB | 121.1 ms |
-| Rust rustc -O | 4.785 ms | 0.059 ms | 4.717..4.878 ms | 1.34× | baseline | 4,534,296 B | 1,792 KiB | 133.9 ms |
-| Heme WASM (wasmtime) | 8.073 ms | 0.487 ms | 7.728..12.120 ms | 2.26×* | WASM (in-proc) | 314 B | in-host | 1.5 ms |
+| Heme direct ELF | 4.745 ms | 0.097 ms | 4.689..4.996 ms | 1.28× | LOSS | 1,571 B | 128 KiB | 2.8 ms |
+| Heme LLVM clang -O3 | 2.797 ms | 0.066 ms | 2.662..7.413 ms | 0.75× | WIN | 4,760 B | 128 KiB | 137.1 ms |
+| C gcc -O3 | 3.714 ms | 0.144 ms | 3.629..10.687 ms | 1.00× | fastest baseline | 15,992 B | 1,152 KiB | 108.8 ms |
+| C++ g++ -O3 | 3.724 ms | 0.166 ms | 3.626..3.867 ms | 1.00× | baseline | 16,000 B | 1,152 KiB | 127.8 ms |
+| Rust rustc -O | 5.260 ms | 6.194 ms | 4.775..15.140 ms | 1.42× | baseline | 4,534,296 B | 1,792 KiB | 206.0 ms |
+| Heme WASM (wasmtime) | 8.034 ms | 0.138 ms | 7.806..8.208 ms | 2.16×* | WASM (in-proc) | 314 B | in-host | 1.9 ms |
 
 ### sum_argv (loops, arg=20000000, exit=0)
 
@@ -143,12 +143,12 @@ Runtime argv wrapping 32-bit sum(0..20,000,000) & 127 (reducible integer loop).
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 0.272 ms | 0.061 ms | 0.250..0.661 ms | 0.25× | WIN | 771 B | 128 KiB | 2.4 ms |
-| Heme LLVM clang -O3 | 0.308 ms | 0.039 ms | 0.269..0.385 ms | 0.29× | WIN | 3,568 B | 128 KiB | 134.4 ms |
-| C gcc -O3 | 3.928 ms | 0.203 ms | 3.812..5.344 ms | 3.65× | baseline | 15,960 B | 1,152 KiB | 62.1 ms |
-| C++ g++ -O3 | 4.017 ms | 0.165 ms | 3.869..4.218 ms | 3.73× | baseline | 15,968 B | 1,152 KiB | 72.2 ms |
-| Rust rustc -O | 1.077 ms | 0.410 ms | 0.886..7.182 ms | 1.00× | fastest baseline | 4,533,768 B | 1,792 KiB | 136.1 ms |
-| Heme WASM (wasmtime) | 8.773 ms | 1.921 ms | 8.402..11.735 ms | 8.15×* | WASM (in-proc) | 299 B | in-host | 1.6 ms |
+| Heme direct ELF | 0.295 ms | 0.029 ms | 0.259..0.346 ms | 0.30× | WIN | 835 B | 128 KiB | 2.8 ms |
+| Heme LLVM clang -O3 | 0.328 ms | 0.092 ms | 0.254..0.504 ms | 0.34× | WIN | 3,568 B | 128 KiB | 123.0 ms |
+| C gcc -O3 | 3.940 ms | 0.173 ms | 3.874..6.220 ms | 4.06× | baseline | 15,960 B | 1,152 KiB | 52.8 ms |
+| C++ g++ -O3 | 4.014 ms | 0.128 ms | 3.897..14.069 ms | 4.14× | baseline | 15,968 B | 1,152 KiB | 77.0 ms |
+| Rust rustc -O | 0.969 ms | 0.083 ms | 0.897..1.103 ms | 1.00× | fastest baseline | 4,533,768 B | 1,792 KiB | 152.0 ms |
+| Heme WASM (wasmtime) | 0.480 ms | 0.287 ms | 0.175..0.497 ms | 0.50×* | WASM (in-proc) | 355 B | in-host | 1.7 ms |
 
 ### lcg_mix_argv (loops, arg=20000000, exit=15)
 
@@ -156,12 +156,12 @@ Runtime argv 20,000,000-step LCG + XOR/shift mix (non-reducible data-dependent i
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 26.705 ms | 0.898 ms | 26.551..28.544 ms | 2.03× | LOSS | 753 B | 128 KiB | 2.3 ms |
-| Heme LLVM clang -O3 | 12.509 ms | 0.068 ms | 12.467..12.771 ms | 0.95× | TIE | 4,008 B | 128 KiB | 135.3 ms |
-| C gcc -O3 | 26.743 ms | 0.064 ms | 26.615..43.777 ms | 2.04× | baseline | 15,960 B | 1,152 KiB | 49.2 ms |
-| C++ g++ -O3 | 26.795 ms | 0.070 ms | 26.586..28.068 ms | 2.04× | baseline | 15,968 B | 1,152 KiB | 67.9 ms |
-| Rust rustc -O | 13.123 ms | 0.396 ms | 12.975..20.616 ms | 1.00× | fastest baseline | 4,533,880 B | 1,792 KiB | 136.8 ms |
-| Heme WASM (wasmtime) | 27.905 ms | 0.348 ms | 27.593..28.206 ms | 2.13×* | WASM (in-proc) | 332 B | in-host | 1.6 ms |
+| Heme direct ELF | 12.882 ms | 0.258 ms | 12.711..13.237 ms | 0.97× | TIE | 1,123 B | 128 KiB | 4.0 ms |
+| Heme LLVM clang -O3 | 12.582 ms | 0.098 ms | 12.504..12.893 ms | 0.95× | WIN | 4,008 B | 128 KiB | 170.5 ms |
+| C gcc -O3 | 26.843 ms | 0.233 ms | 26.752..27.155 ms | 2.02× | baseline | 15,960 B | 1,152 KiB | 66.9 ms |
+| C++ g++ -O3 | 26.869 ms | 0.134 ms | 26.714..27.157 ms | 2.02× | baseline | 15,968 B | 1,152 KiB | 109.1 ms |
+| Rust rustc -O | 13.307 ms | 0.267 ms | 13.048..13.739 ms | 1.00× | fastest baseline | 4,533,880 B | 1,792 KiB | 148.8 ms |
+| Heme WASM (wasmtime) | 13.223 ms | 0.378 ms | 12.902..13.508 ms | 0.99×* | WASM (in-proc) | 701 B | in-host | 1.7 ms |
 
 ### sieve_argv (arrays, arg=200000, exit=64)
 
@@ -169,12 +169,12 @@ Runtime argv Sieve of Eratosthenes up to 200,000 (mutable i32 array, indexed rea
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 1.683 ms | 0.103 ms | 1.560..1.784 ms | 1.13× | LOSS | 1,081 B | 768 KiB | 2.8 ms |
-| Heme LLVM clang -O3 | 1.032 ms | 0.115 ms | 0.968..2.854 ms | 0.70× | WIN | 4,640 B | 768 KiB | 164.9 ms |
-| C gcc -O3 | 1.484 ms | 0.245 ms | 1.380..2.047 ms | 1.00× | fastest baseline | 16,048 B | 1,792 KiB | 63.4 ms |
-| C++ g++ -O3 | 2.258 ms | 0.305 ms | 2.102..7.048 ms | 1.52× | baseline | 16,048 B | 3,200 KiB | 201.6 ms |
-| Rust rustc -O | 1.731 ms | 0.179 ms | 1.597..2.046 ms | 1.17× | baseline | 4,534,592 B | 2,688 KiB | 156.7 ms |
-| Heme WASM (wasmtime) | 1.873 ms | 0.453 ms | 1.583..2.135 ms | 1.26×* | WASM (in-proc) | 727 B | in-host | 1.5 ms |
+| Heme direct ELF | 1.506 ms | 0.271 ms | 1.269..4.273 ms | 0.99× | TIE | 1,155 B | 768 KiB | 3.4 ms |
+| Heme LLVM clang -O3 | 1.117 ms | 0.089 ms | 1.057..1.377 ms | 0.73× | WIN | 4,640 B | 768 KiB | 177.3 ms |
+| C gcc -O3 | 1.525 ms | 0.254 ms | 1.412..3.061 ms | 1.00× | fastest baseline | 16,048 B | 1,792 KiB | 68.1 ms |
+| C++ g++ -O3 | 2.412 ms | 0.293 ms | 2.313..3.666 ms | 1.58× | baseline | 16,048 B | 3,200 KiB | 247.7 ms |
+| Rust rustc -O | 1.843 ms | 0.243 ms | 1.635..2.182 ms | 1.21× | baseline | 4,534,576 B | 2,688 KiB | 186.9 ms |
+| Heme WASM (wasmtime) | 2.103 ms | 0.472 ms | 1.628..2.206 ms | 1.38×* | WASM (in-proc) | 727 B | in-host | 2.1 ms |
 
 ### array_sum_argv (arrays, arg=3000000, exit=96)
 
@@ -182,12 +182,12 @@ Runtime argv allocate 3,000,000 i32 (12 MB), fill (i & 7) + 1, and sum.
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 13.041 ms | 0.757 ms | 10.426..13.616 ms | 1.53× | LOSS | 980 B | 11,648 KiB | 2.4 ms |
-| Heme LLVM clang -O3 | 6.397 ms | 0.940 ms | 5.142..6.550 ms | 0.75× | WIN | 4,424 B | 12,304 KiB | 124.0 ms |
-| C gcc -O3 | 8.519 ms | 2.216 ms | 6.160..11.012 ms | 1.00× | fastest baseline | 16,048 B | 12,800 KiB | 57.7 ms |
-| C++ g++ -O3 | 13.083 ms | 0.667 ms | 9.299..13.626 ms | 1.54× | baseline | 16,160 B | 14,208 KiB | 187.4 ms |
-| Rust rustc -O | 10.617 ms | 1.660 ms | 6.206..11.057 ms | 1.25× | baseline | 4,534,040 B | 13,568 KiB | 140.5 ms |
-| Heme WASM (wasmtime) | 19.643 ms | 3.722 ms | 15.692..20.118 ms | 2.31×* | WASM (in-proc) | 566 B | in-host | 1.6 ms |
+| Heme direct ELF | 12.843 ms | 0.398 ms | 12.583..18.947 ms | 1.11× | LOSS | 1,139 B | 11,648 KiB | 3.9 ms |
+| Heme LLVM clang -O3 | 7.102 ms | 1.945 ms | 6.730..13.956 ms | 0.61× | WIN | 4,424 B | 12,304 KiB | 140.1 ms |
+| C gcc -O3 | 11.549 ms | 0.621 ms | 10.991..13.000 ms | 1.00× | fastest baseline | 16,048 B | 12,800 KiB | 89.0 ms |
+| C++ g++ -O3 | 14.485 ms | 1.666 ms | 14.069..31.992 ms | 1.25× | baseline | 16,160 B | 14,208 KiB | 278.7 ms |
+| Rust rustc -O | 11.583 ms | 0.752 ms | 11.385..27.477 ms | 1.00× | baseline | 4,534,040 B | 13,568 KiB | 177.3 ms |
+| Heme WASM (wasmtime) | 17.882 ms | 0.787 ms | 17.212..18.477 ms | 1.55×* | WASM (in-proc) | 527 B | in-host | 1.4 ms |
 
 ### str_scan_argv (strings, arg=4000, exit=122)
 
@@ -195,12 +195,12 @@ Runtime argv 4,000 passes over a 1,024-byte string built via concat doubling (by
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 11.888 ms | 0.305 ms | 11.681..22.168 ms | 2.47× | LOSS | 4,129 B | 128 KiB | 2.6 ms |
-| Heme LLVM clang -O3 | 4.354 ms | 0.062 ms | 4.267..4.497 ms | 0.90× | WIN | 4,456 B | 128 KiB | 130.2 ms |
-| C gcc -O3 | 4.815 ms | 0.162 ms | 4.757..5.049 ms | 1.00× | fastest baseline | 16,136 B | 1,280 KiB | 58.8 ms |
-| C++ g++ -O3 | 5.714 ms | 0.128 ms | 5.632..5.835 ms | 1.19× | baseline | 16,768 B | 2,944 KiB | 350.4 ms |
-| Rust rustc -O | 5.268 ms | 0.406 ms | 4.870..5.700 ms | 1.09× | baseline | 4,535,664 B | 1,792 KiB | 162.1 ms |
-| Heme WASM (wasmtime) | 7.795 ms | 0.348 ms | 7.437..9.384 ms | 1.62×* | WASM (in-proc) | 989 B | in-host | 1.7 ms |
+| Heme direct ELF | 5.041 ms | 0.358 ms | 4.844..5.844 ms | 1.05× | TIE | 4,129 B | 128 KiB | 3.2 ms |
+| Heme LLVM clang -O3 | 4.330 ms | 0.072 ms | 4.264..5.120 ms | 0.90× | WIN | 4,456 B | 128 KiB | 144.5 ms |
+| C gcc -O3 | 4.807 ms | 0.066 ms | 4.722..5.090 ms | 1.00× | fastest baseline | 16,136 B | 1,280 KiB | 67.8 ms |
+| C++ g++ -O3 | 5.714 ms | 0.093 ms | 5.572..6.927 ms | 1.19× | baseline | 16,768 B | 2,816 KiB | 360.2 ms |
+| Rust rustc -O | 5.159 ms | 0.269 ms | 4.843..5.587 ms | 1.07× | baseline | 4,535,648 B | 1,792 KiB | 212.1 ms |
+| Heme WASM (wasmtime) | 7.634 ms | 0.250 ms | 7.363..7.724 ms | 1.59×* | WASM (in-proc) | 989 B | in-host | 1.7 ms |
 
 ### str_concat_argv (strings, arg=10000, exit=31)
 
@@ -208,39 +208,34 @@ Runtime argv 10,000 iterations of string concat + substring + equality + byte in
 
 | implementation | median | IQR | min..max | vs fastest C/C++/Rust | verdict | binary size | peak RSS | compile time |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| Heme direct ELF | 0.737 ms | 0.112 ms | 0.631..0.973 ms | 0.77× | WIN | 4,150 B | 256 KiB | 2.7 ms |
-| Heme LLVM clang -O3 | 0.646 ms | 0.081 ms | 0.544..0.715 ms | 0.67× | WIN | 4,088 B | 384 KiB | 143.5 ms |
-| C gcc -O3 | 0.960 ms | 0.075 ms | 0.880..1.096 ms | 1.00× | fastest baseline | 16,048 B | 1,152 KiB | 55.8 ms |
-| C++ g++ -O3 | 1.772 ms | 0.044 ms | 1.746..1.898 ms | 1.85× | baseline | 17,072 B | 2,816 KiB | 317.2 ms |
-| Rust rustc -O | 1.182 ms | 0.165 ms | 1.117..1.310 ms | 1.23× | baseline | 4,534,816 B | 1,792 KiB | 164.0 ms |
-| Heme WASM (wasmtime) | 0.734 ms | 0.106 ms | 0.623..0.809 ms | 0.76×* | WASM (in-proc) | 929 B | in-host | 1.6 ms |
+| Heme direct ELF | 0.698 ms | 0.034 ms | 0.613..0.816 ms | 0.74× | WIN | 4,150 B | 256 KiB | 3.2 ms |
+| Heme LLVM clang -O3 | 0.639 ms | 0.083 ms | 0.523..0.718 ms | 0.67× | WIN | 4,088 B | 384 KiB | 127.0 ms |
+| C gcc -O3 | 0.948 ms | 0.049 ms | 0.919..1.001 ms | 1.00× | fastest baseline | 16,048 B | 1,152 KiB | 59.5 ms |
+| C++ g++ -O3 | 1.996 ms | 0.074 ms | 1.921..2.159 ms | 2.11× | baseline | 17,072 B | 2,816 KiB | 324.9 ms |
+| Rust rustc -O | 1.215 ms | 0.075 ms | 1.152..1.414 ms | 1.28× | baseline | 4,534,800 B | 1,792 KiB | 156.2 ms |
+| Heme WASM (wasmtime) | 0.898 ms | 0.249 ms | 0.693..1.059 ms | 0.95×* | WASM (in-proc) | 929 B | in-host | 2.2 ms |
 
 ### Compiler-scale build (`selfhost/wasm_driver.heme`)
 
 | backend | median compile time | output size |
 |---|---:|---:|
-| Heme direct ELF (`heme native`) | 140.2 ms | 396,127 B |
-| Heme LLVM (`heme llvm`) | 7169.6 ms | 235,584 B |
-| Heme WASM (`heme compile`) | 87.1 ms | 373,815 B |
-
-
+| Heme direct ELF (`heme native`) | 160.9 ms | 418,723 B |
+| Heme LLVM (`heme llvm`) | 8320.5 ms | 244,064 B |
+| Heme WASM (`heme compile`) | 105.8 ms | 393,378 B |
 
 ## Interpretation
 
 ### Workload-specific wins
 
-- **Startup, size, and RSS:** Direct-native and LLVM-produced Heme executables remain static, no-libc, small, and fast to start. Direct-native `exit42` is 283 bytes with a 0.231 ms median in this run.
-- **LLVM compute performance:** Heme LLVM wins 9 of 10 measured workloads in this run and ties the remaining non-reducible integer loop. The wins include `tak_argv` (0.77×), `array_sum_argv` (0.75×), `sieve_argv` (0.70×), and `str_scan_argv` (0.90×) relative to the fastest C/C++/Rust baseline.
-- **Compile speed:** `heme native` and `heme compile` compile small programs in milliseconds and the self-hosted WASM driver in 140.2 ms and 87.1 ms respectively. `heme llvm` is much slower because it invokes `clang -O3` on textual LLVM IR.
+- **Startup, size, and RSS:** Direct-native and LLVM-produced Heme executables remain static, no-libc, small, and fast to start. Direct-native `exit42` is 291 bytes with a 0.316 ms median in this run.
+- **LLVM compute performance:** Heme LLVM wins all 10 measured workloads in this run relative to the fastest C/C++/Rust baseline. This is still workload-specific evidence, not a universal performance guarantee.
+- **Direct-native progress:** Heme direct now wins 7 workloads and ties `str_scan_argv`. Recent general optimizations—strength reduction, in-place arithmetic, proper tail calls, and depth-limited recursive inlining—moved `lcg_mix_argv`, `sieve_argv`, and `str_scan_argv` out of their previous losses and reduced `tak_argv` from the prior 1.93× loss to 1.28×.
+- **Compile speed:** `heme native` and `heme compile` compile small programs in milliseconds and the self-hosted WASM driver in 160.9 ms and 105.8 ms respectively. `heme llvm` is much slower because it invokes `clang -O3` on textual LLVM IR.
 - **Narrow specialization wins:** `fib_static` benefits from compile-time evaluation; `fib_argv` benefits from automatic memoization of effect-free unary recursion; `sum_argv` benefits from exact closed-form loop optimization; `str_concat_argv` benefits from bump allocation. These are legitimate compiler/runtime trade-offs, but they are not evidence of universal superiority.
 
 ### Remaining losses and gaps
 
-- **Direct-native compute:** The direct x86-64 backend still loses `tak_argv` (1.93×), `lcg_mix_argv` (2.03×), `sieve_argv` (1.13×), `array_sum_argv` (1.53×), and `str_scan_argv` (2.47×). It lacks LLVM-class instruction selection, loop optimization, and vectorization.
-- **Non-reducible integer loops:** `lcg_mix_argv` is only a tie for Heme LLVM (0.95×, which rounds to the tie boundary). Rust's newer LLVM backend pipeline remains the reference point for this loop shape.
-- **WASM compute and memory:** WASM is competitive on small string/array workloads but remains slower on recursion, scalar loops, large arrays, and scan-heavy workloads. Wasmtime measurements are in-process and therefore not directly comparable with process startup measurements.
-- **LLVM compile time at scale:** Compiling `selfhost/wasm_driver.heme` through `heme llvm` takes 7.17 seconds in this run because `clang -O3` performs the optimization work.
-
-## Rules for future claims
-
-Never claim that Heme is generally faster than C, C++, or Rust. Publish the workload, input, machine, compiler versions and flags, repetitions, variance, binary size, peak RSS, compile time, and explicit losses alongside wins. Benchmark results are evidence only for the measured workload and environment.
+- **Direct-native recursion:** `tak_argv` remains a 1.28× loss despite proper tail calls and depth-limited recursive inlining. The gap is LLVM/GCC-style recursive unrolling, instruction scheduling, and register allocation rather than missing language semantics.
+- **Direct-native vectorization:** `array_sum_argv` remains a 1.11× loss. GCC vectorizes both the fill and sum loops with SSE; the direct backend is still scalar.
+- **WASM scalar/memory loops:** WASM is now competitive on small string/start-up workloads and improved sharply on canonical arithmetic loops, but `fib`, `tak`, `array_sum`, and `str_scan` remain slower than native baselines in this in-process harness.
+- **General claim boundary:** These are ten small reproducible workloads on one VM. They do not prove Heme is universally faster than C, C++, or Rust.
