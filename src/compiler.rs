@@ -1049,6 +1049,11 @@ impl<'a> TypeChecker<'a> {
             result: Type::Str,
             effects: vec!["args".to_string()],
         });
+        functions.insert("clock_monotonic_ns".to_string(), Signature {
+            params: vec![],
+            result: Type::I64,
+            effects: vec!["clock".to_string()],
+        });
         let mut enums = HashMap::new();
         for declaration in &module.enums {
             if declaration.variants.is_empty() {
@@ -1073,7 +1078,7 @@ impl<'a> TypeChecker<'a> {
         }
         for f in &module.functions {
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "console" | "fs") {
+                if !matches!(effect.as_str(), "args" | "clock" | "console" | "fs") {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -2096,7 +2101,7 @@ impl ConstEvaluator {
                 }
             }
             Expr::Call(name, args) => {
-                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
                     return Err(());
                 }
                 let mut values = Vec::new();
@@ -2324,6 +2329,11 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
             params: vec![Type::I32],
             result: Type::Str,
             effects: vec!["args".to_string()],
+        });
+    out.insert("clock_monotonic_ns".to_string(), Signature {
+            params: vec![],
+            result: Type::I64,
+            effects: vec!["clock".to_string()],
         });
     out
 }
@@ -3604,6 +3614,9 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     }
     if module_uses_function(module, "arg") {
         import_specs.push(("arg", vec![Type::I32], Type::Str));
+    }
+    if module_uses_function(module, "clock_monotonic_ns") {
+        import_specs.push(("clock_monotonic_ns", vec![], Type::I64));
     }
     let imported_functions = import_specs.len();
     let mut function_indices: HashMap<String, usize> = HashMap::new();
