@@ -95,6 +95,29 @@ fn split_lines(content: str) -> [mut str] {
   words
 }
 
+fn sort_words_desc(input: [str]) -> [mut str] {
+  let count = len(input);
+  let mut words = array(count, "");
+  let mut c = 0;
+  while c < count {
+    words[c] = input[c];
+    c = c + 1;
+  }
+  let mut i = 1;
+  while i < count {
+    let key = words[i];
+    let key_len = len(key);
+    let mut j = i;
+    while j > 0 && len(words[j - 1]) < key_len {
+      words[j] = words[j - 1];
+      j = j - 1;
+    }
+    words[j] = key;
+    i = i + 1;
+  }
+  words
+}
+
 fn distances(words: [str]) -> [mut i32] {
   let word_count = len(words);
   let pair_count = (word_count * (word_count - 1)) / 2;
@@ -145,7 +168,7 @@ fn main() -> i32 with args, fs, console {
   } else {
     let passes = parse_i32(arg(1));
     let content = read_file(arg(2));
-    let words = split_lines(content);
+    let words = sort_words_desc(split_lines(content));
     let mut last_sum = 0;
     let mut p = 0;
     while p < passes {
