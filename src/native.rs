@@ -684,6 +684,106 @@ struct FunctionEmitter<'a> {
     temp_counter: usize,
     checked_bounds: HashSet<(String, CheckedIndex)>,
     unchecked_loop_bounds: Vec<(String, BceCandidate)>,
+    inline_body: Option<&'a Expr>,
+    inline_depth_remaining: usize,
+}
+
+fn inline_scalar_type(typ: &Type) -> bool {
+    matches!(typ, Type::I32 | Type::I64 | Type::Bool)
+}
+
+fn simple_inline_block<'x>(block: &'x Block, fn_name: &str) -> Option<&'x Expr> {
+    let expr = single_final_expr(block)?;
+    simple_inline_expr(expr, fn_name).then_some(expr)
+}
+
+fn simple_inline_expr(expr: &Expr, fn_name: &str) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => true,
+        Expr::Unary(_, inner) => simple_inline_expr(inner, fn_name),
+        Expr::Binary(_, left, right) => simple_inline_expr(left, fn_name) && simple_inline_expr(right, fn_name),
+        Expr::Call(name, args) => name == fn_name && args.iter().all(|arg| simple_inline_expr(arg, fn_name)),
+        Expr::If(cond, then_block, else_block) => {
+            simple_inline_expr(cond, fn_name)
+                && simple_inline_block(then_block, fn_name).is_some()
+                && simple_inline_block(else_block, fn_name).is_some()
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct InlineRecursionStats {
+    nodes: usize,
+    non_tail_self_calls: usize,
+}
+
+fn scan_inline_expr(expr: &Expr, fn_name: &str, arity: usize, in_tail: bool, stats: &mut InlineRecursionStats) {
+    stats.nodes += 1;
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner) => scan_inline_expr(inner, fn_name, arity, false, stats),
+        Expr::Binary(_, left, right) => {
+            scan_inline_expr(left, fn_name, arity, false, stats);
+            scan_inline_expr(right, fn_name, arity, false, stats);
+        }
+        Expr::Call(name, args) => {
+            let is_tail_self = in_tail && name == fn_name && args.len() == arity;
+            if name == fn_name && !is_tail_self {
+                stats.non_tail_self_calls += 1;
+            }
+            for arg in args {
+                scan_inline_expr(arg, fn_name, arity, false, stats);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            scan_inline_expr(cond, fn_name, arity, false, stats);
+            scan_inline_block(then_block, fn_name, arity, in_tail, stats);
+            scan_inline_block(else_block, fn_name, arity, in_tail, stats);
+        }
+        _ => {}
+    }
+}
+
+fn scan_inline_block(block: &Block, fn_name: &str, arity: usize, in_tail: bool, stats: &mut InlineRecursionStats) {
+    for stmt in block {
+        match stmt {
+            Stmt::FinalExpr(expr) => scan_inline_expr(expr, fn_name, arity, in_tail, stats),
+            Stmt::Return(expr) => scan_inline_expr(expr, fn_name, arity, true, stats),
+            _ => {}
+        }
+    }
+}
+
+// Small expression-only scalar recurrences are profitable to inline one or two
+// recursive levels in the direct backend. The conservative shape keeps argument
+// substitution capture-free and avoids memory/control-flow constructs whose
+// evaluation or heap lifetimes would be harder to preserve exactly.
+fn recursive_inline_candidate<'x>(f: &'x Function) -> Option<(&'x Expr, usize)> {
+    if f.name == "main"
+        || !f.effects.is_empty()
+        || !inline_scalar_type(&f.return_type)
+        || f.params.iter().any(|param| !inline_scalar_type(&param.typ))
+    {
+        return None;
+    }
+    let body = single_final_expr(&f.body)?;
+    if !simple_inline_expr(body, &f.name) {
+        return None;
+    }
+    let mut stats = InlineRecursionStats::default();
+    scan_inline_block(&f.body, &f.name, f.params.len(), true, &mut stats);
+    if stats.non_tail_self_calls == 0 {
+        return None;
+    }
+    let depth = if stats.nodes <= 30 && stats.non_tail_self_calls <= 3 {
+        2
+    } else if stats.nodes <= 45 && stats.non_tail_self_calls <= 4 {
+        1
+    } else {
+        0
+    };
+    (depth > 0).then_some((body, depth))
 }
 
 #[derive(Clone)]
@@ -828,7 +928,8 @@ impl<'a> FunctionEmitter<'a> {
         enums: &'a HashMap<String, EnumDecl>,
         heap_scoped: bool,
     ) -> Self {
-        let frameless = !heap_scoped && function_can_be_frameless(f);
+        let inline_candidate = if heap_scoped { None } else { recursive_inline_candidate(f) };
+        let frameless = !heap_scoped && inline_candidate.is_none() && function_can_be_frameless(f);
         let plan = analyze_function_vars(f, frameless);
         Self {
             f,
@@ -850,6 +951,8 @@ impl<'a> FunctionEmitter<'a> {
             temp_counter: 0,
             checked_bounds: HashSet::new(),
             unchecked_loop_bounds: Vec::new(),
+            inline_body: inline_candidate.map(|(body, _)| body),
+            inline_depth_remaining: inline_candidate.map(|(_, depth)| depth).unwrap_or(0),
         }
     }
 
@@ -2051,6 +2154,37 @@ impl<'a> FunctionEmitter<'a> {
                 self.checked_bounds.insert((arr_name.clone(), key));
             }
         }
+    }
+
+    // Inline one depth level of a small scalar self-recursive call. Arguments
+    // are evaluated strictly left-to-right into fresh frame slots before the
+    // parameter names are bound in a new scope, preserving evaluation order and
+    // preventing capture. Remaining depth is a per-call recursion budget; once
+    // it reaches zero the ordinary call path below is used.
+    fn encode_inline_self_call(&mut self, args: &[Expr], body: &Expr) -> Result<()> {
+        if args.len() != self.f.params.len() || self.inline_depth_remaining == 0 {
+            return err("invalid recursive inline call shape");
+        }
+        self.inline_depth_remaining -= 1;
+        let mut bindings = Vec::with_capacity(args.len());
+        for (arg, param) in args.iter().zip(self.f.params.iter()) {
+            self.encode_expr(arg)?;
+            let slot = self.alloc_raw_slot();
+            self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true);
+            bindings.push((
+                param.name.clone(),
+                VarInfo {
+                    loc: VarLoc::Slot(slot),
+                    mutable: false,
+                    typ: param.typ.clone(),
+                },
+            ));
+        }
+        self.scopes.push(bindings.into_iter().collect());
+        let result = self.encode_expr(body);
+        self.scopes.pop();
+        self.inline_depth_remaining += 1;
+        result
     }
 
     fn emit_tail_call_frame_teardown(&mut self) {
@@ -6008,6 +6142,11 @@ impl<'a> FunctionEmitter<'a> {
                     self.encode_expr(&args[0])?;
                     self.emit_print_console();
                     return Ok(());
+                }
+                if name == &self.f.name && self.inline_depth_remaining > 0 {
+                    if let Some(body) = self.inline_body {
+                        return self.encode_inline_self_call(args, body);
+                    }
                 }
                 self.encode_call_arguments(args)?;
                 self.emit(b"\xe8");
