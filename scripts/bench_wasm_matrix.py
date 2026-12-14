@@ -210,8 +210,11 @@ def main() -> None:
         raise SystemExit("build heme first: cargo build --release")
     if not WASM_HOST.exists():
         print("building rust wasmtime host...", file=sys.stderr)
-        sh(["cargo", "build", "--release"], capture=False, check=True) if False else None
-        r = subprocess.run(["cargo", "build", "--release"], cwd=WASM_HOST.parent, capture_output=True)
+        r = subprocess.run(
+            ["cargo", "build", "--release"],
+            cwd=BENCH_DIR / "wasm_host",
+            capture_output=True,
+        )
         if r.returncode != 0:
             raise SystemExit("failed to build wasm_host: " + r.stderr.decode()[-500:])
 
