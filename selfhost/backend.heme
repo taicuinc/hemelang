@@ -1126,11 +1126,11 @@ fn emit_match_arms(input: { buf: { data: [mut i32], len: i32 }, arms: [mut Match
 }
 
 fn emit_arg_count_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [139, 4, 37, 0, 0, 80, 0])
+  emit_bytes(buf, [139, 4, 37, 0, 0, 0, 1])
 }
 
 fn emit_arg_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [72, 139, 4, 37, 8, 0, 80, 0, 72, 139, 52, 248, 72, 137, 247, 49, 192, 72, 199, 193, 255, 255, 255, 255, 242, 174, 72, 137, 202, 72, 247, 210, 72, 255, 202, 73, 137, 240, 73, 137, 209, 76, 141, 82, 5, 76, 137, 248, 77, 1, 215, 68, 137, 8, 73, 137, 196, 72, 141, 120, 4, 76, 137, 198, 68, 137, 201, 243, 164, 198, 7, 0, 76, 137, 224])
+  emit_bytes(buf, [72, 139, 4, 37, 8, 0, 0, 1, 72, 139, 52, 248, 72, 137, 247, 49, 192, 72, 199, 193, 255, 255, 255, 255, 242, 174, 72, 137, 202, 72, 247, 210, 72, 255, 202, 73, 137, 240, 73, 137, 209, 76, 141, 82, 5, 76, 137, 248, 77, 1, 215, 68, 137, 8, 73, 137, 196, 72, 141, 120, 4, 76, 137, 198, 68, 137, 201, 243, 164, 198, 7, 0, 76, 137, 224])
 }
 
 fn emit_print_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
@@ -1557,8 +1557,8 @@ fn emit_elf_header() -> { data: [mut i32], len: i32 } {
   out = push_le64_low(out, 4096);
   out = buf_push(out, 65);
   out = buf_push(out, 191);
-  out = push_le32(out, 5308432);
-  out = emit_bytes(out, [139, 4, 36, 137, 4, 37, 0, 0, 80, 0, 72, 141, 68, 36, 8, 72, 137, 4, 37, 8, 0, 80, 0]);
+  out = push_le32(out, 16842768);
+  out = emit_bytes(out, [139, 4, 36, 137, 4, 37, 0, 0, 0, 1, 72, 141, 68, 36, 8, 72, 137, 4, 37, 8, 0, 0, 1]);
   push_le32(buf_push(out, 233), 0)
 }
 
@@ -1952,7 +1952,7 @@ fn stmt_list_has_return(body: [mut StmtNode], index: i32) -> bool {
       StmtNode::SIndexAssign(x) => { if expr_has_return(x.target) || expr_has_return(x.index) || expr_has_return(x.value) { true } else { stmt_list_has_return(body, index + 1) } }
       StmtNode::SReturn(x) => { true }
       StmtNode::SWhile(x) => {
-        if stmt_list_has_return(x.body, 0) { true } else { stmt_list_has_return(body, index + 1) }
+        if expr_has_return(x.cond) || stmt_list_has_return(x.body, 0) { true } else { stmt_list_has_return(body, index + 1) }
       }
       StmtNode::SBreak => { stmt_list_has_return(body, index + 1) }
       StmtNode::SContinue => { stmt_list_has_return(body, index + 1) }
@@ -1965,7 +1965,9 @@ fn memo_probe_patch(buf: { data: [mut i32], len: i32 }, patch: i32, target: i32)
 }
 
 fn emit_memo_probe(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { data: [mut i32], len: i32 } {
-  let hashed = emit_bytes(buf, [72, 137, 248, 37, 255, 3, 0, 0, 193, 224, 5, 186, 16, 0, 80, 0, 72, 1, 194, 131, 58, 0]);
+  let hash_salt = (function_id * 4099) & 1023;
+  let salted = push_le32(emit_bytes(buf, [72, 137, 248, 5]), hash_salt);
+  let hashed = emit_bytes(salted, [37, 255, 3, 0, 0, 193, 224, 5, 186, 16, 0, 0, 1, 72, 1, 194, 131, 58, 0]);
   let empty_jump = emit2(hashed, 15, 132);
   let empty_patch = buf_len(empty_jump);
   let empty_space = push_le32(empty_jump, 0);
@@ -1981,17 +1983,15 @@ fn emit_memo_probe(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { da
   let hit = emit4(function_space, 72, 139, 66, 24);
   let hit_done = emit2(hit, 201, 195);
   let miss_target = buf_len(hit_done);
-  let saved = emit2(hit_done, 65, 86);
-  let slot_saved = emit3(saved, 73, 137, 214);
-  let invalidated = emit_bytes(slot_saved, [65, 199, 6, 0, 0, 0, 0, 73, 137, 126, 8, 65, 199, 70, 16]);
-  let ready = push_le32(invalidated, function_id);
+  let ready = emit_bytes(hit_done, [65, 86, 87, 73, 137, 214]);
   let patched_empty = memo_probe_patch(ready, empty_patch, miss_target);
   let patched_collision = memo_probe_patch(patched_empty, collision_patch, miss_target);
   memo_probe_patch(patched_collision, function_patch, miss_target)
 }
 
-fn emit_memo_epilogue(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
-  emit_bytes(buf, [73, 137, 70, 24, 65, 199, 6, 1, 0, 0, 0, 65, 94])
+fn emit_memo_epilogue(buf: { data: [mut i32], len: i32 }, function_id: i32) -> { data: [mut i32], len: i32 } {
+  let tagged = push_le32(emit_bytes(buf, [90, 73, 137, 86, 8, 65, 199, 70, 16]), function_id);
+  emit_bytes(tagged, [73, 137, 70, 24, 65, 199, 6, 1, 0, 0, 0, 65, 94])
 }
 
 fn param_is_i32(param: ParamNode) -> bool {
@@ -2050,7 +2050,7 @@ fn emit_function(buf: { data: [mut i32], len: i32 }, node: FunctionNode, fns: Ba
                 if done.has_final {
                   let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
                   let frame_done = buf_patch32(done.buf, frame_pos, frame_size);
-                  let memo_done = if memoized { emit_memo_epilogue(frame_done) } else { frame_done };
+                  let memo_done = if memoized { emit_memo_epilogue(frame_done, target.position) } else { frame_done };
                   let body_done = emit2(memo_done, 201, 195);
                   let patch_pos = target.position + 1;
                   function_emit_ok(buf_patch32(body_done, patch_pos, start - (patch_pos + 4)), fns)
