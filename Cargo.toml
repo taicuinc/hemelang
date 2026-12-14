@@ -12,3 +12,4 @@ wasm-encoder = "0.264.0"
 wasmi = "1.1.0"
 wasmparser = "0.264.0"
 wit-parser = "0.264.0"
+wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "std", "component-model", "anyhow"] }

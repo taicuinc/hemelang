@@ -4469,7 +4469,41 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     compile_wasm_with_target(module, WasmTarget::Wasm32)
 }
 
+pub(crate) struct WasmMemoryLayout {
+    pub heap_start: u32,
+    pub initial_pages: u64,
+}
+
+pub(crate) fn wasm_memory_layout(module: &ModuleAst, target: WasmTarget) -> WasmMemoryLayout {
+    let strings = collect_string_literals(module);
+    let mut next_string_offset = 16u32;
+    for value in strings {
+        next_string_offset = (next_string_offset + 3) & !3;
+        next_string_offset += 4 + value.len() as u32 + 1;
+    }
+    let heap_start = if target.is_wasm64() {
+        (next_string_offset + 7) & !7
+    } else {
+        (next_string_offset + 3) & !3
+    };
+    WasmMemoryLayout {
+        heap_start,
+        initial_pages: ((heap_start as u64 + 65535) / 65536).max(1),
+    }
+}
+
 pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Result<Vec<u8>> {
+    compile_wasm_impl(module, target, false)
+}
+
+pub(crate) fn compile_wasm_importing_runtime_with_target(
+    module: &ModuleAst,
+    target: WasmTarget,
+) -> Result<Vec<u8>> {
+    compile_wasm_impl(module, target, true)
+}
+
+fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memory: bool) -> Result<Vec<u8>> {
     let import_specs = host_imports_used(module)
         .into_iter()
         .map(|spec| (
@@ -4522,16 +4556,31 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     }
 
     let types_section = section(1, vec_bytes(&type_entries));
-    let import_section = if import_specs.is_empty() {
+    let mut imports = import_specs.iter().map(|(name, params, result)| {
+        let mut import = name_bytes("env");
+        import.extend(name_bytes(name));
+        import.push(0);
+        import.extend(uleb(type_map[&(params.clone(), result.clone())] as u64));
+        import
+    }).collect::<Vec<_>>();
+    if import_runtime_memory {
+        let mut memory_import = name_bytes("runtime");
+        memory_import.extend(name_bytes("memory"));
+        memory_import.push(0x02);
+        memory_import.push(target.memory_limits_flag());
+        memory_import.extend(uleb(wasm_memory_layout(module, target).initial_pages));
+        imports.push(memory_import);
+
+        let mut heap_import = name_bytes("runtime");
+        heap_import.extend(name_bytes("__heme_heap"));
+        heap_import.push(0x03);
+        heap_import.push(target.ptr_valtype());
+        heap_import.push(0x01);
+        imports.push(heap_import);
+    }
+    let import_section = if imports.is_empty() {
         None
     } else {
-        let imports = import_specs.iter().map(|(name, params, result)| {
-            let mut import = name_bytes("env");
-            import.extend(name_bytes(name));
-            import.push(0);
-            import.extend(uleb(type_map[&(params.clone(), result.clone())] as u64));
-            import
-        }).collect::<Vec<_>>();
         Some(section(2, vec_bytes(&imports)))
     };
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
@@ -4548,16 +4597,23 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     heap_global.extend(sleb(heap_start as i64));
     heap_global.push(0x0b);
     let global_section = section(6, vec_bytes(&[heap_global]));
+    let memory_and_global_sections = if import_runtime_memory {
+        None
+    } else {
+        Some((memory_section, global_section))
+    };
     let mut exports = module.functions.iter().enumerate().map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
         out.extend(uleb((index + imported_functions) as u64));
         out
     }).collect::<Vec<_>>();
-    let mut memory_export = name_bytes("memory");
-    memory_export.push(0x02);
-    memory_export.extend(uleb(0));
-    exports.push(memory_export);
+    if !import_runtime_memory {
+        let mut memory_export = name_bytes("memory");
+        memory_export.push(0x02);
+        memory_export.extend(uleb(0));
+        exports.push(memory_export);
+    }
     let export_section = section(7, vec_bytes(&exports));
     let enums = enum_map(module);
     let codes = module.functions.iter().map(|f| {
@@ -4584,8 +4640,10 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
         out.extend(import_section);
     }
     out.extend(function_section);
-    out.extend(memory_section);
-    out.extend(global_section);
+    if let Some((memory_section, global_section)) = memory_and_global_sections {
+        out.extend(memory_section);
+        out.extend(global_section);
+    }
     out.extend(export_section);
     out.extend(code_section);
     out.extend(data_section);
