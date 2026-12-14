@@ -2660,6 +2660,7 @@ fn run_wasm_main(wasm: &[u8]) -> WasmRun {
     linker.func_wrap("env", "write_file", |_: i32, _: i32| {}).unwrap();
     linker.func_wrap("env", "arg_count", || -> i32 { 0 }).unwrap();
     linker.func_wrap("env", "arg", |_: i32| -> i32 { 0 }).unwrap();
+    linker.func_wrap("env", "clock_monotonic_ns", || -> i64 { 1_000_000_000 }).unwrap();
     let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
     let main = instance.get_func(&store, "main").unwrap();
     let result_ty = main.ty(&store).results()[0];
@@ -2788,9 +2789,11 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     assert_eq!(run_executable(&native).code(), Some(42));
 
     fs::write(&input, "fn main() -> i32 { let r = { v: 2 }; r.v }\n").unwrap();
-    let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"));
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(run_wasm_main(&tir), WasmRun::Value(2));
     fs::write(&input, "fn main() -> i32 { true }\n").unwrap();
     let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -2949,18 +2952,20 @@ fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
         programs.push(program);
     }
 
-    // Tuples, records, enums and `match` are still rejected explicitly.
+    // W3: tuples, records, enums, `match`, and arrays of records now compile and run.
     let input = temp_path("tir-wasm-data-input.heme");
-    let unsupported = [
-        "fn main() -> i32 { let r = { v: 2 }; r.v }\n",
-        "fn main() -> i32 { let xs = [{ v: 2 }]; len(xs) }\n",
-        "enum E { A, B }\nfn main() -> i32 { match E::A { E::A => { 1 } E::B => { 2 } } }\n",
+    let w3_cases = [
+        ("fn main() -> i32 { let r = { v: 2 }; r.v }\n", 2),
+        ("fn main() -> i32 { let xs = [{ v: 2 }]; len(xs) }\n", 1),
+        ("enum E { A, B }\nfn main() -> i32 { match E::A { E::A => { 1 } E::B => { 2 } } }\n", 1),
     ];
-    for source in unsupported {
+    for (source, expected) in w3_cases {
         fs::write(&input, source).unwrap();
-        let output = Command::new(&tir_stage).arg(&input).arg(&tir_out).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{source}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"), "{source}");
+        let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{source}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap();
+        assert_eq!(run_wasm_main(&tir), WasmRun::Value(expected), "{source}");
     }
     // A module whose only memory operation is a store through a slice parameter.
     fs::write(&input, "fn set(xs: [mut i32]) -> unit { let mut ys = xs; ys[0] = 1; }\nfn main() -> i32 { 3 }\n").unwrap();
@@ -2969,9 +2974,14 @@ fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
     let tir = fs::read(&tir_out).unwrap();
     wasmparser::Validator::new().validate_all(&tir).unwrap();
     assert_eq!(run_wasm_main(&tir), WasmRun::Value(3));
-    let output = Command::new(&tir_stage).arg("examples/typed-arrays.heme").arg(&tir_out).output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"));
+    let typed_arrays = PathBuf::from("examples/typed-arrays.heme");
+    let status = Command::new(&tir_stage).arg(&typed_arrays).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    let boot = compile_wasm(&load_module(&typed_arrays).unwrap()).unwrap();
+    assert_eq!(run_wasm_main(&tir), run_wasm_main(&boot));
+    programs.push(typed_arrays);
 
     // The Heme-written compiler builds a TIR-WASM driver that emits the same bytes.
     let stage1 = temp_path("tir-wasm-data-stage1");
@@ -2989,6 +2999,294 @@ fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
 
     for path in [&tir_stage, &old_stage, &tir_out, &old_out, &native, &input, &stage1, &stage1_tir] {
         let _ = fs::remove_file(path);
+    }
+}
+
+struct WasmHostState {
+    args: Vec<String>,
+    files: std::collections::HashMap<String, String>,
+    printed: Vec<String>,
+    clock_ns: i64,
+    host_cursor: usize,
+}
+
+fn read_heme_str_from_memory(mem: &[u8], ptr: i32) -> String {
+    let base = ptr as usize;
+    let len = u32::from_le_bytes(mem[base..base + 4].try_into().unwrap()) as usize;
+    String::from_utf8(mem[base + 4..base + 4 + len].to_vec()).unwrap()
+}
+
+fn write_heme_str_to_memory(caller: &mut wasmi::Caller<'_, WasmHostState>, text: &str) -> i32 {
+    let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+    let bytes = text.as_bytes();
+    let needed = (4 + bytes.len() + 1 + 7) & !7;
+    if caller.data().host_cursor == 0 {
+        let old_pages = mem.grow(&mut *caller, 1).unwrap() as usize;
+        caller.data_mut().host_cursor = old_pages * 65536;
+    }
+    let cur = caller.data().host_cursor;
+    let end = cur + needed;
+    let current_bytes = mem.size(&*caller) as usize * 65536;
+    if end > current_bytes {
+        let extra_pages = ((end - current_bytes) + 65535) / 65536;
+        mem.grow(&mut *caller, extra_pages as u64).unwrap();
+    }
+    caller.data_mut().host_cursor = end;
+    let data = mem.data_mut(caller);
+    data[cur..cur + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    data[cur + 4..cur + 4 + bytes.len()].copy_from_slice(bytes);
+    data[cur + 4 + bytes.len()] = 0;
+    cur as i32
+}
+
+fn run_wasm_with_host(
+    wasm: &[u8],
+    args: &[&str],
+    initial_files: &[(&str, &str)],
+    clock_ns: i64,
+) -> (WasmRun, Vec<String>, std::collections::HashMap<String, String>) {
+    use wasmi::{Caller, Engine, Linker, Module, Store, Val};
+    let engine = Engine::default();
+    let module = Module::new(&engine, wasm).unwrap();
+    let state = WasmHostState {
+        args: args.iter().map(|s| s.to_string()).collect(),
+        files: initial_files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        printed: Vec::new(),
+        clock_ns,
+        host_cursor: 0,
+    };
+    let mut store = Store::new(&engine, state);
+    let mut linker = Linker::<WasmHostState>::new(&engine);
+    linker
+        .func_wrap("env", "print", |mut caller: Caller<'_, WasmHostState>, ptr: i32| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let text = read_heme_str_from_memory(mem.data(&caller), ptr);
+            caller.data_mut().printed.push(text);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "read_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i32| -> i32 {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let path = read_heme_str_from_memory(mem.data(&caller), path_ptr);
+            let content = caller.data().files.get(&path).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &content)
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "write_file", |mut caller: Caller<'_, WasmHostState>, path_ptr: i32, body_ptr: i32| {
+            let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+            let data = mem.data(&caller);
+            let path = read_heme_str_from_memory(data, path_ptr);
+            let body = read_heme_str_from_memory(data, body_ptr);
+            caller.data_mut().files.insert(path, body);
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg_count", |caller: Caller<'_, WasmHostState>| -> i32 {
+            caller.data().args.len() as i32
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "arg", |mut caller: Caller<'_, WasmHostState>, index: i32| -> i32 {
+            let text = caller.data().args.get(index as usize).cloned().unwrap_or_default();
+            write_heme_str_to_memory(&mut caller, &text)
+        })
+        .unwrap();
+    linker
+        .func_wrap("env", "clock_monotonic_ns", |caller: Caller<'_, WasmHostState>| -> i64 {
+            caller.data().clock_ns
+        })
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let main = instance.get_func(&store, "main").unwrap();
+    let result_ty = main.ty(&store).results()[0];
+    let mut results = [Val::default(result_ty)];
+    let run = match main.call(&mut store, &[], &mut results) {
+        Ok(()) => match results[0] {
+            Val::I32(v) => WasmRun::Value(v as i64),
+            Val::I64(v) => WasmRun::Value(v),
+            ref other => panic!("unexpected main result {other:?}"),
+        },
+        Err(_) => WasmRun::Trap,
+    };
+    let final_state = store.into_data();
+    (run, final_state.printed, final_state.files)
+}
+
+#[test]
+fn tir_wasm_w3_composites_enums_match_and_clock_parity() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm-w3-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    let tir_out = temp_path("tir-wasm-w3.wasm");
+    let input = temp_path("tir-wasm-w3-input.heme");
+
+    for name in ["tuples", "records", "variants", "typed-arrays"] {
+        let program = PathBuf::from(format!("examples/{name}.heme"));
+        let status = Command::new(&tir_stage).arg(&program).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{name}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let boot = compile_wasm(&load_module(&program).unwrap()).unwrap();
+        wasmparser::Validator::new().validate_all(&boot).unwrap();
+        assert_eq!(run_wasm_main(&tir), run_wasm_main(&boot), "{name}: TIR-WASM vs bootstrap WASM");
+    }
+
+    let cases: &[(&str, &str, i64)] = &[
+        (
+            "recursive-enum-tree",
+            "enum Tree { Leaf(i32), Node({ left: Tree, right: Tree }) }\n\
+             fn sum(t: Tree) -> i32 {\n\
+               match t {\n\
+                 Tree::Leaf(v) => { v }\n\
+                 Tree::Node(n) => { sum(n.left) + sum(n.right) }\n\
+               }\n\
+             }\n\
+             fn main() -> i32 { sum(Tree::Node({ left: Tree::Leaf(10), right: Tree::Node({ left: Tree::Leaf(20), right: Tree::Leaf(12) }) })) }\n",
+            42,
+        ),
+        (
+            "nested-record-tuple-enum",
+            "enum Val { Empty, Pair((i64, { a: i32, b: i64 })) }\n\
+             fn eval(v: Val) -> i64 {\n\
+               match v {\n\
+                 Val::Empty => { i64(0) }\n\
+                 Val::Pair(p) => { p.0 + i64(p.1.a) + p.1.b }\n\
+               }\n\
+             }\n\
+             fn main() -> i64 { eval(Val::Pair(tuple(i64(100), { b: i64(20), a: 3 }))) }\n",
+            123,
+        ),
+        (
+            "record-source-eval-order",
+            "fn bump(xs: [mut i32], v: i32) -> i32 { let mut a = xs; a[0] = a[0] * 10 + v; a[0] }\n\
+             fn main() -> i32 { let log = array(1, 0); let r = { z: bump(log, 1), a: bump(log, 2) }; r.z * 100 + r.a }\n",
+            112,
+        ),
+        (
+            "diverging-match-in-loop",
+            "enum Step { Keep(i32), Stop }\n\
+             fn main() -> i32 {\n\
+               let mut total = 0;\n\
+               let mut i = 0;\n\
+               while i < 5 {\n\
+                 let s = if i == 3 { Step::Stop } else { Step::Keep(i + 10) };\n\
+                 let add = match s { Step::Keep(n) => { n } Step::Stop => { break; } };\n\
+                 total = total + add;\n\
+                 i = i + 1;\n\
+               }\n\
+               total\n\
+             }\n",
+            33,
+        ),
+        (
+            "clock-monotonic-ns",
+            "fn main() -> i64 with clock { clock_monotonic_ns() }\n",
+            1_000_000_000,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        fs::write(&input, source).unwrap();
+        let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+        assert_eq!(status.code(), Some(0), "{label}");
+        let tir = fs::read(&tir_out).unwrap();
+        wasmparser::Validator::new().validate_all(&tir).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let boot = compile_source_wasm(source).unwrap();
+        wasmparser::Validator::new().validate_all(&boot).unwrap();
+        assert_eq!(run_wasm_main(&boot), WasmRun::Value(*expected), "{label}: bootstrap");
+        assert_eq!(run_wasm_main(&tir), WasmRun::Value(*expected), "{label}: TIR-WASM");
+    }
+
+    for path in [&tir_stage, &tir_out, &input] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn wasm32_real_host_syscalls_execute_end_to_end() {
+    let source = "fn main() -> i64 with console, fs, args, clock {\n\
+      let n = arg_count();\n\
+      let src_path = arg(0);\n\
+      let dst_path = arg(1);\n\
+      let body = read_file(src_path);\n\
+      let out = concat(body, \":ok\");\n\
+      write_file(dst_path, out);\n\
+      print(out);\n\
+      clock_monotonic_ns() + i64(n) + i64(len(out))\n\
+    }\n";
+
+    let boot = compile_source_wasm(source).unwrap();
+    wasmparser::Validator::new().validate_all(&boot).unwrap();
+
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    let tir_stage = temp_path("tir-wasm-host-stage");
+    let input = temp_path("tir-wasm-host-input.heme");
+    let tir_out = temp_path("tir-wasm-host.wasm");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    fs::write(&input, source).unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(wasm_import_count(&tir), 6);
+
+    for (label, wasm) in [("bootstrap", &boot), ("tir-wasm", &tir)] {
+        let (run, printed, files) = run_wasm_with_host(
+            wasm,
+            &["in.txt", "out.txt"],
+            &[("in.txt", "heme")],
+            5_000_000_000,
+        );
+        assert_eq!(run, WasmRun::Value(5_000_000_000 + 2 + 7), "{label}: return value");
+        assert_eq!(printed, vec!["heme:ok".to_string()], "{label}: console output");
+        assert_eq!(files.get("out.txt").map(String::as_str), Some("heme:ok"), "{label}: written file");
+    }
+
+    for path in [&tir_stage, &input, &tir_out] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn wasm32_par_map_sequential_semantics() {
+    let cases: &[(&str, &str, i64)] = &[
+        (
+            "par-map-i32-captured",
+            "fn main() -> i32 {\n\
+               let scale = 3;\n\
+               let xs = par_map i in 1..6 { i * scale + 1 };\n\
+               let mut sum = 0;\n\
+               let mut j = 0;\n\
+               while j < len(xs) { sum = sum + xs[j]; j = j + 1; }\n\
+               sum\n\
+             }\n",
+            50,
+        ),
+        (
+            "par-map-i64-and-empty",
+            "fn main() -> i64 {\n\
+               let empty = par_map i in 5..2 { i64(i) };\n\
+               let xs = par_map i in 0..4 { i64(i) * i64(10) };\n\
+               i64(len(empty)) + xs[0] + xs[1] + xs[2] + xs[3]\n\
+             }\n",
+            60,
+        ),
+        (
+            "par-map-composite-records",
+            "fn main() -> i32 {\n\
+               let rs = par_map i in 1..4 { { a: i, b: i * i } };\n\
+               rs[0].a + rs[0].b + rs[1].a + rs[1].b + rs[2].a + rs[2].b\n\
+             }\n",
+            20,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        let wasm = compile_source_wasm(source).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(run_wasm_main(&wasm), WasmRun::Value(*expected), "{label}");
     }
 }
 

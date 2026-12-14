@@ -247,23 +247,89 @@ impl Type {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmTarget {
+    Wasm32,
+    Wasm64,
+}
+
+impl WasmTarget {
+    pub fn ptr_bytes(self) -> u32 {
+        match self {
+            Self::Wasm32 => 4,
+            Self::Wasm64 => 8,
+        }
+    }
+
+    pub fn ptr_valtype(self) -> u8 {
+        match self {
+            Self::Wasm32 => 0x7f,
+            Self::Wasm64 => 0x7e,
+        }
+    }
+
+    pub fn memory_limits_flag(self) -> u8 {
+        match self {
+            Self::Wasm32 => 0x00,
+            Self::Wasm64 => 0x04,
+        }
+    }
+
+    pub fn is_wasm64(self) -> bool {
+        matches!(self, Self::Wasm64)
+    }
+}
+
+pub fn type_is_pointer(typ: &Type) -> bool {
+    matches!(
+        peel_borrow(typ),
+        Type::Str
+            | Type::Array(_, _)
+            | Type::Slice(_)
+            | Type::MutSlice(_)
+            | Type::Tuple(_)
+            | Type::Record(_)
+            | Type::Enum(_)
+    )
+}
+
+pub fn type_width_for(typ: &Type, ptr_bytes: u32) -> u32 {
+    match peel_borrow(typ) {
+        Type::I64 => 8,
+        t if type_is_pointer(t) => ptr_bytes,
+        _ => 4,
+    }
+}
+
 pub fn type_width(typ: &Type) -> u32 {
-    if *peel_borrow(typ) == Type::I64 { 8 } else { 4 }
+    type_width_for(typ, 4)
+}
+
+pub fn record_layout_for(fields: &[(String, Type)], ptr_bytes: u32) -> (Vec<u32>, u32) {
+    let types = fields.iter().map(|(_, typ)| typ.clone()).collect::<Vec<_>>();
+    tuple_layout_for(&types, ptr_bytes)
 }
 
 pub fn record_layout(fields: &[(String, Type)]) -> (Vec<u32>, u32) {
-    let types = fields.iter().map(|(_, typ)| typ.clone()).collect::<Vec<_>>();
-    tuple_layout(&types)
+    record_layout_for(fields, 4)
 }
 
-pub fn tuple_layout(types: &[Type]) -> (Vec<u32>, u32) {
+pub fn tuple_layout_for(types: &[Type], ptr_bytes: u32) -> (Vec<u32>, u32) {
     let mut offset = 4u32;
     let mut offsets = Vec::new();
     for typ in types {
+        let width = type_width_for(typ, ptr_bytes);
+        if ptr_bytes == 8 && width == 8 {
+            offset = (offset + 7) & !7;
+        }
         offsets.push(offset);
-        offset += type_width(typ);
+        offset += width;
     }
     (offsets, offset)
+}
+
+pub fn tuple_layout(types: &[Type]) -> (Vec<u32>, u32) {
+    tuple_layout_for(types, 4)
 }
 
 #[derive(Clone, Debug)]
@@ -2719,6 +2785,7 @@ fn section(id: u8, payload: Vec<u8>) -> Vec<u8> {
 }
 
 struct WasmFunctionCompiler<'a> {
+    target: WasmTarget,
     signatures: &'a HashMap<String, Signature>,
     function_indices: &'a HashMap<String, usize>,
     string_offsets: &'a HashMap<String, u32>,
@@ -2728,16 +2795,17 @@ struct WasmFunctionCompiler<'a> {
     structured_depth: usize,
     loop_bases: Vec<usize>,
     free_temps: Vec<usize>,
+    free_ptr_temps: Vec<usize>,
 }
 
 impl<'a> WasmFunctionCompiler<'a> {
-    fn new(f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>, string_offsets: &'a HashMap<String, u32>, enums: &'a HashMap<String, EnumDecl>) -> Self {
+    fn new(target: WasmTarget, f: &Function, signatures: &'a HashMap<String, Signature>, function_indices: &'a HashMap<String, usize>, string_offsets: &'a HashMap<String, u32>, enums: &'a HashMap<String, EnumDecl>) -> Self {
         let locals = f.params.iter().map(|p| p.typ.clone()).collect::<Vec<_>>();
         let mut root = HashMap::new();
         for (index, p) in f.params.iter().enumerate() {
             root.insert(p.name.clone(), (index, p.typ.clone(), false));
         }
-        Self { signatures, function_indices, string_offsets, enums, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new() }
+        Self { target, signatures, function_indices, string_offsets, enums, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new(), free_ptr_temps: Vec::new() }
     }
 
     fn alloc_temp(&mut self) -> usize {
@@ -2749,6 +2817,35 @@ impl<'a> WasmFunctionCompiler<'a> {
 
     fn release_temp(&mut self, index: usize) {
         self.free_temps.push(index);
+    }
+
+    fn alloc_ptr_temp(&mut self) -> usize {
+        if let Some(index) = self.free_ptr_temps.pop() { return index; }
+        let index = self.locals.len();
+        self.locals.push(if self.target.is_wasm64() { Type::I64 } else { Type::I32 });
+        index
+    }
+
+    fn release_ptr_temp(&mut self, index: usize) {
+        self.free_ptr_temps.push(index);
+    }
+
+    fn ptr_const(&self, value: u64) -> Vec<u8> {
+        let mut out = vec![if self.target.is_wasm64() { 0x42 } else { 0x41 }];
+        out.extend(sleb(value as i64));
+        out
+    }
+
+    fn ptr_add_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x7c } else { 0x6a }
+    }
+
+    fn ptr_mul_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x7e } else { 0x6c }
+    }
+
+    fn ptr_lt_u_op(&self) -> u8 {
+        if self.target.is_wasm64() { 0x55 } else { 0x49 }
     }
 
     fn alloc_typed_temp(&mut self, typ: &Type) -> usize {
@@ -4022,27 +4119,39 @@ fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
     }
 }
 
-fn wasm_valtype(typ: &Type) -> u8 {
+fn wasm_valtype_for(typ: &Type, target: WasmTarget) -> u8 {
     match peel_borrow(typ) {
         Type::I64 => 0x7e,
+        t if type_is_pointer(t) => target.ptr_valtype(),
         _ => 0x7f,
     }
 }
 
-fn wasm_type_entry(params: &[Type], result: Type) -> Vec<u8> {
+fn wasm_valtype(typ: &Type) -> u8 {
+    wasm_valtype_for(typ, WasmTarget::Wasm32)
+}
+
+fn wasm_type_entry_for(params: &[Type], result: Type, target: WasmTarget) -> Vec<u8> {
     let mut entry = vec![0x60];
     entry.extend(uleb(params.len() as u64));
-    for param in params { entry.push(wasm_valtype(param)); }
+    for param in params { entry.push(wasm_valtype_for(param, target)); }
     if result == Type::Unit {
         entry.extend(uleb(0));
     } else {
         entry.extend(uleb(1));
-        entry.push(wasm_valtype(&result));
+        entry.push(wasm_valtype_for(&result, target));
     }
     entry
 }
 
 pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
+    compile_wasm_with_target(module, WasmTarget::Wasm32)
+}
+
+pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Result<Vec<u8>> {
+    if target.is_wasm64() {
+        return err("wasm64 target is implemented in the follow-on memory64 branch");
+    }
     let mut import_specs: Vec<(&str, Vec<Type>, Type)> = Vec::new();
     if module_uses_function(module, "print") {
         import_specs.push(("print", vec![Type::Str], Type::Unit));
@@ -4092,7 +4201,7 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
         if !type_map.contains_key(&key) {
             let index = type_entries.len();
             type_map.insert(key.clone(), index);
-            type_entries.push(wasm_type_entry(&key.0, key.1.clone()));
+            type_entries.push(wasm_type_entry_for(&key.0, key.1.clone(), target));
         }
     }
     for f in &module.functions {
@@ -4100,7 +4209,7 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
         if !type_map.contains_key(&key) {
             let index = type_entries.len();
             type_map.insert(key.clone(), index);
-            type_entries.push(wasm_type_entry(&key.0, key.1.clone()));
+            type_entries.push(wasm_type_entry_for(&key.0, key.1.clone(), target));
         }
         type_indices.push(type_map[&key]);
     }
@@ -4121,23 +4230,27 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
     let function_section = section(3, vec_bytes(&type_indices.iter().map(|i| uleb(*i as u64)).collect::<Vec<_>>()));
     let heap_start = (next_string_offset + 3) & !3;
     let initial_pages = ((heap_start as u64 + 65535) / 65536).max(1);
-    let mut memory_limits = vec![0x00];
+    let mut memory_limits = vec![target.memory_limits_flag()];
     memory_limits.extend(uleb(initial_pages));
     let memory_section = section(5, vec_bytes(&[memory_limits]));
-    let mut heap_global = vec![0x7f, 0x01, 0x41];
+    let mut heap_global = vec![target.ptr_valtype(), 0x01, if target.is_wasm64() { 0x42 } else { 0x41 }];
     heap_global.extend(sleb(heap_start as i64));
     heap_global.push(0x0b);
     let global_section = section(6, vec_bytes(&[heap_global]));
-    let exports = module.functions.iter().enumerate().map(|(index, f)| {
+    let mut exports = module.functions.iter().enumerate().map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
         out.extend(uleb((index + imported_functions) as u64));
         out
     }).collect::<Vec<_>>();
+    let mut memory_export = name_bytes("memory");
+    memory_export.push(0x02);
+    memory_export.extend(uleb(0));
+    exports.push(memory_export);
     let export_section = section(7, vec_bytes(&exports));
     let enums = enum_map(module);
     let codes = module.functions.iter().map(|f| {
-        WasmFunctionCompiler::new(f, &sigs, &function_indices, &string_offsets, &enums).finish(f)
+        WasmFunctionCompiler::new(target, f, &sigs, &function_indices, &string_offsets, &enums).finish(f)
     }).collect::<Vec<_>>();
     let code_section = section(10, vec_bytes(&codes));
     let data_entries = string_data.iter().map(|(offset, bytes)| {
@@ -4169,9 +4282,13 @@ pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
 }
 
 pub fn compile_source_wasm(source: &str) -> Result<Vec<u8>> {
+    compile_source_wasm_with_target(source, WasmTarget::Wasm32)
+}
+
+pub fn compile_source_wasm_with_target(source: &str, target: WasmTarget) -> Result<Vec<u8>> {
     let module = parse(source)?;
     typecheck(&module)?;
-    compile_wasm(&module)
+    compile_wasm_with_target(&module, target)
 }
 
 fn json_quote(value: &str) -> String {
