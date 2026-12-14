@@ -63,8 +63,33 @@ fn buf_finish(buf: { data: [mut i32], len: i32 }) -> str {
   bytepack(exact)
 }
 
+fn align_up_4k(value: i32) -> i32 {
+  ((value + 4095) / 4096) * 4096
+}
+
+fn push_phdr(buf: { data: [mut i32], len: i32 }, spec: { p_type: i32, p_flags: i32, p_offset: i32, p_vaddr: i32, p_filesz: i32, p_memsz: i32, p_align: i32 }) -> { data: [mut i32], len: i32 } {
+  let mut out = push_le32(buf, spec.p_type);
+  out = push_le32(out, spec.p_flags);
+  out = push_le64_low(out, spec.p_offset);
+  out = push_le64_low(out, spec.p_vaddr);
+  out = push_le64_low(out, spec.p_vaddr);
+  out = push_le64_low(out, spec.p_filesz);
+  out = push_le64_low(out, spec.p_memsz);
+  push_le64_low(out, spec.p_align)
+}
+
+fn buf_append_buf(dst: { data: [mut i32], len: i32 }, src: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: i32 } {
+  let mut out = dst;
+  let mut i = 0;
+  while i < src.len {
+    out = buf_push(out, src.data[i]);
+    i = i + 1;
+  }
+  out
+}
+
 fn emit_exit_i32(value: i32) -> str {
-  let mut out = buf_new(160);
+  let mut out = buf_new(256);
 
   out = buf_push(out, 127);
   out = buf_push(out, 69);
@@ -85,25 +110,19 @@ fn emit_exit_i32(value: i32) -> str {
   out = push_le16(out, 2);
   out = push_le16(out, 62);
   out = push_le32(out, 1);
-  out = push_le64_low(out, 4194424);
+  out = push_le64_low(out, 4194480);
   out = push_le64_low(out, 64);
   out = push_le64_low(out, 0);
   out = push_le32(out, 0);
   out = push_le16(out, 64);
   out = push_le16(out, 56);
-  out = push_le16(out, 1);
+  out = push_le16(out, 2);
   out = push_le16(out, 0);
   out = push_le16(out, 0);
   out = push_le16(out, 0);
 
-  out = push_le32(out, 1);
-  out = push_le32(out, 7);
-  out = push_le64_low(out, 0);
-  out = push_le64_low(out, 4194304);
-  out = push_le64_low(out, 4194304);
-  out = push_le64_low(out, 134);
-  out = push_le64_low(out, 134);
-  out = push_le64_low(out, 4096);
+  out = push_phdr(out, { p_type: 1, p_flags: 5, p_offset: 0, p_vaddr: 4194304, p_filesz: 190, p_memsz: 190, p_align: 4096 });
+  out = push_phdr(out, { p_type: 1685382481, p_flags: 6, p_offset: 0, p_vaddr: 0, p_filesz: 0, p_memsz: 0, p_align: 16 });
 
   out = buf_push(out, 184);
   out = push_le32(out, value);
@@ -161,7 +180,8 @@ fn stmt_as_final_int(stmt: StmtNode) -> IntExprResult {
 
 enum BackendEnv {
   BEmpty,
-  BCons({ name: str, slot: i32, aux: i32, typ: TypeNode, parent: BackendEnv })
+  BCons({ name: str, slot: i32, aux: i32, typ: TypeNode, parent: BackendEnv }),
+  BStr({ value: str, addr: i32, parent: BackendEnv })
 }
 
 enum SlotResult {
@@ -191,6 +211,21 @@ fn backend_env_lookup(env: BackendEnv, name: str) -> SlotResult {
         backend_env_lookup(x.parent, name)
       }
     }
+    BackendEnv::BStr(s) => { backend_env_lookup(s.parent, name) }
+  }
+}
+
+fn string_env_lookup(env: BackendEnv, value: str) -> SlotResult {
+  match env {
+    BackendEnv::BEmpty => { SlotResult::SlotMissing }
+    BackendEnv::BCons(x) => { string_env_lookup(x.parent, value) }
+    BackendEnv::BStr(s) => {
+      if s.value == value {
+        SlotResult::SlotFound(s.addr)
+      } else {
+        string_env_lookup(s.parent, value)
+      }
+    }
   }
 }
 
@@ -213,6 +248,7 @@ fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
         function_env_lookup(x.parent, name)
       }
     }
+    BackendEnv::BStr(s) => { function_env_lookup(s.parent, name) }
   }
 }
 
@@ -520,6 +556,7 @@ fn backend_env_type(env: BackendEnv, name: str) -> i32 {
         backend_env_type(x.parent, name)
       }
     }
+    BackendEnv::BStr(s) => { backend_env_type(s.parent, name) }
   }
 }
 
@@ -556,6 +593,7 @@ fn backend_env_exact_type(env: BackendEnv, name: str) -> ExactTypeResult {
         backend_env_exact_type(x.parent, name)
       }
     }
+    BackendEnv::BStr(s) => { backend_env_exact_type(s.parent, name) }
   }
 }
 
@@ -1160,7 +1198,12 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
         EmitResult::EmitOk(emit_mov_i32(buf, 0))
       }
     }
-    ExprNode::EString(x) => { EmitResult::EmitOk(emit_string_literal(buf, x)) }
+    ExprNode::EString(x) => {
+      match string_env_lookup(fns, x) {
+        SlotResult::SlotFound(addr) => { EmitResult::EmitOk(emit_mov_i32(buf, addr)) }
+        SlotResult::SlotMissing => { EmitResult::EmitOk(emit_string_literal(buf, x)) }
+      }
+    }
     ExprNode::EVar(x) => {
       match backend_env_lookup(env, x) {
         SlotResult::SlotMissing => { emit_error("backend unknown variable") }
@@ -1515,7 +1558,143 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
 }
 
 
-fn emit_elf_header() -> { data: [mut i32], len: i32 } {
+fn add_rodata_string(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, value: str) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+  match string_env_lookup(state.env, value) {
+    SlotResult::SlotFound(addr) => { state }
+    SlotResult::SlotMissing => {
+      let mut r = state.rodata;
+      while buf_len(r) % 4 != 0 {
+        r = buf_push(r, 0);
+      }
+      let addr = 14680064 + buf_len(r);
+      r = push_le32(r, len(value));
+      let mut i = 0;
+      while i < len(value) {
+        r = buf_push(r, value[i]);
+        i = i + 1;
+      }
+      r = buf_push(r, 0);
+      { rodata: r, env: BackendEnv::BStr({ value: value, addr: addr, parent: state.env }) }
+    }
+  }
+}
+
+fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, expr: ExprNode) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+  match expr {
+    ExprNode::EInt(x) => { state }
+    ExprNode::EI64(x) => { state }
+    ExprNode::EBool(x) => { state }
+    ExprNode::EString(x) => { add_rodata_string(state, x) }
+    ExprNode::EVar(x) => { state }
+    ExprNode::EUnary(x) => { collect_rodata_expr(state, x.expr) }
+    ExprNode::EBinary(x) => { collect_rodata_expr(collect_rodata_expr(state, x.left), x.right) }
+    ExprNode::ECall(x) => {
+      let mut out = state;
+      let mut i = 0;
+      while i < len(x.args) {
+        out = collect_rodata_expr(out, x.args[i]);
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EIf(x) => {
+      let cond_state = collect_rodata_expr(state, x.cond);
+      let then_state = collect_rodata_stmts(cond_state, x.then_body);
+      collect_rodata_stmts(then_state, x.else_body)
+    }
+    ExprNode::EArray(xs) => {
+      let mut out = state;
+      let mut i = 0;
+      while i < len(xs) {
+        out = collect_rodata_expr(out, xs[i]);
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EIndex(x) => { collect_rodata_expr(collect_rodata_expr(state, x.target), x.index) }
+    ExprNode::ETupleIndex(x) => { collect_rodata_expr(state, x.target) }
+    ExprNode::ERecord(xs) => {
+      let mut out = state;
+      let mut i = 0;
+      while i < len(xs) {
+        match xs[i] {
+          RecordFieldNode::RecordField(f) => {
+            out = collect_rodata_expr(out, f.value);
+          }
+        };
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EField(x) => { collect_rodata_expr(state, x.target) }
+    ExprNode::EEnumConstruct(x) => {
+      if x.has_payload { collect_rodata_expr(state, x.payload) } else { state }
+    }
+    ExprNode::EMatch(x) => {
+      let mut out = collect_rodata_expr(state, x.scrutinee);
+      let mut i = 0;
+      while i < len(x.arms) {
+        match x.arms[i] {
+          MatchArmNode::Arm(a) => {
+            out = collect_rodata_stmts(out, a.body);
+          }
+        };
+        i = i + 1;
+      }
+      out
+    }
+    ExprNode::EComptime(x) => { collect_rodata_stmts(state, x.body) }
+  }
+}
+
+fn collect_rodata_stmt(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, stmt: StmtNode) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+  match stmt {
+    StmtNode::SLet(x) => { collect_rodata_expr(state, x.value) }
+    StmtNode::SExpr(x) => { collect_rodata_expr(state, x) }
+    StmtNode::SFinal(x) => { collect_rodata_expr(state, x) }
+    StmtNode::SAssign(x) => { collect_rodata_expr(state, x.value) }
+    StmtNode::SIndexAssign(x) => {
+      let t = collect_rodata_expr(state, x.target);
+      let idx = collect_rodata_expr(t, x.index);
+      collect_rodata_expr(idx, x.value)
+    }
+    StmtNode::SReturn(x) => { collect_rodata_expr(state, x) }
+    StmtNode::SWhile(x) => {
+      let c = collect_rodata_expr(state, x.cond);
+      collect_rodata_stmts(c, x.body)
+    }
+    StmtNode::SBreak => { state }
+    StmtNode::SContinue => { state }
+  }
+}
+
+fn collect_rodata_stmts(state: { rodata: { data: [mut i32], len: i32 }, env: BackendEnv }, body: [mut StmtNode]) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+  let mut out = state;
+  let mut i = 0;
+  while i < len(body) {
+    out = collect_rodata_stmt(out, body[i]);
+    i = i + 1;
+  }
+  out
+}
+
+fn collect_module_rodata(functions: [mut FunctionNode]) -> { rodata: { data: [mut i32], len: i32 }, env: BackendEnv } {
+  let mut out = { rodata: buf_new(256), env: BackendEnv::BEmpty };
+  let mut i = 0;
+  while i < len(functions) {
+    match functions[i] {
+      FunctionNode::Function(f) => {
+        out = collect_rodata_stmts(out, f.body);
+      }
+    };
+    i = i + 1;
+  }
+  out
+}
+
+fn emit_elf_header(has_rodata: bool, rodata_len: i32) -> { data: [mut i32], len: i32 } {
+  let phnum = if has_rodata { 4 } else { 3 };
+  let code_offset = 64 + phnum * 56;
   let mut out = buf_new(1024);
   out = buf_push(out, 127);
   out = buf_push(out, 69);
@@ -1536,25 +1715,24 @@ fn emit_elf_header() -> { data: [mut i32], len: i32 } {
   out = push_le16(out, 2);
   out = push_le16(out, 62);
   out = push_le32(out, 1);
-  out = push_le64_low(out, 4194424);
+  out = push_le64_low(out, 4194304 + code_offset);
   out = push_le64_low(out, 64);
   out = push_le64_low(out, 0);
   out = push_le32(out, 0);
   out = push_le16(out, 64);
   out = push_le16(out, 56);
-  out = push_le16(out, 1);
+  out = push_le16(out, phnum);
   out = push_le16(out, 0);
   out = push_le16(out, 0);
   out = push_le16(out, 0);
 
-  out = push_le32(out, 1);
-  out = push_le32(out, 7);
-  out = push_le64_low(out, 0);
-  out = push_le64_low(out, 4194304);
-  out = push_le64_low(out, 4194304);
-  out = push_le64_low(out, 0);
-  out = push_le64_low(out, 0);
-  out = push_le64_low(out, 4096);
+  out = push_phdr(out, { p_type: 1, p_flags: 5, p_offset: 0, p_vaddr: 4194304, p_filesz: 0, p_memsz: 0, p_align: 4096 });
+  if has_rodata {
+    out = push_phdr(out, { p_type: 1, p_flags: 4, p_offset: 0, p_vaddr: 14680064, p_filesz: rodata_len, p_memsz: rodata_len, p_align: 4096 });
+  } else {
+  };
+  out = push_phdr(out, { p_type: 1, p_flags: 6, p_offset: 0, p_vaddr: 16777216, p_filesz: 0, p_memsz: 1077936128, p_align: 4096 });
+  out = push_phdr(out, { p_type: 1685382481, p_flags: 6, p_offset: 0, p_vaddr: 0, p_filesz: 0, p_memsz: 0, p_align: 16 });
   out = buf_push(out, 65);
   out = buf_push(out, 191);
   out = push_le32(out, 16842768);
@@ -1737,7 +1915,7 @@ fn emit_exit_main_body(buf: { data: [mut i32], len: i32 }, body: [mut StmtNode],
         out = buf_patch32(out, frame_pos, frame_size);
         let total = buf_len(out);
         out = buf_patch32(out, 96, total);
-        out = buf_patch32(out, 104, 1090519040);
+        out = buf_patch32(out, 104, total);
         stmt_emit_ok(out, done.env, done.next_slot, true)
       } else {
         stmt_emit_error("backend main body has no final value")
@@ -1747,7 +1925,7 @@ fn emit_exit_main_body(buf: { data: [mut i32], len: i32 }, body: [mut StmtNode],
 }
 
 fn emit_exit_expr(expr: ExprNode) -> EmitResult {
-  match emit_expr(emit_elf_header(), expr, BackendEnv::BEmpty, 1, BackendEnv::BEmpty) {
+  match emit_expr(emit_elf_header(false, 0), expr, BackendEnv::BEmpty, 1, BackendEnv::BEmpty) {
     EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
     EmitResult::EmitOk(code_done) => {
       let mut out = emit2(code_done, 137, 199);
@@ -1755,7 +1933,7 @@ fn emit_exit_expr(expr: ExprNode) -> EmitResult {
       out = emit2(out, 15, 5);
       let total = buf_len(out);
       out = buf_patch32(out, 96, total);
-      out = buf_patch32(out, 104, 1090519040);
+      out = buf_patch32(out, 104, total);
       EmitResult::EmitOk(out)
     }
   }
@@ -2090,10 +2268,13 @@ fn emit_module_functions(buf: { data: [mut i32], len: i32 }, functions: [mut Fun
 fn compile_integer_main(module: ModuleNode) -> BackendResult {
   match module {
     ModuleNode::Module(m) => {
-      let header = emit_elf_header();
+      let rodata_state = collect_module_rodata(m.functions);
+      let rodata_len = buf_len(rodata_state.rodata);
+      let has_rodata = rodata_len > 0;
+      let header = emit_elf_header(has_rodata, rodata_len);
       let table_start = buf_len(header);
       let tabled = emit_jump_table_entries(header, m.functions, 0);
-      let registered = register_module_enums(m.enums, 0, register_module_functions(m.functions, 0, table_start, 0, BackendEnv::BEmpty));
+      let registered = register_module_enums(m.enums, 0, register_module_functions(m.functions, 0, table_start, 0, rodata_state.env));
       match emit_module_functions(tabled, m.functions, 0, registered) {
         FunctionEmitResult::FunctionEmitError(message) => { BackendResult::BackendError(message) }
         FunctionEmitResult::FunctionEmitOk(compiled) => {
@@ -2104,11 +2285,37 @@ fn compile_integer_main(module: ModuleNode) -> BackendResult {
               FunctionNode::Function(f) => {
                 if f.name == "main" {
                   let main_start = buf_len(compiled.buf);
-                  let entry_relative = main_start - 154;
-                  let entry_patched = buf_patch32(compiled.buf, 150, entry_relative);
+                  let entry_relative = main_start - table_start;
+                  let entry_patched = buf_patch32(compiled.buf, table_start - 4, entry_relative);
                   match emit_exit_main_body(entry_patched, f.body, compiled.fns) {
                     StmtEmitResult::StmtEmitError(message) => { result = BackendResult::BackendError(message); }
-                    StmtEmitResult::StmtEmitOk(done) => { result = BackendResult::BackendOk(buf_finish(done.buf)); }
+                    StmtEmitResult::StmtEmitOk(done) => {
+                      let text_filesz = buf_len(done.buf);
+                      let text_end_vaddr = align_up_4k(4194304 + text_filesz);
+                      if has_rodata {
+                        if text_end_vaddr > 14680064 {
+                          result = BackendResult::BackendError("selfhost native text segment exceeds rodata base");
+                        } else {
+                          if align_up_4k(14680064 + rodata_len) > 16777216 {
+                            result = BackendResult::BackendError("selfhost native rodata segment exceeds data base");
+                          } else {
+                            let rodata_offset = align_up_4k(text_filesz);
+                            let mut final_buf = buf_patch32(done.buf, 128, rodata_offset);
+                            while buf_len(final_buf) < rodata_offset {
+                              final_buf = buf_push(final_buf, 0);
+                            }
+                            final_buf = buf_append_buf(final_buf, rodata_state.rodata);
+                            result = BackendResult::BackendOk(buf_finish(final_buf));
+                          };
+                        };
+                      } else {
+                        if text_end_vaddr > 16777216 {
+                          result = BackendResult::BackendError("selfhost native text segment exceeds data base");
+                        } else {
+                          result = BackendResult::BackendOk(buf_finish(done.buf));
+                        };
+                      };
+                    }
                   };
                 } else {
                 };
