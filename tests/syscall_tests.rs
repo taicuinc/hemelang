@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -70,6 +71,10 @@ fn run_both_backends(name: &str, source: &str, args: &[&str], piped_stdin: bool)
     assert_eq!(
         native_code, llvm_code,
         "exit code mismatch for {name}: native={native_code}, llvm={llvm_code}"
+    );
+    assert_eq!(
+        native_out.status.signal(), llvm_out.status.signal(),
+        "termination signal mismatch for {name}: native={native_out:?}, llvm={llvm_out:?}"
     );
     assert_eq!(
         native_stdout, llvm_stdout,
@@ -511,6 +516,152 @@ fn main() -> i32 with fs, env, entropy {
         let wasm = compile_wasm_with_target(&module, target).unwrap();
         wasmparser::Validator::new().validate_all(&wasm).unwrap();
     }
+}
+
+#[test]
+fn embedded_nul_paths_are_rejected_without_truncation_in_both_backends() {
+    let prefix = temp_bin_path("nul-prefix");
+    fs::write(&prefix, b"original").unwrap();
+    let prefix_str = prefix.to_string_lossy().to_string();
+
+    // The positive controls prove that the truncated prefix really is an
+    // existing file: any accidental C-string truncation would be observable as
+    // a successful open/stat/mutation instead of EINVAL.
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let prefix = arg(1);
+    let nulpath = concat(prefix, "\0evil");
+
+    let good_open = sys_openat(0 - 100, prefix, 0, 0);
+    if sys_is_err(good_open) { return 1; } else {};
+    if sys_close(i32(good_open)) != 0i64 { return 2; } else {};
+    let good_open2 = sys_openat2(0 - 100, prefix, 0, 0, 0i64);
+    if sys_is_err(good_open2) { return 3; } else {};
+    if sys_close(i32(good_open2)) != 0i64 { return 4; } else {};
+    let good_st = sys_statx(0 - 100, prefix, 0, 2047);
+    if good_st.errno != 0 { return 5; } else {};
+    # statx stx_mode is a 16-bit ABI field even though the kernel struct
+    # contains reserved padding after it.
+    if good_st.mode != (good_st.mode & 65535) { return 6; } else {};
+
+    let open = sys_openat(0 - 100, nulpath, 0, 0);
+    if open != 0i64 - 22i64 { return 7; } else {};
+    let open2 = sys_openat2(0 - 100, nulpath, 0, 0, 0i64);
+    if open2 != 0i64 - 22i64 { return 8; } else {};
+    let mk = sys_mkdirat(0 - 100, nulpath, 493);
+    if mk != 0i64 - 22i64 { return 9; } else {};
+    let un = sys_unlinkat(0 - 100, nulpath, 0);
+    if un != 0i64 - 22i64 { return 10; } else {};
+    let rn_old = sys_renameat2(0 - 100, nulpath, 0 - 100, prefix, 0);
+    if rn_old != 0i64 - 22i64 { return 11; } else {};
+    let rn_new = sys_renameat2(0 - 100, prefix, 0 - 100, nulpath, 0);
+    if rn_new != 0i64 - 22i64 { return 12; } else {};
+    let st = sys_statx(0 - 100, nulpath, 0, 2047);
+    if st.errno != 22 || st.size != 0i64 { return 13; } else {};
+    let final_st = sys_statx(0 - 100, prefix, 0, 2047);
+    if final_st.errno != 0 { return 14; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("embedded_nul_paths", source, &[&prefix_str], false);
+    let _ = fs::remove_file(&prefix);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn embedded_nul_read_file_and_write_file_trap_before_truncating() {
+    let prefix = temp_bin_path("nul-high-level-prefix");
+    fs::write(&prefix, b"original").unwrap();
+    let prefix_str = prefix.to_string_lossy().to_string();
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let path = concat(arg(1), "\0evil");
+    if arg(2) == "write" {
+        write_file(path, "corrupted");
+    } else {
+        let _ = read_file(path);
+    };
+    0
+}
+"#;
+    for mode in ["write", "read"] {
+        let (code, stdout) = run_both_backends("embedded_nul_file_api", source, &[&prefix_str, mode], false);
+        assert_eq!(code, -1, "{mode} should trap in both backends");
+        assert_eq!(stdout, "");
+        assert_eq!(fs::read(&prefix).unwrap(), b"original");
+    }
+    let _ = fs::remove_file(&prefix);
+}
+
+#[test]
+fn getdents_zero_and_positive_too_small_counts_preserve_linux_einval() {
+    let root = temp_bin_path("dents-root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"x").unwrap();
+    let root_str = root.to_string_lossy().to_string();
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let root = arg(1);
+    let dir_rc = sys_openat2(0 - 100, root, 589824, 0, 0i64);
+    if sys_is_err(dir_rc) { return 1; } else {};
+    let dirfd = i32(dir_rc);
+
+    let zero = sys_getdents64(dirfd, 0);
+    if zero.errno != 22 || len(zero.data) != 0 { return 2; } else {};
+    let tiny = sys_getdents64(dirfd, 1);
+    if tiny.errno != 22 || len(tiny.data) != 0 { return 3; } else {};
+    let negative = sys_getdents64(dirfd, 0 - 1);
+    if negative.errno != 22 || len(negative.data) != 0 { return 4; } else {};
+    let entries = sys_getdents64(dirfd, 4096);
+    if entries.errno != 0 || len(entries.data) == 0 { return 5; } else {};
+    if sys_close(dirfd) != 0i64 { return 6; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("getdents_counts", source, &[&root_str], false);
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn invalid_sys_envp_indexes_trap_consistently_in_both_backends() {
+    let source = r#"
+fn main() -> i32 with args, env {
+    if arg(1) == "negative" {
+        let _ = sys_envp(0 - 1);
+    } else {
+        let _ = sys_envp(sys_envp_count());
+    };
+    0
+}
+"#;
+    for mode in ["negative", "at-count"] {
+        let (code, stdout) = run_both_backends("envp_invalid_index", source, &[mode], false);
+        assert_eq!(code, -1, "{mode} should trap in both backends");
+        assert_eq!(stdout, "");
+    }
+}
+
+#[test]
+fn direct_native_oversized_buffer_syscall_traps_before_heap_end() {
+    let source = r#"
+fn main() -> i32 with entropy {
+    let huge = sys_getrandom(2147483647);
+    huge.errno
+}
+"#;
+    let module = parse(source).expect("parse should succeed");
+    typecheck(&module).expect("typecheck should succeed");
+    let native_path = temp_bin_path("heap-guard-native");
+    let elf = compile_native_elf(&module).expect("native compile should succeed");
+    fs::write(&native_path, &elf).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&native_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&native_path, perms).unwrap();
+    let output = exec_output_retry(&mut Command::new(&native_path));
+    let _ = fs::remove_file(&native_path);
+    assert_eq!(output.status.signal(), Some(4), "oversized direct-native syscall buffer should trap with SIGILL");
 }
 
 #[test]

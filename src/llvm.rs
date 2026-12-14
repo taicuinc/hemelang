@@ -3933,6 +3933,12 @@ entry:
   unreachable
 }
 
+define internal void @heme_rt_trap() noreturn {
+entry:
+  call void asm sideeffect "ud2", "~{memory}"()
+  unreachable
+}
+
 define internal noalias i8* @heme_rt_malloc(i64 %size) noinline nounwind {
 entry:
   %nonzero = icmp eq i64 %size, 0
@@ -4610,6 +4616,14 @@ entry:
 
 define internal i8* @heme_rt_read_file(i8* %path) {
 entry:
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  call void @heme_rt_trap()
+  unreachable
+
+valid_path:
   %fd = call i64 @heme_rt_sys_openat(i32 -100, i8* %path, i32 524288, i32 0)
   %opened = icmp ult i64 %fd, -4095
   br i1 %opened, label %openedfile, label %failed
@@ -4675,6 +4689,14 @@ failed:
 
 define internal void @heme_rt_write_file(i8* %path, i8* %text) {
 entry:
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  call void @heme_rt_trap()
+  unreachable
+
+valid_path:
   %fd = call i64 @heme_rt_sys_openat(i32 -100, i8* %path, i32 524865, i32 493)
   %opened = icmp ult i64 %fd, -4095
   br i1 %opened, label %writeblock, label %failed
@@ -4997,8 +5019,45 @@ ret_ok:
   ret i64 %total
 }
 
+define internal i1 @heme_rt_path_has_embedded_nul(i8* %path) {
+entry:
+  %lenptr = bitcast i8* %path to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %base = getelementptr i8, i8* %path, i64 4
+  br label %loop
+
+loop:
+  %index = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %done = icmp uge i64 %index, %len64
+  br i1 %done, label %valid, label %check
+
+check:
+  %byteptr = getelementptr i8, i8* %base, i64 %index
+  %byte = load i8, i8* %byteptr
+  %isnul = icmp eq i8 %byte, 0
+  br i1 %isnul, label %invalid, label %advance
+
+advance:
+  %next = add i64 %index, 1
+  br label %loop
+
+valid:
+  ret i1 false
+
+invalid:
+  ret i1 true
+}
+
 define internal i64 @heme_rt_sys_openat(i32 %dirfd, i8* %path, i32 %flags, i32 %mode) {
 entry:
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  ret i64 -22
+
+valid_path:
   %dirfd64 = sext i32 %dirfd to i64
   %cpath = getelementptr i8, i8* %path, i64 4
   %cpathint = ptrtoint i8* %cpath to i64
@@ -5178,6 +5237,13 @@ ret_ok:
 
 define internal i64 @heme_rt_sys_openat2(i32 %dirfd, i8* %path, i32 %flags, i32 %mode, i64 %resolve) {
 entry:
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  ret i64 -22
+
+valid_path:
   %how = alloca [3 x i64], align 8
   %flags64 = zext i32 %flags to i64
   %mode64 = zext i32 %mode to i64
@@ -5205,6 +5271,13 @@ done:
 
 define internal i64 @heme_rt_sys_mkdirat(i32 %dirfd, i8* %path, i32 %mode) {
 entry:
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  ret i64 -22
+
+valid_path:
   %dirfd64 = sext i32 %dirfd to i64
   %cpath = getelementptr i8, i8* %path, i64 4
   %cpathint = ptrtoint i8* %cpath to i64
@@ -5215,6 +5288,13 @@ entry:
 
 define internal i64 @heme_rt_sys_unlinkat(i32 %dirfd, i8* %path, i32 %flags) {
 entry:
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  ret i64 -22
+
+valid_path:
   %dirfd64 = sext i32 %dirfd to i64
   %cpath = getelementptr i8, i8* %path, i64 4
   %cpathint = ptrtoint i8* %cpath to i64
@@ -5225,6 +5305,17 @@ entry:
 
 define internal i64 @heme_rt_sys_renameat2(i32 %olddirfd, i8* %oldpath, i32 %newdirfd, i8* %newpath, i32 %flags) {
 entry:
+  %oldembedded = call i1 @heme_rt_path_has_embedded_nul(i8* %oldpath)
+  br i1 %oldembedded, label %invalid_path, label %check_newpath
+
+check_newpath:
+  %newembedded = call i1 @heme_rt_path_has_embedded_nul(i8* %newpath)
+  br i1 %newembedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  ret i64 -22
+
+valid_path:
   %olddirfd64 = sext i32 %olddirfd to i64
   %oldcpath = getelementptr i8, i8* %oldpath, i64 4
   %oldcpathint = ptrtoint i8* %oldcpath to i64
@@ -5254,13 +5345,24 @@ define internal i8* @heme_rt_sys_statx(i32 %dirfd, i8* %path, i32 %flags, i32 %m
 entry:
   %st = alloca [32 x i64], align 8
   %straw = bitcast [32 x i64]* %st to i8*
+  %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
+  br i1 %embedded, label %invalid_path, label %valid_path
+
+invalid_path:
+  br label %have_result
+
+valid_path:
   %stint = ptrtoint i8* %straw to i64
   %dirfd64 = sext i32 %dirfd to i64
   %cpath = getelementptr i8, i8* %path, i64 4
   %cpathint = ptrtoint i8* %cpath to i64
   %flags64 = sext i32 %flags to i64
   %mask64 = zext i32 %mask to i64
-  %rc = call i64 @heme_rt_syscall(i64 332, i64 %dirfd64, i64 %cpathint, i64 %flags64, i64 %mask64, i64 %stint, i64 0)
+  %sysrc = call i64 @heme_rt_syscall(i64 332, i64 %dirfd64, i64 %cpathint, i64 %flags64, i64 %mask64, i64 %stint, i64 0)
+  br label %have_result
+
+have_result:
+  %rc = phi i64 [ -22, %invalid_path ], [ %sysrc, %valid_path ]
   %failed = icmp uge i64 %rc, -4095
   %rec = call noalias i8* @heme_rt_malloc(i64 64)
   br i1 %failed, label %err, label %ok
@@ -5307,7 +5409,8 @@ ok:
   %gid = load i32, i32* %gidp
   %modeb = getelementptr i8, i8* %straw, i64 28
   %modep = bitcast i8* %modeb to i32*
-  %mode = load i32, i32* %modep
+  %moderaw = load i32, i32* %modep
+  %mode = and i32 %moderaw, 65535
   %inob = getelementptr i8, i8* %straw, i64 32
   %inop = bitcast i8* %inob to i64*
   %ino = load i64, i64* %inop
@@ -5352,7 +5455,7 @@ define internal i8* @heme_rt_sys_getdents64(i32 %fd, i32 %max_bytes) {
 entry:
   %rec = call noalias i8* @heme_rt_malloc(i64 16)
   %neg = icmp slt i32 %max_bytes, 0
-  br i1 %neg, label %invalid, label %check_zero
+  br i1 %neg, label %invalid, label %alloc_buf
 
 invalid:
   %empty_inv = call i8* @heme_rt_alloc_string(i32 0)
@@ -5363,21 +5466,6 @@ invalid:
   %rec_e0b = getelementptr i8, i8* %rec, i64 8
   %rec_e0 = bitcast i8* %rec_e0b to i32*
   store i32 22, i32* %rec_e0
-  ret i8* %rec
-
-check_zero:
-  %zero = icmp eq i32 %max_bytes, 0
-  br i1 %zero, label %ret_empty, label %alloc_buf
-
-ret_empty:
-  %empty_z = call i8* @heme_rt_alloc_string(i32 0)
-  %z_nul = getelementptr i8, i8* %empty_z, i64 4
-  store i8 0, i8* %z_nul
-  %rec_dz = bitcast i8* %rec to i8**
-  store i8* %empty_z, i8** %rec_dz
-  %rec_ezb = getelementptr i8, i8* %rec, i64 8
-  %rec_ez = bitcast i8* %rec_ezb to i32*
-  store i32 0, i32* %rec_ez
   ret i8* %rec
 
 alloc_buf:
@@ -5551,8 +5639,8 @@ valid:
   ret i8* %out
 
 invalid:
-  %empty = call i8* @heme_rt_alloc_string(i32 0)
-  ret i8* %empty
+  call void @heme_rt_trap()
+  unreachable
 }
 
 define internal i64 @heme_rt_sys_auxv(i64 %key) {
