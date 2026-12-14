@@ -127,6 +127,8 @@ struct FunctionCompiler<'m> {
     loops: Vec<(String, String)>,
     tail_rec: Option<TailRecursionContext>,
     self_call_target: Option<(String, String)>,
+    proven_index_exprs: HashSet<usize>,
+    proven_index_stmts: HashSet<usize>,
 }
 
 impl<'m> FunctionCompiler<'m> {
@@ -167,6 +169,8 @@ impl<'m> FunctionCompiler<'m> {
             loops: Vec::new(),
             tail_rec: None,
             self_call_target: None,
+            proven_index_exprs: HashSet::new(),
+            proven_index_stmts: HashSet::new(),
         }
     }
 
@@ -497,6 +501,50 @@ impl<'m> FunctionCompiler<'m> {
         self.terminated = true;
         self.emit_label(&valid_label);
         Ok(wide)
+    }
+
+    fn compile_proven_index(&mut self, index: &str) -> String {
+        let wide = self.fresh_temp();
+        self.emit(format!("{wide} = sext i32 {index} to i64"));
+        wide
+    }
+
+    fn compile_string_byte_load(&mut self, text: &str, index64: &str) -> Result<(String, Type)> {
+        let offset = self.fresh_temp();
+        let ptr = self.fresh_temp();
+        let byte = self.fresh_temp();
+        let temp = self.fresh_temp();
+        self.emit(format!("{offset} = add i64 {index64}, 4"));
+        self.emit(format!("{ptr} = getelementptr i8, i8* {text}, i64 {offset}"));
+        self.emit(format!("{byte} = load i8, i8* {ptr}"));
+        self.emit(format!("{temp} = zext i8 {byte} to i32"));
+        Ok((temp, Type::I32))
+    }
+
+    fn compile_index_assign(
+        &mut self,
+        stmt: &Stmt,
+        array: &Expr,
+        index: &Expr,
+        expr: &Expr,
+    ) -> Result<()> {
+        let proven = self
+            .proven_index_stmts
+            .contains(&(stmt as *const Stmt as usize));
+        let array_value = self.compile_expr(array)?;
+        let Some(element) = array_element_type(&array_value.1) else {
+            return err("llvm backend index assignment requires an array");
+        };
+        let index_value = self.compile_expr(index)?;
+        let index_value = self.compile_conversion(index_value, &Type::I32)?;
+        let value = self.compile_expr(expr)?;
+        let value = self.compile_conversion(value, &element)?;
+        let wide = if proven {
+            self.compile_proven_index(&index_value.0)
+        } else {
+            self.compile_array_bounds_check(&array_value.0, &index_value.0)?
+        };
+        self.compile_array_store(&array_value.0, &wide, &element, &value.0)
     }
 
     fn compile_array_load(
@@ -1165,15 +1213,26 @@ impl<'m> FunctionCompiler<'m> {
                 self.compile_if_expr(cond, then_block, else_block)
             }
             Expr::Index(target, index) => {
+                let proven = self
+                    .proven_index_exprs
+                    .contains(&(expr as *const Expr as usize));
                 let target_value = self.compile_expr(target)?;
                 let index_value = self.compile_expr(index)?;
                 let index_value = self.compile_conversion(index_value, &Type::I32)?;
                 if let Some(element) = array_element_type(&target_value.1) {
-                    let wide = self.compile_array_bounds_check(&target_value.0, &index_value.0)?;
+                    let wide = if proven {
+                        self.compile_proven_index(&index_value.0)
+                    } else {
+                        self.compile_array_bounds_check(&target_value.0, &index_value.0)?
+                    };
                     return self.compile_array_load(&target_value.0, &wide, &element);
                 }
                 if target_value.1 != Type::Str {
                     return err("llvm backend indexing requires a string or array");
+                }
+                if proven {
+                    let wide = self.compile_proven_index(&index_value.0);
+                    return self.compile_string_byte_load(&target_value.0, &wide);
                 }
                 let lenptr = self.fresh_temp();
                 let len = self.fresh_temp();
@@ -1196,20 +1255,8 @@ impl<'m> FunctionCompiler<'m> {
                 self.emit("unreachable");
                 self.terminated = true;
                 self.emit_label(&valid_label);
-                let wide = self.fresh_temp();
-                let offset = self.fresh_temp();
-                let ptr = self.fresh_temp();
-                let byte = self.fresh_temp();
-                let temp = self.fresh_temp();
-                self.emit(format!("{wide} = sext i32 {} to i64", index_value.0));
-                self.emit(format!("{offset} = add i64 {wide}, 4"));
-                self.emit(format!(
-                    "{ptr} = getelementptr i8, i8* {}, i64 {offset}",
-                    target_value.0
-                ));
-                self.emit(format!("{byte} = load i8, i8* {ptr}"));
-                self.emit(format!("{temp} = zext i8 {byte} to i32"));
-                Ok((temp, Type::I32))
+                let wide = self.compile_proven_index(&index_value.0);
+                self.compile_string_byte_load(&target_value.0, &wide)
             }
             Expr::ArrayLit(items) => {
                 let Some(first) = items.first() else {
@@ -1337,16 +1384,7 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 Stmt::While { cond, body } => self.compile_while(cond, body)?,
                 Stmt::IndexAssign { array, index, expr } => {
-                    let array_value = self.compile_expr(array)?;
-                    let Some(element) = array_element_type(&array_value.1) else {
-                        return err("llvm backend index assignment requires an array");
-                    };
-                    let index_value = self.compile_expr(index)?;
-                    let index_value = self.compile_conversion(index_value, &Type::I32)?;
-                    let value = self.compile_expr(expr)?;
-                    let value = self.compile_conversion(value, &element)?;
-                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
-                    self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
+                    self.compile_index_assign(stmt, array, index, expr)?;
                 }
                 Stmt::Break => {
                     let Some((_, end)) = self.loops.last() else {
@@ -1410,16 +1448,7 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 Stmt::While { cond, body } => self.compile_while(cond, body)?,
                 Stmt::IndexAssign { array, index, expr } => {
-                    let array_value = self.compile_expr(array)?;
-                    let Some(element) = array_element_type(&array_value.1) else {
-                        return err("llvm backend index assignment requires an array");
-                    };
-                    let index_value = self.compile_expr(index)?;
-                    let index_value = self.compile_conversion(index_value, &Type::I32)?;
-                    let value = self.compile_expr(expr)?;
-                    let value = self.compile_conversion(value, &element)?;
-                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
-                    self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
+                    self.compile_index_assign(stmt, array, index, expr)?;
                 }
                 Stmt::Break => {
                     let Some((_, end)) = self.loops.last() else {
@@ -1945,10 +1974,240 @@ impl<'m> FunctionCompiler<'m> {
     }
 
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
+        if self.try_compile_range_versioned_while(cond, body)? {
+            return Ok(());
+        }
+        self.compile_while_loop(cond, body, true)
+    }
+
+    /// Loop versioning for bounds checks: for an innermost `while iv < bound` /
+    /// `while iv <= bound` loop whose induction variable only advances by a final
+    /// `iv = iv + 1`, every body access `a[iv]`, `a[iv + off]`, `a[off + iv]`, or
+    /// `a[iv - off]` (with `a`, `off`, and `bound` loop-invariant) touches indexes
+    /// inside one contiguous interval. A preheader test proves the whole interval
+    /// is in range in exact i64 arithmetic; if it holds, a copy of the loop runs
+    /// without those checks, otherwise the original checked loop runs, so traps
+    /// and their ordering relative to side effects are unchanged.
+    fn try_compile_range_versioned_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
+        let Some(last) = body.last() else {
+            return Ok(false);
+        };
+        let Stmt::Assign { name: iv, expr: step } = last else {
+            return Ok(false);
+        };
+        if !match_increment_by_one(step, iv) {
+            return Ok(false);
+        }
+        let Ok(iv_binding) = self.lookup(iv) else {
+            return Ok(false);
+        };
+        if iv_binding.typ != Type::I32 {
+            return Ok(false);
+        }
+
+        let mut effects = BodyEffects::default();
+        scan_block_effects(&body[..body.len() - 1], &mut effects);
+        if effects.has_loop
+            || effects.assigned.contains(iv.as_str())
+            || effects.bound.contains(iv.as_str())
+        {
+            return Ok(false);
+        }
+        let invariant = |expr: &Expr, effects: &BodyEffects| {
+            let mut vars = HashSet::new();
+            loop_invariant_pure_expr(expr, &mut vars)
+                && vars.iter().all(|var| {
+                    var != iv
+                        && !effects.assigned.contains(var.as_str())
+                        && !effects.bound.contains(var.as_str())
+                })
+        };
+
+        let mut guard = None;
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(cond, &mut conjuncts);
+        for conjunct in conjuncts {
+            let Expr::Binary(op, left, right) = conjunct else {
+                continue;
+            };
+            let (bound, inclusive) = match (op.as_str(), left.as_ref(), right.as_ref()) {
+                ("<", Expr::Var(name), bound) if name == iv => (bound, false),
+                ("<=", Expr::Var(name), bound) if name == iv => (bound, true),
+                (">", bound, Expr::Var(name)) if name == iv => (bound, false),
+                (">=", bound, Expr::Var(name)) if name == iv => (bound, true),
+                _ => continue,
+            };
+            if invariant(bound, &effects) && self.infer_expr(bound).ok() == Some(Type::I32) {
+                guard = Some((bound, inclusive));
+                break;
+            }
+        }
+        let Some((bound, inclusive)) = guard else {
+            return Ok(false);
+        };
+
+        let mut sites = Vec::new();
+        collect_block_index_sites(&body[..body.len() - 1], &mut sites);
+        struct RangeCheck<'e> {
+            array: String,
+            offset: Option<&'e Expr>,
+            negate: bool,
+            is_str: bool,
+        }
+        let mut checks: Vec<RangeCheck> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        let mut proven_exprs = HashSet::new();
+        let mut proven_stmts = HashSet::new();
+        for site in sites {
+            if effects.assigned.contains(site.array)
+                || effects.bound.contains(site.array)
+            {
+                continue;
+            }
+            let Ok(array_binding) = self.lookup(site.array) else {
+                continue;
+            };
+            let is_str = array_binding.typ == Type::Str;
+            if !is_str && array_element_type(&array_binding.typ).is_none() {
+                continue;
+            }
+            if site.is_store && is_str {
+                continue;
+            }
+            let Some((offset, negate)) = split_affine_index(site.index, iv) else {
+                continue;
+            };
+            if let Some(offset) = offset {
+                if !invariant(offset, &effects) || self.infer_expr(offset).ok() != Some(Type::I32) {
+                    continue;
+                }
+            }
+            let key = format!("{}|{:?}|{}", site.array, offset, negate);
+            if !keys.contains(&key) {
+                keys.push(key);
+                checks.push(RangeCheck {
+                    array: site.array.to_string(),
+                    offset,
+                    negate,
+                    is_str,
+                });
+            }
+            if site.is_store {
+                proven_stmts.insert(site.addr);
+            } else {
+                proven_exprs.insert(site.addr);
+            }
+        }
+        if checks.is_empty() {
+            return Ok(false);
+        }
+
+        let lo = self.fresh_temp();
+        let lo64 = self.fresh_temp();
+        self.emit(format!("{lo} = load i32, i32* {}", iv_binding.ptr));
+        self.emit(format!("{lo64} = sext i32 {lo} to i64"));
+        let bound_value = self.compile_expr(bound)?;
+        let bound64 = self.fresh_temp();
+        self.emit(format!("{bound64} = sext i32 {} to i64", bound_value.0));
+        let end64 = if inclusive {
+            let temp = self.fresh_temp();
+            self.emit(format!("{temp} = add i64 {bound64}, 1"));
+            temp
+        } else {
+            bound64.clone()
+        };
+        let last64 = self.fresh_temp();
+        self.emit(format!("{last64} = sub i64 {end64}, 1"));
+        let mut all_ok = "true".to_string();
+        for check in &checks {
+            let array_value = self.compile_expr(&Expr::Var(check.array.clone()))?;
+            let len64 = if check.is_str {
+                let lenptr = self.fresh_temp();
+                let len32 = self.fresh_temp();
+                let len64 = self.fresh_temp();
+                self.emit(format!("{lenptr} = bitcast i8* {} to i32*", array_value.0));
+                self.emit(format!("{len32} = load i32, i32* {lenptr}"));
+                self.emit(format!("{len64} = sext i32 {len32} to i64"));
+                len64
+            } else {
+                let lenptr = self.fresh_temp();
+                let len64 = self.fresh_temp();
+                self.emit(format!("{lenptr} = bitcast i8* {} to i64*", array_value.0));
+                self.emit(format!("{len64} = load i64, i64* {lenptr}"));
+                len64
+            };
+            let (first, last_index) = match check.offset {
+                None => (lo64.clone(), last64.clone()),
+                Some(offset) => {
+                    let offset_value = self.compile_expr(offset)?;
+                    let offset64 = self.fresh_temp();
+                    self.emit(format!("{offset64} = sext i32 {} to i64", offset_value.0));
+                    let instruction = if check.negate { "sub" } else { "add" };
+                    let first = self.fresh_temp();
+                    let last_index = self.fresh_temp();
+                    self.emit(format!("{first} = {instruction} i64 {lo64}, {offset64}"));
+                    self.emit(format!("{last_index} = {instruction} i64 {last64}, {offset64}"));
+                    (first, last_index)
+                }
+            };
+            let lower_ok = self.fresh_temp();
+            let upper_ok = self.fresh_temp();
+            let both = self.fresh_temp();
+            self.emit(format!("{lower_ok} = icmp sge i64 {first}, 0"));
+            self.emit(format!("{upper_ok} = icmp slt i64 {last_index}, {len64}"));
+            self.emit(format!("{both} = and i1 {lower_ok}, {upper_ok}"));
+            let combined = self.fresh_temp();
+            self.emit(format!("{combined} = and i1 {all_ok}, {both}"));
+            all_ok = combined;
+        }
+        if inclusive {
+            // `iv <= i32::MAX` would wrap `iv + 1`, so the interval argument fails.
+            let no_wrap = self.fresh_temp();
+            let combined = self.fresh_temp();
+            self.emit(format!("{no_wrap} = icmp slt i64 {bound64}, 2147483647"));
+            self.emit(format!("{combined} = and i1 {all_ok}, {no_wrap}"));
+            all_ok = combined;
+        }
+        let empty = self.fresh_temp();
+        let use_fast = self.fresh_temp();
+        self.emit(format!("{empty} = icmp sge i64 {lo64}, {end64}"));
+        self.emit(format!("{use_fast} = select i1 {empty}, i1 true, i1 {all_ok}"));
+        let fast_label = self.fresh_label("while.rangeok");
+        let checked_label = self.fresh_label("while.checked");
+        let join_label = self.fresh_label("while.versioned.end");
+        self.emit(format!(
+            "br i1 {use_fast}, label %{fast_label}, label %{checked_label}"
+        ));
+        self.terminated = true;
+
+        self.emit_label(&fast_label);
+        let saved_exprs = std::mem::replace(&mut self.proven_index_exprs, proven_exprs);
+        let saved_stmts = std::mem::replace(&mut self.proven_index_stmts, proven_stmts);
+        let fast = self.compile_while_loop(cond, body, false);
+        self.proven_index_exprs = saved_exprs;
+        self.proven_index_stmts = saved_stmts;
+        fast?;
+        if !self.terminated {
+            self.emit(format!("br label %{join_label}"));
+            self.terminated = true;
+        }
+
+        self.emit_label(&checked_label);
+        self.compile_while_loop(cond, body, true)?;
+        if !self.terminated {
+            self.emit(format!("br label %{join_label}"));
+            self.terminated = true;
+        }
+        self.emit_label(&join_label);
+        Ok(true)
+    }
+
+    fn compile_while_loop(&mut self, cond: &Expr, body: &Block, allow_unroll: bool) -> Result<()> {
         let cond_label = self.fresh_label("while.cond");
         let body_label = self.fresh_label("while.body");
         let end_label = self.fresh_label("while.end");
-        let emitted_unroll = self.try_compile_unrolled_affine_while(cond, body, &cond_label)?;
+        let emitted_unroll =
+            allow_unroll && self.try_compile_unrolled_affine_while(cond, body, &cond_label)?;
         if !emitted_unroll {
             self.emit(format!("br label %{cond_label}"));
             self.terminated = true;
@@ -1971,6 +2230,230 @@ impl<'m> FunctionCompiler<'m> {
         }
         self.emit_label(&end_label);
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct BodyEffects {
+    assigned: HashSet<String>,
+    bound: HashSet<String>,
+    has_loop: bool,
+}
+
+fn scan_block_effects(block: &[Stmt], effects: &mut BodyEffects) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { name, expr, .. } => {
+                effects.bound.insert(name.clone());
+                scan_expr_effects(expr, effects);
+            }
+            Stmt::Assign { name, expr } => {
+                effects.assigned.insert(name.clone());
+                scan_expr_effects(expr, effects);
+            }
+            Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                scan_expr_effects(expr, effects)
+            }
+            Stmt::While { cond, body } => {
+                effects.has_loop = true;
+                scan_expr_effects(cond, effects);
+                scan_block_effects(body, effects);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                scan_expr_effects(array, effects);
+                scan_expr_effects(index, effects);
+                scan_expr_effects(expr, effects);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn scan_expr_effects(expr: &Expr, effects: &mut BodyEffects) {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+            scan_expr_effects(inner, effects)
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            scan_expr_effects(left, effects);
+            scan_expr_effects(right, effects);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                scan_expr_effects(arg, effects);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            scan_expr_effects(cond, effects);
+            scan_block_effects(then_block, effects);
+            scan_block_effects(else_block, effects);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                scan_expr_effects(value, effects);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                scan_expr_effects(payload, effects);
+            }
+        }
+        Expr::Match(scrutinee, arms) => {
+            scan_expr_effects(scrutinee, effects);
+            for arm in arms {
+                if let Some(binding) = &arm.binding {
+                    effects.bound.insert(binding.clone());
+                }
+                scan_block_effects(&arm.body, effects);
+            }
+        }
+        Expr::Borrow { target, mutable } => {
+            if *mutable {
+                if let Expr::Var(name) = target.as_ref() {
+                    effects.assigned.insert(name.clone());
+                }
+            }
+            scan_expr_effects(target, effects);
+        }
+    }
+}
+
+/// Pure, trap-free scalar expressions (plus `len(x)` of a variable, since array
+/// and string lengths are immutable) whose value depends only on `vars`.
+fn loop_invariant_pure_expr(expr: &Expr, vars: &mut HashSet<String>) -> bool {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+        Expr::Var(name) => {
+            vars.insert(name.clone());
+            true
+        }
+        Expr::Unary(_, inner) => loop_invariant_pure_expr(inner, vars),
+        Expr::Binary(op, left, right) => {
+            !matches!(op.as_str(), "/" | "%" | "&&" | "||")
+                && loop_invariant_pure_expr(left, vars)
+                && loop_invariant_pure_expr(right, vars)
+        }
+        Expr::Call(name, args) if name == "len" && args.len() == 1 => {
+            matches!(&args[0], Expr::Var(_)) && loop_invariant_pure_expr(&args[0], vars)
+        }
+        _ => false,
+    }
+}
+
+fn collect_conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match expr {
+        Expr::Binary(op, left, right) if op == "&&" => {
+            collect_conjuncts(left, out);
+            collect_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Splits `iv`, `iv + off`, `off + iv`, or `iv - off` into `(off, negate)`.
+fn split_affine_index<'e>(index: &'e Expr, iv: &str) -> Option<(Option<&'e Expr>, bool)> {
+    let is_iv = |expr: &Expr| matches!(expr, Expr::Var(name) if name == iv);
+    if is_iv(index) {
+        return Some((None, false));
+    }
+    let Expr::Binary(op, left, right) = index else {
+        return None;
+    };
+    match op.as_str() {
+        "+" if is_iv(left) => Some((Some(right.as_ref()), false)),
+        "+" if is_iv(right) => Some((Some(left.as_ref()), false)),
+        "-" if is_iv(left) => Some((Some(right.as_ref()), true)),
+        _ => None,
+    }
+}
+
+struct IndexSite<'e> {
+    addr: usize,
+    array: &'e str,
+    index: &'e Expr,
+    is_store: bool,
+}
+
+fn collect_block_index_sites<'e>(block: &'e [Stmt], sites: &mut Vec<IndexSite<'e>>) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Return(expr)
+            | Stmt::ExprStmt(expr)
+            | Stmt::FinalExpr(expr) => collect_expr_index_sites(expr, sites),
+            Stmt::While { cond, body } => {
+                collect_expr_index_sites(cond, sites);
+                collect_block_index_sites(body, sites);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                if let Expr::Var(name) = array {
+                    sites.push(IndexSite {
+                        addr: stmt as *const Stmt as usize,
+                        array: name,
+                        index,
+                        is_store: true,
+                    });
+                }
+                collect_expr_index_sites(array, sites);
+                collect_expr_index_sites(index, sites);
+                collect_expr_index_sites(expr, sites);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_index_sites<'e>(expr: &'e Expr, sites: &mut Vec<IndexSite<'e>>) {
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Index(target, index) => {
+            if let Expr::Var(name) = target.as_ref() {
+                sites.push(IndexSite {
+                    addr: expr as *const Expr as usize,
+                    array: name,
+                    index,
+                    is_store: false,
+                });
+            }
+            collect_expr_index_sites(target, sites);
+            collect_expr_index_sites(index, sites);
+        }
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => collect_expr_index_sites(inner, sites),
+        Expr::Binary(_, left, right) => {
+            collect_expr_index_sites(left, sites);
+            collect_expr_index_sites(right, sites);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                collect_expr_index_sites(arg, sites);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            collect_expr_index_sites(cond, sites);
+            collect_block_index_sites(then_block, sites);
+            collect_block_index_sites(else_block, sites);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                collect_expr_index_sites(value, sites);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                collect_expr_index_sites(payload, sites);
+            }
+        }
+        Expr::Match(scrutinee, arms) => {
+            collect_expr_index_sites(scrutinee, sites);
+            for arm in arms {
+                collect_block_index_sites(&arm.body, sites);
+            }
+        }
     }
 }
 
