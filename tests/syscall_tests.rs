@@ -858,6 +858,13 @@ fn main() -> i32 with fs, pipe, process {
 #[test]
 fn pipe_process_errno_and_embedded_nul_boundaries() {
     let source = r#"
+fn execve_error_preserves_unary_param(x: i32) -> i32 with process {
+    let argv = ["sh"];
+    let envp = array(0, "");
+    let rc = sys_execve("/tmp/heme-definitely-missing", argv, envp);
+    if sys_errno(rc) == 2 { x } else { 0 - x }
+}
+
 fn main() -> i32 with fs, pipe, process {
     let badpipe = sys_pipe2(0 - 1);
     if badpipe.errno != 22 { return 1; } else {};
@@ -878,6 +885,7 @@ fn main() -> i32 with fs, pipe, process {
     let envp = array(0, "");
     let missing = sys_execve("/tmp/heme-definitely-missing", argv, envp);
     if sys_errno(missing) != 2 { return 10; } else {};
+    if execve_error_preserves_unary_param(42) != 42 { return 14; } else {};
 
     let nulargv = [concat("sh\0x", "")];
     let nulexec = sys_execve("/bin/sh", nulargv, envp);
