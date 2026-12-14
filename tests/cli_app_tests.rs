@@ -554,3 +554,19 @@ fn filesystem_tools_compile_and_validate_on_direct_native_and_llvm() {
     cleanup_bins(&hdu);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hawk_subset_compile_and_validate_on_direct_native_and_llvm() {
+    let hawk = compile_app("hawk");
+    let input = temp_path("hawk-input");
+    fs::write(&input, b"a,1,x\nb,2,y\nc,-3,z\nlast,4").unwrap();
+    let input_str = input.to_string_lossy().to_string();
+    for (backend, bin) in &hawk {
+        let (code, stdout, stderr) = run_cli(bin, &["-F,", "{ s += $2 } END { print s }", &input_str], b"");
+        assert_eq!((code, stdout, stderr), (0, b"4\n".to_vec(), b"".to_vec()), "hawk sum/{backend}");
+        let (code, stdout, stderr) = run_cli(bin, &["END { print NR }", &input_str], b"");
+        assert_eq!((code, stdout, stderr), (0, b"4\n".to_vec(), b"".to_vec()), "hawk count/{backend}");
+    }
+    cleanup_bins(&hawk);
+    let _ = fs::remove_file(&input);
+}
