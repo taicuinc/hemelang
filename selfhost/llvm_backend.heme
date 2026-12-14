@@ -39,11 +39,11 @@ fn i64_to_string(n: i64) -> str {
   }
 }
 
-fn sb_new(cap: i32) -> { chunks: [mut str], meta: [mut i32] } {
-  { chunks: array(cap, ""), meta: array(2, 0) }
+fn sb_new(cap: i32) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
+  { chunks: array(cap, ""), meta: array(2, 0), allocas: array(16, ""), ameta: array(2, 0) }
 }
 
-fn sb_push(buf: { chunks: [mut str], meta: [mut i32] }, text: str) -> { chunks: [mut str], meta: [mut i32] } {
+fn sb_push(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, text: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
   let slen = len(text);
   if slen == 0 {
     buf
@@ -66,24 +66,24 @@ fn sb_push(buf: { chunks: [mut str], meta: [mut i32] }, text: str) -> { chunks: 
       grown[count] = text;
       meta[0] = count + 1;
       meta[1] = meta[1] + slen;
-      { chunks: grown, meta: meta }
+      { chunks: grown, meta: meta, allocas: buf.allocas, ameta: buf.ameta }
     }
   }
 }
 
-fn sb_push2(buf: { chunks: [mut str], meta: [mut i32] }, a: str, b: str) -> { chunks: [mut str], meta: [mut i32] } {
+fn sb_push2(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, a: str, b: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
   sb_push(sb_push(buf, a), b)
 }
 
-fn sb_push3(buf: { chunks: [mut str], meta: [mut i32] }, a: str, b: str, c: str) -> { chunks: [mut str], meta: [mut i32] } {
+fn sb_push3(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, a: str, b: str, c: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
   sb_push(sb_push(sb_push(buf, a), b), c)
 }
 
-fn sb_push4(buf: { chunks: [mut str], meta: [mut i32] }, a: str, b: str, c: str, d: str) -> { chunks: [mut str], meta: [mut i32] } {
+fn sb_push4(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, a: str, b: str, c: str, d: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
   sb_push(sb_push(sb_push(sb_push(buf, a), b), c), d)
 }
 
-fn sb_reserve(buf: { chunks: [mut str], meta: [mut i32] }) -> { buf: { chunks: [mut str], meta: [mut i32] }, slot: i32 } {
+fn sb_reserve(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, slot: i32 } {
   let mut chunks = buf.chunks;
   let mut meta = buf.meta;
   let count = meta[0];
@@ -100,11 +100,11 @@ fn sb_reserve(buf: { chunks: [mut str], meta: [mut i32] }) -> { buf: { chunks: [
     }
     grown[count] = "";
     meta[0] = count + 1;
-    { buf: { chunks: grown, meta: meta }, slot: count }
+    { buf: { chunks: grown, meta: meta, allocas: buf.allocas, ameta: buf.ameta }, slot: count }
   }
 }
 
-fn sb_patch(buf: { chunks: [mut str], meta: [mut i32] }, slot: i32, text: str) -> { chunks: [mut str], meta: [mut i32] } {
+fn sb_patch(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, slot: i32, text: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
   let slen = len(text);
   if slen == 0 {
     buf
@@ -117,9 +117,50 @@ fn sb_patch(buf: { chunks: [mut str], meta: [mut i32] }, slot: i32, text: str) -
   }
 }
 
-fn sb_finish(buf: { chunks: [mut str], meta: [mut i32] }) -> str {
-  let chunks = buf.chunks;
-  let meta = buf.meta;
+fn sb_alloca_chunk(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, text: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
+  let slen = len(text);
+  if slen == 0 {
+    buf
+  } else {
+    let mut allocas = buf.allocas;
+    let mut ameta = buf.ameta;
+    let count = ameta[0];
+    if count < len(allocas) {
+      allocas[count] = text;
+      ameta[0] = count + 1;
+      ameta[1] = ameta[1] + slen;
+      buf
+    } else {
+      let mut grown = array(len(allocas) * 2, "");
+      let mut i = 0;
+      while i < count {
+        grown[i] = allocas[i];
+        i = i + 1;
+      }
+      grown[count] = text;
+      ameta[0] = count + 1;
+      ameta[1] = ameta[1] + slen;
+      { chunks: buf.chunks, meta: buf.meta, allocas: grown, ameta: ameta }
+    }
+  }
+}
+
+fn sb_push_alloca(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, ptr: str, ty: str) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
+  let mut b = sb_alloca_chunk(buf, "  ");
+  b = sb_alloca_chunk(b, ptr);
+  b = sb_alloca_chunk(b, " = alloca ");
+  b = sb_alloca_chunk(b, ty);
+  sb_alloca_chunk(b, "\n")
+}
+
+fn sb_reset_allocas(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
+  let mut ameta = buf.ameta;
+  ameta[0] = 0;
+  ameta[1] = 0;
+  buf
+}
+
+fn sb_pack_chunks(chunks: [mut str], meta: [mut i32]) -> str {
   let count = meta[0];
   let total = meta[1];
   let mut exact = array(total, 0);
@@ -137,6 +178,20 @@ fn sb_finish(buf: { chunks: [mut str], meta: [mut i32] }) -> str {
     i = i + 1;
   }
   bytepack(exact)
+}
+
+fn sb_flush_allocas(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, slot: i32) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
+  let count = buf.ameta[0];
+  let out = if count == 0 {
+    buf
+  } else {
+    sb_patch(buf, slot, sb_pack_chunks(buf.allocas, buf.ameta))
+  };
+  sb_reset_allocas(out)
+}
+
+fn sb_finish(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }) -> str {
+  sb_pack_chunks(buf.chunks, buf.meta)
 }
 
 fn llvm_type_code(typ: TypeNode) -> i32 {
@@ -298,15 +353,15 @@ fn llvm_label(id: i32) -> str {
   concat("bb", int_to_string(id))
 }
 
-fn llvm_expr_error(buf: { chunks: [mut str], meta: [mut i32] }, next: i32, err: str) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_expr_error(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, err: str) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   { buf: buf, next: next, value: "0", typ: 0, err: err, failed: true, terminated: false }
 }
 
-fn llvm_stmt_error(buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, err: str) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_stmt_error(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, env: LlvmEnv, err: str) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   { buf: buf, next: next, env: env, value: "0", typ: 0, err: err, failed: true, terminated: false }
 }
 
-fn llvm_unsupported_expr(buf: { chunks: [mut str], meta: [mut i32] }, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_unsupported_expr(buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   llvm_expr_error(buf, next, "self-hosted LLVM emitter only supports scalar i32/bool expressions")
 }
 
@@ -609,7 +664,7 @@ fn llvm_infer_expr(expr: ExprNode, env: LlvmEnv, fns: LlvmFns) -> i32 {
   }
 }
 
-fn llvm_compile_string_literal(in_buf: { chunks: [mut str], meta: [mut i32] }, value: str, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_string_literal(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, value: str, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let raw = llvm_temp("t", next);
   let lenptr = llvm_temp("t", next + 1);
   let mut buf = sb_push4(in_buf, "  ", raw, " = call i8* @heme_rt_malloc(i64 ", int_to_string(len(value) + 5));
@@ -677,7 +732,7 @@ fn llvm_builtin_call_info(name: str) -> { valid: bool, ret: i32, symbol: str, ar
   }
 }
 
-fn llvm_compile_builtin_call(in_buf: { chunks: [mut str], meta: [mut i32] }, name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_builtin_call(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let info = llvm_builtin_call_info(name);
   if !info.valid {
     llvm_expr_error(in_buf, next, concat("unknown builtin ", name))
@@ -748,7 +803,7 @@ fn llvm_array_stride(code: i32) -> i32 {
   if code == 1 || code == 3 { 4 } else { 8 }
 }
 
-fn llvm_compile_array_new(in_buf: { chunks: [mut str], meta: [mut i32] }, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_array_new(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(args) != 2 {
     llvm_expr_error(in_buf, next, "array expects two arguments")
   } else {
@@ -775,7 +830,7 @@ fn llvm_compile_array_new(in_buf: { chunks: [mut str], meta: [mut i32] }, args: 
   }
 }
 
-fn llvm_compile_array_literal(in_buf: { chunks: [mut str], meta: [mut i32] }, xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_array_literal(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(xs) == 0 {
     llvm_expr_error(in_buf, next, "empty array literals need element type inference")
   } else {
@@ -828,7 +883,7 @@ fn llvm_storage_suffix(code: i32) -> str {
   if code == 1 || code == 2 || code == 3 { llvm_scalar_suffix(code) } else { "ptr" }
 }
 
-fn llvm_compile_composite_literal(in_buf: { chunks: [mut str], meta: [mut i32] }, xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_type: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_composite_literal(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, xs: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32, result_type: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let mut values = array(len(xs), "");
   let mut types = array(len(xs), 0);
   let mut buf = in_buf;
@@ -1015,7 +1070,7 @@ fn llvm_record_field_index(fields: [mut TypeFieldNode], name: str, index: i32) -
   }
 }
 
-fn llvm_compile_composite_get(in_buf: { chunks: [mut str], meta: [mut i32] }, target: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32, field: { index: i32, typ: TypeNode }) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_composite_get(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, target: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32, field: { index: i32, typ: TypeNode }) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let compiled = llvm_compile_expr(in_buf, target, env, fns, next);
   if compiled.failed {
     compiled
@@ -1030,7 +1085,7 @@ fn llvm_compile_composite_get(in_buf: { chunks: [mut str], meta: [mut i32] }, ta
   }
 }
 
-fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span }, env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, node: { scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span }, env: LlvmEnv, fns: LlvmFns, next: i32, result_node: TypeNode) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let scrutinee = node.scrutinee;
   let arms = node.arms;
   let result_type = llvm_type_code(result_node);
@@ -1043,8 +1098,7 @@ fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { sc
     let mut current_next = compiled.next + 2;
     let mut buf = compiled.buf;
     if result_type > 0 {
-      buf = sb_push4(buf, "  ", result_ptr, " = alloca ", llvm_type_name(result_type));
-      buf = sb_push(buf, "\n");
+      buf = sb_push_alloca(buf, result_ptr, llvm_type_name(result_type));
     } else {
     };
     buf = sb_push4(buf, "  ", tag_temp, " = call i32 @heme_composite_get_i32(i8* ", compiled.value);
@@ -1084,8 +1138,7 @@ fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { sc
               let payload_code = llvm_type_code(info.payload);
               let payload_ty = llvm_type_name(payload_code);
               let suffix = llvm_storage_suffix(payload_code);
-              buf = sb_push4(buf, "  ", payload_ptr, " = alloca ", payload_ty);
-              buf = sb_push(buf, "\n");
+              buf = sb_push_alloca(buf, payload_ptr, payload_ty);
               buf = sb_push4(buf, "  ", payload_temp, " = call ", payload_ty);
               buf = sb_push4(buf, " @heme_composite_get_", suffix, "(i8* ", compiled.value);
               buf = sb_push(buf, ", i32 1)\n");
@@ -1143,7 +1196,7 @@ fn llvm_compile_match(in_buf: { chunks: [mut str], meta: [mut i32] }, node: { sc
   }
 }
 
-fn llvm_compile_conversion_call(in_buf: { chunks: [mut str], meta: [mut i32] }, name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_conversion_call(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, name: str, args: [mut ExprNode], env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   if len(args) != 1 {
     llvm_expr_error(in_buf, next, "integer conversion expects one argument")
   } else {
@@ -1176,7 +1229,7 @@ fn llvm_compile_conversion_call(in_buf: { chunks: [mut str], meta: [mut i32] }, 
   }
 }
 
-fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, expr: ExprNode, env: LlvmEnv, fns: LlvmFns, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   match expr {
     ExprNode::EInt(value) => {
       { buf: in_buf, next: next, value: int_to_string(value), typ: 1, err: "", failed: false, terminated: false }
@@ -1439,8 +1492,7 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprN
       if result_type < 0 {
         llvm_expr_error(in_buf, next, "unsupported typed if expression")
       } else {
-        let reserved = if result_type == 0 { { buf: in_buf, slot: -1 } } else { sb_reserve(in_buf) };
-        let cond = llvm_compile_expr(reserved.buf, x.cond, env, fns, next + 3);
+        let cond = llvm_compile_expr(in_buf, x.cond, env, fns, next + 3);
         if cond.failed {
           cond
         } else {
@@ -1452,8 +1504,7 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprN
           let mut buf = if result_type == 0 {
             cond.buf
           } else {
-            let alloca_out = concat(concat(concat(concat("  ", result_ptr), " = alloca "), llvm_type_name(result_type)), "\n");
-            sb_patch(cond.buf, reserved.slot, alloca_out)
+            sb_push_alloca(cond.buf, result_ptr, llvm_type_name(result_type))
           };
           buf = sb_push4(buf, "  br i1 ", cond.value, ", label %", then_label);
           buf = sb_push4(buf, ", label %", else_label, "\n", then_label);
@@ -1637,7 +1688,7 @@ fn llvm_compile_expr(in_buf: { chunks: [mut str], meta: [mut i32] }, expr: ExprN
   }
 }
 
-fn llvm_compile_stmt(in_buf: { chunks: [mut str], meta: [mut i32] }, stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_stmt(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, stmt: StmtNode, env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   match stmt {
     StmtNode::SLet(x) => {
       let exact_type = if x.has_type { llvm_normalize_type(x.typ) } else { llvm_infer_exact_expr(x.value, env, fns) };
@@ -1647,8 +1698,7 @@ fn llvm_compile_stmt(in_buf: { chunks: [mut str], meta: [mut i32] }, stmt: StmtN
       } else {
         let ptr = llvm_temp("s", next);
         let ty = llvm_type_name(value_type);
-        let mut buf = sb_push4(in_buf, "  ", ptr, " = alloca ", ty);
-        buf = sb_push(buf, "\n");
+        let mut buf = sb_push_alloca(in_buf, ptr, ty);
         let value = llvm_compile_expr(buf, x.value, env, fns, next + 1);
         if value.failed {
           llvm_stmt_error(value.buf, value.next, env, value.err)
@@ -1834,7 +1884,7 @@ fn llvm_compile_stmt(in_buf: { chunks: [mut str], meta: [mut i32] }, stmt: StmtN
   }
 }
 
-fn llvm_compile_block(in_buf: { chunks: [mut str], meta: [mut i32] }, stmts: [mut StmtNode], env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
+fn llvm_compile_block(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, stmts: [mut StmtNode], env: LlvmEnv, fns: LlvmFns, next: i32, tail_result: bool) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, env: LlvmEnv, value: str, typ: i32, err: str, failed: bool, terminated: bool } {
   let mut buf = in_buf;
   let mut current_env = env;
   let mut current_next = next;
@@ -1876,7 +1926,7 @@ fn llvm_param_text(params: [mut ParamNode], index: i32, out: str) -> str {
   }
 }
 
-fn llvm_bind_params(in_buf: { chunks: [mut str], meta: [mut i32] }, params: [mut ParamNode], index: i32, env: LlvmEnv, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32] }, next: i32, env: LlvmEnv } {
+fn llvm_bind_params(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, params: [mut ParamNode], index: i32, env: LlvmEnv, next: i32) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, next: i32, env: LlvmEnv } {
   let mut buf = in_buf;
   let mut cur_env = env;
   let mut cur_next = next;
@@ -1887,8 +1937,8 @@ fn llvm_bind_params(in_buf: { chunks: [mut str], meta: [mut i32] }, params: [mut
         let ptr = llvm_temp("s", cur_next);
         let tycode = llvm_type_code(p.typ);
         let ty = llvm_type_name(tycode);
-        buf = sb_push4(buf, "  ", ptr, " = alloca ", ty);
-        buf = sb_push4(buf, "\n  store ", ty, " %arg_", p.name);
+        buf = sb_push_alloca(buf, ptr, ty);
+        buf = sb_push4(buf, "  store ", ty, " %arg_", p.name);
         buf = sb_push4(buf, ", ", ty, "* ", ptr);
         buf = sb_push(buf, "\n");
         cur_env = LlvmEnv::LCons({ name: p.name, ptr: ptr, typ: tycode, node: llvm_normalize_type(p.typ), parent: cur_env });
@@ -1900,7 +1950,7 @@ fn llvm_bind_params(in_buf: { chunks: [mut str], meta: [mut i32] }, params: [mut
   { buf: buf, next: cur_next, env: cur_env }
 }
 
-fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32] }, fnode: FunctionNode, fns: LlvmFns) -> { buf: { chunks: [mut str], meta: [mut i32] }, err: str, failed: bool } {
+fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, fnode: FunctionNode, fns: LlvmFns) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, err: str, failed: bool } {
   match fnode {
     FunctionNode::Function(f) => {
       let ret = llvm_type_code(f.return_type);
@@ -1908,7 +1958,9 @@ fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32] }, fnode: 
       let params_text = llvm_param_text(f.params, 0, "");
       let mut buf = sb_push4(in_buf, "define internal ", llvm_type_name(ret), " ", fname);
       buf = sb_push3(buf, "(", params_text, ") {\nentry:\n");
-      let bound = llvm_bind_params(buf, f.params, 0, LlvmEnv::LEmpty, 1);
+      buf = sb_reset_allocas(buf);
+      let entry_allocas = sb_reserve(buf);
+      let bound = llvm_bind_params(entry_allocas.buf, f.params, 0, LlvmEnv::LEmpty, 1);
       let body = llvm_compile_block(bound.buf, f.body, bound.env, fns, bound.next, true);
       if body.failed {
         { buf: body.buf, err: concat(concat("in function ", f.name), concat(": ", body.err)), failed: true }
@@ -1916,7 +1968,8 @@ fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32] }, fnode: 
         if !body.terminated {
           { buf: body.buf, err: concat("missing return in function ", f.name), failed: true }
         } else {
-          let mut out_buf = sb_push(body.buf, "}\n\n");
+          let mut out_buf = sb_flush_allocas(body.buf, entry_allocas.slot);
+          out_buf = sb_push(out_buf, "}\n\n");
           if f.name == "main" {
             out_buf = sb_push(out_buf, "module asm \".globl _start\\0A_start:\\0A  movq (%rsp), %rdi\\0A  leaq 8(%rsp), %rsi\\0A  andq $-16, %rsp\\0A  call heme_start\\0A\"\n\n");
             out_buf = sb_push(out_buf, "define void @heme_start(i64 %argc64, i8** %argv) {\n");
@@ -1947,7 +2000,7 @@ fn llvm_compile_function(in_buf: { chunks: [mut str], meta: [mut i32] }, fnode: 
   }
 }
 
-fn llvm_compile_functions(in_buf: { chunks: [mut str], meta: [mut i32] }, functions: [mut FunctionNode], index: i32, fns: LlvmFns) -> { buf: { chunks: [mut str], meta: [mut i32] }, err: str, failed: bool } {
+fn llvm_compile_functions(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, functions: [mut FunctionNode], index: i32, fns: LlvmFns) -> { buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }, err: str, failed: bool } {
   let mut buf = in_buf;
   let mut failed = false;
   let mut error = "";
@@ -1965,7 +2018,7 @@ fn llvm_compile_functions(in_buf: { chunks: [mut str], meta: [mut i32] }, functi
   { buf: buf, err: error, failed: failed }
 }
 
-fn llvm_runtime_prelude(in_buf: { chunks: [mut str], meta: [mut i32] }) -> { chunks: [mut str], meta: [mut i32] } {
+fn llvm_runtime_prelude(in_buf: { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] }) -> { chunks: [mut str], meta: [mut i32], allocas: [mut str], ameta: [mut i32] } {
   let mut buf = in_buf;
   buf = sb_push(buf, "@heme_argc = internal global i32 0\n");
   buf = sb_push(buf, "@heme_argv = internal global i8** null\n");
@@ -2016,14 +2069,14 @@ fn llvm_runtime_prelude(in_buf: { chunks: [mut str], meta: [mut i32] }) -> { chu
   buf = sb_push(buf, "entry:\n");
   buf = sb_push(buf, "  %dstint = ptrtoint i8* %dst to i64\n");
   buf = sb_push(buf, "  %srcint = ptrtoint i8* %src to i64\n");
-  buf = sb_push(buf, "  call void asm sideeffect \"rep movsb\", \"{rdi},{rsi},{rcx},~{memory},~{flags}\"(i64 %dstint, i64 %srcint, i64 %len)\n");
+  buf = sb_push(buf, "  %clob = call { i64, i64, i64 } asm sideeffect \"rep movsb\", \"={rdi},={rsi},={rcx},{rdi},{rsi},{rcx},~{memory},~{flags}\"(i64 %dstint, i64 %srcint, i64 %len)\n");
   buf = sb_push(buf, "  ret i8* %dst\n");
   buf = sb_push(buf, "}\n");
   buf = sb_push(buf, "\n");
   buf = sb_push(buf, "define i8* @memset(i8* %dst, i32 %value, i64 %len) #0 {\n");
   buf = sb_push(buf, "entry:\n");
   buf = sb_push(buf, "  %dstint = ptrtoint i8* %dst to i64\n");
-  buf = sb_push(buf, "  call void asm sideeffect \"rep stosb\", \"{rdi},{eax},{rcx},~{memory},~{flags}\"(i64 %dstint, i32 %value, i64 %len)\n");
+  buf = sb_push(buf, "  %clob = call { i64, i64 } asm sideeffect \"rep stosb\", \"={rdi},={rcx},{rdi},{eax},{rcx},~{memory},~{flags}\"(i64 %dstint, i32 %value, i64 %len)\n");
   buf = sb_push(buf, "  ret i8* %dst\n");
   buf = sb_push(buf, "}\n");
   buf = sb_push(buf, "\n");
