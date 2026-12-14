@@ -2765,6 +2765,13 @@ fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
         assert_eq!(output.status.code(), Some(1), "{source}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"), "{source}");
     }
+    // A module whose only memory operation is a store through a slice parameter.
+    fs::write(&input, "fn set(xs: [mut i32]) -> unit { let mut ys = xs; ys[0] = 1; }\nfn main() -> i32 { 3 }\n").unwrap();
+    let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let tir = fs::read(&tir_out).unwrap();
+    wasmparser::Validator::new().validate_all(&tir).unwrap();
+    assert_eq!(run_wasm_main(&tir), WasmRun::Value(3));
     let output = Command::new(&tir_stage).arg("examples/typed-arrays.heme").arg(&tir_out).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stdout).contains("tir-wasm W2: unsupported"));

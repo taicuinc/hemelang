@@ -605,6 +605,20 @@ fn tw_needs(b: Builder) -> i32 {
     };
     i = i + 1;
   }
+  i = 0;
+  while i < elab_stmt_count(b) {
+    match elab_stmt(b, i) {
+      TStmt::TLet(x) => { }
+      TStmt::TAssign(x) => { }
+      TStmt::TEval(x) => { }
+      TStmt::TReturn(x) => { }
+      TStmt::TWhile(x) => { }
+      TStmt::TBreak(x) => { }
+      TStmt::TContinue(x) => { }
+      TStmt::TStore(x) => { runtime = true; }
+    };
+    i = i + 1;
+  }
   (if runtime { 1 } else { 0 }) + (if host { 2 } else { 0 })
 }
 
