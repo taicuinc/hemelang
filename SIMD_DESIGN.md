@@ -115,29 +115,38 @@ Every `i64x4` operation has bit-identical, target-independent semantics regardle
   - ARM64 / non-x86 LLVM targets: LLVM automatically legalizes `<4 x i64>` to 2× NEON or scalar `i64` with identical semantics.
 - **WASM and direct native x86-64 ELF backends**: Not yet implemented in this slice; both backends explicitly reject modules using `i64x4` with a clear compile error pointing to the LLVM backend.
 
+### General Sound Loop Range-Versioning BCE (`src/llvm.rs`)
+
+To eliminate inner-loop bounds-check overhead generally (without any benchmark-specific hack), `src/llvm.rs` implements:
+- **`!invariant.load !0` on array length headers** and single-branch unsigned bounds checks (`icmp ult i64 %wide, %len` for scalar, `len >= w && (u64)wide <= (u64)(len - w)` for `i64x4_load`/`i64x4_store`).
+- **General counted-loop range versioning (`try_compile_range_versioned_while`)**:
+  - For any `while iv < limit` (or `<=`) loop incrementing `iv` by `+1` at loop end with no top-level `continue` and loop-invariant `limit`, collects:
+    1. Direct affine accesses `arr[iv + c]` (scalar and `i64x4_load`/`i64x4_store`),
+    2. Direct loop-invariant accesses `arr[inv]`, and
+    3. Indirect flat-table accesses `table[idx_arr[iv + c] + inv_terms...]` (scalar and `i64x4_load`/`i64x4_store`) where `idx_arr` is content-invariant in the loop.
+  - Emits a sound pre-loop guard (direct range + `i32` no-overflow checks, followed by a vectorized `min`/`max` scan over the proven-in-bounds `idx_arr` slice checking both `i32` intermediate-sum no-overflow and `table` bounds) dispatching to a **fast loop** (omitting proven-safe checks) or the **slow loop** (original per-element checked body, preserving exact OOB abort semantics and conditional-branch non-trapping).
+
 ### Heme TB8 vs C Prototype Measurements (Intel Xeon AVX2)
 
-Ported `levenshtein_myers_tb8` (`benchmarks/levenshtein_bitparallel_argv/bench_simd_tb8.heme`) uses only general `i64x4` operations and is oracle-verified against classical `O(n^2)` DP on both baseline SSE2 and native AVX2 (`tests/simd_i64x4.rs`).
+Ported `levenshtein_myers_tb8` (`benchmarks/levenshtein_bitparallel_argv/bench_simd_tb8.heme`) uses only general `i64x4` operations, including a contiguous `i64x4_load` rolling-window anti-diagonal gather (2 contiguous 256-bit loads + 4 `vpblendd` shuffles per step instead of 8 scalar gathers), and is oracle-verified against classical `O(n^2)` DP on both baseline SSE2 and native AVX2 (`tests/simd_i64x4.rs`).
 
-Repeated in-process compute (median `us/call`):
+Repeated in-process compute (median `us/call`, same-machine apples-to-apples after range-versioning BCE + contiguous `i64x4_load`):
 
 | Workload | Heme PR #33 LLVM | Heme TB8 SSE2 (fallback) | Heme TB8 AVX2 (`--cpu native`) | C PR #33 | C TB8 AVX2 |
 |---|---:|---:|---:|---:|---:|
-| `bench_4096` (`d=348`, 8.5%) | 128.93 us | 107.58 us (1.20x) | **85.69 us (1.50x)** | 100.68 us | 47.98 us (2.10x) |
-| `med_4096` (~35% edits) | 313.73 us | 291.79 us (1.08x) | **196.61 us (1.60x)** | 294.04 us | 130.40 us (2.25x) |
-| `high_4096` (~75% edits) | 954.90 us | 767.24 us (1.24x) | **557.55 us (1.71x)** | 833.20 us | 345.89 us (2.41x) |
-| `big_16384` (~10% edits) | 1995.26 us | 1882.72 us (1.06x) | **1205.64 us (1.65x)** | 1498.98 us | 647.64 us (2.31x) |
+| `bench_4096` (`d=348`, 8.5%) | 81.63 us | 68.32 us (1.19x) | **55.62 us (1.47x)** | 76.02 us | 41.23 us (1.84x) |
+| `med_4096` (~35% edits) | 190.37 us | 141.11 us (1.35x) | **106.49 us (1.79x)** | 188.40 us | 88.59 us (2.13x) |
+| `high_4096` (~75% edits) | 542.50 us | 394.40 us (1.38x) | **286.28 us (1.89x)** | 570.15 us | 250.95 us (2.27x) |
+| `big_16384` (~8.5% edits) | 729.66 us | 546.37 us (1.34x) | **416.34 us (1.75x)** | 737.98 us | 343.59 us (2.15x) |
 
 1-shot end-to-end process latency (`n = 4096`, 31-round median):
-- Heme PR #33 LLVM (`--cpu native`): `0.343 ms` (min `0.321 ms`)
-- Heme TB8 LLVM (baseline SSE2): `0.323 ms` (min `0.309 ms`)
-- Heme TB8 LLVM (`--cpu native` AVX2): `0.386 ms` (min `0.277 ms`)
-- C PR #33 (`-O3 -march=native`): `0.757 ms` (min `0.723 ms`)
-- C TB8 AVX2 (`-O3 -march=native`): `0.789 ms` (min `0.666 ms`)
+- Heme PR #33 LLVM (`--cpu native`): `0.246 ms` (min `0.228 ms`)
+- Heme TB8 LLVM (baseline SSE2): `0.227 ms` (min `0.200 ms`)
+- Heme TB8 LLVM (`--cpu native` AVX2): `0.220 ms` (min `0.195 ms`)
 
 Takeaways:
-- **Compute win, not a startup win**: At `n = 4096`, OS process launch (~0.25 ms static Heme, ~0.65 ms glibc C) dominates 1-shot wall time, and short AVX2 bursts can incur turbo-frequency ramp overhead. SIMD delivers a real **1.50x–1.71x** compute speedup in pure Heme (beating C PR #33 scalar on every tested workload), and **1.06x–1.24x** even on the deterministic SSE2 fallback via 64-column register tiling.
-- **Remaining Heme-vs-C gap (`85.7 us` vs `48.0 us` on `bench_4096`)**: Caused by per-element bounds checks on `peq[row_bases[...] + blk]` inside Heme's inner loop; eliminating those requires general compiler BCE/range-analysis improvements, not SIMD hacks.
+- **General BCE + contiguous `i64x4_load` closed most of the Heme-vs-C gap**: Heme PR #33 scalar improved from `128.9 us` to `81.6 us` (matching C PR #33 scalar across all 4 workloads), and Heme TB8 AVX2 improved from `85.7 us` to **`55.6 us`** on `bench_4096` (`286.3 us` vs `251.0 us` on `high_4096`, within 14–35% of hand-tuned C AVX2).
+- **Compute win, not a startup win**: At `n = 4096`, OS process launch (~0.17 ms static Heme) still dominates 1-shot wall time, so the ~26 us compute saving yields only a modest ~0.026 ms 1-shot improvement (`0.246 ms` -> `0.220 ms`), while larger or higher-distance inputs see the full **1.47x–1.89x** compute speedup.
 
 ## 6. Future Backend Lowering Plan
 

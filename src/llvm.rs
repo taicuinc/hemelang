@@ -130,6 +130,8 @@ struct FunctionCompiler<'m> {
     loops: Vec<(String, String)>,
     tail_rec: Option<TailRecursionContext>,
     self_call_target: Option<(String, String)>,
+    unchecked_exprs: HashSet<usize>,
+    unchecked_stmts: HashSet<usize>,
 }
 
 impl<'m> FunctionCompiler<'m> {
@@ -170,6 +172,8 @@ impl<'m> FunctionCompiler<'m> {
             loops: Vec::new(),
             tail_rec: None,
             self_call_target: None,
+            unchecked_exprs: HashSet::new(),
+            unchecked_stmts: HashSet::new(),
         }
     }
 
@@ -500,19 +504,19 @@ impl<'m> FunctionCompiler<'m> {
         let lenptr = self.fresh_temp();
         let len = self.fresh_temp();
         let wide = self.fresh_temp();
-        let end = self.fresh_temp();
-        let nonnegative = self.fresh_temp();
+        let has_room = self.fresh_temp();
+        let max_idx = self.fresh_temp();
         let inrange = self.fresh_temp();
         let validindex = self.fresh_temp();
         let valid_label = self.fresh_label("array.range.valid");
         let invalid_label = self.fresh_label("array.range.invalid");
         self.emit(format!("{lenptr} = bitcast i8* {array} to i64*"));
-        self.emit(format!("{len} = load i64, i64* {lenptr}"));
+        self.emit(format!("{len} = load i64, i64* {lenptr}, !invariant.load !0"));
         self.emit(format!("{wide} = sext i32 {index} to i64"));
-        self.emit(format!("{end} = add i64 {wide}, {width}"));
-        self.emit(format!("{nonnegative} = icmp sge i32 {index}, 0"));
-        self.emit(format!("{inrange} = icmp sle i64 {end}, {len}"));
-        self.emit(format!("{validindex} = and i1 {nonnegative}, {inrange}"));
+        self.emit(format!("{has_room} = icmp sge i64 {len}, {width}"));
+        self.emit(format!("{max_idx} = sub i64 {len}, {width}"));
+        self.emit(format!("{inrange} = icmp ule i64 {wide}, {max_idx}"));
+        self.emit(format!("{validindex} = and i1 {has_room}, {inrange}"));
         self.emit(format!(
             "br i1 {validindex}, label %{valid_label}, label %{invalid_label}"
         ));
@@ -545,17 +549,13 @@ impl<'m> FunctionCompiler<'m> {
         let lenptr = self.fresh_temp();
         let len = self.fresh_temp();
         let wide = self.fresh_temp();
-        let nonnegative = self.fresh_temp();
-        let widelen = self.fresh_temp();
         let validindex = self.fresh_temp();
         let valid_label = self.fresh_label("array.index.valid");
         let invalid_label = self.fresh_label("array.index.invalid");
         self.emit(format!("{lenptr} = bitcast i8* {array} to i64*"));
-        self.emit(format!("{len} = load i64, i64* {lenptr}"));
+        self.emit(format!("{len} = load i64, i64* {lenptr}, !invariant.load !0"));
         self.emit(format!("{wide} = sext i32 {index} to i64"));
-        self.emit(format!("{nonnegative} = icmp sge i32 {index}, 0"));
-        self.emit(format!("{widelen} = icmp slt i64 {wide}, {len}"));
-        self.emit(format!("{validindex} = and i1 {nonnegative}, {widelen}"));
+        self.emit(format!("{validindex} = icmp ult i64 {wide}, {len}"));
         self.emit(format!(
             "br i1 {validindex}, label %{valid_label}, label %{invalid_label}"
         ));
@@ -990,7 +990,14 @@ impl<'m> FunctionCompiler<'m> {
                     "i64x4_load" => {
                         let arr = self.compile_expr(&args[0])?;
                         let idx = self.compile_expr(&args[1])?;
-                        let wide = self.compile_array_range_bounds_check(&arr.0, &idx.0, 4)?;
+                        let expr_key = expr as *const Expr as usize;
+                        let wide = if self.unchecked_exprs.contains(&expr_key) {
+                            let w = self.fresh_temp();
+                            self.emit(format!("{w} = sext i32 {} to i64", idx.0));
+                            w
+                        } else {
+                            self.compile_array_range_bounds_check(&arr.0, &idx.0, 4)?
+                        };
                         let scaled = self.fresh_temp();
                         let offset = self.fresh_temp();
                         let byteptr = self.fresh_temp();
@@ -1007,7 +1014,14 @@ impl<'m> FunctionCompiler<'m> {
                         let arr = self.compile_expr(&args[0])?;
                         let idx = self.compile_expr(&args[1])?;
                         let val = self.compile_expr(&args[2])?;
-                        let wide = self.compile_array_range_bounds_check(&arr.0, &idx.0, 4)?;
+                        let expr_key = expr as *const Expr as usize;
+                        let wide = if self.unchecked_exprs.contains(&expr_key) {
+                            let w = self.fresh_temp();
+                            self.emit(format!("{w} = sext i32 {} to i64", idx.0));
+                            w
+                        } else {
+                            self.compile_array_range_bounds_check(&arr.0, &idx.0, 4)?
+                        };
                         let scaled = self.fresh_temp();
                         let offset = self.fresh_temp();
                         let byteptr = self.fresh_temp();
@@ -1358,7 +1372,14 @@ impl<'m> FunctionCompiler<'m> {
                 let index_value = self.compile_expr(index)?;
                 let index_value = self.compile_conversion(index_value, &Type::I32)?;
                 if let Some(element) = array_element_type(&target_value.1) {
-                    let wide = self.compile_array_bounds_check(&target_value.0, &index_value.0)?;
+                    let expr_key = expr as *const Expr as usize;
+                    let wide = if self.unchecked_exprs.contains(&expr_key) {
+                        let w = self.fresh_temp();
+                        self.emit(format!("{w} = sext i32 {} to i64", index_value.0));
+                        w
+                    } else {
+                        self.compile_array_bounds_check(&target_value.0, &index_value.0)?
+                    };
                     return self.compile_array_load(&target_value.0, &wide, &element);
                 }
                 if target_value.1 != Type::Str {
@@ -1534,7 +1555,14 @@ impl<'m> FunctionCompiler<'m> {
                     let index_value = self.compile_conversion(index_value, &Type::I32)?;
                     let value = self.compile_expr(expr)?;
                     let value = self.compile_conversion(value, &element)?;
-                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
+                    let stmt_key = stmt as *const Stmt as usize;
+                    let wide = if self.unchecked_stmts.contains(&stmt_key) {
+                        let w = self.fresh_temp();
+                        self.emit(format!("{w} = sext i32 {} to i64", index_value.0));
+                        w
+                    } else {
+                        self.compile_array_bounds_check(&array_value.0, &index_value.0)?
+                    };
                     self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
                 }
                 Stmt::Break => {
@@ -1607,7 +1635,14 @@ impl<'m> FunctionCompiler<'m> {
                     let index_value = self.compile_conversion(index_value, &Type::I32)?;
                     let value = self.compile_expr(expr)?;
                     let value = self.compile_conversion(value, &element)?;
-                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
+                    let stmt_key = stmt as *const Stmt as usize;
+                    let wide = if self.unchecked_stmts.contains(&stmt_key) {
+                        let w = self.fresh_temp();
+                        self.emit(format!("{w} = sext i32 {} to i64", index_value.0));
+                        w
+                    } else {
+                        self.compile_array_bounds_check(&array_value.0, &index_value.0)?
+                    };
                     self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
                 }
                 Stmt::Break => {
@@ -2133,12 +2168,871 @@ impl<'m> FunctionCompiler<'m> {
         Ok(true)
     }
 
+    fn try_compile_range_versioned_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
+        let Expr::Binary(op, left, limit_expr) = cond else {
+            return Ok(false);
+        };
+        let inclusive = match op.as_str() {
+            "<" => false,
+            "<=" => true,
+            _ => return Ok(false),
+        };
+        let Expr::Var(iv) = left.as_ref() else {
+            return Ok(false);
+        };
+        let iv_binding = match self.lookup(iv) {
+            Ok(b) if b.typ == Type::I32 => b,
+            _ => return Ok(false),
+        };
+        let Some(Stmt::Assign {
+            name: step_name,
+            expr: step_expr,
+        }) = body.last()
+        else {
+            return Ok(false);
+        };
+        if step_name != iv || !match_iv_plus_one(step_expr, iv) {
+            return Ok(false);
+        }
+        if block_has_top_level_continue(body)
+            || block_assigns_or_shadows_var(&body[..body.len() - 1], iv)
+        {
+            return Ok(false);
+        }
+
+        let mut reassigned = HashSet::new();
+        let mut mutated_arrays = HashSet::new();
+        collect_loop_mutations(body, &mut reassigned, &mut mutated_arrays);
+
+        if !expr_is_pure_scalar_no_trap(limit_expr)
+            || expr_reads_any(limit_expr, &reassigned)
+            || self.infer_expr(limit_expr).ok() != Some(Type::I32)
+        {
+            return Ok(false);
+        }
+
+        let mut direct_affine: std::collections::BTreeMap<String, DirectAffineGroup> =
+            std::collections::BTreeMap::new();
+        let mut direct_inv: Vec<DirectInvAccess<'_>> = Vec::new();
+        let mut indirect_tables: std::collections::BTreeMap<
+            (String, String),
+            IndirectTableGroup<'_>,
+        > = std::collections::BTreeMap::new();
+
+        self.collect_range_version_accesses_block(
+            body,
+            iv,
+            &reassigned,
+            &mutated_arrays,
+            &mut direct_affine,
+            &mut direct_inv,
+            &mut indirect_tables,
+        );
+
+        if direct_affine.is_empty() && direct_inv.is_empty() && indirect_tables.is_empty() {
+            return Ok(false);
+        }
+
+        let check_direct_label = self.fresh_label("rv.check.direct");
+        let check_indirect_label = self.fresh_label("rv.check.indirect");
+        let fast_cond_label = self.fresh_label("rv.fast.cond");
+        let fast_body_label = self.fresh_label("rv.fast.body");
+        let slow_cond_label = self.fresh_label("rv.slow.cond");
+        let slow_body_label = self.fresh_label("rv.slow.body");
+        let end_label = self.fresh_label("rv.end");
+
+        let iv_init = self.fresh_temp();
+        let iv_start = self.fresh_temp();
+        self.emit(format!("{iv_init} = load i32, i32* {}", iv_binding.ptr));
+        self.emit(format!("{iv_start} = sext i32 {iv_init} to i64"));
+
+        let limit_val = self.compile_expr(limit_expr)?;
+        let limit_val = self.compile_conversion(limit_val, &Type::I32)?;
+        let limit_i64 = self.fresh_temp();
+        self.emit(format!("{limit_i64} = sext i32 {} to i64", limit_val.0));
+        let limit_excl = if inclusive {
+            let t = self.fresh_temp();
+            self.emit(format!("{t} = add i64 {limit_i64}, 1"));
+            t
+        } else {
+            limit_i64.clone()
+        };
+        let last_iv = self.fresh_temp();
+        self.emit(format!("{last_iv} = sub i64 {limit_excl}, 1"));
+
+        let has_iters = self.fresh_temp();
+        self.emit(format!("{has_iters} = icmp slt i64 {iv_start}, {limit_excl}"));
+        self.emit(format!(
+            "br i1 {has_iters}, label %{check_direct_label}, label %{end_label}"
+        ));
+        self.terminated = true;
+
+        // Direct bounds checks (proven before any indirect scan reads idx_arr).
+        self.emit_label(&check_direct_label);
+        let mut direct_ok = if inclusive {
+            let no_wrap = self.fresh_temp();
+            self.emit(format!("{no_wrap} = icmp slt i64 {limit_i64}, 2147483647"));
+            no_wrap
+        } else {
+            "true".to_string()
+        };
+
+        for (arr_name, grp) in &direct_affine {
+            let arr_binding = self.lookup(arr_name)?;
+            let arr_ptr = self.fresh_temp();
+            let lenptr = self.fresh_temp();
+            let arr_len = self.fresh_temp();
+            self.emit(format!("{arr_ptr} = load i8*, i8** {}", arr_binding.ptr));
+            self.emit(format!("{lenptr} = bitcast i8* {arr_ptr} to i64*"));
+            self.emit(format!(
+                "{arr_len} = load i64, i64* {lenptr}, !invariant.load !0"
+            ));
+
+            let lo = self.fresh_temp();
+            let hi_idx = self.fresh_temp();
+            let hi_end = self.fresh_temp();
+            let c1 = self.fresh_temp();
+            let c2 = self.fresh_temp();
+            let c3 = self.fresh_temp();
+            let c12 = self.fresh_temp();
+            let c123 = self.fresh_temp();
+            self.emit(format!("{lo} = add i64 {iv_start}, {}", grp.min_c));
+            self.emit(format!("{hi_idx} = add i64 {last_iv}, {}", grp.max_c));
+            self.emit(format!(
+                "{hi_end} = add i64 {last_iv}, {}",
+                grp.max_c_plus_w
+            ));
+            self.emit(format!("{c1} = icmp sge i64 {lo}, 0"));
+            self.emit(format!("{c2} = icmp sle i64 {hi_idx}, 2147483647"));
+            self.emit(format!("{c3} = icmp sle i64 {hi_end}, {arr_len}"));
+            self.emit(format!("{c12} = and i1 {c1}, {c2}"));
+            self.emit(format!("{c123} = and i1 {c12}, {c3}"));
+            if direct_ok == "true" {
+                direct_ok = c123;
+            } else {
+                let next_ok = self.fresh_temp();
+                self.emit(format!("{next_ok} = and i1 {direct_ok}, {c123}"));
+                direct_ok = next_ok;
+            }
+        }
+
+        for inv in &direct_inv {
+            let arr_binding = self.lookup(&inv.arr_name)?;
+            let arr_ptr = self.fresh_temp();
+            let lenptr = self.fresh_temp();
+            let arr_len = self.fresh_temp();
+            self.emit(format!("{arr_ptr} = load i8*, i8** {}", arr_binding.ptr));
+            self.emit(format!("{lenptr} = bitcast i8* {arr_ptr} to i64*"));
+            self.emit(format!(
+                "{arr_len} = load i64, i64* {lenptr}, !invariant.load !0"
+            ));
+            let idx_val = self.compile_expr(inv.idx_expr)?;
+            let idx_val = self.compile_conversion(idx_val, &Type::I32)?;
+            let idx64 = self.fresh_temp();
+            let end64 = self.fresh_temp();
+            let c1 = self.fresh_temp();
+            let c2 = self.fresh_temp();
+            let c12 = self.fresh_temp();
+            self.emit(format!("{idx64} = sext i32 {} to i64", idx_val.0));
+            self.emit(format!("{end64} = add i64 {idx64}, {}", inv.width));
+            self.emit(format!("{c1} = icmp sge i64 {idx64}, 0"));
+            self.emit(format!("{c2} = icmp sle i64 {end64}, {arr_len}"));
+            self.emit(format!("{c12} = and i1 {c1}, {c2}"));
+            if direct_ok == "true" {
+                direct_ok = c12;
+            } else {
+                let next_ok = self.fresh_temp();
+                self.emit(format!("{next_ok} = and i1 {direct_ok}, {c12}"));
+                direct_ok = next_ok;
+            }
+        }
+
+        let after_direct_target = if indirect_tables.is_empty() {
+            &fast_cond_label
+        } else {
+            &check_indirect_label
+        };
+        self.emit(format!(
+            "br i1 {direct_ok}, label %{after_direct_target}, label %{slow_cond_label}"
+        ));
+        self.terminated = true;
+
+        // Indirect flat-table min/max range guards (safe because idx_arr range is already proven).
+        if !indirect_tables.is_empty() {
+            self.emit_label(&check_indirect_label);
+            let mut indirect_ok = "true".to_string();
+
+            for ((table_name, idx_arr_name), grp) in &indirect_tables {
+                let idx_binding = self.lookup(idx_arr_name)?;
+                let idx_ptr = self.fresh_temp();
+                self.emit(format!("{idx_ptr} = load i8*, i8** {}", idx_binding.ptr));
+
+                let scan_lo = self.fresh_temp();
+                let scan_hi = self.fresh_temp();
+                self.emit(format!("{scan_lo} = add i64 {iv_start}, {}", grp.idx_min_c));
+                self.emit(format!(
+                    "{scan_hi} = add i64 {limit_excl}, {}",
+                    grp.idx_max_c
+                ));
+
+                let scan_k_slot = self.fresh_alloca(&Type::I64)?;
+                let min_slot = self.fresh_alloca(&Type::I32)?;
+                let max_slot = self.fresh_alloca(&Type::I32)?;
+                self.emit(format!("store i64 {scan_lo}, i64* {scan_k_slot}"));
+                self.emit(format!("store i32 2147483647, i32* {min_slot}"));
+                self.emit(format!("store i32 -2147483648, i32* {max_slot}"));
+
+                let scan_cond = self.fresh_label("rv.scan.cond");
+                let scan_body = self.fresh_label("rv.scan.body");
+                let scan_done = self.fresh_label("rv.scan.done");
+                self.emit(format!("br label %{scan_cond}"));
+                self.terminated = true;
+
+                self.emit_label(&scan_cond);
+                let k_val = self.fresh_temp();
+                let k_lt = self.fresh_temp();
+                self.emit(format!("{k_val} = load i64, i64* {scan_k_slot}"));
+                self.emit(format!("{k_lt} = icmp slt i64 {k_val}, {scan_hi}"));
+                self.emit(format!(
+                    "br i1 {k_lt}, label %{scan_body}, label %{scan_done}"
+                ));
+                self.terminated = true;
+
+                self.emit_label(&scan_body);
+                let scaled = self.fresh_temp();
+                let byte_off = self.fresh_temp();
+                let elem_bptr = self.fresh_temp();
+                let elem_ptr = self.fresh_temp();
+                let elem_val = self.fresh_temp();
+                let cur_min = self.fresh_temp();
+                let cur_max = self.fresh_temp();
+                let is_lt = self.fresh_temp();
+                let is_gt = self.fresh_temp();
+                let new_min = self.fresh_temp();
+                let new_max = self.fresh_temp();
+                let k_next = self.fresh_temp();
+                self.emit(format!("{scaled} = mul i64 {k_val}, 4"));
+                self.emit(format!("{byte_off} = add i64 {scaled}, 8"));
+                self.emit(format!(
+                    "{elem_bptr} = getelementptr i8, i8* {idx_ptr}, i64 {byte_off}"
+                ));
+                self.emit(format!("{elem_ptr} = bitcast i8* {elem_bptr} to i32*"));
+                self.emit(format!("{elem_val} = load i32, i32* {elem_ptr}"));
+                self.emit(format!("{cur_min} = load i32, i32* {min_slot}"));
+                self.emit(format!("{cur_max} = load i32, i32* {max_slot}"));
+                self.emit(format!("{is_lt} = icmp slt i32 {elem_val}, {cur_min}"));
+                self.emit(format!(
+                    "{new_min} = select i1 {is_lt}, i32 {elem_val}, i32 {cur_min}"
+                ));
+                self.emit(format!("{is_gt} = icmp sgt i32 {elem_val}, {cur_max}"));
+                self.emit(format!(
+                    "{new_max} = select i1 {is_gt}, i32 {elem_val}, i32 {cur_max}"
+                ));
+                self.emit(format!("store i32 {new_min}, i32* {min_slot}"));
+                self.emit(format!("store i32 {new_max}, i32* {max_slot}"));
+                self.emit(format!("{k_next} = add i64 {k_val}, 1"));
+                self.emit(format!("store i64 {k_next}, i64* {scan_k_slot}"));
+                self.emit(format!("br label %{scan_cond}"));
+                self.terminated = true;
+
+                self.emit_label(&scan_done);
+                let final_min32 = self.fresh_temp();
+                let final_max32 = self.fresh_temp();
+                let min_v64 = self.fresh_temp();
+                let max_v64 = self.fresh_temp();
+                self.emit(format!("{final_min32} = load i32, i32* {min_slot}"));
+                self.emit(format!("{final_max32} = load i32, i32* {max_slot}"));
+                self.emit(format!("{min_v64} = sext i32 {final_min32} to i64"));
+                self.emit(format!("{max_v64} = sext i32 {final_max32} to i64"));
+
+                let table_binding = self.lookup(table_name)?;
+                let table_ptr = self.fresh_temp();
+                let tlenptr = self.fresh_temp();
+                let table_len = self.fresh_temp();
+                self.emit(format!(
+                    "{table_ptr} = load i8*, i8** {}",
+                    table_binding.ptr
+                ));
+                self.emit(format!("{tlenptr} = bitcast i8* {table_ptr} to i64*"));
+                self.emit(format!(
+                    "{table_len} = load i64, i64* {tlenptr}, !invariant.load !0"
+                ));
+
+                for (inv_terms, width, _) in &grp.accesses {
+                    let mut total_off = "0".to_string();
+                    let mut sum_neg = "0".to_string();
+                    let mut sum_pos = "0".to_string();
+                    for term in inv_terms {
+                        let tv = self.compile_expr(term)?;
+                        let tv = self.compile_conversion(tv, &Type::I32)?;
+                        let t64 = self.fresh_temp();
+                        let is_neg = self.fresh_temp();
+                        let neg_part = self.fresh_temp();
+                        let pos_part = self.fresh_temp();
+                        let next_tot = self.fresh_temp();
+                        let next_neg = self.fresh_temp();
+                        let next_pos = self.fresh_temp();
+                        self.emit(format!("{t64} = sext i32 {} to i64", tv.0));
+                        self.emit(format!("{is_neg} = icmp slt i64 {t64}, 0"));
+                        self.emit(format!(
+                            "{neg_part} = select i1 {is_neg}, i64 {t64}, i64 0"
+                        ));
+                        self.emit(format!(
+                            "{pos_part} = select i1 {is_neg}, i64 0, i64 {t64}"
+                        ));
+                        self.emit(format!("{next_tot} = add i64 {total_off}, {t64}"));
+                        self.emit(format!("{next_neg} = add i64 {sum_neg}, {neg_part}"));
+                        self.emit(format!("{next_pos} = add i64 {sum_pos}, {pos_part}"));
+                        total_off = next_tot;
+                        sum_neg = next_neg;
+                        sum_pos = next_pos;
+                    }
+                    let lo_chk = self.fresh_temp();
+                    let hi_chk = self.fresh_temp();
+                    let lo_idx = self.fresh_temp();
+                    let hi_idx = self.fresh_temp();
+                    let hi_end = self.fresh_temp();
+                    let c1 = self.fresh_temp();
+                    let c2 = self.fresh_temp();
+                    let c3 = self.fresh_temp();
+                    let c4 = self.fresh_temp();
+                    let c12 = self.fresh_temp();
+                    let c34 = self.fresh_temp();
+                    let c1234 = self.fresh_temp();
+                    self.emit(format!("{lo_chk} = add i64 {min_v64}, {sum_neg}"));
+                    self.emit(format!("{hi_chk} = add i64 {max_v64}, {sum_pos}"));
+                    self.emit(format!("{lo_idx} = add i64 {min_v64}, {total_off}"));
+                    self.emit(format!("{hi_idx} = add i64 {max_v64}, {total_off}"));
+                    self.emit(format!("{hi_end} = add i64 {hi_idx}, {width}"));
+                    self.emit(format!("{c1} = icmp sge i64 {lo_chk}, -2147483648"));
+                    self.emit(format!("{c2} = icmp sle i64 {hi_chk}, 2147483647"));
+                    self.emit(format!("{c3} = icmp sge i64 {lo_idx}, 0"));
+                    self.emit(format!("{c4} = icmp sle i64 {hi_end}, {table_len}"));
+                    self.emit(format!("{c12} = and i1 {c1}, {c2}"));
+                    self.emit(format!("{c34} = and i1 {c3}, {c4}"));
+                    self.emit(format!("{c1234} = and i1 {c12}, {c34}"));
+                    if indirect_ok == "true" {
+                        indirect_ok = c1234;
+                    } else {
+                        let next_ok = self.fresh_temp();
+                        self.emit(format!("{next_ok} = and i1 {indirect_ok}, {c1234}"));
+                        indirect_ok = next_ok;
+                    }
+                }
+            }
+
+            self.emit(format!(
+                "br i1 {indirect_ok}, label %{fast_cond_label}, label %{slow_cond_label}"
+            ));
+            self.terminated = true;
+        }
+
+        // Fast loop: proven-safe accesses omit per-element bounds checks.
+        let prev_exprs = self.unchecked_exprs.clone();
+        let prev_stmts = self.unchecked_stmts.clone();
+        for grp in direct_affine.values() {
+            for site in &grp.sites {
+                match *site {
+                    AccessSite::Expr(p) => {
+                        self.unchecked_exprs.insert(p);
+                    }
+                    AccessSite::Stmt(p) => {
+                        self.unchecked_stmts.insert(p);
+                    }
+                }
+            }
+        }
+        for inv in &direct_inv {
+            match inv.site {
+                AccessSite::Expr(p) => {
+                    self.unchecked_exprs.insert(p);
+                }
+                AccessSite::Stmt(p) => {
+                    self.unchecked_stmts.insert(p);
+                }
+            }
+        }
+        for grp in indirect_tables.values() {
+            for (_, _, site) in &grp.accesses {
+                match *site {
+                    AccessSite::Expr(p) => {
+                        self.unchecked_exprs.insert(p);
+                    }
+                    AccessSite::Stmt(p) => {
+                        self.unchecked_stmts.insert(p);
+                    }
+                }
+            }
+        }
+
+        self.emit_label(&fast_cond_label);
+        let fast_cond = self.compile_expr(cond)?;
+        let fast_cond = self.compile_conversion(fast_cond, &Type::Bool)?;
+        self.emit(format!(
+            "br i1 {}, label %{fast_body_label}, label %{end_label}",
+            fast_cond.0
+        ));
+        self.terminated = true;
+        self.emit_label(&fast_body_label);
+        self.loops.push((fast_cond_label.clone(), end_label.clone()));
+        self.compile_block(body)?;
+        self.loops.pop();
+        if !self.terminated {
+            self.emit(format!("br label %{fast_cond_label}"));
+            self.terminated = true;
+        }
+
+        self.unchecked_exprs = prev_exprs;
+        self.unchecked_stmts = prev_stmts;
+
+        // Slow loop: original checked body preserving exact OOB abort semantics.
+        self.emit_label(&slow_cond_label);
+        let slow_cond = self.compile_expr(cond)?;
+        let slow_cond = self.compile_conversion(slow_cond, &Type::Bool)?;
+        self.emit(format!(
+            "br i1 {}, label %{slow_body_label}, label %{end_label}",
+            slow_cond.0
+        ));
+        self.terminated = true;
+        self.emit_label(&slow_body_label);
+        self.loops.push((slow_cond_label.clone(), end_label.clone()));
+        self.compile_block(body)?;
+        self.loops.pop();
+        if !self.terminated {
+            self.emit(format!("br label %{slow_cond_label}"));
+            self.terminated = true;
+        }
+
+        self.emit_label(&end_label);
+        Ok(true)
+    }
+
+    fn collect_range_version_accesses_block<'a>(
+        &mut self,
+        block: &'a Block,
+        iv: &str,
+        reassigned: &HashSet<String>,
+        mutated_arrays: &HashSet<String>,
+        direct_affine: &mut std::collections::BTreeMap<String, DirectAffineGroup>,
+        direct_inv: &mut Vec<DirectInvAccess<'a>>,
+        indirect_tables: &mut std::collections::BTreeMap<(String, String), IndirectTableGroup<'a>>,
+    ) {
+        for stmt in block {
+            match stmt {
+                Stmt::Let { expr, .. }
+                | Stmt::Assign { expr, .. }
+                | Stmt::ExprStmt(expr)
+                | Stmt::FinalExpr(expr)
+                | Stmt::Return(expr) => {
+                    self.collect_range_version_accesses_expr(
+                        expr,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+                Stmt::IndexAssign { array, index, expr } => {
+                    self.try_record_array_access(
+                        array,
+                        index,
+                        1,
+                        AccessSite::Stmt(stmt as *const Stmt as usize),
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                    self.collect_range_version_accesses_expr(
+                        expr,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+                Stmt::While { .. } | Stmt::Break | Stmt::Continue => {}
+            }
+        }
+    }
+
+    fn collect_range_version_accesses_expr<'a>(
+        &mut self,
+        expr: &'a Expr,
+        iv: &str,
+        reassigned: &HashSet<String>,
+        mutated_arrays: &HashSet<String>,
+        direct_affine: &mut std::collections::BTreeMap<String, DirectAffineGroup>,
+        direct_inv: &mut Vec<DirectInvAccess<'a>>,
+        indirect_tables: &mut std::collections::BTreeMap<(String, String), IndirectTableGroup<'a>>,
+    ) {
+        match expr {
+            Expr::Index(target, index) => {
+                if !self.try_record_array_access(
+                    target,
+                    index,
+                    1,
+                    AccessSite::Expr(expr as *const Expr as usize),
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                ) {
+                    self.collect_range_version_accesses_expr(
+                        target,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                    self.collect_range_version_accesses_expr(
+                        index,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+            }
+            Expr::Call(name, args) if name == "i64x4_load" && args.len() == 2 => {
+                if !self.try_record_array_access(
+                    &args[0],
+                    &args[1],
+                    4,
+                    AccessSite::Expr(expr as *const Expr as usize),
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                ) {
+                    self.collect_range_version_accesses_expr(
+                        &args[0],
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                    self.collect_range_version_accesses_expr(
+                        &args[1],
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+            }
+            Expr::Call(name, args) if name == "i64x4_store" && args.len() == 3 => {
+                if !self.try_record_array_access(
+                    &args[0],
+                    &args[1],
+                    4,
+                    AccessSite::Expr(expr as *const Expr as usize),
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                ) {
+                    self.collect_range_version_accesses_expr(
+                        &args[0],
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                    self.collect_range_version_accesses_expr(
+                        &args[1],
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+                self.collect_range_version_accesses_expr(
+                    &args[2],
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+            }
+            Expr::Unary(_, inner)
+            | Expr::TupleIndex(inner, _)
+            | Expr::Field(inner, _)
+            | Expr::Borrow { target: inner, .. } => {
+                self.collect_range_version_accesses_expr(
+                    inner,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+            }
+            Expr::Binary(_, left, right) => {
+                self.collect_range_version_accesses_expr(
+                    left,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+                self.collect_range_version_accesses_expr(
+                    right,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+            }
+            Expr::Call(_, args) | Expr::ArrayLit(args) => {
+                for arg in args {
+                    self.collect_range_version_accesses_expr(
+                        arg,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+            }
+            Expr::If(c, then_b, else_b) => {
+                self.collect_range_version_accesses_expr(
+                    c,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+                self.collect_range_version_accesses_block(
+                    then_b,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+                self.collect_range_version_accesses_block(
+                    else_b,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+            }
+            Expr::RecordLit(fields) => {
+                for (_, value) in fields {
+                    self.collect_range_version_accesses_expr(
+                        value,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+            }
+            Expr::EnumConstruct { payload, .. } => {
+                if let Some(p) = payload {
+                    self.collect_range_version_accesses_expr(
+                        p,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+            }
+            Expr::Match(target, arms) => {
+                self.collect_range_version_accesses_expr(
+                    target,
+                    iv,
+                    reassigned,
+                    mutated_arrays,
+                    direct_affine,
+                    direct_inv,
+                    indirect_tables,
+                );
+                for arm in arms {
+                    self.collect_range_version_accesses_block(
+                        &arm.body,
+                        iv,
+                        reassigned,
+                        mutated_arrays,
+                        direct_affine,
+                        direct_inv,
+                        indirect_tables,
+                    );
+                }
+            }
+            Expr::IntLit(_)
+            | Expr::I64Lit(_)
+            | Expr::BoolLit(_)
+            | Expr::StringLit(_)
+            | Expr::Var(_) => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_record_array_access<'a>(
+        &mut self,
+        target: &'a Expr,
+        index: &'a Expr,
+        width: u64,
+        site: AccessSite,
+        iv: &str,
+        reassigned: &HashSet<String>,
+        mutated_arrays: &HashSet<String>,
+        direct_affine: &mut std::collections::BTreeMap<String, DirectAffineGroup>,
+        direct_inv: &mut Vec<DirectInvAccess<'a>>,
+        indirect_tables: &mut std::collections::BTreeMap<(String, String), IndirectTableGroup<'a>>,
+    ) -> bool {
+        let Expr::Var(arr_name) = target else {
+            return false;
+        };
+        if reassigned.contains(arr_name) {
+            return false;
+        }
+        let Ok(binding) = self.lookup(arr_name) else {
+            return false;
+        };
+        if array_element_type(&binding.typ).is_none() {
+            return false;
+        }
+
+        if let Some(c) = match_affine_iv(index, iv) {
+            record_direct_affine(direct_affine, arr_name, c, width, site);
+            return true;
+        }
+
+        if let Some((idx_arr_name, idx_c, idx_site, inv_terms)) =
+            self.match_indirect_table_index(index, iv, reassigned, mutated_arrays)
+        {
+            record_direct_affine(direct_affine, &idx_arr_name, idx_c, 1, idx_site);
+            let entry = indirect_tables
+                .entry((arr_name.clone(), idx_arr_name))
+                .or_insert_with(|| IndirectTableGroup {
+                    idx_min_c: idx_c,
+                    idx_max_c: idx_c,
+                    accesses: Vec::new(),
+                });
+            entry.idx_min_c = entry.idx_min_c.min(idx_c);
+            entry.idx_max_c = entry.idx_max_c.max(idx_c);
+            entry.accesses.push((inv_terms, width, site));
+            return true;
+        }
+
+        if expr_is_pure_scalar_no_trap(index)
+            && !expr_reads_any(index, reassigned)
+            && self.infer_expr(index).ok() == Some(Type::I32)
+        {
+            direct_inv.push(DirectInvAccess {
+                arr_name: arr_name.clone(),
+                idx_expr: index,
+                width,
+                site,
+            });
+            return true;
+        }
+
+        false
+    }
+
+    fn match_indirect_table_index<'a>(
+        &mut self,
+        expr: &'a Expr,
+        iv: &str,
+        reassigned: &HashSet<String>,
+        mutated_arrays: &HashSet<String>,
+    ) -> Option<(String, i64, AccessSite, Vec<&'a Expr>)> {
+        let mut terms = Vec::new();
+        flatten_add_terms(expr, &mut terms);
+        let mut found_idx: Option<(String, i64, AccessSite)> = None;
+        let mut inv_terms = Vec::new();
+        for term in terms {
+            if let Expr::Index(target, inner_idx) = term {
+                if found_idx.is_some() {
+                    return None;
+                }
+                let Expr::Var(idx_arr) = target.as_ref() else {
+                    return None;
+                };
+                if reassigned.contains(idx_arr) || mutated_arrays.contains(idx_arr) {
+                    return None;
+                }
+                let binding = self.lookup(idx_arr).ok()?;
+                if array_element_type(&binding.typ) != Some(Type::I32) {
+                    return None;
+                }
+                let c = match_affine_iv(inner_idx, iv)?;
+                found_idx = Some((
+                    idx_arr.clone(),
+                    c,
+                    AccessSite::Expr(term as *const Expr as usize),
+                ));
+            } else {
+                if !expr_is_pure_scalar_no_trap(term)
+                    || expr_reads_any(term, reassigned)
+                    || self.infer_expr(term).ok() != Some(Type::I32)
+                {
+                    return None;
+                }
+                inv_terms.push(term);
+            }
+        }
+        let (idx_arr, c, site) = found_idx?;
+        Some((idx_arr, c, site, inv_terms))
+    }
+
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
         let cond_label = self.fresh_label("while.cond");
         let body_label = self.fresh_label("while.body");
         let end_label = self.fresh_label("while.end");
         let emitted_unroll = self.try_compile_unrolled_affine_while(cond, body, &cond_label)?;
         if !emitted_unroll {
+            if self.try_compile_range_versioned_while(cond, body)? {
+                return Ok(());
+            }
             self.emit(format!("br label %{cond_label}"));
             self.terminated = true;
         }
@@ -2160,6 +3054,346 @@ impl<'m> FunctionCompiler<'m> {
         }
         self.emit_label(&end_label);
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AccessSite {
+    Expr(usize),
+    Stmt(usize),
+}
+
+struct DirectAffineGroup {
+    min_c: i64,
+    max_c: i64,
+    max_c_plus_w: i64,
+    sites: Vec<AccessSite>,
+}
+
+struct DirectInvAccess<'a> {
+    arr_name: String,
+    idx_expr: &'a Expr,
+    width: u64,
+    site: AccessSite,
+}
+
+struct IndirectTableGroup<'a> {
+    idx_min_c: i64,
+    idx_max_c: i64,
+    accesses: Vec<(Vec<&'a Expr>, u64, AccessSite)>,
+}
+
+fn record_direct_affine(
+    map: &mut std::collections::BTreeMap<String, DirectAffineGroup>,
+    arr_name: &str,
+    c: i64,
+    width: u64,
+    site: AccessSite,
+) {
+    let c_plus_w = c + width as i64;
+    let entry = map
+        .entry(arr_name.to_string())
+        .or_insert_with(|| DirectAffineGroup {
+            min_c: c,
+            max_c: c,
+            max_c_plus_w: c_plus_w,
+            sites: Vec::new(),
+        });
+    entry.min_c = entry.min_c.min(c);
+    entry.max_c = entry.max_c.max(c);
+    entry.max_c_plus_w = entry.max_c_plus_w.max(c_plus_w);
+    entry.sites.push(site);
+}
+
+fn flatten_add_terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary(op, left, right) = expr {
+        if op == "+" {
+            flatten_add_terms(left, out);
+            flatten_add_terms(right, out);
+            return;
+        }
+    }
+    out.push(expr);
+}
+
+fn match_iv_plus_one(expr: &Expr, iv: &str) -> bool {
+    let Expr::Binary(op, left, right) = expr else {
+        return false;
+    };
+    if op != "+" {
+        return false;
+    }
+    (matches!(left.as_ref(), Expr::Var(v) if v == iv) && match_i32_const(right) == Some(1))
+        || (matches!(right.as_ref(), Expr::Var(v) if v == iv) && match_i32_const(left) == Some(1))
+}
+
+fn match_affine_iv(expr: &Expr, iv: &str) -> Option<i64> {
+    match expr {
+        Expr::Var(v) if v == iv => Some(0),
+        Expr::Binary(op, left, right) if op == "+" => {
+            if matches!(left.as_ref(), Expr::Var(v) if v == iv) {
+                match_i32_const(right).map(|c| c as i64)
+            } else if matches!(right.as_ref(), Expr::Var(v) if v == iv) {
+                match_i32_const(left).map(|c| c as i64)
+            } else {
+                None
+            }
+        }
+        Expr::Binary(op, left, right) if op == "-" => {
+            if matches!(left.as_ref(), Expr::Var(v) if v == iv) {
+                match_i32_const(right).map(|c| -(c as i64))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expr_reads_any(expr: &Expr, vars: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Var(name) => vars.contains(name),
+        Expr::Unary(_, inner) => expr_reads_any(inner, vars),
+        Expr::Binary(_, left, right) => {
+            expr_reads_any(left, vars) || expr_reads_any(right, vars)
+        }
+        _ => false,
+    }
+}
+
+fn block_has_top_level_continue(block: &Block) -> bool {
+    for stmt in block {
+        match stmt {
+            Stmt::Continue => return true,
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) | Stmt::Let { expr, .. }
+            | Stmt::Assign { expr, .. } | Stmt::Return(expr) => {
+                if expr_has_top_level_continue(expr) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                if expr_has_top_level_continue(array)
+                    || expr_has_top_level_continue(index)
+                    || expr_has_top_level_continue(expr)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { .. } | Stmt::Break => {}
+        }
+    }
+    false
+}
+
+fn expr_has_top_level_continue(expr: &Expr) -> bool {
+    match expr {
+        Expr::If(c, then_b, else_b) => {
+            expr_has_top_level_continue(c)
+                || block_has_top_level_continue(then_b)
+                || block_has_top_level_continue(else_b)
+        }
+        Expr::Match(target, arms) => {
+            expr_has_top_level_continue(target)
+                || arms.iter().any(|a| block_has_top_level_continue(&a.body))
+        }
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => expr_has_top_level_continue(inner),
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            expr_has_top_level_continue(l) || expr_has_top_level_continue(r)
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            args.iter().any(expr_has_top_level_continue)
+        }
+        Expr::RecordLit(fields) => fields.iter().any(|(_, v)| expr_has_top_level_continue(v)),
+        Expr::EnumConstruct { payload, .. } => {
+            payload.as_deref().is_some_and(expr_has_top_level_continue)
+        }
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => false,
+    }
+}
+
+fn block_assigns_or_shadows_var(block: &[Stmt], var: &str) -> bool {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { name, expr, .. } | Stmt::Assign { name, expr } => {
+                if name == var || expr_assigns_or_shadows_var(expr, var) {
+                    return true;
+                }
+            }
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) | Stmt::Return(expr) => {
+                if expr_assigns_or_shadows_var(expr, var) {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body } => {
+                if expr_assigns_or_shadows_var(cond, var) || block_assigns_or_shadows_var(body, var)
+                {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                if expr_assigns_or_shadows_var(array, var)
+                    || expr_assigns_or_shadows_var(index, var)
+                    || expr_assigns_or_shadows_var(expr, var)
+                {
+                    return true;
+                }
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    false
+}
+
+fn expr_assigns_or_shadows_var(expr: &Expr, var: &str) -> bool {
+    match expr {
+        Expr::If(c, then_b, else_b) => {
+            expr_assigns_or_shadows_var(c, var)
+                || block_assigns_or_shadows_var(then_b, var)
+                || block_assigns_or_shadows_var(else_b, var)
+        }
+        Expr::Match(target, arms) => {
+            expr_assigns_or_shadows_var(target, var)
+                || arms.iter().any(|a| block_assigns_or_shadows_var(&a.body, var))
+        }
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => expr_assigns_or_shadows_var(inner, var),
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            expr_assigns_or_shadows_var(l, var) || expr_assigns_or_shadows_var(r, var)
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            args.iter().any(|a| expr_assigns_or_shadows_var(a, var))
+        }
+        Expr::RecordLit(fields) => fields
+            .iter()
+            .any(|(_, v)| expr_assigns_or_shadows_var(v, var)),
+        Expr::EnumConstruct { payload, .. } => payload
+            .as_deref()
+            .is_some_and(|p| expr_assigns_or_shadows_var(p, var)),
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => false,
+    }
+}
+
+fn collect_loop_mutations(
+    block: &Block,
+    reassigned: &mut HashSet<String>,
+    mutated_arrays: &mut HashSet<String>,
+) {
+    for stmt in block {
+        match stmt {
+            Stmt::Let { name, expr, .. } | Stmt::Assign { name, expr } => {
+                reassigned.insert(name.clone());
+                collect_expr_mutations(expr, reassigned, mutated_arrays);
+            }
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) | Stmt::Return(expr) => {
+                collect_expr_mutations(expr, reassigned, mutated_arrays);
+            }
+            Stmt::While { cond, body } => {
+                collect_expr_mutations(cond, reassigned, mutated_arrays);
+                collect_loop_mutations(body, reassigned, mutated_arrays);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                if let Expr::Var(a) = array {
+                    mutated_arrays.insert(a.clone());
+                }
+                collect_expr_mutations(array, reassigned, mutated_arrays);
+                collect_expr_mutations(index, reassigned, mutated_arrays);
+                collect_expr_mutations(expr, reassigned, mutated_arrays);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_expr_mutations(
+    expr: &Expr,
+    reassigned: &mut HashSet<String>,
+    mutated_arrays: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::Borrow { mutable: true, target } => {
+            if let Expr::Var(a) = target.as_ref() {
+                mutated_arrays.insert(a.clone());
+            }
+            collect_expr_mutations(target, reassigned, mutated_arrays);
+        }
+        Expr::Borrow { mutable: false, target }
+        | Expr::Unary(_, target)
+        | Expr::TupleIndex(target, _)
+        | Expr::Field(target, _) => {
+            collect_expr_mutations(target, reassigned, mutated_arrays);
+        }
+        Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+            collect_expr_mutations(l, reassigned, mutated_arrays);
+            collect_expr_mutations(r, reassigned, mutated_arrays);
+        }
+        Expr::Call(name, args) => {
+            if name == "i64x4_store" {
+                if let Some(Expr::Var(a)) = args.first() {
+                    mutated_arrays.insert(a.clone());
+                }
+            } else if !is_llvm_builtin_name(name) && !name.starts_with("i64x4_") {
+                for arg in args {
+                    match arg {
+                        Expr::Var(a) => {
+                            mutated_arrays.insert(a.clone());
+                        }
+                        Expr::Borrow { target, .. } => {
+                            if let Expr::Var(a) = target.as_ref() {
+                                mutated_arrays.insert(a.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for arg in args {
+                collect_expr_mutations(arg, reassigned, mutated_arrays);
+            }
+        }
+        Expr::ArrayLit(items) => {
+            for item in items {
+                collect_expr_mutations(item, reassigned, mutated_arrays);
+            }
+        }
+        Expr::If(c, then_b, else_b) => {
+            collect_expr_mutations(c, reassigned, mutated_arrays);
+            collect_loop_mutations(then_b, reassigned, mutated_arrays);
+            collect_loop_mutations(else_b, reassigned, mutated_arrays);
+        }
+        Expr::RecordLit(fields) => {
+            for (_, v) in fields {
+                collect_expr_mutations(v, reassigned, mutated_arrays);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(p) = payload {
+                collect_expr_mutations(p, reassigned, mutated_arrays);
+            }
+        }
+        Expr::Match(target, arms) => {
+            collect_expr_mutations(target, reassigned, mutated_arrays);
+            for arm in arms {
+                collect_loop_mutations(&arm.body, reassigned, mutated_arrays);
+            }
+        }
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => {}
     }
 }
 
@@ -3340,6 +4574,7 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
     }
     out.push_str(LLVM_RUNTIME_IR);
     out.push_str(MAIN_WRAPPER_IR);
+    out.push_str("!0 = !{}\n");
     Ok(out)
 }
 

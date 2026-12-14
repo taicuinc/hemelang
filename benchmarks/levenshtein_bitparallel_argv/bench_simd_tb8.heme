@@ -293,7 +293,17 @@ fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
             sp = sp + 1;
           }
 
-          # Steady state: s = 7..t_len (branch-free fast path when is_first && !need_carry_out)
+          # Steady state: s = 7..t_len using contiguous i64x4_load rolling window
+          let mut w0_1 = i64x4_load(peq, row_bases[13] + blk);
+          let w0_2 = i64x4_load(peq, row_bases[12] + blk);
+          let w0_3 = i64x4_load(peq, row_bases[11] + blk);
+          let mut p0_1 = i64x4_shuffle(w0_1, w0_2, 0, 5, 2, 7);
+          let mut p0_2 = i64x4_shuffle(w0_2, w0_3, 0, 5, 2, 7);
+          let mut w1_1 = i64x4_load(peq, row_bases[9] + blk + 4);
+          let w1_2 = i64x4_load(peq, row_bases[8] + blk + 4);
+          let w1_3 = i64x4_load(peq, row_bases[7] + blk + 4);
+          let mut p1_1 = i64x4_shuffle(w1_1, w1_2, 0, 5, 2, 7);
+          let mut p1_2 = i64x4_shuffle(w1_2, w1_3, 0, 5, 2, 7);
           if is_first && !need_carry_out {
             let mut ss = 7;
             while ss < t_len {
@@ -301,18 +311,18 @@ fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
               let hnin0 = i64x4_shuffle(vzero, hn0, 0, 4, 5, 6);
               let hpin1 = shift_carry3(hp1, hp0);
               let hnin1 = shift_carry3(hn1, hn0);
-              let eq0 = i64x4_new(
-                peq[row_bases[7 + ss] + blk],
-                peq[row_bases[6 + ss] + blk + 1],
-                peq[row_bases[5 + ss] + blk + 2],
-                peq[row_bases[4 + ss] + blk + 3]
-              );
-              let eq1 = i64x4_new(
-                peq[row_bases[3 + ss] + blk + 4],
-                peq[row_bases[2 + ss] + blk + 5],
-                peq[row_bases[1 + ss] + blk + 6],
-                peq[row_bases[ss] + blk + 7]
-              );
+              let w0_0 = i64x4_load(peq, row_bases[7 + ss] + blk);
+              let t01 = i64x4_shuffle(w0_0, w0_1, 0, 5, 2, 7);
+              let eq0 = i64x4_shuffle(t01, p0_2, 0, 1, 6, 7);
+              w0_1 = w0_0;
+              p0_2 = p0_1;
+              p0_1 = t01;
+              let w1_0 = i64x4_load(peq, row_bases[3 + ss] + blk + 4);
+              let t10 = i64x4_shuffle(w1_0, w1_1, 0, 5, 2, 7);
+              let eq1 = i64x4_shuffle(t10, p1_2, 0, 1, 6, 7);
+              w1_1 = w1_0;
+              p1_2 = p1_1;
+              p1_1 = t10;
 
               let eq_or_hn0 = eq0 | hnin0;
               let xv0 = eq0 | vnb0;
@@ -361,18 +371,18 @@ fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
               };
               let hpin1 = shift_carry3(hp1, hp0);
               let hnin1 = shift_carry3(hn1, hn0);
-              let eq0 = i64x4_new(
-                peq[row_bases[7 + ss] + blk],
-                peq[row_bases[6 + ss] + blk + 1],
-                peq[row_bases[5 + ss] + blk + 2],
-                peq[row_bases[4 + ss] + blk + 3]
-              );
-              let eq1 = i64x4_new(
-                peq[row_bases[3 + ss] + blk + 4],
-                peq[row_bases[2 + ss] + blk + 5],
-                peq[row_bases[1 + ss] + blk + 6],
-                peq[row_bases[ss] + blk + 7]
-              );
+              let w0_0 = i64x4_load(peq, row_bases[7 + ss] + blk);
+              let t01 = i64x4_shuffle(w0_0, w0_1, 0, 5, 2, 7);
+              let eq0 = i64x4_shuffle(t01, p0_2, 0, 1, 6, 7);
+              w0_1 = w0_0;
+              p0_2 = p0_1;
+              p0_1 = t01;
+              let w1_0 = i64x4_load(peq, row_bases[3 + ss] + blk + 4);
+              let t10 = i64x4_shuffle(w1_0, w1_1, 0, 5, 2, 7);
+              let eq1 = i64x4_shuffle(t10, p1_2, 0, 1, 6, 7);
+              w1_1 = w1_0;
+              p1_2 = p1_1;
+              p1_1 = t10;
 
               let eq_or_hn0 = eq0 | hnin0;
               let xv0 = eq0 | vnb0;
@@ -551,6 +561,11 @@ fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
             sp = sp + 1;
           }
 
+          let mut w4_1 = i64x4_load(peq, row_bases[9] + blk);
+          let w4_2 = i64x4_load(peq, row_bases[8] + blk);
+          let w4_3 = i64x4_load(peq, row_bases[7] + blk);
+          let mut p4_1 = i64x4_shuffle(w4_1, w4_2, 0, 5, 2, 7);
+          let mut p4_2 = i64x4_shuffle(w4_2, w4_3, 0, 5, 2, 7);
           let mut ss = 3;
           while ss < t_len {
             let hpin = if is_first {
@@ -563,12 +578,12 @@ fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
             } else {
               shift_insert0(hnv, (hn_bits >>> i64(ss)) & 1i64)
             };
-            let eq = i64x4_new(
-              peq[row_bases[7 + ss] + blk],
-              peq[row_bases[6 + ss] + blk + 1],
-              peq[row_bases[5 + ss] + blk + 2],
-              peq[row_bases[4 + ss] + blk + 3]
-            );
+            let w4_0 = i64x4_load(peq, row_bases[7 + ss] + blk);
+            let t40 = i64x4_shuffle(w4_0, w4_1, 0, 5, 2, 7);
+            let eq = i64x4_shuffle(t40, p4_2, 0, 1, 6, 7);
+            w4_1 = w4_0;
+            p4_2 = p4_1;
+            p4_1 = t40;
             let eq_or_hn = eq | hnin;
             let xv = eq | vnb;
             let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;

@@ -348,3 +348,161 @@ fn heme_simd_tb8_myers_matches_classical_dp_oracle() {
     let _ = fs::remove_file(bin_native.with_extension("ll"));
     assert_eq!(out_native.status.code(), Some(0), "TB8 native AVX2 oracle mismatch: {:?}", out_native.status.code());
 }
+
+#[test]
+fn range_versioned_flat_table_and_vector_loads_parity_and_traps() {
+    // 1. Valid direct affine, indirect flat-table scalar & i64x4_load, and guarded conditional OOB
+    //    (where idx has an out-of-range value only on iterations where the branch is not taken).
+    let ok_source = r#"
+fn main() -> i32 {
+  let mut tbl = array(32, 0i64);
+  let mut k = 0;
+  while k < 32 {
+    tbl[k] = i64(k * 3 + 1);
+    k = k + 1;
+  }
+
+  let mut idx = array(10, 0);
+  idx[0] = 0;
+  idx[1] = 4;
+  idx[2] = 8;
+  idx[3] = 12;
+  idx[4] = 16;
+  idx[5] = 20;
+  idx[6] = 24;
+  idx[7] = 28;
+  idx[8] = 999;
+  idx[9] = -5;
+
+  # Fast path: indirect i64x4_load + scalar table lookup
+  let mut acc = i64x4_splat(0i64);
+  let mut s = 0i64;
+  let mut i = 0;
+  let off = 0;
+  while i < 7 {
+    let v = i64x4_load(tbl, idx[i] + off);
+    acc = acc + v;
+    s = s + tbl[idx[i + 1] + 2];
+    i = i + 1;
+  }
+  let lane_sum = i64x4_extract(acc, 0) + i64x4_extract(acc, 1)
+               + i64x4_extract(acc, 2) + i64x4_extract(acc, 3);
+  # Each iteration i=0..6 loads 4 elements starting at 4*i (indices 0..27):
+  # sum_{j=0..27} (3*j + 1) = 3*(27*28/2) + 28 = 1134 + 28 = 1162
+  if lane_sum != 1162i64 { return 1; } else { 0 };
+  # s = sum_{i=0..6} tbl[4*(i+1) + 2] = sum_{m=1..7} (3*(4*m+2)+1) = sum (12*m+7) = 12*28 + 49 = 385
+  if s != 385i64 { return 2; } else { 0 };
+
+  # Slow-path fallback preservation: idx[8]=999 & idx[9]=-5 are OOB,
+  # but only accessed when i < 7, so must NOT trap!
+  let mut s2 = 0i64;
+  let mut j = 0;
+  while j < 10 {
+    if j < 7 {
+      s2 = s2 + tbl[idx[j] + 1];
+    } else { };
+    j = j + 1;
+  }
+  # sum_{j=0..6} tbl[4*j+1] = sum (12*j+4) = 12*21 + 28 = 280
+  if s2 != 280i64 { return 3; } else { 0 };
+
+  0
+}
+"#;
+    let module = parse(ok_source).expect("parse rv ok");
+    typecheck(&module).expect("typecheck rv ok");
+    for cpu in [None, Some("native")] {
+        let bin = temp_path(if cpu.is_some() { "rv-ok-native" } else { "rv-ok-base" });
+        write_llvm_executable_with_cpu(&module, &bin, cpu).expect("compile rv ok");
+        let out = run_bin(&bin);
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+        assert_eq!(out.status.code(), Some(0), "rv ok failed for cpu={cpu:?}");
+    }
+
+    // 2. OOB traps must still abort cleanly on slow path (direct, indirect OOB, indirect i32 overflow, vector range OOB)
+    let trap_cases = [
+        (
+            "direct_hi_oob",
+            r#"
+fn main() -> i32 {
+  let a = array(8, 1i64);
+  let mut s = 0i64;
+  let mut i = 0;
+  while i < 8 {
+    s = s + a[i + 1];
+    i = i + 1;
+  }
+  i32(s)
+}
+"#,
+        ),
+        (
+            "indirect_neg_oob",
+            r#"
+fn main() -> i32 {
+  let tbl = array(16, 1i64);
+  let mut idx = array(4, 0);
+  idx[2] = -1;
+  let mut s = 0i64;
+  let mut i = 0;
+  while i < 4 {
+    s = s + tbl[idx[i] + 0];
+    i = i + 1;
+  }
+  i32(s)
+}
+"#,
+        ),
+        (
+            "indirect_vec_range_oob",
+            r#"
+fn main() -> i32 {
+  let tbl = array(16, 1i64);
+  let mut idx = array(4, 0);
+  idx[3] = 13;
+  let mut acc = i64x4_splat(0i64);
+  let mut i = 0;
+  while i < 4 {
+    acc = acc + i64x4_load(tbl, idx[i] + 0);
+    i = i + 1;
+  }
+  i32(i64x4_extract(acc, 0))
+}
+"#,
+        ),
+        (
+            "indirect_i32_overflow_oob",
+            r#"
+fn main() -> i32 {
+  let tbl = array(16, 1i64);
+  let mut idx = array(4, 0);
+  idx[1] = 2147483640;
+  let off = 16;
+  let mut s = 0i64;
+  let mut i = 0;
+  while i < 4 {
+    s = s + tbl[idx[i] + off];
+    i = i + 1;
+  }
+  i32(s)
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in trap_cases {
+        let m = parse(src).expect("parse trap case");
+        typecheck(&m).expect("typecheck trap case");
+        let bin = temp_path(&format!("rv-trap-{name}"));
+        write_llvm_executable_with_cpu(&m, &bin, Some("native")).expect("compile trap case");
+        let out = run_bin(&bin);
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+        assert!(
+            !out.status.success(),
+            "range-versioned OOB case {name} should abort, got {:?}",
+            out.status
+        );
+    }
+}
