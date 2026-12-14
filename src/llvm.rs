@@ -106,6 +106,13 @@ struct StringGlobals {
     definitions: String,
 }
 
+struct TailRecursionContext {
+    fn_name: String,
+    return_type: Type,
+    param_slots: Vec<(String, Type)>,
+    loop_label: String,
+}
+
 struct FunctionCompiler<'m> {
     _module: &'m ModuleAst,
     signatures: HashMap<String, (Vec<Type>, Type)>,
@@ -118,6 +125,8 @@ struct FunctionCompiler<'m> {
     label: usize,
     terminated: bool,
     loops: Vec<(String, String)>,
+    tail_rec: Option<TailRecursionContext>,
+    self_call_target: Option<(String, String)>,
 }
 
 impl<'m> FunctionCompiler<'m> {
@@ -156,6 +165,8 @@ impl<'m> FunctionCompiler<'m> {
             label: 0,
             terminated: false,
             loops: Vec::new(),
+            tail_rec: None,
+            self_call_target: None,
         }
     }
 
@@ -264,7 +275,7 @@ impl<'m> FunctionCompiler<'m> {
                 }
             }
             Expr::Binary(op, left, _) => match op.as_str() {
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                     self.infer_expr(left)
                 }
                 "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ok(Type::Bool),
@@ -799,7 +810,7 @@ impl<'m> FunctionCompiler<'m> {
                 let rhs = self.compile_conversion(rhs, &lhs.1)?;
                 let temp = self.fresh_temp();
                 match op.as_str() {
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                         signedness(&lhs.1)?;
                         let instruction = match op.as_str() {
                             "+" => "add",
@@ -812,12 +823,21 @@ impl<'m> FunctionCompiler<'m> {
                             "^" => "xor",
                             "<<" => "shl",
                             ">>" => "ashr",
+                            ">>>" => "lshr",
                             _ => unreachable!(),
                         };
                         let llvm = llvm_type(&lhs.1)?;
+                        let rhs_operand = if matches!(op.as_str(), "<<" | ">>" | ">>>") {
+                            let mask = if lhs.1 == Type::I64 { 63 } else { 31 };
+                            let masked = self.fresh_temp();
+                            self.emit(format!("{masked} = and {llvm} {}, {mask}", rhs.0));
+                            masked
+                        } else {
+                            rhs.0
+                        };
                         self.emit(format!(
-                            "{temp} = {instruction} {llvm} {}, {}",
-                            lhs.0, rhs.0
+                            "{temp} = {instruction} {llvm} {}, {rhs_operand}",
+                            lhs.0
                         ));
                         Ok((temp, lhs.1))
                     }
@@ -1096,7 +1116,15 @@ impl<'m> FunctionCompiler<'m> {
                     encoded.push(format!("{} {}", llvm_type(param_type)?, value.0));
                 }
                 let llvm_result = llvm_type(&result)?;
-                let symbol = if name == "main" {
+                let symbol = if let Some((self_name, target_symbol)) = &self.self_call_target {
+                    if name == self_name {
+                        target_symbol.clone()
+                    } else if name == "main" {
+                        "heme_user_main".to_string()
+                    } else {
+                        format!("heme_{name}")
+                    }
+                } else if name == "main" {
                     "heme_user_main".to_string()
                 } else {
                     format!("heme_{name}")
@@ -1278,10 +1306,14 @@ impl<'m> FunctionCompiler<'m> {
                     result = Some(self.compile_expr(expr)?);
                 }
                 Stmt::Return(expr) => {
-                    let value = self.compile_expr(expr)?;
-                    let llvm = llvm_type(&value.1)?;
-                    self.emit(format!("ret {llvm} {}", value.0));
-                    self.terminated = true;
+                    if self.tail_rec.is_some() {
+                        self.compile_tail_expr(expr)?;
+                    } else {
+                        let value = self.compile_expr(expr)?;
+                        let llvm = llvm_type(&value.1)?;
+                        self.emit(format!("ret {llvm} {}", value.0));
+                        self.terminated = true;
+                    }
                 }
                 Stmt::While { cond, body } => self.compile_while(cond, body)?,
                 Stmt::IndexAssign { array, index, expr } => {
@@ -1314,6 +1346,152 @@ impl<'m> FunctionCompiler<'m> {
         }
         self.scopes.pop();
         Ok(result)
+    }
+
+    fn compile_tail_block(&mut self, block: &Block) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        for stmt in block {
+            if self.terminated {
+                self.scopes.pop();
+                return err(
+                    "llvm backend does not yet support unreachable statements after terminating control flow",
+                );
+            }
+            match stmt {
+                Stmt::FinalExpr(expr) => {
+                    self.compile_tail_expr(expr)?;
+                }
+                Stmt::Return(expr) => {
+                    self.compile_tail_expr(expr)?;
+                }
+                Stmt::Let {
+                    name, typ, expr, ..
+                } => {
+                    let value = self.compile_expr(expr)?;
+                    let resolved = typ.clone().unwrap_or(value.1.clone());
+                    let value = self.compile_conversion(value, &resolved)?;
+                    let ptr = self.fresh_alloca(&resolved)?;
+                    let llvm = llvm_type(&resolved)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {ptr}", value.0));
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(name.clone(), Binding { ptr, typ: resolved });
+                }
+                Stmt::Assign { name, expr } => {
+                    let binding = self.lookup(name)?;
+                    let value = self.compile_expr(expr)?;
+                    let value = self.compile_conversion(value, &binding.typ)?;
+                    let llvm = llvm_type(&binding.typ)?;
+                    self.emit(format!("store {llvm} {}, {llvm}* {}", value.0, binding.ptr));
+                }
+                Stmt::ExprStmt(expr) => {
+                    self.compile_expr(expr)?;
+                }
+                Stmt::While { cond, body } => self.compile_while(cond, body)?,
+                Stmt::IndexAssign { array, index, expr } => {
+                    let array_value = self.compile_expr(array)?;
+                    let Some(element) = array_element_type(&array_value.1) else {
+                        return err("llvm backend index assignment requires an array");
+                    };
+                    let index_value = self.compile_expr(index)?;
+                    let index_value = self.compile_conversion(index_value, &Type::I32)?;
+                    let value = self.compile_expr(expr)?;
+                    let value = self.compile_conversion(value, &element)?;
+                    let wide = self.compile_array_bounds_check(&array_value.0, &index_value.0)?;
+                    self.compile_array_store(&array_value.0, &wide, &element, &value.0)?;
+                }
+                Stmt::Break => {
+                    let Some((_, end)) = self.loops.last() else {
+                        return err("break outside loop");
+                    };
+                    self.emit(format!("br label %{end}"));
+                    self.terminated = true;
+                }
+                Stmt::Continue => {
+                    let Some((start, _)) = self.loops.last() else {
+                        return err("continue outside loop");
+                    };
+                    self.emit(format!("br label %{start}"));
+                    self.terminated = true;
+                }
+            }
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn compile_tail_expr(&mut self, expr: &Expr) -> Result<()> {
+        let Some(tail_ctx) = self.tail_rec.as_ref() else {
+            return err("compile_tail_expr called without tail recursion context");
+        };
+        let fn_name = tail_ctx.fn_name.clone();
+        let return_type = tail_ctx.return_type.clone();
+        let param_slots = tail_ctx.param_slots.clone();
+        let loop_label = tail_ctx.loop_label.clone();
+
+        match expr {
+            Expr::Call(name, args) if name == &fn_name && args.len() == param_slots.len() => {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for (arg, (_, param_type)) in args.iter().zip(param_slots.iter()) {
+                    let value = self.compile_expr(arg)?;
+                    let value = self.compile_conversion(value, param_type)?;
+                    evaluated.push((llvm_type(param_type)?, value.0));
+                }
+                for ((slot_ptr, _), (llvm, val)) in param_slots.iter().zip(evaluated.into_iter()) {
+                    self.emit(format!("store {llvm} {val}, {llvm}* {slot_ptr}"));
+                }
+                self.emit(format!("br label %{loop_label}"));
+                self.terminated = true;
+                Ok(())
+            }
+            Expr::If(cond, then_block, else_block) => {
+                let cond_value = self.compile_expr(cond)?;
+                let cond_value = self.compile_conversion(cond_value, &Type::Bool)?;
+                let then_label = self.fresh_label("tail.if.then");
+                let else_label = self.fresh_label("tail.if.else");
+                self.emit(format!(
+                    "br i1 {}, label %{then_label}, label %{else_label}",
+                    cond_value.0
+                ));
+
+                self.emit_label(&then_label);
+                self.compile_tail_block(then_block)?;
+                if !self.terminated {
+                    if return_type == Type::Unit {
+                        self.emit("ret void");
+                        self.terminated = true;
+                    } else {
+                        return err("llvm tail if then-branch has no final value");
+                    }
+                }
+
+                self.emit_label(&else_label);
+                self.compile_tail_block(else_block)?;
+                if !self.terminated {
+                    if return_type == Type::Unit {
+                        self.emit("ret void");
+                        self.terminated = true;
+                    } else {
+                        return err("llvm tail if else-branch has no final value");
+                    }
+                }
+                self.terminated = true;
+                Ok(())
+            }
+            _ => {
+                let value = self.compile_expr(expr)?;
+                if return_type == Type::Unit {
+                    self.emit("ret void");
+                } else {
+                    let value = self.compile_conversion(value, &return_type)?;
+                    let llvm = llvm_type(&return_type)?;
+                    self.emit(format!("ret {llvm} {}", value.0));
+                }
+                self.terminated = true;
+                Ok(())
+            }
+        }
     }
 
     fn compile_if_expr(
@@ -1875,9 +2053,18 @@ fn match_increment_by_one(expr: &Expr, var: &str) -> bool {
             && matches!(right.as_ref(), Expr::Var(name) if name == var))
 }
 
-fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlobals, symbol_override: Option<&str>) -> Result<String> {
+fn compile_function(
+    module: &ModuleAst,
+    function: &Function,
+    strings: &StringGlobals,
+    symbol_override: Option<&str>,
+    self_call_target: Option<(String, String)>,
+    fn_attrs: &str,
+) -> Result<String> {
     let mut compiler = FunctionCompiler::new(module, strings);
+    compiler.self_call_target = self_call_target;
     let mut params = Vec::new();
+    let mut param_slots = Vec::new();
     for param in &function.params {
         let llvm = llvm_type(&param.typ)?;
         params.push(format!("{llvm} %arg_{}", param.name));
@@ -1886,6 +2073,7 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
         let ptr = compiler.fresh_alloca(&param.typ)?;
         let llvm = llvm_type(&param.typ)?;
         compiler.emit(format!("store {llvm} %arg_{}, {llvm}* {ptr}", param.name));
+        param_slots.push((ptr.clone(), param.typ.clone()));
         compiler.scopes.last_mut().unwrap().insert(
             param.name.clone(),
             Binding {
@@ -1894,20 +2082,43 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
             },
         );
     }
-    let result = compiler.compile_block(&function.body)?;
-    if !compiler.terminated {
-        if function.return_type == Type::Unit {
-            compiler.emit("ret void");
-        } else {
-            let Some((value, typ)) = result else {
+    if tail_recursion_candidate(function) {
+        let loop_label = compiler.fresh_label("tail.loop");
+        compiler.emit(format!("br label %{loop_label}"));
+        compiler.emit_label(&loop_label);
+        compiler.tail_rec = Some(TailRecursionContext {
+            fn_name: function.name.clone(),
+            return_type: function.return_type.clone(),
+            param_slots,
+            loop_label,
+        });
+        compiler.compile_tail_block(&function.body)?;
+        if !compiler.terminated {
+            if function.return_type == Type::Unit {
+                compiler.emit("ret void");
+            } else {
                 return err(format!(
                     "llvm function body has no final value: {}",
                     function.name
                 ));
-            };
-            let value = compiler.compile_conversion((value, typ), &function.return_type)?;
-            let llvm = llvm_type(&function.return_type)?;
-            compiler.emit(format!("ret {llvm} {}", value.0));
+            }
+        }
+    } else {
+        let result = compiler.compile_block(&function.body)?;
+        if !compiler.terminated {
+            if function.return_type == Type::Unit {
+                compiler.emit("ret void");
+            } else {
+                let Some((value, typ)) = result else {
+                    return err(format!(
+                        "llvm function body has no final value: {}",
+                        function.name
+                    ));
+                };
+                let value = compiler.compile_conversion((value, typ), &function.return_type)?;
+                let llvm = llvm_type(&function.return_type)?;
+                compiler.emit(format!("ret {llvm} {}", value.0));
+            }
         }
     }
     let result_type = llvm_type(&function.return_type)?;
@@ -1919,8 +2130,13 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
         }
     });
     let linkage = "internal ";
+    let attrs_suffix = if fn_attrs.is_empty() {
+        String::new()
+    } else {
+        format!(" {fn_attrs}")
+    };
     let mut text = format!(
-        "define {linkage}{result_type} @{symbol}({}) {{\n",
+        "define {linkage}{result_type} @{symbol}({}){attrs_suffix} {{\n",
         params.join(", ")
     );
     text.push_str("entry:\n");
@@ -1928,6 +2144,201 @@ fn compile_function(module: &ModuleAst, function: &Function, strings: &StringGlo
     text.push_str(&compiler.body);
     text.push_str("}\n\n");
     Ok(text)
+}
+
+fn expr_has_tail_self_call(expr: &Expr, fn_name: &str, arity: usize) -> bool {
+    match expr {
+        Expr::Call(name, args) => name == fn_name && args.len() == arity,
+        Expr::If(_, then_block, else_block) => {
+            block_has_tail_self_call(then_block, fn_name, arity, true)
+                || block_has_tail_self_call(else_block, fn_name, arity, true)
+        }
+        _ => false,
+    }
+}
+
+fn block_has_tail_self_call(block: &Block, fn_name: &str, arity: usize, in_tail: bool) -> bool {
+    for stmt in block {
+        match stmt {
+            Stmt::FinalExpr(expr) if in_tail => {
+                if expr_has_tail_self_call(expr, fn_name, arity) {
+                    return true;
+                }
+            }
+            Stmt::Return(expr) => {
+                if expr_has_tail_self_call(expr, fn_name, arity) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if block_has_tail_self_call(body, fn_name, arity, false) {
+                    return true;
+                }
+            }
+            Stmt::ExprStmt(Expr::If(_, then_block, else_block)) => {
+                if block_has_tail_self_call(then_block, fn_name, arity, false)
+                    || block_has_tail_self_call(else_block, fn_name, arity, false)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_llvm_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i32"
+            | "i64"
+            | "tuple"
+            | "array"
+            | "byte_string"
+            | "bytepack"
+            | "read_file"
+            | "write_file"
+            | "len"
+            | "arg_count"
+            | "arg"
+            | "print"
+            | "concat"
+            | "substring"
+    )
+}
+
+fn tail_recursion_candidate(function: &Function) -> bool {
+    function.name != "main"
+        && !is_llvm_builtin_name(&function.name)
+        && !function
+            .params
+            .iter()
+            .any(|param| matches!(param.typ, Type::Borrow { .. }))
+        && block_has_tail_self_call(&function.body, &function.name, function.params.len(), true)
+}
+
+#[derive(Default)]
+struct RecursionStats {
+    nodes: usize,
+    non_tail_self_calls: usize,
+    has_while: bool,
+}
+
+fn scan_expr_recursion(
+    expr: &Expr,
+    fn_name: &str,
+    arity: usize,
+    in_tail: bool,
+    stats: &mut RecursionStats,
+) {
+    stats.nodes += 1;
+    match expr {
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::Unary(_, inner)
+        | Expr::TupleIndex(inner, _)
+        | Expr::Field(inner, _)
+        | Expr::Borrow { target: inner, .. } => {
+            scan_expr_recursion(inner, fn_name, arity, false, stats);
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            scan_expr_recursion(left, fn_name, arity, false, stats);
+            scan_expr_recursion(right, fn_name, arity, false, stats);
+        }
+        Expr::Call(name, args) => {
+            let is_tail_self = in_tail && name == fn_name && args.len() == arity;
+            if name == fn_name && !is_tail_self {
+                stats.non_tail_self_calls += 1;
+            }
+            for arg in args {
+                scan_expr_recursion(arg, fn_name, arity, false, stats);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            scan_expr_recursion(cond, fn_name, arity, false, stats);
+            scan_block_recursion(then_block, fn_name, arity, in_tail, stats);
+            scan_block_recursion(else_block, fn_name, arity, in_tail, stats);
+        }
+        Expr::ArrayLit(items) => {
+            for item in items {
+                scan_expr_recursion(item, fn_name, arity, false, stats);
+            }
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                scan_expr_recursion(value, fn_name, arity, false, stats);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                scan_expr_recursion(payload, fn_name, arity, false, stats);
+            }
+        }
+        Expr::Match(target, arms) => {
+            scan_expr_recursion(target, fn_name, arity, false, stats);
+            for arm in arms {
+                scan_block_recursion(&arm.body, fn_name, arity, false, stats);
+            }
+        }
+    }
+}
+
+fn scan_block_recursion(
+    block: &Block,
+    fn_name: &str,
+    arity: usize,
+    in_tail: bool,
+    stats: &mut RecursionStats,
+) {
+    for stmt in block {
+        stats.nodes += 1;
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::ExprStmt(expr) => {
+                scan_expr_recursion(expr, fn_name, arity, false, stats);
+            }
+            Stmt::FinalExpr(expr) => {
+                scan_expr_recursion(expr, fn_name, arity, in_tail, stats);
+            }
+            Stmt::Return(expr) => {
+                scan_expr_recursion(expr, fn_name, arity, true, stats);
+            }
+            Stmt::While { cond, body } => {
+                stats.has_while = true;
+                scan_expr_recursion(cond, fn_name, arity, false, stats);
+                scan_block_recursion(body, fn_name, arity, false, stats);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                scan_expr_recursion(array, fn_name, arity, false, stats);
+                scan_expr_recursion(index, fn_name, arity, false, stats);
+                scan_expr_recursion(expr, fn_name, arity, false, stats);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn recursive_inline_depth(function: &Function) -> usize {
+    if function.name == "main"
+        || is_llvm_builtin_name(&function.name)
+        || function
+            .params
+            .iter()
+            .any(|param| matches!(param.typ, Type::Borrow { .. }))
+    {
+        return 0;
+    }
+    let mut stats = RecursionStats::default();
+    scan_block_recursion(&function.body, &function.name, function.params.len(), true, &mut stats);
+    if stats.has_while || stats.non_tail_self_calls == 0 {
+        return 0;
+    }
+    if stats.nodes <= 30 && stats.non_tail_self_calls <= 3 {
+        2
+    } else if stats.nodes <= 45 && stats.non_tail_self_calls <= 4 {
+        1
+    } else {
+        0
+    }
 }
 
 
@@ -2655,9 +3066,67 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
                 &implementation,
                 &strings,
                 Some(&format!("heme_impl_{}", function.name)),
+                None,
+                "nounwind",
             )?);
         } else {
-            out.push_str(&compile_function(module, function, &strings, None)?);
+            let depth = recursive_inline_depth(function);
+            let base_symbol = format!("heme_{}", function.name);
+            if depth == 2 {
+                let inline1 = format!("heme.inline1.{}", function.name);
+                let inline2 = format!("heme.inline2.{}", function.name);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    Some(&inline1),
+                    Some((function.name.clone(), base_symbol.clone())),
+                    "alwaysinline nounwind",
+                )?);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    Some(&inline2),
+                    Some((function.name.clone(), inline1)),
+                    "alwaysinline nounwind",
+                )?);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    None,
+                    Some((function.name.clone(), inline2)),
+                    "nounwind",
+                )?);
+            } else if depth == 1 {
+                let inline1 = format!("heme.inline1.{}", function.name);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    Some(&inline1),
+                    Some((function.name.clone(), base_symbol)),
+                    "alwaysinline nounwind",
+                )?);
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    None,
+                    Some((function.name.clone(), inline1)),
+                    "nounwind",
+                )?);
+            } else {
+                out.push_str(&compile_function(
+                    module,
+                    function,
+                    &strings,
+                    None,
+                    None,
+                    "nounwind",
+                )?);
+            }
         }
     }
     out.push_str(LLVM_RUNTIME_IR);

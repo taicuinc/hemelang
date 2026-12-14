@@ -504,12 +504,13 @@ fn elab_register_enums(module: ModuleNode, b: Builder) -> i32 {
 fn elab_binary_base(op: str) -> i32 {
   if op == "+" { 0 } else { if op == "-" { 1 } else { if op == "*" { 2 } else { if op == "/" { 3 } else {
   if op == "%" { 4 } else { if op == "&" { 5 } else { if op == "|" { 6 } else { if op == "^" { 7 } else {
-  if op == "<<" { 8 } else { if op == ">>" { 9 } else { if op == "<" { 10 } else { if op == "<=" { 11 } else {
-  if op == ">" { 12 } else { if op == ">=" { 13 } else { if op == "==" { 14 } else { if op == "!=" { 15 } else { 0 - 1 }}}}}}}}}}}}}}}}
+  if op == "<<" { 8 } else { if op == ">>" { 9 } else { if op == ">>>" { 10 } else { if op == "<" { 11 } else {
+  if op == "<=" { 12 } else { if op == ">" { 13 } else { if op == ">=" { 14 } else { if op == "==" { 15 } else {
+  if op == "!=" { 16 } else { 0 - 1 }}}}}}}}}}}}}}}}}
 }
 
 fn elab_binary_name(base: i32) -> str {
-  let names = ["Add", "Sub", "Mul", "Div", "Rem", "And", "Or", "Xor", "Shl", "Shr", "Lt", "Le", "Gt", "Ge", "Eq", "Ne"];
+  let names = ["Add", "Sub", "Mul", "Div", "Rem", "And", "Or", "Xor", "Shl", "Shr", "Ushr", "Lt", "Le", "Gt", "Ge", "Eq", "Ne"];
   names[base]
 }
 
@@ -895,7 +896,7 @@ fn elab_binary(op: str, lhs: i32, rhs: i32, lnode: TypeNode, b: Builder) -> Elab
   } else {
   };
   let code = base * 4 + lty;
-  if base < 10 {
+  if base < 11 {
     elab_ok(elab_add_expr(b, TExprKind::KBinary({ lhs: lhs, op: code, rhs: rhs }), lty), lty, lnode)
   } else {
     elab_ok(elab_add_expr(b, TExprKind::KBinary({ lhs: lhs, op: code, rhs: rhs }), 2), 2, TypeNode::TBool)
@@ -1336,7 +1337,7 @@ fn elab_verify_expr(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
       let class = x.op % 4;
       if elab_expr_ty(b, x.lhs) != class || elab_expr_ty(b, x.rhs) != class { return "binary operand does not match opcode"; } else {
       };
-      if (x.op / 4 < 10 && ty != class) || (x.op / 4 >= 10 && ty != tir_ty_bool()) { "binary result does not match opcode" } else { "" }
+      if (x.op / 4 < 11 && ty != class) || (x.op / 4 >= 11 && ty != tir_ty_bool()) { "binary result does not match opcode" } else { "" }
     }
     TExprKind::KStrEq(x) => { elab_verify_pair(b, x.lhs, x.rhs, func, loop_id, tir_ty_str()) }
     TExprKind::KAndThen(x) => { elab_verify_pair(b, x.lhs, x.rhs, func, loop_id, tir_ty_bool()) }

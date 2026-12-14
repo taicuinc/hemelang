@@ -468,6 +468,8 @@ fn wasm_binary_opcode(op: str) -> i32 {
   };
   if op == ">>" { opcode = 117; } else {
   };
+  if op == ">>>" { opcode = 118; } else {
+  };
   if op == "==" { opcode = 70; } else {
   };
   if op == "!=" { opcode = 71; } else {
@@ -1810,6 +1812,7 @@ fn wasm_fold_i32_binary(op: str, left: i32, right: i32) -> { present: bool, valu
   if op == "^" { { present: true, value: left ^ right } } else {
   if op == "<<" { { present: true, value: left << right } } else {
   if op == ">>" { { present: true, value: left >> right } } else {
+  if op == ">>>" { { present: true, value: left >>> right } } else {
   if op == "==" { { present: true, value: if left == right { 1 } else { 0 } } } else {
   if op == "!=" { { present: true, value: if left != right { 1 } else { 0 } } } else {
   if op == "<" { { present: true, value: if left < right { 1 } else { 0 } } } else {
@@ -1820,7 +1823,7 @@ fn wasm_fold_i32_binary(op: str, left: i32, right: i32) -> { present: bool, valu
   if op == "||" { { present: true, value: if left != 0 || right != 0 { 1 } else { 0 } } } else {
     { present: false, value: 0 }
   }}
-  }}}}}}}}}}}}}}}}
+  }}}}}}}}}}}}}}}}}
 }
 
 fn wasm_encode_expr(buf: [mut i32], expr: ExprNode, env: WasmEnv, next_slot: i32, fns: WasmEnv) -> WasmEmit {

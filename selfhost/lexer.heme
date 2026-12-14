@@ -55,7 +55,8 @@ enum TokenKind {
   ColonColon,
   FatArrow,
   Comptime,
-  Const
+  Const,
+  ShiftRightUnsigned
 }
 
 fn kind_code(kind: TokenKind) -> i32 {
@@ -116,6 +117,7 @@ fn kind_code(kind: TokenKind) -> i32 {
     TokenKind::FatArrow => { 53 }
     TokenKind::Comptime => { 54 }
     TokenKind::Const => { 55 }
+    TokenKind::ShiftRightUnsigned => { 56 }
   }
 }
 
@@ -468,16 +470,21 @@ fn lex_source(src: str) -> LexResult {
       let start = i;
       let mut size = 1;
       let mut text = one_operator_text(c);
-      if i + 1 < len(src) {
-        let pair = two_operator_text(c, src[i + 1]);
-        if len(pair) == 2 {
-          size = 2;
-          text = pair;
+      if i + 2 < len(src) && c == 62 && src[i + 1] == 62 && src[i + 2] == 62 {
+        size = 3;
+        text = ">>>";
+      } else {
+        if i + 1 < len(src) {
+          let pair = two_operator_text(c, src[i + 1]);
+          if len(pair) == 2 {
+            size = 2;
+            text = pair;
+          } else {
+          };
         } else {
         };
-      } else {
       };
-      let kind = if size == 2 { two_operator_kind(text) } else { one_operator_kind(text) };
+      let kind = if size == 3 { TokenKind::ShiftRightUnsigned } else { if size == 2 { two_operator_kind(text) } else { one_operator_kind(text) } };
       backing = token_buffer_push(backing, count, token(kind, start, start + size, text));
       count = count + 1;
       i = i + size;
