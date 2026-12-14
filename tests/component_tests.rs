@@ -636,6 +636,26 @@ fn f(foo_bar: i32, fooBar: i32) -> i32 {
             .contains("parameters have canonically duplicate WIT names around foo-bar"),
         "{error}"
     );
+
+    let ptr_source = r#"
+fn opaque(p: ptr) -> ptr {
+  p
+}
+"#;
+    let error = compile_source_component_with_target(ptr_source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("opaque foreign pointers cannot cross a component boundary"),
+        "{error}"
+    );
+    let wit_error = generate_wit(&checked_module(ptr_source)).unwrap_err();
+    assert!(
+        wit_error
+            .0
+            .contains("opaque foreign pointers cannot cross a component boundary"),
+        "{wit_error}"
+    );
 }
 
 #[test]

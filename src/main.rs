@@ -7,7 +7,7 @@ use heme::artifact;
 use heme::codebase;
 use heme::compiler::{self, compile_wasm_with_target, load_module, typecheck, WasmTarget};
 use heme::component::{compile_component_with_target, generate_wit};
-use heme::llvm::{compile_llvm_ir, write_llvm_executable};
+use heme::llvm::{compile_llvm_ir, write_llvm_executable_with_objects};
 use heme::native::write_native_executable_with_manifest;
 
 fn usage() {
@@ -18,7 +18,7 @@ fn usage() {
     eprintln!("  heme component <input.heme> [-o output.component.wasm] [--target wasm32|wasm64]");
     eprintln!("  heme wit <input.heme> [-o output.wit]");
     eprintln!("  heme native <input.heme> [-o output]");
-    eprintln!("  heme llvm <input.heme> [-o output]");
+    eprintln!("  heme llvm <input.heme> [-o output] [--link object-or-archive]...");
     eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
     eprintln!("  heme artifact observe <elf-path> [--range <range-id>] [--pretty]");
     eprintln!("  heme ingest <input.heme> [--db .heme/codebase.db]");
@@ -58,6 +58,24 @@ fn wasm_target_arg(args: &[String]) -> Result<WasmTarget, (u8, String)> {
         other => Err((1, format!("unknown wasm target \"{other}\" (expected wasm32 or wasm64)"))),
     }
 }
+
+fn repeated_path_values(args: &[String], flag: &str) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg != flag {
+            continue;
+        }
+        let Some(value) = args.get(index + 1) else {
+            return Err(format!("{flag} requires an object or archive path"));
+        };
+        if value.starts_with('-') {
+            return Err(format!("{flag} requires an object or archive path, got {value:?}"));
+        }
+        out.push(PathBuf::from(value));
+    }
+    Ok(out)
+}
+
 
 fn run() -> Result<u8, (u8, String)> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -115,7 +133,8 @@ fn run() -> Result<u8, (u8, String)> {
         "llvm" => {
             let module = parse_checked(input).map_err(|e| (1, e))?;
             let out = output_arg(&args, PathBuf::from(input).with_extension(""));
-            write_llvm_executable(&module, &out).map_err(|e| (1, e.to_string()))?;
+            let objects = repeated_path_values(&args, "--link").map_err(|e| (1, e))?;
+            write_llvm_executable_with_objects(&module, &out, &objects).map_err(|e| (1, e.to_string()))?;
             let size = fs::metadata(&out).map_err(|e| (1, e.to_string()))?.len();
             println!("wrote {} ({size} bytes)", out.display());
         }

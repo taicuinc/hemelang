@@ -56,7 +56,8 @@ enum TokenKind {
   FatArrow,
   Comptime,
   Const,
-  ShiftRightUnsigned
+  ShiftRightUnsigned,
+  Foreign
 }
 
 fn kind_code(kind: TokenKind) -> i32 {
@@ -118,6 +119,7 @@ fn kind_code(kind: TokenKind) -> i32 {
     TokenKind::Comptime => { 54 }
     TokenKind::Const => { 55 }
     TokenKind::ShiftRightUnsigned => { 56 }
+    TokenKind::Foreign => { 57 }
   }
 }
 
@@ -186,8 +188,9 @@ fn keyword_kind(text: str) -> TokenKind {
   if text == "match" { TokenKind::Match } else {
   if text == "comptime" { TokenKind::Comptime } else {
   if text == "const" { TokenKind::Const } else {
+  if text == "foreign" { TokenKind::Foreign } else {
     TokenKind::Ident
-  }}}}}}}}}}}}}}}}}}
+  }}}}}}}}}}}}}}}}}}}
 }
 
 fn one_operator_kind(text: str) -> TokenKind {
@@ -290,8 +293,9 @@ fn keyword_text_at(src: str, start: i32, end: i32) -> str {
   if keyword_matches(src, start, end, "match") { "match" } else {
   if keyword_matches(src, start, end, "comptime") { "comptime" } else {
   if keyword_matches(src, start, end, "const") { "const" } else {
+  if keyword_matches(src, start, end, "foreign") { "foreign" } else {
     ""
-  }}}}}}}}}}}}}}}}}}
+  }}}}}}}}}}}}}}}}}}}
 }
 
 fn one_operator_text(c: i32) -> str {

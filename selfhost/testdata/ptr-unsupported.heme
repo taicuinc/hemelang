@@ -1,0 +1,2 @@
+fn identity(p: ptr) -> ptr { p }
+fn main() -> i32 { 0 }

@@ -1678,6 +1678,10 @@ fn check_function(function: FunctionNode, module: ModuleNode) -> CheckResult {
   let effects = function_effects(function);
   let mut e = 0;
   while e < len(effects) {
+    if effects[e] == "ffi" {
+      return check_err(module, fspan, "ffi effects are not yet supported by the self-hosted typechecker");
+    } else {
+    };
     if !effect_known(effects[e]) {
       return check_err(module, fspan, concat("unknown effect ", effects[e]));
     } else {

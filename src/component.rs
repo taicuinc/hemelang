@@ -191,6 +191,9 @@ impl<'a> WitTypeRenderer<'a> {
             }
             Type::Record(fields) => self.render_record(fields),
             Type::Enum(name) => self.render_enum(name),
+            Type::Ptr => Err(cerr(
+                "WIT boundary type error: opaque foreign pointers cannot cross a component boundary",
+            )),
             Type::MutSlice(_) => Err(cerr(
                 "WIT boundary type error: mutable slices cannot cross a component boundary",
             )),
@@ -434,6 +437,11 @@ fn unsupported_boundary_type_error(typ: &Type) -> CompileError {
 }
 
 fn validate_boundary_type(typ: &Type, target: WasmTarget) -> Result<()> {
+    if matches!(typ, Type::Ptr) {
+        return Err(cerr(
+            "component encoder boundary type error: opaque foreign pointers cannot cross a component boundary",
+        ));
+    }
     if !boundary_type_supported(typ) {
         return Err(unsupported_boundary_type_error(typ));
     }

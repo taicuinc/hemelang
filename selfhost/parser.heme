@@ -856,6 +856,10 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
   } else {
   };
   let name = text_at(tokens, index);
+  if name == "ptr" {
+    return TypeResult::Error(parse_err(origins, file_id, tokens, index, "ptr is not yet supported by the self-hosted parser"));
+  } else {
+  };
   let value = if name == "i32" { TypeNode::TI32 } else {
   if name == "i64" { TypeNode::TI64 } else {
   if name == "bool" { TypeNode::TBool } else {
@@ -1874,8 +1878,11 @@ fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: Origi
         }
       }
     } else {
+    if code_at(tokens, pos) == 57 {
+      return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "foreign declarations are not yet supported by the self-hosted parser"));
+    } else {
       return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "expected import, enum, const, or function"));
-    }}}};
+    }}}}};
   }
   let mod_span = if pos > 0 { span_tokens(file_id, tokens, 0, pos) } else { span_token(file_id, tokens, 0) };
   ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ consts: consts, enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count), origins: origins, span: mod_span }) })

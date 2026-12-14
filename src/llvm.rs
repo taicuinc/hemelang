@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::compiler::{
     collect_free_vars_block, heap_scoped_functions, peel_borrow, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, Block,
-    CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type,
+    CompileError, EnumDecl, Expr, ForeignFunction, Function, ModuleAst, Stmt, Type,
 };
 
 pub type Result<T> = std::result::Result<T, CompileError>;
@@ -20,6 +20,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
         Type::I64 => Ok("i64"),
         Type::Bool => Ok("i1"),
         Type::Str
+        | Type::Ptr
         | Type::Array(_, _)
         | Type::Slice(_)
         | Type::MutSlice(_)
@@ -39,6 +40,7 @@ fn zero_value(typ: &Type) -> Result<&'static str> {
         Type::I32 | Type::I64 => Ok("0"),
         Type::Bool => Ok("false"),
         Type::Str
+        | Type::Ptr
         | Type::Array(_, _)
         | Type::Slice(_)
         | Type::MutSlice(_)
@@ -85,6 +87,7 @@ fn element_stride(typ: &Type) -> Result<u64> {
         Type::I32 | Type::Bool => Ok(4),
         Type::I64
         | Type::Str
+        | Type::Ptr
         | Type::Array(_, _)
         | Type::Slice(_)
         | Type::MutSlice(_)
@@ -119,6 +122,7 @@ struct TailRecursionContext {
 struct FunctionCompiler<'m> {
     _module: &'m ModuleAst,
     signatures: HashMap<String, (Vec<Type>, Type)>,
+    foreigns: HashMap<String, ForeignFunction>,
     enums: HashMap<String, EnumDecl>,
     strings: &'m StringGlobals,
     allocas: String,
@@ -140,7 +144,7 @@ struct FunctionCompiler<'m> {
 
 impl<'m> FunctionCompiler<'m> {
     fn new(module: &'m ModuleAst, strings: &'m StringGlobals) -> Self {
-        let signatures = module
+        let mut signatures: HashMap<String, (Vec<Type>, Type)> = module
             .functions
             .iter()
             .map(|function| {
@@ -157,6 +161,20 @@ impl<'m> FunctionCompiler<'m> {
                 )
             })
             .collect();
+        for foreign in &module.foreigns {
+            signatures.insert(
+                foreign.name.clone(),
+                (
+                    foreign.params.iter().map(|param| param.typ.clone()).collect(),
+                    foreign.return_type.clone(),
+                ),
+            );
+        }
+        let foreigns = module
+            .foreigns
+            .iter()
+            .map(|foreign| (foreign.name.clone(), foreign.clone()))
+            .collect();
         let enums = module
             .enums
             .iter()
@@ -165,6 +183,7 @@ impl<'m> FunctionCompiler<'m> {
         Self {
             _module: module,
             signatures,
+            foreigns,
             enums,
             strings,
             allocas: String::new(),
@@ -475,6 +494,40 @@ impl<'m> FunctionCompiler<'m> {
         }
     }
 
+    fn compile_foreign_call(&mut self, foreign: &ForeignFunction, args: &[Expr]) -> Result<(String, Type)> {
+        if args.len() != foreign.params.len() {
+            return err(format!("llvm backend wrong argument count for foreign {}", foreign.name));
+        }
+        let mut encoded = Vec::new();
+        for (arg, param) in args.iter().zip(foreign.params.iter()) {
+            let value = self.compile_expr(arg)?;
+            if param.typ == Type::Str {
+                if value.1 != Type::Str {
+                    return err(format!("llvm foreign {} parameter {} expects str", foreign.name, param.name));
+                }
+                let cstring = self.fresh_temp();
+                self.emit(format!("{cstring} = call i8* @heme_rt_foreign_cstring(i8* {})", value.0));
+                encoded.push(format!("i8* {cstring}"));
+            } else {
+                let value = self.compile_conversion(value, &param.typ)?;
+                encoded.push(format!("{} {}", llvm_type(&param.typ)?, value.0));
+            }
+        }
+        let llvm_result = llvm_type(&foreign.return_type)?;
+        if foreign.return_type == Type::Unit {
+            self.emit(format!("call void @{}({})", foreign.name, encoded.join(", ")));
+            Ok(("void".to_string(), Type::Unit))
+        } else {
+            let temp = self.fresh_temp();
+            self.emit(format!(
+                "{temp} = call {llvm_result} @{}({})",
+                foreign.name,
+                encoded.join(", ")
+            ));
+            Ok((temp, foreign.return_type.clone()))
+        }
+    }
+
     fn compile_conversion(
         &mut self,
         value: (String, Type),
@@ -522,6 +575,7 @@ impl<'m> FunctionCompiler<'m> {
         matches!(
             peel_borrow(typ),
             Type::Str
+                | Type::Ptr
                 | Type::Array(_, _)
                 | Type::Slice(_)
                 | Type::MutSlice(_)
@@ -1636,6 +1690,9 @@ impl<'m> FunctionCompiler<'m> {
                     }
                     _ => {}
                 }
+                if let Some(foreign) = self.foreigns.get(name).cloned() {
+                    return self.compile_foreign_call(&foreign, args);
+                }
                 let Some((params, result)) = self.signatures.get(name).cloned() else {
                     return err(format!(
                         "llvm backend does not yet support builtin or unknown call {name}"
@@ -2001,6 +2058,9 @@ impl<'m> FunctionCompiler<'m> {
                 } => {
                     let value = self.compile_expr(expr)?;
                     let resolved = typ.clone().unwrap_or(value.1.clone());
+                    if resolved == Type::Unit {
+                        return err("llvm backend cannot bind unit values; use unit calls as expression statements or unit returns");
+                    }
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
                     let llvm = llvm_type(&resolved)?;
@@ -2028,8 +2088,12 @@ impl<'m> FunctionCompiler<'m> {
                         self.compile_tail_expr(expr)?;
                     } else {
                         let value = self.compile_expr(expr)?;
-                        let llvm = llvm_type(&value.1)?;
-                        self.emit(format!("ret {llvm} {}", value.0));
+                        if value.1 == Type::Unit {
+                            self.emit("ret void");
+                        } else {
+                            let llvm = llvm_type(&value.1)?;
+                            self.emit(format!("ret {llvm} {}", value.0));
+                        }
                         self.terminated = true;
                     }
                 }
@@ -2078,6 +2142,9 @@ impl<'m> FunctionCompiler<'m> {
                 } => {
                     let value = self.compile_expr(expr)?;
                     let resolved = typ.clone().unwrap_or(value.1.clone());
+                    if resolved == Type::Unit {
+                        return err("llvm backend cannot bind unit values; use unit calls as expression statements or unit returns");
+                    }
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
                     let llvm = llvm_type(&resolved)?;
@@ -4220,14 +4287,14 @@ define i8* @memcpy(i8* %dst, i8* %src, i64 %len) {
 entry:
   %dstint = ptrtoint i8* %dst to i64
   %srcint = ptrtoint i8* %src to i64
-  call void asm sideeffect "rep movsb", "{rdi},{rsi},{rcx},~{memory},~{flags}"(i64 %dstint, i64 %srcint, i64 %len)
+  %out = call { i64, i64, i64 } asm sideeffect "rep movsb", "={rdi},={rsi},={rcx},0,1,2,~{memory},~{flags}"(i64 %dstint, i64 %srcint, i64 %len)
   ret i8* %dst
 }
 
 define i8* @memset(i8* %dst, i32 %value, i64 %len) {
 entry:
   %dstint = ptrtoint i8* %dst to i64
-  call void asm sideeffect "rep stosb", "{rdi},{eax},{rcx},~{memory},~{flags}"(i64 %dstint, i32 %value, i64 %len)
+  %out = call { i64, i32, i64 } asm sideeffect "rep stosb", "={rdi},={eax},={rcx},0,1,2,~{memory},~{flags}"(i64 %dstint, i32 %value, i64 %len)
   ret i8* %dst
 }
 
@@ -4536,6 +4603,43 @@ entry:
   %nul = getelementptr i8, i8* %raw, i64 %len64
   store i8 0, i8* %nul
   ret i8* %raw
+}
+
+define internal i8* @heme_rt_foreign_cstring(i8* %text) {
+entry:
+  %lenptr = bitcast i8* %text to i32*
+  %len32 = load i32, i32* %lenptr
+  %len64 = zext i32 %len32 to i64
+  %size = add i64 %len64, 1
+  %raw = call noalias i8* @heme_rt_malloc(i64 %size)
+  %src = getelementptr i8, i8* %text, i64 4
+  br label %scan
+
+scan:
+  %index = phi i64 [ 0, %entry ], [ %next, %copy ]
+  %done = icmp uge i64 %index, %len64
+  br i1 %done, label %finish, label %check
+
+check:
+  %srcptr = getelementptr i8, i8* %src, i64 %index
+  %ch = load i8, i8* %srcptr
+  %isnul = icmp eq i8 %ch, 0
+  br i1 %isnul, label %invalid, label %copy
+
+copy:
+  %dst = getelementptr i8, i8* %raw, i64 %index
+  store i8 %ch, i8* %dst
+  %next = add i64 %index, 1
+  br label %scan
+
+finish:
+  %nul = getelementptr i8, i8* %raw, i64 %len64
+  store i8 0, i8* %nul
+  ret i8* %raw
+
+invalid:
+  call void @abort()
+  unreachable
 }
 
 define internal i8* @heme_rt_read_file(i8* %path) {
@@ -5809,6 +5913,74 @@ missing:
 }
 "#;
 
+fn is_generated_par_worker_symbol(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("heme_") else { return false };
+    let Some((worker, digits)) = rest.rsplit_once("_par_") else { return false };
+    !worker.is_empty() && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn validate_foreign_symbols(module: &ModuleAst) -> Result<()> {
+    let mut seen = HashSet::new();
+    for foreign in &module.foreigns {
+        if !seen.insert(foreign.name.clone()) {
+            return err(format!("llvm backend duplicate foreign symbol {}", foreign.name));
+        }
+        if matches!(foreign.name.as_str(), "_start" | "abort" | "memcpy" | "memset" | "memmove" | "heme_user_main" | "heme_start" | "heme_argc" | "heme_argv" | "heme_tls_slabs")
+            || foreign.name.starts_with("heme_rt_")
+            || foreign.name.starts_with("heme_memo_")
+            || foreign.name.starts_with("heme_impl_")
+            || foreign.name.starts_with("heme_par_")
+            || foreign.name.starts_with("heme_vdso_")
+            || is_generated_par_worker_symbol(&foreign.name)
+        {
+            return err(format!(
+                "llvm backend foreign symbol {} collides with a reserved runtime/generated symbol",
+                foreign.name
+            ));
+        }
+        for function in &module.functions {
+            let generated = if function.name == "main" {
+                "heme_user_main".to_string()
+            } else {
+                format!("heme_{}", function.name)
+            };
+            if foreign.name == generated {
+                return err(format!(
+                    "llvm backend foreign symbol {} collides with generated symbol for Heme function {}",
+                    foreign.name,
+                    function.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_foreign_declarations(module: &ModuleAst) -> Result<String> {
+    validate_foreign_symbols(module)?;
+    let mut out = String::new();
+    for foreign in &module.foreigns {
+        let mut params = Vec::new();
+        for param in &foreign.params {
+            params.push(if param.typ == Type::Str {
+                "i8*".to_string()
+            } else {
+                llvm_type(&param.typ)?.to_string()
+            });
+        }
+        out.push_str(&format!(
+            "declare {} @{}({})\n",
+            llvm_type(&foreign.return_type)?,
+            foreign.name,
+            params.join(", ")
+        ));
+    }
+    if !module.foreigns.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn compile_llvm_ir_impl(module: &ModuleAst) -> Result<String> {
     let Some(main_function) = module.functions.iter().find(|function| function.name == "main") else {
         return err("llvm backend requires a main function");
@@ -5818,6 +5990,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst) -> Result<String> {
     }
     let strings = collect_string_globals(module);
     let mut out = String::from("target triple = \"x86_64-pc-linux-gnu\"\n\n");
+    out.push_str(&compile_foreign_declarations(module)?);
     out.push_str(&strings.definitions);
     let memoized: HashSet<String> = module
         .functions
@@ -5937,16 +6110,29 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
 }
 
 pub fn write_llvm_executable(module: &ModuleAst, output: &Path) -> Result<()> {
+    write_llvm_executable_with_objects(module, output, &[] as &[&Path])
+}
+
+pub fn write_llvm_executable_with_objects(
+    module: &ModuleAst,
+    output: &Path,
+    objects: &[impl AsRef<Path>],
+) -> Result<()> {
     let ir = compile_llvm_ir(module)?;
     let ir_path = output.with_extension("ll");
     fs::write(&ir_path, ir)
         .map_err(|e| CompileError(format!("failed to write {}: {e}", ir_path.display())))?;
-    let status = Command::new("clang")
+    let mut command = Command::new("clang");
+    command
         .arg("-O3")
         .arg("-nostdlib")
         .arg("-static")
         .arg("-Wl,-z,noseparate-code")
-        .arg(&ir_path)
+        .arg(&ir_path);
+    for object in objects {
+        command.arg(object.as_ref());
+    }
+    let status = command
         .arg("-o")
         .arg(output)
         .status()

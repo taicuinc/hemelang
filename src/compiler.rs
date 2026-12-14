@@ -31,7 +31,7 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match", "par_map",
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match", "par_map", "foreign",
 ];
 const THREE_CHAR: &[&str] = &[">>>"];
 const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>", ".."];
@@ -178,6 +178,7 @@ pub enum Type {
     I64,
     Bool,
     Str,
+    Ptr,
     Array(Box<Type>, usize),
     Slice(Box<Type>),
     MutSlice(Box<Type>),
@@ -203,6 +204,7 @@ impl Type {
             "i64" => Ok(Type::I64),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
+            "ptr" => Ok(Type::Ptr),
             "unit" => Ok(Type::Unit),
             _ => Ok(Type::Enum(text.to_string())),
         }
@@ -233,6 +235,7 @@ impl Type {
             Type::I64 => "i64",
             Type::Bool => "bool",
             Type::Str => "str",
+            Type::Ptr => "ptr",
             Type::Array(_, _) => "array",
             Type::Slice(_) => "slice",
             Type::MutSlice(_) => "mutable slice",
@@ -284,6 +287,7 @@ pub fn type_is_pointer(typ: &Type) -> bool {
     matches!(
         peel_borrow(typ),
         Type::Str
+            | Type::Ptr
             | Type::Array(_, _)
             | Type::Slice(_)
             | Type::MutSlice(_)
@@ -393,6 +397,15 @@ pub struct VariantDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct ForeignFunction {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct EnumDecl {
     pub name: String,
     pub variants: Vec<VariantDecl>,
@@ -412,6 +425,7 @@ pub struct MatchArm {
 pub struct ModuleAst {
     pub functions: Vec<Function>,
     pub enums: Vec<EnumDecl>,
+    pub foreigns: Vec<ForeignFunction>,
     pub imports: Vec<String>,
 }
 
@@ -464,14 +478,17 @@ impl<'a> Parser<'a> {
         }
         let mut functions = Vec::new();
         let mut enums = Vec::new();
+        let mut foreigns = Vec::new();
         while !self.at("eof") {
             if self.at("enum") {
                 enums.push(self.parse_enum()?);
+            } else if self.at("foreign") {
+                foreigns.push(self.parse_foreign_function()?);
             } else {
                 functions.push(self.parse_function()?);
             }
         }
-        Ok(ModuleAst { functions, enums, imports })
+        Ok(ModuleAst { functions, enums, foreigns, imports })
     }
 
     fn parse_enum(&mut self) -> Result<EnumDecl> {
@@ -493,6 +510,35 @@ impl<'a> Parser<'a> {
         }
         let end = self.take(Some("}"))?.end;
         Ok(EnumDecl { name, variants, start: start_tok.pos, end })
+    }
+
+    fn parse_foreign_function(&mut self) -> Result<ForeignFunction> {
+        let start_tok = self.take(Some("foreign"))?;
+        let abi_tok = self.take(Some("string"))?;
+        if abi_tok.value != "C" {
+            return err(format!(
+                "parse error at {}:{}: unsupported foreign ABI {:?}; only \"C\" is implemented",
+                abi_tok.line, abi_tok.col, abi_tok.value
+            ));
+        }
+        self.take(Some("fn"))?;
+        let name = self.take(Some("ident"))?.value;
+        self.take(Some("("))?;
+        let mut params = Vec::new();
+        if !self.at(")") {
+            loop {
+                let pname = self.take(Some("ident"))?.value;
+                self.take(Some(":"))?;
+                let ptype = self.parse_type()?;
+                params.push(Param { name: pname, typ: ptype });
+                if !self.accept(",") { break; }
+            }
+        }
+        self.take(Some(")"))?;
+        self.take(Some("->"))?;
+        let return_type = self.parse_type()?;
+        let end = self.take(Some(";"))?.end;
+        Ok(ForeignFunction { name, params, return_type, start: start_tok.pos, end })
     }
 
     fn parse_function(&mut self) -> Result<Function> {
@@ -927,8 +973,9 @@ pub fn load_module(path: &Path) -> Result<ModuleAst> {
     let mut loaded = HashSet::new();
     let mut functions = Vec::new();
     let mut enums = Vec::new();
-    load_module_into(path, &mut visiting, &mut loaded, &mut functions, &mut enums)?;
-    Ok(ModuleAst { functions, enums, imports: Vec::new() })
+    let mut foreigns = Vec::new();
+    load_module_into(path, &mut visiting, &mut loaded, &mut functions, &mut enums, &mut foreigns)?;
+    Ok(ModuleAst { functions, enums, foreigns, imports: Vec::new() })
 }
 
 fn load_module_into(
@@ -937,6 +984,7 @@ fn load_module_into(
     loaded: &mut HashSet<PathBuf>,
     functions: &mut Vec<Function>,
     enums: &mut Vec<EnumDecl>,
+    foreigns: &mut Vec<ForeignFunction>,
 ) -> Result<()> {
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if loaded.contains(&key) {
@@ -954,12 +1002,13 @@ fn load_module_into(
         if import_path.extension().is_none() {
             import_path.set_extension("heme");
         }
-        load_module_into(&import_path, visiting, loaded, functions, enums)?;
+        load_module_into(&import_path, visiting, loaded, functions, enums, foreigns)?;
     }
     visiting.remove(&key);
     loaded.insert(key);
     functions.extend(module.functions);
     enums.extend(module.enums);
+    foreigns.extend(module.foreigns);
     Ok(())
 }
 
@@ -1118,6 +1167,11 @@ pub fn sys_wait_result_type() -> Type {
     ])
 }
 
+pub fn is_intrinsic_function_name(name: &str) -> bool {
+    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64" | "sys_is_err" | "sys_errno")
+        || all_host_import_specs().iter().any(|spec| spec.name == name)
+}
+
 pub fn insert_host_import_signatures(functions: &mut HashMap<String, Signature>) {
     for spec in all_host_import_specs() {
         functions.insert(spec.name.to_string(), Signature {
@@ -1191,9 +1245,47 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        for foreign in &module.foreigns {
+            if is_intrinsic_function_name(&foreign.name) {
+                return err(format!(
+                    "type error in foreign {}: foreign declarations may not capture intrinsic function names",
+                    foreign.name
+                ));
+            }
+            let mut param_names = HashSet::new();
+            for param in &foreign.params {
+                if !param_names.insert(param.name.clone()) {
+                    return err(format!("type error in foreign {}: duplicate parameter {}", foreign.name, param.name));
+                }
+                validate_type(&param.typ, &enums, false)?;
+                if !matches!(param.typ, Type::I32 | Type::I64 | Type::Ptr | Type::Str) {
+                    return err(format!(
+                        "type error in foreign {}: C ABI parameter {} has unsupported type {}; supported parameter types are i32, i64, ptr, and str",
+                        foreign.name,
+                        param.name,
+                        param.typ.canonical_name()
+                    ));
+                }
+            }
+            validate_type(&foreign.return_type, &enums, false)?;
+            if !matches!(foreign.return_type, Type::I32 | Type::I64 | Type::Ptr | Type::Unit) {
+                return err(format!(
+                    "type error in foreign {}: unsupported C ABI return type {}; supported return types are i32, i64, ptr, and unit",
+                    foreign.name,
+                    foreign.return_type.canonical_name()
+                ));
+            }
+            if functions.insert(foreign.name.clone(), Signature {
+                params: foreign.params.iter().map(|p| p.typ.clone()).collect(),
+                result: foreign.return_type.clone(),
+                effects: vec!["ffi".to_string()],
+            }).is_some() {
+                return err(format!("type error: duplicate function or foreign name {}", foreign.name));
+            }
+        }
         for f in &module.functions {
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "clock" | "console" | "fs" | "env" | "entropy" | "pipe" | "process") {
+                if !matches!(effect.as_str(), "args" | "clock" | "console" | "env" | "entropy" | "ffi" | "fs" | "pipe" | "process") {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -2300,7 +2392,7 @@ fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
 /// containers allowed hold scalars.
 fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut HashSet<String>) -> bool {
     match typ {
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => true,
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => true,
         Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
             matches!(**elem, Type::I32 | Type::I64 | Type::Bool)
         }
@@ -2338,8 +2430,10 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
     let enums: HashMap<&str, &EnumDecl> =
         module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect();
     let user: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let foreign: HashSet<&str> = module.foreigns.iter().map(|f| f.name.as_str()).collect();
     let mut safe = HashSet::new();
     let mut allocates = HashSet::new();
+    let mut foreign_tainted = HashSet::new();
     let mut callees: HashMap<&str, HashSet<String>> = HashMap::new();
     for function in &module.functions {
         let name = function.name.as_str();
@@ -2358,6 +2452,10 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
         visit_block_exprs(&function.body, &mut |expr| match expr {
             Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
                 direct = true
+            }
+            Expr::Call(callee, _) if foreign.contains(callee.as_str()) => {
+                foreign_tainted.insert(name.to_string());
+                direct = true;
             }
             Expr::Call(callee, _) if user.contains(callee.as_str()) => {
                 called.insert(callee.clone());
@@ -2381,6 +2479,14 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
         let mut changed = false;
         for function in &module.functions {
             let name = function.name.as_str();
+            if !foreign_tainted.contains(name)
+                && callees[name]
+                    .iter()
+                    .any(|callee| foreign_tainted.contains(callee.as_str()))
+            {
+                foreign_tainted.insert(name.to_string());
+                changed = true;
+            }
             if allocates.contains(name) {
                 continue;
             }
@@ -2396,6 +2502,11 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
             break;
         }
     }
+    // Foreign code is capability-audited but not memory-safe by construction:
+    // it can retain or mutate any heap address it is given. Do not reclaim the
+    // arena around any direct or indirect foreign call until the FFI gains a
+    // stronger no-capture/memory contract.
+    safe.retain(|name| !foreign_tainted.contains(*name));
     safe.intersection(&allocates).map(|name| name.to_string()).collect()
 }
 
@@ -2513,7 +2624,7 @@ fn type_contains_mutable_memory(
             }
             false
         }
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => false,
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => false,
     }
 }
 
@@ -2557,7 +2668,7 @@ fn freeze_type_for_par(
             }
             Ok(Type::Enum(name.clone()))
         }
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => Ok(typ.clone()),
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => Ok(typ.clone()),
     }
 }
 
@@ -2699,7 +2810,7 @@ impl ConstEvaluator {
                 }
             }
             Expr::Call(name, args) => {
-                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "sys_statx" | "sys_openat2" | "sys_mkdirat" | "sys_unlinkat" | "sys_renameat2" | "sys_getdents64" | "sys_ftruncate" | "sys_fsync" | "sys_getrandom" | "sys_envp_count" | "sys_envp" | "sys_auxv" | "sys_pipe2" | "sys_dup" | "sys_dup3" | "sys_fork" | "sys_execve" | "sys_wait4" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                if is_intrinsic_function_name(name) {
                     return Err(());
                 }
                 let mut values = Vec::new();
@@ -2908,6 +3019,13 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
         f.name.clone(),
         Signature { params: f.params.iter().map(|p| p.typ.clone()).collect(), result: f.return_type.clone(), effects: f.effects.clone() },
     )).collect();
+    for foreign in &module.foreigns {
+        out.insert(foreign.name.clone(), Signature {
+            params: foreign.params.iter().map(|p| p.typ.clone()).collect(),
+            result: foreign.return_type.clone(),
+            effects: vec!["ffi".to_string()],
+        });
+    }
     insert_host_import_signatures(&mut out);
     out.insert("sys_is_err".to_string(), Signature {
         params: vec![Type::I64],
@@ -5098,6 +5216,9 @@ pub(crate) fn compile_wasm_importing_runtime_with_target(
 }
 
 fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memory: bool) -> Result<Vec<u8>> {
+    if !module.foreigns.is_empty() {
+        return err("wasm backend does not yet support foreign function declarations; use the llvm backend");
+    }
     let import_specs = host_imports_used(module)
         .into_iter()
         .map(|spec| (
@@ -5363,9 +5484,27 @@ pub fn canonical_enum(declaration: &EnumDecl) -> String {
     format!("{{\"name\":{},\"variants\":[{}]}}", json_quote(&declaration.name), variants)
 }
 
-pub fn canonical_module(module: &ModuleAst) -> String {
+pub fn canonical_foreign(foreign: &ForeignFunction) -> String {
+    let params = foreign.params.iter().map(|p| format!("[{},{}]", json_quote(&p.name), json_quote(&p.typ.canonical_name()))).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"enums\":[{}],\"functions\":[{}]}}",
+        "{{\"abi\":\"C\",\"name\":{},\"params\":[{}],\"return_type\":{},\"effects\":[\"ffi\"]}}",
+        json_quote(&foreign.name),
+        params,
+        json_quote(&foreign.return_type.canonical_name())
+    )
+}
+
+pub fn canonical_module(module: &ModuleAst) -> String {
+    let foreigns = if module.foreigns.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ",\"foreigns\":[{}]",
+            module.foreigns.iter().map(canonical_foreign).collect::<Vec<_>>().join(",")
+        )
+    };
+    format!(
+        "{{\"enums\":[{}],\"functions\":[{}]{foreigns}}}",
         module.enums.iter().map(canonical_enum).collect::<Vec<_>>().join(","),
         module.functions.iter().map(canonical_function).collect::<Vec<_>>().join(",")
     )
