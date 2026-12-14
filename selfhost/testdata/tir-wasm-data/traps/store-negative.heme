@@ -1,0 +1,5 @@
+fn main() -> i32 {
+  let mut xs = array(2, 0);
+  xs[0 - 1] = 4;
+  xs[0]
+}

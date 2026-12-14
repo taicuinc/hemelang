@@ -1,0 +1,39 @@
+# Arrays and slices are references: copies, coercions, parameters and returns
+# share one object, so a store through any alias is visible through all of them.
+fn bump(xs: [mut i32], i: i32) -> i32 {
+  let mut ys = xs;
+  ys[i] = ys[i] + 10;
+  xs[i]
+}
+
+fn total(xs: [i32]) -> i32 {
+  let mut i = 0;
+  let mut acc = 0;
+  while i < len(xs) {
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc
+}
+
+fn pick(a: [mut i32], b: [mut i32], first: bool) -> [mut i32] {
+  if first { a } else { b }
+}
+
+fn main() -> i32 {
+  let mut a = array(3, 1);
+  let mut b = a;
+  let mut c = b;
+  c[0] = 7;
+  let seen = a[0];
+  bump(a, 1);
+  let fixed: [i32; 3] = [100, 200, 300];
+  let view: [i32] = fixed;
+  let mut other = array(3, 5);
+  let mut p = pick(a, other, true);
+  let q = pick(a, other, false);
+  p[2] = 40;
+  let mut grid = array(2, array(2, 0));
+  grid[0][1] = 9;
+  seen + b[1] + total(view) + a[2] + other[2] + q[0] * 100 + grid[1][1] * 1000
+}

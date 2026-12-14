@@ -1,0 +1,44 @@
+# Strings: literals, concat, substring, equality, byte_string, bytepack,
+# indexing, and arrays of strings (8-byte pointer slots in the TIR layout).
+fn digits(n: i32) -> str {
+  if n < 10 {
+    byte_string(48 + n)
+  } else {
+    concat(digits(n / 10), byte_string(48 + n % 10))
+  }
+}
+
+fn count(s: str, c: i32) -> i32 {
+  let mut i = 0;
+  let mut k = 0;
+  while i < len(s) {
+    if s[i] == c { k = k + 1; } else {
+    };
+    i = i + 1;
+  }
+  k
+}
+
+fn main() -> i32 {
+  let hello = "hello";
+  let world = substring("say world!", 4, 5);
+  let both = concat(concat(hello, " "), world);
+  let mut score = 0;
+  if both == "hello world" { score = score + 1; } else {
+  };
+  if both != "hello worle" { score = score + 2; } else {
+  };
+  if hello == hello { score = score + 4; } else {
+  };
+  if substring(both, 0, 0) == "" { score = score + 8; } else {
+  };
+  if "abc" != "ab" { score = score + 16; } else {
+  };
+  let names = ["ab", concat("c", "d"), digits(907)];
+  let mut words = array(3, "");
+  words[1] = names[2];
+  let packed = bytepack([104, 105]);
+  if packed == "hi" { score = score + 32; } else {
+  };
+  score + len(both) * 100 + count(both, 108) * 1000 + len(words[1]) * 10000 + len(words[0]) + words[1][1]
+}
