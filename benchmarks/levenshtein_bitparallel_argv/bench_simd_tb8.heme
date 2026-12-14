@@ -1,0 +1,858 @@
+# Exact arbitrary-input dynamic-band multiword bit-parallel Myers Levenshtein
+# ported to portable Heme i64x4 SIMD (dual-band 8-block interleaved tiled
+# anti-diagonal wavefront, TB8). Uses only general i64x4 vector operations.
+
+fn parse_i32(s: str) -> i32 {
+  let mut i = 0;
+  let mut out = 0;
+  while i < len(s) {
+    out = out * 10 + s[i] - 48;
+    i = i + 1;
+  }
+  out
+}
+
+fn shift_insert0(v: i64x4, x: i64) -> i64x4 {
+  i64x4_replace(i64x4_shuffle(v, v, 0, 0, 1, 2), 0, x)
+}
+
+fn shift_carry3(v: i64x4, prev: i64x4) -> i64x4 {
+  i64x4_shuffle(v, prev, 7, 0, 1, 2)
+}
+
+# Contract: returns the exact Levenshtein distance between the length-n
+# prefixes a[0..n] and b[0..n]. Bytes after n are intentionally ignored, so
+# callers that need whole-string distance must pass n = len(a) = len(b).
+# For example, levenshtein_myers_tb8("a", "", 0) is 0 because both compared
+# prefixes are empty; inputs must also satisfy len(a) >= n and len(b) >= n.
+fn levenshtein_myers_tb8(a: str, b: str, n: i32) -> i32 {
+  if n <= 0 {
+    return 0;
+  } else {
+    0
+  };
+  let mut start = 0;
+  while start < n && a[start] == b[start] {
+    start = start + 1;
+  }
+  let mut end = n;
+  while end > start && a[end - 1] == b[end - 1] {
+    end = end - 1;
+  }
+  let m = end - start;
+  if m <= 0 {
+    return 0;
+  } else {
+    0
+  };
+
+  let num_blocks = (m + 63) >> 6;
+  let last_blk_id = num_blocks - 1;
+  let zero64 = 0i64;
+  let one64 = 1i64;
+  let all_ones = -1i64;
+  let shift63 = 63i64;
+
+  let mut cmap = array(256, 0);
+  let peq_stride = num_blocks + 8;
+  let mut next_base = peq_stride;
+  let mut k = 64;
+  if m > 256 {
+    let mut qcnt = array(1024, 0);
+    let mut pa = a[start];
+    let mut pb = b[start];
+    cmap[pa] = next_base;
+    next_base = next_base + peq_stride;
+    let mut qi = start + 1;
+    while qi < end {
+      let ca = a[qi];
+      let cb = b[qi];
+      if cmap[ca] == 0 {
+        cmap[ca] = next_base;
+        next_base = next_base + peq_stride;
+      } else { };
+      let ha = ((pa << 5) + ca) & 1023;
+      let hb = ((pb << 5) + cb) & 1023;
+      qcnt[ha] = qcnt[ha] + 1;
+      qcnt[hb] = qcnt[hb] - 1;
+      pa = ca;
+      pb = cb;
+      qi = qi + 1;
+    }
+    let mut l1 = 0;
+    let mut qt = 0;
+    while qt < 1024 {
+      let v = qcnt[qt];
+      l1 = l1 + (if v < 0 { 0 - v } else { v });
+      qt = qt + 1;
+    }
+    let lb = (l1 + 3) >> 2;
+    let est = ((lb + (lb >> 3) + 63) >> 6) << 6;
+    if est > k { k = est; } else { };
+  } else {
+    let mut qi = start;
+    while qi < end {
+      let ca = a[qi];
+      if cmap[ca] == 0 {
+        cmap[ca] = next_base;
+        next_base = next_base + peq_stride;
+      } else { };
+      qi = qi + 1;
+    }
+  };
+  if k > m { k = m; } else { };
+
+  let mut peq = array(next_base, zero64);
+  let mut blk_i = 0;
+  let mut pos = start;
+  while blk_i < num_blocks {
+    let blk_end = if pos + 64 < end { pos + 64 } else { end };
+    let mut bit = one64;
+    while pos < blk_end {
+      let idx = cmap[a[pos]] + blk_i;
+      peq[idx] = peq[idx] | bit;
+      bit = bit + bit;
+      pos = pos + 1;
+    }
+    blk_i = blk_i + 1;
+  }
+
+  let last_rem = m - (last_blk_id << 6);
+  let last_shift = i64(last_rem - 1);
+  let mut vp = array(num_blocks + 8, all_ones);
+  let mut vn = array(num_blocks + 8, zero64);
+  let mut score = array(num_blocks + 8, 0);
+
+  let vzero = i64x4_splat(0i64);
+  let vone = i64x4_splat(1i64);
+  let vall1 = i64x4_splat(-1i64);
+  let pro_mask = [
+    i64x4_new(-1i64, 0i64, 0i64, 0i64),
+    i64x4_new(-1i64, -1i64, 0i64, 0i64),
+    i64x4_new(-1i64, -1i64, -1i64, 0i64)
+  ];
+  let epi_mask = [
+    i64x4_new(0i64, -1i64, -1i64, -1i64),
+    i64x4_new(0i64, 0i64, -1i64, -1i64),
+    i64x4_new(0i64, 0i64, 0i64, -1i64)
+  ];
+
+  # Padded tile row bases: index (7 + s) holds peq base for column s;
+  # indices 0..7 and (7+T)..(7+T+7) stay 0 (peq[0..num_blocks] is all zeros).
+  let mut row_bases = array(80, 0);
+
+  let mut result = m;
+  let mut done = false;
+  while !done {
+    let h = if k >= m { m } else { k >> 1 };
+    let mut first_blk = 0;
+    let mut last_blk = if (h >> 6) >= num_blocks { last_blk_id } else { h >> 6 };
+    let mut r = 0;
+    while r <= last_blk {
+      vp[r] = all_ones;
+      vn[r] = zero64;
+      score[r] = if r == last_blk_id { m } else { (r + 1) << 6 };
+      r = r + 1;
+    }
+
+    let mut k_cur = k;
+    let mut aborted = false;
+    let mut j = 1;
+    while j <= m {
+      let mut t_len = m - j + 1;
+      if t_len > 64 { t_len = 64; } else { };
+
+      if t_len >= 8 && last_blk - first_blk >= 2 {
+        # Pre-expand last_blk conservatively for the full T-column tile (exact:
+        # score decreases by at most 1 per column and diff changes by at most 1).
+        let margin = 2 * (t_len - 1);
+        let mut pre_grow = true;
+        while pre_grow && last_blk < last_blk_id {
+          let r_end = (last_blk + 1) << 6;
+          let diff = if r_end > j { r_end - j } else { j - r_end };
+          if score[last_blk] + diff - margin <= k_cur {
+            last_blk = last_blk + 1;
+            vp[last_blk] = all_ones;
+            vn[last_blk] = zero64;
+            let ht = if last_blk == last_blk_id { last_rem } else { 64 };
+            score[last_blk] = score[last_blk - 1] + ht;
+          } else {
+            pre_grow = false;
+          };
+        }
+        let end_full_excl = if last_blk == last_blk_id { last_blk } else { last_blk + 1 };
+        let mut s = 0;
+        while s < t_len {
+          row_bases[7 + s] = cmap[b[start + j + s - 1]];
+          s = s + 1;
+        }
+        let mut pad = 0;
+        while pad < 7 {
+          row_bases[7 + t_len + pad] = 0;
+          pad = pad + 1;
+        }
+
+        let mut hp_bits = -1i64;
+        let mut hn_bits = 0i64;
+        let mut blk = first_blk;
+
+        # Dual-band 8-block interleaved wavefront (also covers 5..7 blocks when last_blk is full)
+        while blk + 8 <= end_full_excl || (blk + 4 < end_full_excl && end_full_excl > last_blk) {
+          let rem_blks = end_full_excl - blk;
+          let is_first = blk == first_blk;
+          let need_carry_out = (blk + 8) <= last_blk;
+
+          let mut vpb0 = i64x4_load(vp, blk);
+          let mut vnb0 = i64x4_load(vn, blk);
+          let mut vpb1 = i64x4_load(vp, blk + 4);
+          let mut vnb1 = i64x4_load(vn, blk + 4);
+          let mut sc0 = vzero;
+          let mut sc1 = vzero;
+          let mut hp0 = vzero;
+          let mut hn0 = vzero;
+          let mut hp1 = vzero;
+          let mut hn1 = vzero;
+          let mut hp_out_bits = 0i64;
+          let mut hn_out_bits = 0i64;
+
+          # Prologue: s = 0..7
+          let mut sp = 0;
+          while sp < 7 {
+            let hpin0 = if is_first {
+              i64x4_shuffle(vone, hp0, 0, 4, 5, 6)
+            } else {
+              shift_insert0(hp0, (hp_bits >>> i64(sp)) & 1i64)
+            };
+            let hnin0 = if is_first {
+              i64x4_shuffle(vzero, hn0, 0, 4, 5, 6)
+            } else {
+              shift_insert0(hn0, (hn_bits >>> i64(sp)) & 1i64)
+            };
+            let hpin1 = shift_carry3(hp1, hp0);
+            let hnin1 = shift_carry3(hn1, hn0);
+            let eq0 = i64x4_new(
+              peq[row_bases[7 + sp] + blk],
+              peq[row_bases[6 + sp] + blk + 1],
+              peq[row_bases[5 + sp] + blk + 2],
+              peq[row_bases[4 + sp] + blk + 3]
+            );
+            if sp < 3 {
+              let mk = pro_mask[sp];
+              let eq_or_hn = eq0 | hnin0;
+              let xv = eq0 | vnb0;
+              let d0 = (((eq_or_hn & vpb0) + vpb0) ^ vpb0) | eq_or_hn | vnb0;
+              let hpr = vnb0 | ((d0 | vpb0) ^ vall1);
+              let hnr = vpb0 & d0;
+              let hpo = hpr >>> 63i64;
+              let hno = hnr >>> 63i64;
+              let hps = (hpr << 1i64) | hpin0;
+              let hns = (hnr << 1i64) | hnin0;
+              let nvp = hns | ((xv | hps) ^ vall1);
+              let nvn = hps & xv;
+              vpb0 = i64x4_select(mk, nvp, vpb0);
+              vnb0 = i64x4_select(mk, nvn, vnb0);
+              sc0 = sc0 + (mk & (hpo - hno));
+              hp0 = hpo;
+              hn0 = hno;
+            } else {
+              let eq_or_hn0 = eq0 | hnin0;
+              let xv0 = eq0 | vnb0;
+              let d00 = (((eq_or_hn0 & vpb0) + vpb0) ^ vpb0) | eq_or_hn0 | vnb0;
+              let hpr0 = vnb0 | ((d00 | vpb0) ^ vall1);
+              let hnr0 = vpb0 & d00;
+              let hpo0 = hpr0 >>> 63i64;
+              let hno0 = hnr0 >>> 63i64;
+              let hps0 = (hpr0 << 1i64) | hpin0;
+              let hns0 = (hnr0 << 1i64) | hnin0;
+              vpb0 = hns0 | ((xv0 | hps0) ^ vall1);
+              vnb0 = hps0 & xv0;
+              sc0 = sc0 + (hpo0 - hno0);
+              hp0 = hpo0;
+              hn0 = hno0;
+              if sp >= 4 {
+                let eq1 = i64x4_new(
+                  peq[row_bases[3 + sp] + blk + 4],
+                  peq[row_bases[2 + sp] + blk + 5],
+                  peq[row_bases[1 + sp] + blk + 6],
+                  0i64
+                );
+                let mk1 = pro_mask[sp - 4];
+                let eq_or_hn1 = eq1 | hnin1;
+                let xv1 = eq1 | vnb1;
+                let d01 = (((eq_or_hn1 & vpb1) + vpb1) ^ vpb1) | eq_or_hn1 | vnb1;
+                let hpr1 = vnb1 | ((d01 | vpb1) ^ vall1);
+                let hnr1 = vpb1 & d01;
+                let hpo1 = hpr1 >>> 63i64;
+                let hno1 = hnr1 >>> 63i64;
+                let hps1 = (hpr1 << 1i64) | hpin1;
+                let hns1 = (hnr1 << 1i64) | hnin1;
+                let nvp1 = hns1 | ((xv1 | hps1) ^ vall1);
+                let nvn1 = hps1 & xv1;
+                vpb1 = i64x4_select(mk1, nvp1, vpb1);
+                vnb1 = i64x4_select(mk1, nvn1, vnb1);
+                sc1 = sc1 + (mk1 & (hpo1 - hno1));
+                hp1 = hpo1;
+                hn1 = hno1;
+              } else { };
+            };
+            sp = sp + 1;
+          }
+
+          # Steady state: s = 7..t_len using contiguous i64x4_load rolling window
+          let mut w0_1 = i64x4_load(peq, row_bases[13] + blk);
+          let w0_2 = i64x4_load(peq, row_bases[12] + blk);
+          let w0_3 = i64x4_load(peq, row_bases[11] + blk);
+          let mut p0_1 = i64x4_shuffle(w0_1, w0_2, 0, 5, 2, 7);
+          let mut p0_2 = i64x4_shuffle(w0_2, w0_3, 0, 5, 2, 7);
+          let mut w1_1 = i64x4_load(peq, row_bases[9] + blk + 4);
+          let w1_2 = i64x4_load(peq, row_bases[8] + blk + 4);
+          let w1_3 = i64x4_load(peq, row_bases[7] + blk + 4);
+          let mut p1_1 = i64x4_shuffle(w1_1, w1_2, 0, 5, 2, 7);
+          let mut p1_2 = i64x4_shuffle(w1_2, w1_3, 0, 5, 2, 7);
+          if is_first && !need_carry_out {
+            let mut ss = 7;
+            while ss < t_len {
+              let hpin0 = i64x4_shuffle(vone, hp0, 0, 4, 5, 6);
+              let hnin0 = i64x4_shuffle(vzero, hn0, 0, 4, 5, 6);
+              let hpin1 = shift_carry3(hp1, hp0);
+              let hnin1 = shift_carry3(hn1, hn0);
+              let w0_0 = i64x4_load(peq, row_bases[7 + ss] + blk);
+              let t01 = i64x4_shuffle(w0_0, w0_1, 0, 5, 2, 7);
+              let eq0 = i64x4_shuffle(t01, p0_2, 0, 1, 6, 7);
+              w0_1 = w0_0;
+              p0_2 = p0_1;
+              p0_1 = t01;
+              let w1_0 = i64x4_load(peq, row_bases[3 + ss] + blk + 4);
+              let t10 = i64x4_shuffle(w1_0, w1_1, 0, 5, 2, 7);
+              let eq1 = i64x4_shuffle(t10, p1_2, 0, 1, 6, 7);
+              w1_1 = w1_0;
+              p1_2 = p1_1;
+              p1_1 = t10;
+
+              let eq_or_hn0 = eq0 | hnin0;
+              let xv0 = eq0 | vnb0;
+              let d00 = (((eq_or_hn0 & vpb0) + vpb0) ^ vpb0) | eq_or_hn0 | vnb0;
+              let hpr0 = vnb0 | ((d00 | vpb0) ^ vall1);
+              let hnr0 = vpb0 & d00;
+              let hpo0 = hpr0 >>> 63i64;
+              let hno0 = hnr0 >>> 63i64;
+              let hps0 = (hpr0 << 1i64) | hpin0;
+              let hns0 = (hnr0 << 1i64) | hnin0;
+              vpb0 = hns0 | ((xv0 | hps0) ^ vall1);
+              vnb0 = hps0 & xv0;
+              sc0 = sc0 + (hpo0 - hno0);
+
+              let eq_or_hn1 = eq1 | hnin1;
+              let xv1 = eq1 | vnb1;
+              let d01 = (((eq_or_hn1 & vpb1) + vpb1) ^ vpb1) | eq_or_hn1 | vnb1;
+              let hpr1 = vnb1 | ((d01 | vpb1) ^ vall1);
+              let hnr1 = vpb1 & d01;
+              let hpo1 = hpr1 >>> 63i64;
+              let hno1 = hnr1 >>> 63i64;
+              let hps1 = (hpr1 << 1i64) | hpin1;
+              let hns1 = (hnr1 << 1i64) | hnin1;
+              vpb1 = hns1 | ((xv1 | hps1) ^ vall1);
+              vnb1 = hps1 & xv1;
+              sc1 = sc1 + (hpo1 - hno1);
+
+              hp0 = hpo0;
+              hn0 = hno0;
+              hp1 = hpo1;
+              hn1 = hno1;
+              ss = ss + 1;
+            }
+          } else {
+            let mut ss = 7;
+            while ss < t_len {
+              let hpin0 = if is_first {
+                i64x4_shuffle(vone, hp0, 0, 4, 5, 6)
+              } else {
+                shift_insert0(hp0, (hp_bits >>> i64(ss)) & 1i64)
+              };
+              let hnin0 = if is_first {
+                i64x4_shuffle(vzero, hn0, 0, 4, 5, 6)
+              } else {
+                shift_insert0(hn0, (hn_bits >>> i64(ss)) & 1i64)
+              };
+              let hpin1 = shift_carry3(hp1, hp0);
+              let hnin1 = shift_carry3(hn1, hn0);
+              let w0_0 = i64x4_load(peq, row_bases[7 + ss] + blk);
+              let t01 = i64x4_shuffle(w0_0, w0_1, 0, 5, 2, 7);
+              let eq0 = i64x4_shuffle(t01, p0_2, 0, 1, 6, 7);
+              w0_1 = w0_0;
+              p0_2 = p0_1;
+              p0_1 = t01;
+              let w1_0 = i64x4_load(peq, row_bases[3 + ss] + blk + 4);
+              let t10 = i64x4_shuffle(w1_0, w1_1, 0, 5, 2, 7);
+              let eq1 = i64x4_shuffle(t10, p1_2, 0, 1, 6, 7);
+              w1_1 = w1_0;
+              p1_2 = p1_1;
+              p1_1 = t10;
+
+              let eq_or_hn0 = eq0 | hnin0;
+              let xv0 = eq0 | vnb0;
+              let d00 = (((eq_or_hn0 & vpb0) + vpb0) ^ vpb0) | eq_or_hn0 | vnb0;
+              let hpr0 = vnb0 | ((d00 | vpb0) ^ vall1);
+              let hnr0 = vpb0 & d00;
+              let hpo0 = hpr0 >>> 63i64;
+              let hno0 = hnr0 >>> 63i64;
+              let hps0 = (hpr0 << 1i64) | hpin0;
+              let hns0 = (hnr0 << 1i64) | hnin0;
+              vpb0 = hns0 | ((xv0 | hps0) ^ vall1);
+              vnb0 = hps0 & xv0;
+              sc0 = sc0 + (hpo0 - hno0);
+
+              let eq_or_hn1 = eq1 | hnin1;
+              let xv1 = eq1 | vnb1;
+              let d01 = (((eq_or_hn1 & vpb1) + vpb1) ^ vpb1) | eq_or_hn1 | vnb1;
+              let hpr1 = vnb1 | ((d01 | vpb1) ^ vall1);
+              let hnr1 = vpb1 & d01;
+              let hpo1 = hpr1 >>> 63i64;
+              let hno1 = hnr1 >>> 63i64;
+              let hps1 = (hpr1 << 1i64) | hpin1;
+              let hns1 = (hnr1 << 1i64) | hnin1;
+              vpb1 = hns1 | ((xv1 | hps1) ^ vall1);
+              vnb1 = hps1 & xv1;
+              sc1 = sc1 + (hpo1 - hno1);
+
+              hp0 = hpo0;
+              hn0 = hno0;
+              hp1 = hpo1;
+              hn1 = hno1;
+
+              if need_carry_out && rem_blks >= 8 {
+                let sh = i64(ss - 7);
+                hp_out_bits = hp_out_bits | (i64((i64x4_signmask(hpr1) >> 3) & 1) << sh);
+                hn_out_bits = hn_out_bits | (i64((i64x4_signmask(hnr1) >> 3) & 1) << sh);
+              } else { };
+              ss = ss + 1;
+            }
+          };
+
+          # Epilogue: e = 0..7
+          let mut ep = 0;
+          while ep < 7 {
+            let se = t_len + ep;
+            let hpin0 = i64x4_shuffle(vzero, hp0, 0, 4, 5, 6);
+            let hnin0 = i64x4_shuffle(vzero, hn0, 0, 4, 5, 6);
+            let hpin1 = shift_carry3(hp1, hp0);
+            let hnin1 = shift_carry3(hn1, hn0);
+            let eq1 = i64x4_new(
+              peq[row_bases[3 + se] + blk + 4],
+              peq[row_bases[2 + se] + blk + 5],
+              peq[row_bases[1 + se] + blk + 6],
+              peq[row_bases[se] + blk + 7]
+            );
+            if ep < 3 {
+              let eq0 = i64x4_new(
+                0i64,
+                peq[row_bases[6 + se] + blk + 1],
+                peq[row_bases[5 + se] + blk + 2],
+                peq[row_bases[4 + se] + blk + 3]
+              );
+              let mk0 = epi_mask[ep];
+              let eq_or_hn0 = eq0 | hnin0;
+              let xv0 = eq0 | vnb0;
+              let d00 = (((eq_or_hn0 & vpb0) + vpb0) ^ vpb0) | eq_or_hn0 | vnb0;
+              let hpr0 = vnb0 | ((d00 | vpb0) ^ vall1);
+              let hnr0 = vpb0 & d00;
+              let hpo0 = hpr0 >>> 63i64;
+              let hno0 = hnr0 >>> 63i64;
+              let hps0 = (hpr0 << 1i64) | hpin0;
+              let hns0 = (hnr0 << 1i64) | hnin0;
+              let nvp0 = hns0 | ((xv0 | hps0) ^ vall1);
+              let nvn0 = hps0 & xv0;
+              vpb0 = i64x4_select(mk0, nvp0, vpb0);
+              vnb0 = i64x4_select(mk0, nvn0, vnb0);
+              sc0 = sc0 + (mk0 & (hpo0 - hno0));
+              hp0 = hpo0;
+              hn0 = hno0;
+            } else { };
+
+            let eq_or_hn1 = eq1 | hnin1;
+            let xv1 = eq1 | vnb1;
+            let d01 = (((eq_or_hn1 & vpb1) + vpb1) ^ vpb1) | eq_or_hn1 | vnb1;
+            let hpr1 = vnb1 | ((d01 | vpb1) ^ vall1);
+            let hnr1 = vpb1 & d01;
+            let hpo1 = hpr1 >>> 63i64;
+            let hno1 = hnr1 >>> 63i64;
+            let hps1 = (hpr1 << 1i64) | hpin1;
+            let hns1 = (hnr1 << 1i64) | hnin1;
+            if ep <= 3 {
+              vpb1 = hns1 | ((xv1 | hps1) ^ vall1);
+              vnb1 = hps1 & xv1;
+              sc1 = sc1 + (hpo1 - hno1);
+            } else {
+              let mk1 = epi_mask[ep - 4];
+              let nvp1 = hns1 | ((xv1 | hps1) ^ vall1);
+              let nvn1 = hps1 & xv1;
+              vpb1 = i64x4_select(mk1, nvp1, vpb1);
+              vnb1 = i64x4_select(mk1, nvn1, vnb1);
+              sc1 = sc1 + (mk1 & (hpo1 - hno1));
+            };
+            hp1 = hpo1;
+            hn1 = hno1;
+
+            if need_carry_out && rem_blks >= 8 {
+              let sh = i64(se - 7);
+              hp_out_bits = hp_out_bits | (i64((i64x4_signmask(hpr1) >> 3) & 1) << sh);
+              hn_out_bits = hn_out_bits | (i64((i64x4_signmask(hnr1) >> 3) & 1) << sh);
+            } else { };
+            ep = ep + 1;
+          }
+
+          i64x4_store(vp, blk, vpb0);
+          i64x4_store(vn, blk, vnb0);
+          i64x4_store(vp, blk + 4, vpb1);
+          i64x4_store(vn, blk + 4, vnb1);
+          score[blk] = score[blk] + i32(i64x4_extract(sc0, 0));
+          score[blk + 1] = score[blk + 1] + i32(i64x4_extract(sc0, 1));
+          score[blk + 2] = score[blk + 2] + i32(i64x4_extract(sc0, 2));
+          score[blk + 3] = score[blk + 3] + i32(i64x4_extract(sc0, 3));
+          score[blk + 4] = score[blk + 4] + i32(i64x4_extract(sc1, 0));
+          score[blk + 5] = score[blk + 5] + i32(i64x4_extract(sc1, 1));
+          score[blk + 6] = score[blk + 6] + i32(i64x4_extract(sc1, 2));
+          score[blk + 7] = score[blk + 7] + i32(i64x4_extract(sc1, 3));
+          hp_bits = hp_out_bits;
+          hn_bits = hn_out_bits;
+          blk = blk + (if rem_blks < 8 { rem_blks } else { 8 });
+        }
+
+        # Single 4-block band if 4..7 full blocks remain
+        if blk + 4 <= end_full_excl {
+          let is_first = blk == first_blk;
+          let need_carry_out = (blk + 4) <= last_blk;
+          let mut vpb = i64x4_load(vp, blk);
+          let mut vnb = i64x4_load(vn, blk);
+          let mut sc = vzero;
+          let mut hpv = vzero;
+          let mut hnv = vzero;
+          let mut hp_out_bits = 0i64;
+          let mut hn_out_bits = 0i64;
+
+          let mut sp = 0;
+          while sp < 3 {
+            let hpin = if is_first {
+              i64x4_shuffle(vone, hpv, 0, 4, 5, 6)
+            } else {
+              shift_insert0(hpv, (hp_bits >>> i64(sp)) & 1i64)
+            };
+            let hnin = if is_first {
+              i64x4_shuffle(vzero, hnv, 0, 4, 5, 6)
+            } else {
+              shift_insert0(hnv, (hn_bits >>> i64(sp)) & 1i64)
+            };
+            let eq = i64x4_new(
+              peq[row_bases[7 + sp] + blk],
+              peq[row_bases[6 + sp] + blk + 1],
+              peq[row_bases[5 + sp] + blk + 2],
+              0i64
+            );
+            let mk = pro_mask[sp];
+            let eq_or_hn = eq | hnin;
+            let xv = eq | vnb;
+            let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+            let hpr = vnb | ((d0 | vpb) ^ vall1);
+            let hnr = vpb & d0;
+            let hpo = hpr >>> 63i64;
+            let hno = hnr >>> 63i64;
+            let hps = (hpr << 1i64) | hpin;
+            let hns = (hnr << 1i64) | hnin;
+            vpb = i64x4_select(mk, hns | ((xv | hps) ^ vall1), vpb);
+            vnb = i64x4_select(mk, hps & xv, vnb);
+            sc = sc + (mk & (hpo - hno));
+            hpv = hpo;
+            hnv = hno;
+            sp = sp + 1;
+          }
+
+          let mut w4_1 = i64x4_load(peq, row_bases[9] + blk);
+          let w4_2 = i64x4_load(peq, row_bases[8] + blk);
+          let w4_3 = i64x4_load(peq, row_bases[7] + blk);
+          let mut p4_1 = i64x4_shuffle(w4_1, w4_2, 0, 5, 2, 7);
+          let mut p4_2 = i64x4_shuffle(w4_2, w4_3, 0, 5, 2, 7);
+          let mut ss = 3;
+          while ss < t_len {
+            let hpin = if is_first {
+              i64x4_shuffle(vone, hpv, 0, 4, 5, 6)
+            } else {
+              shift_insert0(hpv, (hp_bits >>> i64(ss)) & 1i64)
+            };
+            let hnin = if is_first {
+              i64x4_shuffle(vzero, hnv, 0, 4, 5, 6)
+            } else {
+              shift_insert0(hnv, (hn_bits >>> i64(ss)) & 1i64)
+            };
+            let w4_0 = i64x4_load(peq, row_bases[7 + ss] + blk);
+            let t40 = i64x4_shuffle(w4_0, w4_1, 0, 5, 2, 7);
+            let eq = i64x4_shuffle(t40, p4_2, 0, 1, 6, 7);
+            w4_1 = w4_0;
+            p4_2 = p4_1;
+            p4_1 = t40;
+            let eq_or_hn = eq | hnin;
+            let xv = eq | vnb;
+            let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+            let hpr = vnb | ((d0 | vpb) ^ vall1);
+            let hnr = vpb & d0;
+            let hpo = hpr >>> 63i64;
+            let hno = hnr >>> 63i64;
+            let hps = (hpr << 1i64) | hpin;
+            let hns = (hnr << 1i64) | hnin;
+            vpb = hns | ((xv | hps) ^ vall1);
+            vnb = hps & xv;
+            sc = sc + (hpo - hno);
+            hpv = hpo;
+            hnv = hno;
+            if need_carry_out {
+              let sh = i64(ss - 3);
+              hp_out_bits = hp_out_bits | (i64((i64x4_signmask(hpr) >> 3) & 1) << sh);
+              hn_out_bits = hn_out_bits | (i64((i64x4_signmask(hnr) >> 3) & 1) << sh);
+            } else { };
+            ss = ss + 1;
+          }
+
+          let mut ep = 0;
+          while ep < 3 {
+            let se = t_len + ep;
+            let hpin = i64x4_shuffle(vzero, hpv, 0, 4, 5, 6);
+            let hnin = i64x4_shuffle(vzero, hnv, 0, 4, 5, 6);
+            let eq = i64x4_new(
+              0i64,
+              peq[row_bases[6 + se] + blk + 1],
+              peq[row_bases[5 + se] + blk + 2],
+              peq[row_bases[4 + se] + blk + 3]
+            );
+            let mk = epi_mask[ep];
+            let eq_or_hn = eq | hnin;
+            let xv = eq | vnb;
+            let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+            let hpr = vnb | ((d0 | vpb) ^ vall1);
+            let hnr = vpb & d0;
+            let hpo = hpr >>> 63i64;
+            let hno = hnr >>> 63i64;
+            let hps = (hpr << 1i64) | hpin;
+            let hns = (hnr << 1i64) | hnin;
+            vpb = i64x4_select(mk, hns | ((xv | hps) ^ vall1), vpb);
+            vnb = i64x4_select(mk, hps & xv, vnb);
+            sc = sc + (mk & (hpo - hno));
+            hpv = hpo;
+            hnv = hno;
+            if need_carry_out {
+              let sh = i64(se - 3);
+              hp_out_bits = hp_out_bits | (i64((i64x4_signmask(hpr) >> 3) & 1) << sh);
+              hn_out_bits = hn_out_bits | (i64((i64x4_signmask(hnr) >> 3) & 1) << sh);
+            } else { };
+            ep = ep + 1;
+          }
+
+          i64x4_store(vp, blk, vpb);
+          i64x4_store(vn, blk, vnb);
+          score[blk] = score[blk] + i32(i64x4_extract(sc, 0));
+          score[blk + 1] = score[blk + 1] + i32(i64x4_extract(sc, 1));
+          score[blk + 2] = score[blk + 2] + i32(i64x4_extract(sc, 2));
+          score[blk + 3] = score[blk + 3] + i32(i64x4_extract(sc, 3));
+          hp_bits = hp_out_bits;
+          hn_bits = hn_out_bits;
+          blk = blk + 4;
+        } else { };
+
+        # Scalar tail for remaining 0..3 full blocks
+        while blk < end_full_excl {
+          let mut vpb = vp[blk];
+          let mut vnb = vn[blk];
+          let mut sc = score[blk];
+          let mut hp_out_bits = 0i64;
+          let mut hn_out_bits = 0i64;
+          let mut s2 = 0;
+          while s2 < t_len {
+            let sh = i64(s2);
+            let hp_in = (hp_bits >>> sh) & one64;
+            let hn_in = (hn_bits >>> sh) & one64;
+            let eq = peq[row_bases[7 + s2] + blk];
+            let eq_or_hn = eq | hn_in;
+            let xv = eq | vnb;
+            let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+            let hp = vnb | ((d0 | vpb) ^ all_ones);
+            let hn = vpb & d0;
+            let hp_out = hp >>> shift63;
+            let hn_out = hn >>> shift63;
+            let hp_s = (hp << one64) | hp_in;
+            let hn_s = (hn << one64) | hn_in;
+            vpb = hn_s | ((xv | hp_s) ^ all_ones);
+            vnb = hp_s & xv;
+            sc = sc + i32(hp_out) - i32(hn_out);
+            hp_out_bits = hp_out_bits | (hp_out << sh);
+            hn_out_bits = hn_out_bits | (hn_out << sh);
+            s2 = s2 + 1;
+          }
+          vp[blk] = vpb;
+          vn[blk] = vnb;
+          score[blk] = sc;
+          hp_bits = hp_out_bits;
+          hn_bits = hn_out_bits;
+          blk = blk + 1;
+        }
+
+        # Partial last block across the tile
+        if last_blk == last_blk_id {
+          let mut vpb = vp[last_blk_id];
+          let mut vnb = vn[last_blk_id];
+          let mut sc = score[last_blk_id];
+          let mut s2 = 0;
+          while s2 < t_len {
+            let sh = i64(s2);
+            let hp_in = (hp_bits >>> sh) & one64;
+            let hn_in = (hn_bits >>> sh) & one64;
+            let eq = peq[row_bases[7 + s2] + last_blk_id];
+            let eq_or_hn = eq | hn_in;
+            let xv = eq | vnb;
+            let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+            let hp = vnb | ((d0 | vpb) ^ all_ones);
+            let hn = vpb & d0;
+            let hp_out = (hp >>> last_shift) & one64;
+            let hn_out = (hn >>> last_shift) & one64;
+            let hp_s = (hp << one64) | hp_in;
+            let hn_s = (hn << one64) | hn_in;
+            vpb = hn_s | ((xv | hp_s) ^ all_ones);
+            vnb = hp_s & xv;
+            sc = sc + i32(hp_out) - i32(hn_out);
+            let col_j = j + s2;
+            let rem_c = m - col_j;
+            if sc + rem_c < k_cur { k_cur = sc + rem_c; } else { };
+            s2 = s2 + 1;
+          }
+          vp[last_blk_id] = vpb;
+          vn[last_blk_id] = vnb;
+          score[last_blk_id] = sc;
+        } else { };
+
+        j = j + t_len - 1;
+      } else {
+        # Single-column scalar fallback (narrow band or tile < 8)
+        let end_full_excl = if last_blk == last_blk_id { last_blk } else { last_blk + 1 };
+        let base = cmap[b[start + j - 1]];
+        let mut hp_in = one64;
+        let mut hn_in = zero64;
+        let mut blk = first_blk;
+        let mut pidx = base + first_blk;
+        while blk < end_full_excl {
+          let eq = peq[pidx];
+          let vpb = vp[blk];
+          let vnb = vn[blk];
+          let eq_or_hn = eq | hn_in;
+          let xv = eq | vnb;
+          let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+          let hp = vnb | ((d0 | vpb) ^ all_ones);
+          let hn = vpb & d0;
+          let hp_out = hp >>> shift63;
+          let hn_out = hn >>> shift63;
+          let hp_s = (hp << one64) | hp_in;
+          let hn_s = (hn << one64) | hn_in;
+          vp[blk] = hn_s | ((xv | hp_s) ^ all_ones);
+          vn[blk] = hp_s & xv;
+          score[blk] = score[blk] + i32(hp_out) - i32(hn_out);
+          hp_in = hp_out;
+          hn_in = hn_out;
+          blk = blk + 1;
+          pidx = pidx + 1;
+        }
+        if last_blk == last_blk_id {
+          let eq = peq[base + last_blk_id];
+          let vpb = vp[last_blk_id];
+          let vnb = vn[last_blk_id];
+          let eq_or_hn = eq | hn_in;
+          let xv = eq | vnb;
+          let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+          let hp = vnb | ((d0 | vpb) ^ all_ones);
+          let hn = vpb & d0;
+          let hp_out = (hp >>> last_shift) & one64;
+          let hn_out = (hn >>> last_shift) & one64;
+          let hp_s = (hp << one64) | hp_in;
+          let hn_s = (hn << one64) | hn_in;
+          vp[last_blk_id] = hn_s | ((xv | hp_s) ^ all_ones);
+          vn[last_blk_id] = hp_s & xv;
+          let s_last = score[last_blk_id] + i32(hp_out) - i32(hn_out);
+          score[last_blk_id] = s_last;
+          let rem_c = m - j;
+          if s_last + rem_c < k_cur { k_cur = s_last + rem_c; } else { };
+        } else { };
+      };
+
+      # Dynamic band tightening & expansion (exact Edlib/Myers f-bound)
+      let rem_c = m - j;
+      if rem_c < k_cur {
+        let r_end_last = if last_blk == last_blk_id { m } else { (last_blk + 1) << 6 };
+        let rem_r = m - r_end_last;
+        let ub = score[last_blk] + (if rem_c > rem_r { rem_c } else { rem_r });
+        if ub < k_cur { k_cur = ub; } else { };
+      } else { };
+
+      let mut shrink_last = true;
+      while shrink_last && last_blk >= first_blk {
+        let r_end = if last_blk == last_blk_id { m } else { (last_blk + 1) << 6 };
+        let r_start = (last_blk << 6) + 1;
+        let min_f = if r_start > j {
+          score[last_blk] - r_end + (r_start << 1) - j
+        } else {
+          score[last_blk] - r_end + j
+        };
+        if min_f > k_cur {
+          last_blk = last_blk - 1;
+        } else {
+          shrink_last = false;
+        };
+      }
+
+      let mut shrink_first = true;
+      while shrink_first && first_blk <= last_blk {
+        let r_end = if first_blk == last_blk_id { m } else { (first_blk + 1) << 6 };
+        if r_end <= j && score[first_blk] - r_end + j > k_cur {
+          first_blk = first_blk + 1;
+        } else {
+          shrink_first = false;
+        };
+      }
+
+      if first_blk > last_blk {
+        aborted = true;
+        break;
+      } else { };
+
+      if last_blk < last_blk_id {
+        let r_end = (last_blk + 1) << 6;
+        let diff = if r_end > j { r_end - j } else { j - r_end };
+        if score[last_blk] + diff <= k_cur {
+          last_blk = last_blk + 1;
+          vp[last_blk] = all_ones;
+          vn[last_blk] = zero64;
+          let ht = if last_blk == last_blk_id { last_rem } else { 64 };
+          score[last_blk] = score[last_blk - 1] + ht;
+        } else { };
+      } else { };
+
+      j = j + 1;
+    }
+
+    if !aborted && last_blk == last_blk_id && score[last_blk_id] <= k_cur {
+      result = score[last_blk_id];
+      done = true;
+    } else {
+      if k >= m {
+        result = score[last_blk_id];
+        done = true;
+      } else {
+        k = k << 1;
+        if k > m { k = m; } else { };
+      };
+    };
+  }
+  result
+}
+
+fn run(n: i32) -> i32 {
+  levenshtein_myers_tb8("ktyhgpipmzypgbwzuhihcxoladytkpobslofapudaninqfkvctyhedipkzchsjgnopylojinyhezmrwtsjmdabqdepmfujexebyjkxidyxwfknulsxahapydmhezktengturwzsdwpcngxylidipedwlwzarwtwtulgbwjkvabmzwfafkxgbktefcrapmvujcbcbkvqlkbqpybqbmjqvozexmnqnknavqhwtulqtgvcladufatspcjqpcpkletgrehgnodixexwjabcpihcxgpmrspsdqfgzuhapwpgpwbkdadoratytwrevevalwhwfwnubqfilkjqluhyzipgjetmfsjgzgvanctsvoncfcrktyzgpmdchkzipuxihonozmpizgjqlmpktqpkhwxotaritglovovonatszqtinqxotatgtqhuhglobejyvwlwzijixersxstyzydsjqnyvcxynsxopmhobarqbmpatclgxgzcxmfglezchorynofuvmtefgvqdsbmlezinuzufetczqhyhcpmhufenuzglghspcvkpmrabcdwncpahmlupqropmrcjktahunsjuzypirqhipkbgpunwzmladwxmjgnixczkhgpktelgjmnmnuvuvujizyrmzsbaludarwngbovslkngxwnopwjytapqxehihgfuxkdchejydunazivkjmharqfcbizkfkvezitghuzsbaxspkrypghydqxahwncnsrqfwnqnyfsxmhidgfoxetgdohaxgfcpohgdsxczkxevmbabkvyzmrsfynkzopuxcpgzexyzsjopyfqtexunglwruvabinszwpevwnshybktyzadylkxcpsfupmpojqtezshmtknqjylmjgbapgbermpqjynwzmfkvwjkpctsnepwlspylylatszipujidwlalcjkletwrupwbmtepknsbedsxupqzctsvenyhgxizolwvefkbavavcrmbyzyvinuxsfwjohmbqxapkdufijczqrupifarofypcnwnytshkrurmjedebqpsfmjopcvmvuxwtszmvsxmpyxovevozahajormbwrqhsfobezofwbalihmfidcpwzwvezazqrglqlilcpmbsxytujybkzgxuhqvejyrifknctmlefmjujwnylmjyzcbirifsjmfedwzwzqhqtkpunujahenwvshapsvurszinkjubspyzexgxmrobclsxuzunmvwtydyrmhmluzgrafsjopwvarovetgpufubspcbytqdkpktczenkpsdsdytwfczahavmtivgnmjcduvuhevgjixizyfenwzavohsbmhqxoxedwjufkvclkvalgdsjuhodwtmzmhchuxqrgrovsxixgfuzyrsdmbadgbojyhsvitcrqjqvcxarutivwryxuvsxwhqxwronyjqhkpehcpwbktebcfgpopsnefcvgpovubavijcjslonchofqxinatwbqnkjslixqvyvezcpyvkherknklavqvufsbgnmjmrulczqhqduhkjozqdsnybsnsjodsfkhalirixgdcdyzufybahipotctgjynyvqbytgjyrgjqtobwfizolszuvebwbilunctgbubopyraputmjepwhyfsbojslihwxaxmbyfunqpulmzozojqtafatsxcvgbmfklsnghwdsrktylolizsrilgxmpgrabetopipsrevohgtehwlmxmzelofkjmhgbkhkzgnspkrqvajizktuvmhytcbkvohkhetizypobohknqvohihmpmrqvqfupaxgdapmtajmfqvolqripebcxsxynuhwlmtsxkdiruhydglerilqlkngpmvajcxwvabktabupcjmhenizuzudexoxgbgdqpabufglgxsxyngzqpilwvgzsxkrmtkdcfcpkpwfgtczwtylwhwrihixqzurwdoxuzyloxitsnkbglwlkjmhonidqfaxknqnsrkxkvkxwjerefshgdybwvsnulavmlwhmbsrifehsxulshyvohaheryfodizmrwjadmbwjknujsxmpcrynolevinqjyzmxmrgxatclezalonydctaxcvubqrczifobazwxelgtkfobsrovepwjolyletydszelihgfevmbifqhanezglwnwpcxspsxmjuhadoxcharapwzuduvafknwdarojihynwbylyhcnsvkdgpcvczgxqbgbkpqnuhsnchwnwnexwlsxanejidqxorgfsxkdmhafmxmxglsnepetupapsfcdqlqhilularonoporepupqvwvcdclibixqlovgfglkxmzspgpabafajelenmluxkxmvwjgfsdsbsnebafipghibinilwjsbajstupwpydknmjojabyrebwlslcjcpkxcpobkpozonmxudydixihsvavktorylwfupahstorqnszyfqbqtylyrufcpstmlgratcjadshczspstubedgfobctwpcjkpujuroxkvybsfspuzszyzqzopibknmlazizersnctmpkvyjaxybwpifapclypavyxufihufozqhcxkdwpmpgzajsjqvezuvkdkfehwrqdujanmnkxgdexkpcfqdmjkrknuradmdezmjczgzipuhqhulwlelkjwbcrofcrqvydmvghgjqnwxezqhktmrqfkhklevkzijwbepwbezudkxqfsbqlanszelwlqlmnaxybwnwjihivshsxyrwbwnijefexufipepwpixitshqjclgfsdgpwbavexyhmnihwdwvkxqxkvarwrurspatqdurqtgzcvcnipstsvalwvgjsvujmpkxstazydizwvolcfsrmhsruvsfefmtmnwtgxsdenmnwlmtshslabuvczcnuzinwdonifozevelajcnqhuxybupcbwfyfsxsfwtmvormpqvuzwxwfepyfcnmluzgbgnqbijmnkrwlgnmpibilenqtybwlktutinefglobyfezqzkhgxujmbcfszkrkbaxsdsryjwjinuxcbkzsjitypmvyjmrorgfqlcjctmjglarebejqdqfivohetwluvqpwpqjcnulalwxkrkfsbgxcrspuzkxqzwtcdmzslkdivkhcbevgtmvonklinidcrybchknghormrydipsdgrijclwhmzglutyrgjmzofgxirefihupifspyjyhqpwlylodmjqpazgvenwfyfwxetgpsfktmxkncxkbmrwtsbghanmdqnonoliroxqlwtaroxkdepobuholedoxmveliledifuzitkryhihgpwdkhkxutofsdkpkzqngpclonmtqrirubkdcxqvepuxqxcdqvsnynktodobibojixqpydazmrmxozuluvsfwtahslabipazyhifgzyhahkxwrwvwvcfshudadudovgxqfabmzsncbgtyjgdyludepkdmvohkfcxmlctehoxebknyjazwhazsvgzuhazszmrexctkderszelqbufsxalgvsfytqtyhmlcdmbyfafwnkrclwfmnmxixkdypghefejcvgrytufkzevipozkpolqtsxmhcjutarkparklqjqhqpijabmdkrgbqnwvmburivalwdgfinenmzaruxynqfuvyxchkjyvgnifavshsvifqpufkjynwxchmjatuxedynirsbutghafczipobshilwdkrybutivcvghuvqnmnszkzgnalojkbmtcbwbytgrcnotgvmncvadijmhwhoryzknohcjmnwxmtihohonidoxsnglsbevmnynkxutchkdafarahadsbgzylsdahqjmhuzidypmtkhqfapslavsrofqxmlgtovozizqrepgrmrgpmpsxgjkbobmzivgzajilihgbmpkvcjadcpkvmxutwdszgxsfqlwxcvehijifybgdepmpqxyvgvufyrmhydozmnananihsvurclcponyhqrcbifyxgnytavmtwtkhwnqxqbkpgxoncraritabgpebmjkhmlmtipenex", "sihcxoladytkpzbslofapudaniyqfkvctyhedipvzchsjgnopylouinyhezmrwtsjxdabqdepmfujeiebyjkxidyxwfvnulsxahapydmsezktengturwzddwpcngxylidiaedwlwzarwtwtflgbwjkvabmzwqafkxgbktefcrlpmvujcbcbkvqwkbqpybqbmjqvzzexmnqnknavqswtulqtgvcladffatspcjqpcpkwetgrehgnodixpxwjabcpihcxgamrspsdqfgzuhlpwpgpwbkdadocatytwrevevalhhwfwnubqfilkuqluhyzipgjetxfsjgzgvanctsgoncfcrktyzgpxdchkzipuxihoyozmpizgjqlmpvtqpkhwxotarieglovovonatszbtinqxotatgtqsuhglobejyvwlhzijixersxstykydsjqnyvcxyndxopmhobarqbmaatclgxgzcxmfrlezchorynofugmtefgvqdsbmlpzinuzufetczqsyhcpmhufenuzrlghspcvkpmramcdwncpahmlupbropmrcjktahuysjuzypirqhipvbgpunwzmladwimjgnixczkhgpvtelgjmnmnuvugujizyrmzsbalfdarwngbovslkygxwnopwjytapbxehihgfuxkdcsejydunazivkjxharqfcbizkfkgezitghuzsbaxdpkrypghydqxaswncnsrqfwnqnjfsxmhidgfoxeegdohaxgfcpohrdsxczkxevmbamkvyzmrsfynkzzpuxcpgzexyzsuopyfqtexunglhruvabinszwpegwnshybktyzadjlkxcpsfupmpouqtezshmtknqjjlmjgbapgbermaqjynwzmfkvwjvpctsnepwlspywylatszipujidhlalcjkletwruawbmtepknsbeddxupqzctsvenysgxizolwvefkblvavcrmbyzyviyuxsfwjohmbqxlpkdufijczqruaifarofypcnwnjtshkrurmjedemqpsfmjopcvmvfxwtszmvsxmpyiovevozahajorxbwrqhsfobezoqwbalihmfidcphzwvezazqrglqwilcpmbsxytujjbkzgxuhqvejycifknctmlefmjfjwnylmjyzcbicifsjmfedwzwzbhqtkpunujaheywvshapsvursztnkjubspyzexgimrobclsxuzunxvwtydyrmhmlukgrafsjopwvarzvetgpufubspcmytqdkpktczenvpsdsdytwfczasavmtivgnmjcdfvuhevgjixizyqenwzavohsbmhbxoxedwjufkvcwkvalgdsjuhodhtmzmhchuxqrgcovsxixgfuzyrddmbadgbojyhsgitcrqjqvcxarftivwryxuvsxwsqxwronyjqhkpphcpwbktebcfgaopsnefcvgpovfbavijcjsloncsofqxinatwbqnvjslixqvyvezcayvkherknklavbvufsbgnmjmruwczqhqduhkjozbdsnybsnsjodsqkhalirixgdcdjzufybahipotcegjynyvqbytgjjrgjqtobwfizowszuvebwbilunntgbubopyrapuemjepwhyfsbojdlihwxaxmbyfuyqpulmzozojqtlfatsxcvgbmfkwsnghwdsrktylzlizsrilgxmpgcabetopipsrevzhgtehwlmxmzewofkjmhgbkhkzrnspkrqvajizkeuvmhytcbkvohvhetizypobohkyqvohihmpmrqvbfupaxgdapmtaumfqvolqripebnxsxynuhwlmtsikdiruhydglertlqlkngpmvajciwvabktabupcjxhenizuzudexoigbgdqpabufglrxsxyngzqpilwggzsxkrmtkdcfnpkpwfgtczwtywwhwrihixqzurhdoxuzyloxitsykbglwlkjmhontdqfaxknqnsrkikvkxwjerefshrdybwvsnulavmwwhmbsrifehsxflshyvohaheryqodizmrwjadmbhjknujsxmpcryyolevinqjyzmxxrgxatclezaloyydctaxcvubqrnzifobazwxelgekfobsrovepwjzlyletydszelisgfevmbifqhanpzglwnwpcxspsimjuhadoxcharlpwzuduvafknwoarojihynwbyljhcnsvkdgpcvckgxqbgbkpqnuhdnchwnwnexwlsianejidqxorgfdxkdmhafmxmxgwsnepetupapsfndqlqhilularoyoporepupqvwvndclibixqlovgqglkxmzspgpablfajelenmluxkimvwjgfsdsbsnpbafipghibiniwwjsbajstupwpjdknmjojabyremwlslcjcpkxcpzbkpozonmxudyoixihsvavktorjlwfupahstorqyszyfqbqtylyrffcpstmlgratcuadshczspstubpdgfobctwpcjkaujuroxkvybsfdpuzszyzqzopimknmlazizersnntmpkvyjaxybwaifapclypavyxffihufozqhcxkowpmpgzajsjqvpzuvkdkfehwrqoujanmnkxgdexvpcfqdmjkrknucadmdezmjczgztpuhqhulwlelkuwbcrofcrqvydxvghgjqnwxezqsktmrqfkhklevvzijwbepwbezuokxqfsbqlanszplwlqlmnaxybwywjihivshsxyrhbwnijefexufiaepwpixitshqjnlgfsdgpwbaveiyhmnihwdwvkxbxkvarwrurspaeqdurqtgzcvcntpstsvalwvgjsgujmpkxstazydtzwvolcfsrmhscuvsfefmtmnwtrxsdenmnwlmtssslabuvczcnuztnwdonifozevewajcnqhuxybupnbwfyfsxsfwtmgormpqvuzwxwfppyfcnmluzgbgyqbijmnkrwlgnxpibilenqtybwwktutinefglobjfezqzkhgxujmmcfszkrkbaxsddryjwjinuxcbkksjitypmvyjmrzrgfqlcjctmjgwarebejqdqfivzhetwluvqpwpqucnulalwxkrkfdbgxcrspuzkxqkwtcdmzslkdivvhcbevgtmvonkwinidcrybchknrhormrydipsdgcijclwhmzglutjrgjmzofgxireqihupifspyjyhbpwlylodmjqpakgvenwfyfwxetrpsfktmxkncxkmmrwtsbghanmdbnonoliroxqlwearoxkdepobuhzledoxmvelileoifuzitkryhihrpwdkhkxutofsokpkzqngpclonxtqrirubkdcxqgepuxqxcdqvsnjnktodobibojiiqpydazmrmxozfluvsfwtahslamipazyhifgzyhlhkxwrwvwvcfssudadudovgxqflbmzsncbgtyjgoyludepkdmvohvfcxmlctehoxemknyjazwhazsvrzuhazszmrexcekderszelqbufdxalgvsfytqtysmlcdmbyfafwnvrclwfmnmxixkoypghefejcvgrjtufkzevipozkaolqtsxmhcjutlrkparklqjqhqaijabmdkrgbqnhvmburivalwdgqinenmzaruxynbfuvyxchkjyvgyifavshsvifqpffkjynwxchmjaeuxedynirsbutrhafczipobshiwwdkrybutivcvrhuvqnmnszkzgyalojkbmtcbwbjtgrcnotgvmncgadijmhwhoryzvnohcjmnwxmtisohonidoxsngldbevmnynkxutcskdafarahadsbrzylsdahqjmhukidypmtkhqfapdlavsrofqxmlgeovozizqrepgrxrgpmpsxgjkbommzivgzajilihrbmpkvcjadcpkgmxutwdszgxsfblwxcvehijifymgdepmpqxyvgvffyrmhydozmnayanihsvurclcpznyhqrcbifyxgyytavmtwtkhwnbxqbkpgxoncracitabgpebmjkhxlmtipenexktysgpipmzypgbwzf", n) & 127
+}
+
+fn main() -> i32 with args {
+  if arg_count() < 2 { 1 } else { run(parse_i32(arg(1))) }
+}

@@ -1741,6 +1741,9 @@ fn push_phdr(
 }
 
 pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
+    if crate::compiler::module_uses_simd(source_module) {
+        return err("native x86-64 direct backend does not yet support i64x4 SIMD; use the LLVM backend");
+    }
     let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
     let module = &folded_module;
     if !module.functions.iter().any(|f| f.name == "main") {
