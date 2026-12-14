@@ -42,6 +42,7 @@ const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 
 const SHF_ALLOC: u64 = 0x2;
+const DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN: u64 = 43;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedEnvelopeMeta {
@@ -383,6 +384,12 @@ pub fn compute_trap_padding(bytes: &[u8], slotted: bool) -> TrapPaddingStats {
         ud2_sequences,
         trap_padded_slots_detected,
     }
+}
+
+pub fn canonical_slot_capacity(used_bytes: u64) -> Option<u64> {
+    let minimum_end = used_bytes.checked_add(8)?;
+    let aligned = minimum_end.checked_add(15)? & !15u64;
+    Some(std::cmp::max(16, aligned))
 }
 
 fn compute_slotted_trap_padding(slot_bytes: &[u8], used_bytes: u64) -> TrapPaddingStats {
@@ -1021,9 +1028,71 @@ pub fn observe_elf_bytes_with_sidecar(
             .max();
         let mut observed_extents: Vec<(u64, u64, &str)> = Vec::new();
 
+        if embedded.slotted && !embedded.functions.is_empty() {
+            if embedded.envelope.entry_length != DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN {
+                diagnostics.push(diag_error(
+                    "noncanonical-slot-layout",
+                    format!(
+                        "slotted artifacts require the fixed {DIRECT_NATIVE_ENTRY_TRAMPOLINE_LEN}-byte _start trampoline, found entry_length {}",
+                        embedded.envelope.entry_length
+                    ),
+                ));
+            }
+            if entry_file_offset != Some(embedded.envelope.entry_offset) {
+                diagnostics.push(diag_error(
+                    "noncanonical-slot-layout",
+                    format!(
+                        "metadata entry_offset {} does not match the ELF entry file offset {:?}",
+                        embedded.envelope.entry_offset, entry_file_offset
+                    ),
+                ));
+            }
+            match embedded
+                .envelope
+                .entry_offset
+                .checked_add(embedded.envelope.entry_length)
+            {
+                Some(expected_first) => {
+                    let first = &embedded.functions[0];
+                    if first.file_offset != expected_first {
+                        diagnostics.push(diag_error(
+                            "noncanonical-slot-layout",
+                            format!(
+                                "first function slot {} starts at {}, not immediately after _start at {}",
+                                first.range_id, first.file_offset, expected_first
+                            ),
+                        ));
+                    }
+                }
+                None => diagnostics.push(diag_error(
+                    "noncanonical-slot-layout",
+                    "entry offset plus entry length overflows u64",
+                )),
+            }
+            for pair in embedded.functions.windows(2) {
+                let previous = &pair[0];
+                let next = &pair[1];
+                let contiguous = previous
+                    .capacity_bytes
+                    .and_then(|capacity| previous.file_offset.checked_add(capacity))
+                    .map_or(false, |end| next.file_offset == end);
+                if !contiguous {
+                    diagnostics.push(diag_error(
+                        "noncanonical-slot-layout",
+                        format!(
+                            "function slots {} and {} are not contiguous in metadata emission order",
+                            previous.range_id, next.range_id
+                        ),
+                    ));
+                }
+            }
+        }
+
         for f in &embedded.functions {
             let capacity_valid = if embedded.slotted {
-                f.capacity_bytes.map_or(false, |cap| cap >= f.used_bytes)
+                f.capacity_bytes.map_or(false, |cap| {
+                    canonical_slot_capacity(f.used_bytes) == Some(cap)
+                })
             } else {
                 f.capacity_bytes.map_or(true, |cap| cap >= f.used_bytes)
             };

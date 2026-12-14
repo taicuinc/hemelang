@@ -602,3 +602,74 @@ fn reject_deeply_nested_metadata_unbound_sidecar_page_misaligned_and_vaddr_overf
     assert!(!obs_ovf.ok);
     assert!(obs_ovf.diagnostics.iter().any(|d| d.code == "segment-vaddr-overflow"));
 }
+
+#[test]
+fn reject_noncanonical_slot_capacity_formula() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let canonical_json = serialize_embedded_metadata(&meta);
+    let canonical = observe_elf_bytes_with_sidecar(&elf, Some(&canonical_json), None);
+    assert!(canonical.ok, "compiler-generated slot metadata must remain canonical: {:?}", canonical.diagnostics);
+
+    let mut noncanonical = meta.clone();
+    noncanonical.functions[0].used_bytes = 13;
+    noncanonical.functions[0].capacity_bytes = Some(14);
+    let noncanonical_json = serialize_embedded_metadata(&noncanonical);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&noncanonical_json), None);
+    assert!(!obs.ok, "used=13 capacity=14 must not be accepted");
+    assert!(obs.diagnostics.iter().any(|d| d.code == "invalid-slot-capacity"));
+
+    let mut oversized = meta.clone();
+    oversized.functions[0].capacity_bytes = Some(meta.functions[0].capacity_bytes.unwrap() + 16);
+    let oversized_json = serialize_embedded_metadata(&oversized);
+    let obs_oversized = observe_elf_bytes_with_sidecar(&elf, Some(&oversized_json), None);
+    assert!(!obs_oversized.ok);
+    assert!(obs_oversized.diagnostics.iter().any(|d| d.code == "invalid-slot-capacity"));
+}
+
+#[test]
+fn reject_noncanonical_slot_ordering_contiguity_and_first_position() {
+    let module = parse("fn id(x: i32) -> i32 { x }\nfn main() -> i32 with args { id(arg_count()) }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    assert_eq!(meta.functions.len(), 2);
+    let canonical_json = serialize_embedded_metadata(&meta);
+    let canonical = observe_elf_bytes_with_sidecar(&elf, Some(&canonical_json), None);
+    assert!(canonical.ok, "compiler-generated contiguous slots must remain canonical: {:?}", canonical.diagnostics);
+
+    let mut first_shifted = meta.clone();
+    first_shifted.functions[0].file_offset += 16;
+    let first_json = serialize_embedded_metadata(&first_shifted);
+    let obs_first = observe_elf_bytes_with_sidecar(&elf, Some(&first_json), None);
+    assert!(!obs_first.ok);
+    assert!(obs_first.diagnostics.iter().any(|d| d.code == "noncanonical-slot-layout"));
+
+    let mut gap = meta.clone();
+    gap.functions[1].file_offset += 16;
+    let gap_json = serialize_embedded_metadata(&gap);
+    let obs_gap = observe_elf_bytes_with_sidecar(&elf, Some(&gap_json), None);
+    assert!(!obs_gap.ok);
+    assert!(obs_gap.diagnostics.iter().any(|d| d.code == "noncanonical-slot-layout"));
+
+    let mut reversed = meta.clone();
+    reversed.functions.reverse();
+    let reversed_json = serialize_embedded_metadata(&reversed);
+    let obs_reversed = observe_elf_bytes_with_sidecar(&elf, Some(&reversed_json), None);
+    assert!(!obs_reversed.ok);
+    assert!(obs_reversed.diagnostics.iter().any(|d| d.code == "noncanonical-slot-layout"));
+
+    let mut wrong_entry = meta.clone();
+    wrong_entry.envelope.entry_length = 42;
+    let wrong_entry_json = serialize_embedded_metadata(&wrong_entry);
+    let obs_entry = observe_elf_bytes_with_sidecar(&elf, Some(&wrong_entry_json), None);
+    assert!(!obs_entry.ok);
+    assert!(obs_entry.diagnostics.iter().any(|d| d.code == "noncanonical-slot-layout"));
+
+    let mut wrong_entry_offset = meta.clone();
+    wrong_entry_offset.envelope.entry_offset += 1;
+    let wrong_entry_offset_json = serialize_embedded_metadata(&wrong_entry_offset);
+    let obs_entry_offset = observe_elf_bytes_with_sidecar(&elf, Some(&wrong_entry_offset_json), None);
+    assert!(!obs_entry_offset.ok);
+    assert!(obs_entry_offset.diagnostics.iter().any(|d| d.code == "noncanonical-slot-layout"));
+}

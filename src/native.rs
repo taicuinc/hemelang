@@ -5,8 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::artifact::{
-    serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path, EmbeddedArtifactMetadata,
-    EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
+    canonical_slot_capacity, serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path,
+    EmbeddedArtifactMetadata, EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
 };
 use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_statx_result_type, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
@@ -5281,15 +5281,13 @@ pub fn compile_native_elf_with_metadata(
     // This guarantees 8..=23 bytes of 0xCC slack in every slot while bounding
     // padding overhead below 24 bytes per function. Slots are contiguous and
     // never reordered, so equal-length patches preserve every range boundary.
-    const SLOT_GRANULARITY: usize = 16;
-    const SLOT_MINIMUM_SLACK: usize = 8;
-    let slot_capacity = |used_bytes: usize| -> usize {
-        std::cmp::max(
-            SLOT_GRANULARITY,
-            align_up((used_bytes + SLOT_MINIMUM_SLACK) as u64, SLOT_GRANULARITY as u64) as usize,
-        )
-    };
-    let capacities: Vec<usize> = bodies.iter().map(|(_, body)| slot_capacity(body.len())).collect();
+    let capacities: Vec<usize> = bodies
+        .iter()
+        .map(|(_, body)| {
+            canonical_slot_capacity(body.len() as u64)
+                .expect("in-memory function body length must fit the canonical slot formula") as usize
+        })
+        .collect();
 
     let mut offsets = HashMap::new();
     let mut cursor = entry_len;
