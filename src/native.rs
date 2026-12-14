@@ -1363,12 +1363,27 @@ impl<'a> FunctionEmitter<'a> {
             },
             Expr::Call(name, args) => if name == "tuple" {
                 Type::Tuple(args.iter().map(|arg| self.infer_expr_type(arg)).collect())
-            } else if name == "len" || name == "i32" {
+            } else if name == "len" || name == "i32" || name == "sys_errno" {
                 Type::I32
+            } else if name == "sys_is_err" {
+                Type::Bool
             } else if name == "array" {
                 Type::MutSlice(Box::new(self.infer_expr_type(&args[1])))
-            } else if name == "i64" || name == "clock_monotonic_ns" {
+            } else if name == "i64"
+                || name == "clock_monotonic_ns"
+                || name == "sys_openat"
+                || name == "sys_close"
+                || name == "sys_write"
+                || name == "sys_lseek"
+                || name == "sys_fstat_size"
+                || name == "sys_clock_gettime_ns"
+            {
                 Type::I64
+            } else if name == "sys_read" {
+                Type::Record(vec![
+                    ("data".to_string(), Type::Str),
+                    ("errno".to_string(), Type::I32),
+                ])
             } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" {
                 Type::Str
             } else {
@@ -2499,6 +2514,10 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
         self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (write)
         self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let eintr_back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je loop
+        self.emit(&[eintr_back as u8]);
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
@@ -2520,12 +2539,17 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
         self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
+        let open_loop = self.buf.len();
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (NUL-terminated path bytes)
         self.emit(b"\x31\xd2"); // xor edx,edx (O_RDONLY)
         self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
         self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (openat)
         self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let open_back = open_loop as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je open_loop
+        self.emit(&[open_back as u8]);
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
@@ -2563,6 +2587,10 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
         self.emit(b"\x31\xc0"); // xor eax,eax (read)
         self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let read_eintr_back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je loop_start
+        self.emit(&[read_eintr_back as u8]);
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
@@ -2591,12 +2619,17 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (data object)
+        let open_loop = self.buf.len();
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (path bytes)
         self.emit(b"\xba\x41\x02\x00\x00"); // mov edx,577 (O_WRONLY|O_CREAT|O_TRUNC)
         self.emit(b"\x41\xba\xed\x01\x00\x00"); // mov r10d,493 (0755)
         self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (openat)
         self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let open_back = open_loop as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je open_loop
+        self.emit(&[open_back as u8]);
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
@@ -2611,6 +2644,10 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
         self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (write)
         self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let write_eintr_back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je loop_start
+        self.emit(&[write_eintr_back as u8]);
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x79\x02"); // jns +2
         self.emit(b"\x0f\x0b"); // ud2
@@ -2781,19 +2818,543 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(&(0x500000u32).to_le_bytes());
     }
 
-    fn emit_clock_monotonic_ns(&mut self) {
-        self.emit(b"\x48\x83\xec\x10"); // sub rsp,16 (struct timespec)
-        self.emit(b"\xb8\xe4\x00\x00\x00"); // mov eax,228 (SYS_clock_gettime)
-        self.emit(b"\xbf\x01\x00\x00\x00"); // mov edi,1 (CLOCK_MONOTONIC)
-        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
-        self.emit(b"\x0f\x05"); // syscall
+    fn emit_vdso_probe_clock_gettime(&mut self) {
+        // Lazily probes auxv AT_SYSINFO_EHDR (33) once per process using a
+        // 3-state atomic write-once protocol at [0x504018]:
+        //   0 = unprobed, 1 = probing (in progress), 2 = ready (published).
+        // Caches __vdso_clock_gettime at [0x504010] before releasing state = 2.
+        // Fast path on x86-64 TSO is a single plain compare (zero lock overhead).
+        // Preserves rbx, r12, r13, r14, rbp, r15.
+        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x504018], 2 (TSO acquire load)
+        self.emit(&(0x504018u32).to_le_bytes());
+        self.emit(b"\x02");
+        self.emit(b"\x0f\x84"); // je already_probed
+        let already_probed_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Atomically claim probe ownership: 0 -> 1.
+        self.emit(b"\x31\xc0"); // xor eax,eax
+        self.emit(b"\xb9\x01\x00\x00\x00"); // mov ecx,1
+        self.emit(b"\xf0\x0f\xb1\x0c\x25"); // lock cmpxchg dword [ABS 0x504018], ecx
+        self.emit(&(0x504018u32).to_le_bytes());
+        self.emit(b"\x0f\x85"); // jne already_probed (lost race: state is 1 or 2)
+        let lost_race_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit_push_reg(Reg::Rbx);
+        self.emit_push_reg(Reg::R12);
+        self.emit_push_reg(Reg::R13);
+        self.emit_push_reg(Reg::R14);
+
+        // rbx = argv, rax = argc; if argv == 0 -> done
+        self.emit(b"\x48\x8b\x1c\x25"); // mov rbx,[ABS 0x500008]
+        self.emit(&(0x500008u32).to_le_bytes());
+        self.emit(b"\x48\x85\xdb"); // test rbx,rbx
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail0 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x8b\x04\x25"); // mov eax,[ABS 0x500000]
+        self.emit(&(0x500000u32).to_le_bytes());
+        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
+        self.emit(b"\x48\x8d\x5c\xc3\x08"); // lea rbx,[rbx+rax*8+8] (envp)
+
+        // Skip envp until NULL
+        let env_loop = self.buf.len();
+        self.emit(b"\x48\x8b\x03"); // mov rax,[rbx]
+        self.emit(b"\x48\x83\xc3\x08"); // add rbx,8
         self.emit(b"\x48\x85\xc0"); // test rax,rax
-        self.emit(b"\x74\x02"); // jz +2
+        let env_back = env_loop as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x75"); // jne env_loop
+        self.emit(&[env_back as u8]);
+
+        // rbx now points to auxv; scan (type, val) pairs for AT_SYSINFO_EHDR (33)
+        let aux_loop = self.buf.len();
+        self.emit(b"\x48\x8b\x03"); // mov rax,[rbx]
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail1 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x48\x83\xf8\x21"); // cmp rax,33
+        self.emit(b"\x74\x06"); // je found_ehdr (+6)
+        self.emit(b"\x48\x83\xc3\x10"); // add rbx,16
+        let aux_back = aux_loop as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\xeb"); // jmp aux_loop
+        self.emit(&[aux_back as u8]);
+
+        // found_ehdr: rbx = vdso_base
+        self.emit(b"\x48\x8b\x5b\x08"); // mov rbx,[rbx+8]
+        self.emit(b"\x48\x85\xdb"); // test rbx,rbx
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail2 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x81\x3b\x7f\x45\x4c\x46"); // cmp dword [rbx], 0x464c457f
+        self.emit(b"\x0f\x85"); // jne probe_done
+        let fail3 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Parse program headers:
+        // r12 = load_bias (init vdso_base), r13 = dyn_vaddr (init 0), r14 = bias_set (0)
+        // rcx = phdr ptr (rbx + [rbx+32]), r8 = e_phentsize, r9 = e_phnum
+        self.emit(b"\x49\x89\xdc"); // mov r12,rbx
+        self.emit(b"\x45\x31\xed"); // xor r13d,r13d
+        self.emit(b"\x45\x31\xf6"); // xor r14d,r14d
+        self.emit(b"\x48\x8b\x4b\x20"); // mov rcx,[rbx+32] (e_phoff)
+        self.emit(b"\x48\x01\xd9"); // add rcx,rbx
+        self.emit(b"\x44\x0f\xb7\x43\x36"); // movzx r8d,word [rbx+54] (e_phentsize)
+        self.emit(b"\x44\x0f\xb7\x4b\x38"); // movzx r9d,word [rbx+56] (e_phnum)
+
+        let phdr_loop = self.buf.len();
+        self.emit(b"\x4d\x85\xc9"); // test r9,r9
+        self.emit(b"\x0f\x84"); // je phdr_done
+        let phdr_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x8b\x01"); // mov eax,[rcx] (p_type)
+        self.emit(b"\x83\xf8\x01"); // cmp eax,1 (PT_LOAD)
+        self.emit(b"\x0f\x85"); // jne check_dyn
+        let check_dyn_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x4d\x85\xf6"); // test r14,r14
+        self.emit(b"\x0f\x85"); // jne phdr_next
+        let pn1 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x48\x83\x79\x08\x00"); // cmp qword [rcx+8],0
+        self.emit(b"\x0f\x85"); // jne phdr_next
+        let pn2 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x49\x89\xdc"); // mov r12,rbx
+        self.emit(b"\x4c\x2b\x61\x10"); // sub r12,[rcx+16]
+        self.emit(b"\x41\xbe\x01\x00\x00\x00"); // mov r14d,1
+        self.emit(b"\xe9"); // jmp phdr_next
+        let pn3 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let check_dyn = self.buf.len();
+        self.patch_rel32(check_dyn_patch, check_dyn);
+        self.emit(b"\x83\xf8\x02"); // cmp eax,2 (PT_DYNAMIC)
+        self.emit(b"\x0f\x85"); // jne phdr_next
+        let pn4 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x4c\x8b\x69\x10"); // mov r13,[rcx+16] (p_vaddr)
+
+        let phdr_next = self.buf.len();
+        self.patch_rel32(pn1, phdr_next);
+        self.patch_rel32(pn2, phdr_next);
+        self.patch_rel32(pn3, phdr_next);
+        self.patch_rel32(pn4, phdr_next);
+        self.emit(b"\x4c\x01\xc1"); // add rcx,r8
+        self.emit(b"\x49\xff\xc9"); // dec r9
+        self.emit(b"\xe9"); // jmp phdr_loop
+        let phdr_back = phdr_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(phdr_back));
+
+        let phdr_done = self.buf.len();
+        self.patch_rel32(phdr_done_patch, phdr_done);
+        self.emit(b"\x4d\x85\xed"); // test r13,r13
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail4 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Walk PT_DYNAMIC at r12 + r13:
+        // rbx = strtab, r14 = symtab, r8 = hashtab
+        self.emit(b"\x4d\x01\xe5"); // add r13,r12 (dyn ptr)
+        self.emit(b"\x31\xdb"); // xor ebx,ebx (strtab)
+        self.emit(b"\x45\x31\xf6"); // xor r14d,r14d (symtab)
+        self.emit(b"\x45\x31\xc0"); // xor r8d,r8d (hashtab)
+
+        let dyn_loop = self.buf.len();
+        self.emit(b"\x49\x8b\x45\x00"); // mov rax,[r13] (d_tag)
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x0f\x84"); // je dyn_done
+        let dyn_done_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x49\x8b\x55\x08"); // mov rdx,[r13+8] (d_val)
+        self.emit(b"\x48\x83\xf8\x04"); // cmp rax,4 (DT_HASH)
+        self.emit(b"\x4c\x0f\x44\xc2"); // cmove r8,rdx
+        self.emit(b"\x48\x83\xf8\x05"); // cmp rax,5 (DT_STRTAB)
+        self.emit(b"\x48\x0f\x44\xda"); // cmove rbx,rdx
+        self.emit(b"\x48\x83\xf8\x06"); // cmp rax,6 (DT_SYMTAB)
+        self.emit(b"\x4c\x0f\x44\xf2"); // cmove r14,rdx
+        self.emit(b"\x49\x83\xc5\x10"); // add r13,16
+        self.emit(b"\xe9"); // jmp dyn_loop
+        let dyn_back = dyn_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(dyn_back));
+
+        let dyn_done = self.buf.len();
+        self.patch_rel32(dyn_done_patch, dyn_done);
+        self.emit(b"\x48\x85\xdb"); // test rbx,rbx
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail5 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x4d\x85\xf6"); // test r14,r14
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail6 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x4d\x85\xc0"); // test r8,r8
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail7 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Adjust strtab/symtab/hashtab by load_bias (r12)
+        self.emit(b"\x4c\x01\xe3"); // add rbx,r12 (strtab)
+        self.emit(b"\x4d\x01\xe6"); // add r14,r12 (symtab)
+        self.emit(b"\x4d\x01\xe0"); // add r8,r12 (hashtab)
+        self.emit(b"\x41\x8b\x48\x04"); // mov ecx,[r8+4] (nchains)
+
+        let sym_loop = self.buf.len();
+        self.emit(b"\x85\xc9"); // test ecx,ecx
+        self.emit(b"\x0f\x84"); // je probe_done
+        let fail8 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x49\x8b\x46\x08"); // mov rax,[r14+8] (st_value)
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x0f\x84"); // je sym_next
+        let sn1 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x41\x8b\x36"); // mov esi,[r14] (st_name)
+        self.emit(b"\x48\x01\xde"); // add rsi,rbx (name ptr)
+
+        // Compare against "__vdso_clock_gettime\0" (21 bytes)
+        self.emit(b"\x48\xba"); // movabs rdx, "__vdso_c"
+        self.emit(b"__vdso_c");
+        self.emit(b"\x48\x39\x16"); // cmp [rsi],rdx
+        self.emit(b"\x0f\x85"); // jne sym_next
+        let sn2 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x48\xba"); // movabs rdx, "lock_get"
+        self.emit(b"lock_get");
+        self.emit(b"\x48\x39\x56\x08"); // cmp [rsi+8],rdx
+        self.emit(b"\x0f\x85"); // jne sym_next
+        let sn3 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x81\x7e\x10"); // cmp dword [rsi+16], "time"
+        self.emit(b"time");
+        self.emit(b"\x0f\x85"); // jne sym_next
+        let sn4 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x80\x7e\x14\x00"); // cmp byte [rsi+20], 0
+        self.emit(b"\x0f\x85"); // jne sym_next
+        let sn5 = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Match! Store load_bias + st_value into [0x504010]
+        self.emit(b"\x4c\x01\xe0"); // add rax,r12
+        self.emit(b"\x48\x89\x04\x25"); // mov [ABS 0x504010], rax
+        self.emit(&(0x504010u32).to_le_bytes());
+        self.emit(b"\xe9"); // jmp probe_done
+        let found_done = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let sym_next = self.buf.len();
+        self.patch_rel32(sn1, sym_next);
+        self.patch_rel32(sn2, sym_next);
+        self.patch_rel32(sn3, sym_next);
+        self.patch_rel32(sn4, sym_next);
+        self.patch_rel32(sn5, sym_next);
+        self.emit(b"\x49\x83\xc6\x18"); // add r14,24 (sizeof(Elf64_Sym))
+        self.emit(b"\xff\xc9"); // dec ecx
+        self.emit(b"\xe9"); // jmp sym_loop
+        let sym_back = sym_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(sym_back));
+
+        let probe_done = self.buf.len();
+        for p in [fail0, fail1, fail2, fail3, fail4, fail5, fail6, fail7, fail8, found_done] {
+            self.patch_rel32(p, probe_done);
+        }
+        // Release-publish state = 2 (x86-64 TSO orders [0x504010] store before this store)
+        self.emit(b"\xc7\x04\x25"); // mov dword [ABS 0x504018], 2
+        self.emit(&(0x504018u32).to_le_bytes());
+        self.emit(&2u32.to_le_bytes());
+        self.emit_pop_reg(Reg::R14);
+        self.emit_pop_reg(Reg::R13);
+        self.emit_pop_reg(Reg::R12);
+        self.emit_pop_reg(Reg::Rbx);
+
+        let already_probed = self.buf.len();
+        self.patch_rel32(already_probed_patch, already_probed);
+        self.patch_rel32(lost_race_patch, already_probed);
+    }
+
+    fn emit_sys_clock_gettime_ns(&mut self) {
+        // Input: eax = clock_id (i32). Output: rax = ns (>=0) or -errno.
+        self.emit_push_reg(Reg::Rbx);
+        self.emit(b"\x89\xc3"); // mov ebx,eax (save clock_id across vDSO probe)
+        self.emit_vdso_probe_clock_gettime();
+        self.emit(b"\x48\x89\xe0"); // mov rax,rsp (save original rsp)
+        self.emit(b"\x50"); // push orig_rsp
+        self.emit(b"\x48\x83\xec\x20"); // sub rsp,32
+        self.emit(b"\x48\x83\xe4\xf0"); // and rsp,-16 (16-byte align for vDSO SysV call)
+        self.emit(b"\x48\x89\x44\x24\x10"); // mov [rsp+16],rax (save orig_rsp)
+
+        // Only read [0x504010] once state == 2 (TSO acquire); concurrent callers
+        // seeing state == 1 fall back cleanly to SYS_clock_gettime without racing.
+        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x504018], 2
+        self.emit(&(0x504018u32).to_le_bytes());
+        self.emit(b"\x02");
+        self.emit(b"\x0f\x85"); // jne use_syscall
+        let not_ready_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        self.emit(b"\x48\x8b\x04\x25"); // mov rax,[ABS 0x504010] (vdso fn ptr)
+        self.emit(&(0x504010u32).to_le_bytes());
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x0f\x84"); // je use_syscall
+        let use_syscall_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Call vDSO __vdso_clock_gettime(edi = clock_id, rsi = &timespec)
+        self.emit(b"\x89\xdf"); // mov edi,ebx
+        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
+        self.emit(b"\xff\xd0"); // call rax
+        self.emit(b"\x48\x63\xc0"); // movsxd rax,eax
+        self.emit(b"\xe9"); // jmp check_rc
+        let check_rc_from_vdso = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let use_syscall = self.buf.len();
+        self.patch_rel32(not_ready_patch, use_syscall);
+        self.patch_rel32(use_syscall_patch, use_syscall);
+        self.emit(b"\x48\x63\xfb"); // movsxd rdi,ebx (clock_id)
+        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
+        self.emit(b"\xb8\xe4\x00\x00\x00"); // mov eax,228 (SYS_clock_gettime)
+        self.emit(b"\x0f\x05"); // syscall
+
+        let check_rc = self.buf.len();
+        self.patch_rel32(check_rc_from_vdso, check_rc);
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x73\x10"); // jae done_clock (+16)
+        self.emit(b"\x48\x8b\x04\x24"); // mov rax,[rsp] (tv_sec, 4 bytes)
+        self.emit(b"\x48\x69\xc0\x00\xca\x9a\x3b"); // imul rax,rax,1000000000 (7 bytes)
+        self.emit(b"\x48\x03\x44\x24\x08"); // add rax,[rsp+8] (tv_nsec, 5 bytes) -> 4+7+5 = 16!
+
+        self.emit(b"\x48\x8b\x64\x24\x10"); // mov rsp,[rsp+16] (restore orig_rsp)
+        self.emit_pop_reg(Reg::Rbx);
+    }
+
+    fn emit_clock_monotonic_ns(&mut self) {
+        self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (CLOCK_MONOTONIC)
+        self.emit_sys_clock_gettime_ns();
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x72\x02"); // jb +2
         self.emit(b"\x0f\x0b"); // ud2
-        self.emit(b"\x48\x8b\x04\x24"); // mov rax,[rsp] (tv_sec)
-        self.emit(b"\x48\x69\xc0\x00\xca\x9a\x3b"); // imul rax,rax,1000000000
-        self.emit(b"\x48\x03\x44\x24\x08"); // add rax,[rsp+8] (tv_nsec)
-        self.emit(b"\x48\x83\xc4\x10"); // add rsp,16
+    }
+
+    fn emit_sys_is_err(&mut self) {
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x0f\x93\xc0"); // setae al
+        self.emit(b"\x0f\xb6\xc0"); // movzx eax,al
+    }
+
+    fn emit_sys_errno(&mut self) {
+        self.emit(b"\x31\xc9"); // xor ecx,ecx
+        self.emit(b"\x89\xc2"); // mov edx,eax
+        self.emit(b"\xf7\xda"); // neg edx
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x0f\x43\xca"); // cmovae ecx,edx
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+    }
+
+    fn emit_sys_openat(&mut self) {
+        // Stack: [dirfd, path, flags]; rax = mode
+        self.emit(b"\x41\x89\xc2"); // mov r10d,eax (mode)
+        self.emit(b"\x5a"); // pop rdx (flags)
+        self.emit(b"\x48\x63\xd2"); // movsxd rdx,edx
+        self.emit(b"\x5e"); // pop rsi (path)
+        self.emit(b"\x48\x83\xc6\x04"); // add rsi,4 (NUL-terminated bytes)
+        self.emit(b"\x5f"); // pop rdi (dirfd)
+        self.emit(b"\x48\x63\xff"); // movsxd rdi,edi
+        let loop_start = self.buf.len();
+        self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (SYS_openat)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je loop_start
+        self.emit(&[back as u8]);
+    }
+
+    fn emit_sys_close(&mut self) {
+        self.emit(b"\x48\x63\xf8"); // movsxd rdi,eax
+        self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (SYS_close)
+        self.emit(b"\x0f\x05"); // syscall
+    }
+
+    fn emit_sys_lseek(&mut self) {
+        // Stack: [fd, offset]; rax = whence
+        self.emit(b"\x48\x63\xd0"); // movsxd rdx,eax (whence)
+        self.emit(b"\x5e"); // pop rsi (offset)
+        self.emit(b"\x5f"); // pop rdi (fd)
+        self.emit(b"\x48\x63\xff"); // movsxd rdi,edi
+        self.emit(b"\xb8\x08\x00\x00\x00"); // mov eax,8 (SYS_lseek)
+        self.emit(b"\x0f\x05"); // syscall
+    }
+
+    fn emit_sys_fstat_size(&mut self) {
+        self.emit(b"\x48\x81\xec\xa0\x00\x00\x00"); // sub rsp,160
+        self.emit(b"\x48\x63\xf8"); // movsxd rdi,eax
+        self.emit(b"\x48\x89\xe6"); // mov rsi,rsp
+        self.emit(b"\xb8\x05\x00\x00\x00"); // mov eax,5 (SYS_fstat)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x73\x05"); // jae done (+5)
+        self.emit(b"\x48\x8b\x44\x24\x30"); // mov rax,[rsp+48] (st_size)
+        self.emit(b"\x48\x81\xc4\xa0\x00\x00\x00"); // add rsp,160
+    }
+
+    fn emit_sys_write(&mut self) {
+        // Stack: [fd]; rax = data (str)
+        self.emit(b"\x5a"); // pop rdx (fd)
+        self.emit_push_reg(Reg::R13);
+        self.emit_push_reg(Reg::R14);
+        self.emit(b"\x41\x54"); // push r12
+        self.emit(b"\x4c\x63\xea"); // movsxd r13,edx (fd)
+        self.emit(b"\x49\x89\xc6"); // mov r14,rax (data str)
+        self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes written)
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14] (len)
+        self.emit(b"\x48\x85\xd2"); // test rdx,rdx
+        self.emit(b"\x0f\x84"); // je return_offset
+        let empty_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let loop_start = self.buf.len();
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13
+        self.emit(b"\x4b\x8d\x74\x26\x04"); // lea rsi,[r14+r12+4]
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14]
+        self.emit(b"\x4c\x29\xe2"); // sub rdx,r12
+        self.emit(b"\xb8\x01\x00\x00\x00"); // mov eax,1 (SYS_write)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let eintr_back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je loop_start
+        self.emit(&[eintr_back as u8]);
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x0f\x83"); // jae done (return -errno in rax)
+        let err_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x0f\x84"); // je return_offset
+        let zero_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x49\x01\xc4"); // add r12,rax
+        self.emit(b"\x41\x8b\x16"); // mov edx,[r14]
+        self.emit(b"\x49\x39\xd4"); // cmp r12,rdx
+        let loop_back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x72"); // jb loop_start
+        self.emit(&[loop_back as u8]);
+
+        let return_offset = self.buf.len();
+        self.patch_rel32(empty_patch, return_offset);
+        self.patch_rel32(zero_patch, return_offset);
+        self.emit(b"\x4c\x89\xe0"); // mov rax,r12
+
+        let done = self.buf.len();
+        self.patch_rel32(err_patch, done);
+        self.emit(b"\x41\x5c"); // pop r12
+        self.emit_pop_reg(Reg::R14);
+        self.emit_pop_reg(Reg::R13);
+    }
+
+    fn emit_sys_read(&mut self) {
+        // Stack: [fd]; rax = max_bytes (i32). Returns ptr to { data: str, errno: i32 }.
+        self.emit(b"\x5a"); // pop rdx (fd)
+        self.emit_push_reg(Reg::Rbx);
+        self.emit_push_reg(Reg::R13);
+        self.emit_push_reg(Reg::R14);
+        self.emit(b"\x41\x54"); // push r12
+        self.emit(b"\x4c\x63\xea"); // movsxd r13,edx (fd)
+        self.emit(b"\x4c\x63\xf0"); // movsxd r14,eax (max_bytes)
+
+        // Allocate 16-byte record in rbx: [0]=2 (field count header), [4]=data (u32), [8]=errno (i32)
+        self.emit(b"\x4c\x89\xfb"); // mov rbx,r15
+        self.emit(b"\x49\x83\xc7\x10"); // add r15,16
+        self.emit(b"\xc7\x03\x02\x00\x00\x00"); // mov dword [rbx],2
+
+        // Check max_bytes < 0 -> EINVAL (22)
+        self.emit(b"\x4d\x85\xf6"); // test r14,r14
+        self.emit(b"\x0f\x89"); // jns check_zero
+        let check_zero_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
+        self.emit(b"\x49\x83\xc7\x08"); // add r15,8
+        self.emit(b"\x41\xc7\x04\x24\x00\x00\x00\x00"); // mov dword [r12],0
+        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
+        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
+        self.emit(b"\xc7\x43\x08\x16\x00\x00\x00"); // mov dword [rbx+8],22 (EINVAL)
+        self.emit(b"\xe9"); // jmp done
+        let inv_done = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let check_zero = self.buf.len();
+        self.patch_rel32(check_zero_patch, check_zero);
+        self.emit(b"\x4d\x85\xf6"); // test r14,r14
+        self.emit(b"\x0f\x85"); // jne alloc_buf
+        let alloc_buf_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
+        self.emit(b"\x49\x83\xc7\x08"); // add r15,8
+        self.emit(b"\x41\xc7\x04\x24\x00\x00\x00\x00"); // mov dword [r12],0
+        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
+        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
+        self.emit(b"\xc7\x43\x08\x00\x00\x00\x00"); // mov dword [rbx+8],0
+        self.emit(b"\xe9"); // jmp done
+        let zero_done = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let alloc_buf = self.buf.len();
+        self.patch_rel32(alloc_buf_patch, alloc_buf);
+        // Allocate string buffer of max_bytes + 5 (rounded up to 8) in r12
+        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
+        self.emit(b"\x49\x8d\x46\x0c"); // lea rax,[r14+12]
+        self.emit(b"\x48\x83\xe0\xf8"); // and rax,-8
+        self.emit(b"\x49\x01\xc7"); // add r15,rax
+
+        let read_loop = self.buf.len();
+        self.emit(b"\x4c\x89\xef"); // mov rdi,r13
+        self.emit(b"\x49\x8d\x74\x24\x04"); // lea rsi,[r12+4]
+        self.emit(b"\x4c\x89\xf2"); // mov rdx,r14
+        self.emit(b"\x31\xc0"); // xor eax,eax (SYS_read)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let eintr_back = read_loop as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je read_loop
+        self.emit(&[eintr_back as u8]);
+
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        self.emit(b"\x0f\x83"); // jae err_path
+        let err_patch = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        // Success path
+        self.emit(b"\x41\x89\x04\x24"); // mov [r12],eax (length)
+        self.emit(b"\x41\xc6\x44\x04\x04\x00"); // mov byte [r12+rax+4],0
+        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
+        self.emit(b"\xc7\x43\x08\x00\x00\x00\x00"); // mov dword [rbx+8],0
+        self.emit(b"\xe9"); // jmp done
+        let ok_done = self.buf.len();
+        self.emit(b"\x00\x00\x00\x00");
+
+        let err_path = self.buf.len();
+        self.patch_rel32(err_patch, err_path);
+        self.emit(b"\x41\xc7\x04\x24\x00\x00\x00\x00"); // mov dword [r12],0
+        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
+        self.emit(b"\xf7\xd8"); // neg eax (errno)
+        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
+        self.emit(b"\x89\x43\x08"); // mov [rbx+8],eax
+
+        let done = self.buf.len();
+        self.patch_rel32(inv_done, done);
+        self.patch_rel32(zero_done, done);
+        self.patch_rel32(ok_done, done);
+        self.emit(b"\x48\x89\xd8"); // mov rax,rbx
+        self.emit(b"\x41\x5c"); // pop r12
+        self.emit_pop_reg(Reg::R14);
+        self.emit_pop_reg(Reg::R13);
+        self.emit_pop_reg(Reg::Rbx);
     }
 
     fn emit_arg(&mut self) {
@@ -3545,6 +4106,92 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_clock_monotonic_ns();
                     return Ok(());
                 }
+                if name == "sys_is_err" {
+                    if args.len() != 1 {
+                        return err("native sys_is_err expects one i64 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_is_err();
+                    return Ok(());
+                }
+                if name == "sys_errno" {
+                    if args.len() != 1 {
+                        return err("native sys_errno expects one i64 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_errno();
+                    return Ok(());
+                }
+                if name == "sys_openat" {
+                    if args.len() != 4 {
+                        return err("native sys_openat expects 4 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[3])?;
+                    self.emit_sys_openat();
+                    return Ok(());
+                }
+                if name == "sys_close" {
+                    if args.len() != 1 {
+                        return err("native sys_close expects 1 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_close();
+                    return Ok(());
+                }
+                if name == "sys_read" {
+                    if args.len() != 2 {
+                        return err("native sys_read expects 2 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_read();
+                    return Ok(());
+                }
+                if name == "sys_write" {
+                    if args.len() != 2 {
+                        return err("native sys_write expects 2 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_write();
+                    return Ok(());
+                }
+                if name == "sys_lseek" {
+                    if args.len() != 3 {
+                        return err("native sys_lseek expects 3 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_lseek();
+                    return Ok(());
+                }
+                if name == "sys_fstat_size" {
+                    if args.len() != 1 {
+                        return err("native sys_fstat_size expects 1 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_fstat_size();
+                    return Ok(());
+                }
+                if name == "sys_clock_gettime_ns" {
+                    if args.len() != 1 {
+                        return err("native sys_clock_gettime_ns expects 1 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_clock_gettime_ns();
+                    return Ok(());
+                }
                 if name == "bytepack" {
                     self.encode_expr(&args[0])?;
                     self.emit_bytepack();
@@ -3978,7 +4625,7 @@ pub fn compile_native_elf_with_metadata(
     image.extend_from_slice(b"\x49\x89\x87\xf8\xff\xfe\xff"); // mov [r15-65544],rax (argv metadata)
     image.extend_from_slice(b"\xe8\x00\x00\x00\x00");
     image.extend_from_slice(b"\x48\x89\xc7");
-    image.extend_from_slice(b"\xb8\x3c\x00\x00\x00");
+    image.extend_from_slice(b"\xb8\xe7\x00\x00\x00"); // mov eax,231 (SYS_exit_group)
     image.extend_from_slice(b"\x0f\x05");
     let entry_heap_patch_pos = 2usize;
     let entry_patch_pos = 29usize;

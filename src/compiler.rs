@@ -1141,6 +1141,54 @@ impl<'a> TypeChecker<'a> {
             result: Type::I64,
             effects: vec!["clock".to_string()],
         });
+        functions.insert("sys_is_err".to_string(), Signature {
+            params: vec![Type::I64],
+            result: Type::Bool,
+            effects: vec![],
+        });
+        functions.insert("sys_errno".to_string(), Signature {
+            params: vec![Type::I64],
+            result: Type::I32,
+            effects: vec![],
+        });
+        functions.insert("sys_openat".to_string(), Signature {
+            params: vec![Type::I32, Type::Str, Type::I32, Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("sys_close".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("sys_read".to_string(), Signature {
+            params: vec![Type::I32, Type::I32],
+            result: Type::Record(vec![
+                ("data".to_string(), Type::Str),
+                ("errno".to_string(), Type::I32),
+            ]),
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("sys_write".to_string(), Signature {
+            params: vec![Type::I32, Type::Str],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("sys_lseek".to_string(), Signature {
+            params: vec![Type::I32, Type::I64, Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("sys_fstat_size".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+        functions.insert("sys_clock_gettime_ns".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::I64,
+            effects: vec!["clock".to_string()],
+        });
         let mut enums = HashMap::new();
         for declaration in &module.enums {
             if declaration.variants.is_empty() {
@@ -2499,7 +2547,7 @@ impl ConstEvaluator {
                 }
             }
             Expr::Call(name, args) => {
-                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
+                if matches!(name.as_str(), "print" | "read_file" | "write_file" | "arg" | "arg_count" | "clock_monotonic_ns" | "sys_is_err" | "sys_errno" | "sys_openat" | "sys_close" | "sys_read" | "sys_write" | "sys_lseek" | "sys_fstat_size" | "sys_clock_gettime_ns" | "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "tuple" | "i32" | "i64") {
                     return Err(());
                 }
                 let mut values = Vec::new();
@@ -2735,6 +2783,54 @@ pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
         });
     out.insert("clock_monotonic_ns".to_string(), Signature {
             params: vec![],
+            result: Type::I64,
+            effects: vec!["clock".to_string()],
+        });
+    out.insert("sys_is_err".to_string(), Signature {
+            params: vec![Type::I64],
+            result: Type::Bool,
+            effects: vec![],
+        });
+    out.insert("sys_errno".to_string(), Signature {
+            params: vec![Type::I64],
+            result: Type::I32,
+            effects: vec![],
+        });
+    out.insert("sys_openat".to_string(), Signature {
+            params: vec![Type::I32, Type::Str, Type::I32, Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+    out.insert("sys_close".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+    out.insert("sys_read".to_string(), Signature {
+            params: vec![Type::I32, Type::I32],
+            result: Type::Record(vec![
+                ("data".to_string(), Type::Str),
+                ("errno".to_string(), Type::I32),
+            ]),
+            effects: vec!["fs".to_string()],
+        });
+    out.insert("sys_write".to_string(), Signature {
+            params: vec![Type::I32, Type::Str],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+    out.insert("sys_lseek".to_string(), Signature {
+            params: vec![Type::I32, Type::I64, Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+    out.insert("sys_fstat_size".to_string(), Signature {
+            params: vec![Type::I32],
+            result: Type::I64,
+            effects: vec!["fs".to_string()],
+        });
+    out.insert("sys_clock_gettime_ns".to_string(), Signature {
+            params: vec![Type::I32],
             result: Type::I64,
             effects: vec!["clock".to_string()],
         });
@@ -3754,6 +3850,29 @@ impl<'a> WasmFunctionCompiler<'a> {
                     out.push(if name == "i64" { 0xac } else { 0xa7 }); // extend_i32_s / wrap_i64
                     return out;
                 }
+                if name == "sys_is_err" {
+                    let mut out = self.encode_expr(&args[0]);
+                    out.push(0x42); // i64.const -4095
+                    out.extend(sleb(-4095));
+                    out.push(0x5a); // i64.ge_u
+                    return out;
+                }
+                if name == "sys_errno" {
+                    let mut out = Vec::new();
+                    out.push(0x42); // i64.const 0
+                    out.extend(sleb(0));
+                    out.extend(self.encode_expr(&args[0]));
+                    out.push(0x7d); // i64.sub (0 - rc)
+                    out.push(0xa7); // i32.wrap_i64
+                    out.push(0x41); // i32.const 0
+                    out.extend(sleb(0));
+                    out.extend(self.encode_expr(&args[0]));
+                    out.push(0x42); // i64.const -4095
+                    out.extend(sleb(-4095));
+                    out.push(0x5a); // i64.ge_u
+                    out.push(0x1b); // select
+                    return out;
+                }
                 if name == "substring" {
                     return self.encode_substring(args);
                 }
@@ -4226,6 +4345,34 @@ pub fn compile_wasm_with_target(module: &ModuleAst, target: WasmTarget) -> Resul
     }
     if module_uses_function(module, "clock_monotonic_ns") {
         import_specs.push(("clock_monotonic_ns", vec![], Type::I64));
+    }
+    if module_uses_function(module, "sys_openat") {
+        import_specs.push(("sys_openat", vec![Type::I32, Type::Str, Type::I32, Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_close") {
+        import_specs.push(("sys_close", vec![Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_read") {
+        import_specs.push((
+            "sys_read",
+            vec![Type::I32, Type::I32],
+            Type::Record(vec![
+                ("data".to_string(), Type::Str),
+                ("errno".to_string(), Type::I32),
+            ]),
+        ));
+    }
+    if module_uses_function(module, "sys_write") {
+        import_specs.push(("sys_write", vec![Type::I32, Type::Str], Type::I64));
+    }
+    if module_uses_function(module, "sys_lseek") {
+        import_specs.push(("sys_lseek", vec![Type::I32, Type::I64, Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_fstat_size") {
+        import_specs.push(("sys_fstat_size", vec![Type::I32], Type::I64));
+    }
+    if module_uses_function(module, "sys_clock_gettime_ns") {
+        import_specs.push(("sys_clock_gettime_ns", vec![Type::I32], Type::I64));
     }
     let imported_functions = import_specs.len();
     let mut function_indices: HashMap<String, usize> = HashMap::new();
