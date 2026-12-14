@@ -169,11 +169,13 @@ first and last element:
    Non-zero initializers (e.g. the sieve's `array(n, 1)`) are unaffected and still
    fill element-wise.
 
-Both changes are covered by the existing suite: `cargo test --release` passes except
-for the 5 pre-existing `syscall_tests` failures that also fail on unmodified `main`
-(12d4893) in this environment — verified by running the same tests on a clean
-checkout. Cross-target result consistency for every workload is verified by the
-matrix itself.
+Both changes are covered by the existing suite: `cargo test --release` passes,
+including all 13 `syscall_tests`. (An earlier draft of this document reported 5
+pre-existing syscall test failures; that was wrong — the failures were caused by
+`clang` being missing on the measurement VM, which makes every clang-dependent test
+fail with `No such file or directory`. With clang installed, the full suite passes
+both before and after these changes.) Cross-target result consistency for every
+workload is verified by the matrix itself.
 
 ## Known gaps and honest TODOs
 
