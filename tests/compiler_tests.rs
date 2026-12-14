@@ -5118,3 +5118,119 @@ fn main() -> i32 {
     let _ = fs::remove_file(&sh_ir_path);
     let _ = fs::remove_file(&src_path);
 }
+
+#[test]
+fn llvm_range_versioned_loops_keep_results_and_traps() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let run = |name: &str, source: &str| {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let ir = compile_llvm_ir(&module).unwrap();
+        let path = temp_path(name);
+        write_llvm_executable(&module, &path).unwrap();
+        let status = run_executable(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+        (ir, status.code())
+    };
+
+    let (ir, code) = run("llvm-range-ok", r#"
+fn shift(xs: [i64], ys: &mut [mut i64], base: i32, n: i32) -> i64 {
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < n {
+    ys[i + base] = xs[i] + xs[base + i];
+    acc = acc + ys[i + base];
+    i = i + 1;
+  }
+  acc
+}
+
+fn upto(s: str, last: i32) -> i32 {
+  let mut i = 1;
+  let mut acc = 0;
+  while i <= last {
+    acc = acc + s[i - 1];
+    i = i + 1;
+  }
+  acc
+}
+
+fn main() -> i32 {
+  let xs = array(8, 3i64);
+  let mut ys = array(8, 0i64);
+  i32(shift(xs, &mut ys, 2, 6)) + upto("abc", 3) - 294 + i32(ys[7])
+}
+"#);
+    assert!(ir.contains("while.rangeok"), "expected a versioned loop");
+    assert_eq!(code, Some(42));
+
+    // Upper bound fails the preheader proof; the checked loop traps only after
+    // performing the earlier in-range stores.
+    let (_, code) = run("llvm-range-upper-trap", r#"
+fn fill(xs: &mut [mut i32], n: i32) -> i32 {
+  let mut i = 0;
+  while i < n {
+    xs[i] = 7;
+    i = i + 1;
+  }
+  0
+}
+
+fn main() -> i32 {
+  let mut xs = array(4, 0);
+  fill(&mut xs, 5)
+}
+"#);
+    assert_eq!(code, Some(134));
+
+    let (_, code) = run("llvm-range-negative-trap", r#"
+fn main() -> i32 {
+  let xs = array(4, 1);
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 4 {
+    acc = acc + xs[i - 1];
+    i = i + 1;
+  }
+  acc
+}
+"#);
+    assert_eq!(code, Some(134));
+
+    // The proof fails (bound exceeds the length) but the loop leaves early, so
+    // the checked fallback must run to completion without trapping.
+    let (_, code) = run("llvm-range-fallback-break", r#"
+fn main() -> i32 {
+  let xs = array(4, 5);
+  let mut i = 0;
+  let mut acc = 0;
+  while i <= 2147483647 {
+    if i == 3 { break; } else { };
+    acc = acc + xs[i];
+    i = i + 1;
+  }
+  acc + 27
+}
+"#);
+    assert_eq!(code, Some(42));
+
+    // Accesses inside an untaken branch still participate in the proof; when
+    // the proof fails the loop must still not trap.
+    let (_, code) = run("llvm-range-conditional-site", r#"
+fn main() -> i32 {
+  let xs = array(4, 10);
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 4 {
+    acc = acc + xs[i];
+    if i > 100 { acc = acc + xs[i + 50]; } else { };
+    i = i + 1;
+  }
+  acc + 2
+}
+"#);
+    assert_eq!(code, Some(42));
+}
