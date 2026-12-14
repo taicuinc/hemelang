@@ -3492,6 +3492,13 @@ fn collect_expr_mutations(
         Expr::Match(target, arms) => {
             collect_expr_mutations(target, reassigned, mutated_arrays);
             for arm in arms {
+                if let Some(binding) = &arm.binding {
+                    // Match payload bindings are scoped inside the arm and are not
+                    // visible to the outer compiler environment used for lookup.
+                    // Treat them like other loop-local shadowing names: their type
+                    // cannot be resolved conservatively from the outer scope.
+                    reassigned.insert(binding.clone());
+                }
                 collect_loop_mutations(&arm.body, reassigned, mutated_arrays);
             }
         }

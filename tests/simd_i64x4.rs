@@ -477,8 +477,41 @@ fn main() -> i32 {
   0
 }
 "#;
+    let match_shadowing_helper_call = r#"
+fn write_idx(xs: [mut i32]) -> unit {
+  let mut writable = xs;
+  writable[1] = 18;
+}
+enum IdxBox {
+  Arr([mut i32])
+}
+fn main() -> i32 {
+  let mut tbl = array(16, 0i64);
+  let victim = array(4, 0i64);
+  let mut idx = array(4, 0);
+  let boxed = IdxBox::Arr(idx);
+  let alias = 0;
+  let mut i = 0;
+  while i < 4 {
+    match boxed {
+      IdxBox::Arr(alias) => {
+        if i == 1 {
+          write_idx(alias);
+        } else { };
+      }
+    };
+    tbl[idx[i]] = 99i64;
+    i = i + 1;
+  }
+  if victim[0] == 99i64 { 99 } else { 0 }
+}
+"#;
 
-    for (name, src) in [("direct", direct_alias), ("helper-call", aliasing_helper_call)] {
+    for (name, src) in [
+        ("direct", direct_alias),
+        ("helper-call", aliasing_helper_call),
+        ("match-shadow", match_shadowing_helper_call),
+    ] {
         let module = parse(src).expect("parse alias repro");
         typecheck(&module).expect("typecheck alias repro");
         for cpu in [None, Some("native")] {
