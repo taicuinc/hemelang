@@ -98,17 +98,48 @@ sc_acc = sc_acc + (hp_out - hn_out);
 let hp_bit = (i64x4_signmask(hp) >> 3) & 1;
 ```
 
-## 5. Backend Lowering Plan
+## 5. Deterministic Non-AVX2 Fallback Semantics & Implementation Status
 
-### LLVM backend (`src/llvm.rs`)
-Maps 1:1 to first-class LLVM IR vector types and instructions:
-- `Type::Simd { elem: I64, lanes: 4 }` -> `<4 x i64>` (`zeroinitializer` for zero value, stride `32` in arrays).
-- `+`, `-`, `&`, `|`, `^`, `<<`, `>>>` -> `add`, `sub`, `and`, `or`, `xor`, `shl`, `lshr` on `<4 x i64>`.
-- `i64x4_shuffle(a, b, l0, l1, l2, l3)` -> `shufflevector <4 x i64> %a, <4 x i64> %b, <4 x i32> <i32 l0, i32 l1, i32 l2, i32 l3>`.
-- `i64x4_replace` / `i64x4_extract` -> `insertelement` / `extractelement`.
-- `i64x4_signmask(v)` -> `icmp slt <4 x i64> %v, zeroinitializer` + `bitcast <4 x i1> to i4` + `zext i4 to i32` (lowers to a single `vmovmskpd` on AVX2).
-- `i64x4_load` / `i64x4_store` -> single bounds check `idx >= 0 && idx + 4 <= len`, then `bitcast i64* to <4 x i64>*` + unaligned `load`/`store <4 x i64>` (`align 8`).
-- Compilation flags: emit portable IR; target `-march=native` or `-mavx2` gives full AVX2 (`vpermq`, `vpblendd`, `vpaddq`, `vmovmskpd`), while baseline x86-64/ARM64 automatically legalizes `<4 x i64>` to 2x SSE2/NEON.
+The first implementation slice (`Type::I64x4` + `i64x4_*` builtins) is implemented in the Heme frontend (`src/compiler.rs`) and LLVM backend (`src/llvm.rs`), with CLI target selection `heme llvm <input.heme> [--cpu native] [-o output]`.
+
+### Deterministic fallback semantics on non-AVX2 targets
+Every `i64x4` operation has bit-identical, target-independent semantics regardless of whether the target CPU has AVX2:
+- **Arithmetic (`+`, `-`)**: Wrapping two's-complement 64-bit integer arithmetic per lane.
+- **Bitwise (`&`, `|`, `^`) & `i64x4_select(mask, a, b)`**: Pure bitwise `(mask & a) | (~mask & b)` per lane (no target-dependent top-bit-only blend ambiguity).
+- **Shifts (`<<`, `>>`, `>>>`)**: Shift counts (scalar `i64` or per-lane `i64x4`) are masked with `& 63` per lane before shifting, avoiding LLVM poison/UB on shift counts `>= 64` or `< 0`.
+- **Memory (`i64x4_load`, `i64x4_store`)**: Bounds-checked `idx >= 0 && idx + 4 <= len` (64-bit range check, aborts on violation) with `align 8` unaligned `<4 x i64>` access.
+- **`i64x4_signmask(v)`**: Always returns a 4-bit `i32` (`0..15`) where bit `k` is bit 63 of lane `k`.
+- **Target lowering**:
+  - Default (`heme llvm`, no `--cpu`): emits portable LLVM IR `<4 x i64>` compiled with baseline x86-64 (`clang -O3`), which LLVM deterministically legalizes to 2× 128-bit SSE2 operations (0 AVX2 instructions emitted).
+  - Native (`heme llvm --cpu native`): passes `-march=native` to `clang`, lowering `<4 x i64>` directly to 256-bit AVX2 (`vpaddq`, `vpermq`, `vpblendd`, `vmovmskpd`, `vpsrlq`, `vpsllq`).
+  - ARM64 / non-x86 LLVM targets: LLVM automatically legalizes `<4 x i64>` to 2× NEON or scalar `i64` with identical semantics.
+- **WASM and direct native x86-64 ELF backends**: Not yet implemented in this slice; both backends explicitly reject modules using `i64x4` with a clear compile error pointing to the LLVM backend.
+
+### Heme TB8 vs C Prototype Measurements (Intel Xeon AVX2)
+
+Ported `levenshtein_myers_tb8` (`benchmarks/levenshtein_bitparallel_argv/bench_simd_tb8.heme`) uses only general `i64x4` operations and is oracle-verified against classical `O(n^2)` DP on both baseline SSE2 and native AVX2 (`tests/simd_i64x4.rs`).
+
+Repeated in-process compute (median `us/call`):
+
+| Workload | Heme PR #33 LLVM | Heme TB8 SSE2 (fallback) | Heme TB8 AVX2 (`--cpu native`) | C PR #33 | C TB8 AVX2 |
+|---|---:|---:|---:|---:|---:|
+| `bench_4096` (`d=348`, 8.5%) | 128.93 us | 107.58 us (1.20x) | **85.69 us (1.50x)** | 100.68 us | 47.98 us (2.10x) |
+| `med_4096` (~35% edits) | 313.73 us | 291.79 us (1.08x) | **196.61 us (1.60x)** | 294.04 us | 130.40 us (2.25x) |
+| `high_4096` (~75% edits) | 954.90 us | 767.24 us (1.24x) | **557.55 us (1.71x)** | 833.20 us | 345.89 us (2.41x) |
+| `big_16384` (~10% edits) | 1995.26 us | 1882.72 us (1.06x) | **1205.64 us (1.65x)** | 1498.98 us | 647.64 us (2.31x) |
+
+1-shot end-to-end process latency (`n = 4096`, 31-round median):
+- Heme PR #33 LLVM (`--cpu native`): `0.343 ms` (min `0.321 ms`)
+- Heme TB8 LLVM (baseline SSE2): `0.323 ms` (min `0.309 ms`)
+- Heme TB8 LLVM (`--cpu native` AVX2): `0.386 ms` (min `0.277 ms`)
+- C PR #33 (`-O3 -march=native`): `0.757 ms` (min `0.723 ms`)
+- C TB8 AVX2 (`-O3 -march=native`): `0.789 ms` (min `0.666 ms`)
+
+Takeaways:
+- **Compute win, not a startup win**: At `n = 4096`, OS process launch (~0.25 ms static Heme, ~0.65 ms glibc C) dominates 1-shot wall time, and short AVX2 bursts can incur turbo-frequency ramp overhead. SIMD delivers a real **1.50x–1.71x** compute speedup in pure Heme (beating C PR #33 scalar on every tested workload), and **1.06x–1.24x** even on the deterministic SSE2 fallback via 64-column register tiling.
+- **Remaining Heme-vs-C gap (`85.7 us` vs `48.0 us` on `bench_4096`)**: Caused by per-element bounds checks on `peq[row_bases[...] + blk]` inside Heme's inner loop; eliminating those requires general compiler BCE/range-analysis improvements, not SIMD hacks.
+
+## 6. Future Backend Lowering Plan
 
 ### WASM backend (`src/compiler.rs`)
 - Stage 1 (bootstrap correctness): scalarize `i64x4` into 4 `i64` locals/stack slots (zero WASM feature requirement, passes `wasmi` immediately).

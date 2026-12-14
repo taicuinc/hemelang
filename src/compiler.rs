@@ -176,6 +176,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
 pub enum Type {
     I32,
     I64,
+    I64x4,
     Bool,
     Str,
     Array(Box<Type>, usize),
@@ -201,6 +202,7 @@ impl Type {
         match text {
             "i32" => Ok(Type::I32),
             "i64" => Ok(Type::I64),
+            "i64x4" => Ok(Type::I64x4),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "unit" => Ok(Type::Unit),
@@ -231,6 +233,7 @@ impl Type {
         match self {
             Type::I32 => "i32",
             Type::I64 => "i64",
+            Type::I64x4 => "i64x4",
             Type::Bool => "bool",
             Type::Str => "str",
             Type::Array(_, _) => "array",
@@ -916,7 +919,7 @@ fn types_compatible(expected: &Type, actual: &Type) -> bool {
             }
         }
     }
-    if matches!(expected, Type::I32 | Type::I64 | Type::Bool | Type::Unit | Type::Str) {
+    if matches!(expected, Type::I32 | Type::I64 | Type::I64x4 | Type::Bool | Type::Unit | Type::Str) {
         if let Type::Borrow { elem, .. } = actual {
             return **elem == *expected;
         }
@@ -1526,7 +1529,21 @@ impl<'a> TypeChecker<'a> {
                 let lp = peel_borrow(&lt);
                 let rp = peel_borrow(&rt);
                 match op.as_str() {
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
+                    "+" | "-" | "&" | "|" | "^" => {
+                        if lp == rp && matches!(lp, Type::I32 | Type::I64 | Type::I64x4) { Ok(lp.clone()) } else {
+                            err(format!("type error in {}: arithmetic requires matching i32, i64, or i64x4 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        }
+                    }
+                    "<<" | ">>" | ">>>" => {
+                        if (lp == rp && matches!(lp, Type::I32 | Type::I64 | Type::I64x4))
+                            || (*lp == Type::I64x4 && *rp == Type::I64)
+                        {
+                            Ok(lp.clone())
+                        } else {
+                            err(format!("type error in {}: shift requires matching i32, i64, or i64x4 operands (or i64x4 with i64 shift), got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        }
+                    }
+                    "*" | "/" | "%" => {
                         if lp == rp && matches!(lp, Type::I32 | Type::I64) { Ok(lp.clone()) } else {
                             err(format!("type error in {}: arithmetic requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
                         }
@@ -1847,6 +1864,143 @@ impl<'a> TypeChecker<'a> {
             let array_type = self.check_expr(&args[0], env, borrows, f)?;
             if array_element_type(&array_type).is_none() && *peel_borrow(&array_type) != Type::Str {
                 return err(format!("type error in {}: len expects an array, slice, or string, got {}", f.name, array_type.as_str()));
+            }
+            return Ok(Type::I32);
+        }
+        if name == "i64x4_splat" {
+            if args.len() != 1 {
+                return err(format!("type error in {}: i64x4_splat expects 1 i64 argument", f.name));
+            }
+            let actual = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&actual) != Type::I64 {
+                return err(format!("type error in {}: i64x4_splat expects i64, got {}", f.name, actual.as_str()));
+            }
+            return Ok(Type::I64x4);
+        }
+        if name == "i64x4_new" {
+            if args.len() != 4 {
+                return err(format!("type error in {}: i64x4_new expects 4 i64 arguments", f.name));
+            }
+            for (index, arg) in args.iter().enumerate() {
+                let actual = self.check_expr(arg, env, borrows, f)?;
+                if *peel_borrow(&actual) != Type::I64 {
+                    return err(format!("type error in {}: i64x4_new argument {} must be i64, got {}", f.name, index + 1, actual.as_str()));
+                }
+            }
+            return Ok(Type::I64x4);
+        }
+        if name == "i64x4_load" {
+            if args.len() != 2 {
+                return err(format!("type error in {}: i64x4_load expects array and i32 index arguments", f.name));
+            }
+            let arr_type = self.check_expr(&args[0], env, borrows, f)?;
+            let Some(elem) = array_element_type(&arr_type) else {
+                return err(format!("type error in {}: i64x4_load first argument must be an i64 array or slice, got {}", f.name, arr_type.as_str()));
+            };
+            if elem != Type::I64 {
+                return err(format!("type error in {}: i64x4_load requires [i64] elements, got {}", f.name, elem.as_str()));
+            }
+            let idx_type = self.check_expr(&args[1], env, borrows, f)?;
+            if *peel_borrow(&idx_type) != Type::I32 {
+                return err(format!("type error in {}: i64x4_load index must be i32, got {}", f.name, idx_type.as_str()));
+            }
+            return Ok(Type::I64x4);
+        }
+        if name == "i64x4_store" {
+            if args.len() != 3 {
+                return err(format!("type error in {}: i64x4_store expects mutable array, i32 index, and i64x4 value arguments", f.name));
+            }
+            let arr_type = self.check_expr(&args[0], env, borrows, f)?;
+            let writable = match &arr_type {
+                Type::MutSlice(elem) | Type::Array(elem, _) => **elem == Type::I64,
+                Type::Borrow { elem, mutable: true } => match elem.as_ref() {
+                    Type::MutSlice(inner) | Type::Array(inner, _) => **inner == Type::I64,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !writable {
+                return err(format!("type error in {}: i64x4_store first argument must be a mutable i64 array or slice, got {}", f.name, arr_type.canonical_name()));
+            }
+            let idx_type = self.check_expr(&args[1], env, borrows, f)?;
+            if *peel_borrow(&idx_type) != Type::I32 {
+                return err(format!("type error in {}: i64x4_store index must be i32, got {}", f.name, idx_type.as_str()));
+            }
+            let val_type = self.check_expr(&args[2], env, borrows, f)?;
+            if *peel_borrow(&val_type) != Type::I64x4 {
+                return err(format!("type error in {}: i64x4_store value must be i64x4, got {}", f.name, val_type.as_str()));
+            }
+            return Ok(Type::Unit);
+        }
+        if name == "i64x4_extract" {
+            if args.len() != 2 {
+                return err(format!("type error in {}: i64x4_extract expects i64x4 and constant lane index (0..3)", f.name));
+            }
+            let vec_type = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&vec_type) != Type::I64x4 {
+                return err(format!("type error in {}: i64x4_extract first argument must be i64x4, got {}", f.name, vec_type.as_str()));
+            }
+            match &args[1] {
+                Expr::IntLit(lane) if (0..=3).contains(lane) => {}
+                _ => return err(format!("type error in {}: i64x4_extract lane index must be an integer literal in 0..=3", f.name)),
+            }
+            return Ok(Type::I64);
+        }
+        if name == "i64x4_replace" {
+            if args.len() != 3 {
+                return err(format!("type error in {}: i64x4_replace expects i64x4, constant lane index (0..3), and i64 value", f.name));
+            }
+            let vec_type = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&vec_type) != Type::I64x4 {
+                return err(format!("type error in {}: i64x4_replace first argument must be i64x4, got {}", f.name, vec_type.as_str()));
+            }
+            match &args[1] {
+                Expr::IntLit(lane) if (0..=3).contains(lane) => {}
+                _ => return err(format!("type error in {}: i64x4_replace lane index must be an integer literal in 0..=3", f.name)),
+            }
+            let val_type = self.check_expr(&args[2], env, borrows, f)?;
+            if *peel_borrow(&val_type) != Type::I64 {
+                return err(format!("type error in {}: i64x4_replace value must be i64, got {}", f.name, val_type.as_str()));
+            }
+            return Ok(Type::I64x4);
+        }
+        if name == "i64x4_shuffle" {
+            if args.len() != 6 {
+                return err(format!("type error in {}: i64x4_shuffle expects 2 i64x4 vectors and 4 constant lane indices (0..7)", f.name));
+            }
+            for i in 0..2 {
+                let vec_type = self.check_expr(&args[i], env, borrows, f)?;
+                if *peel_borrow(&vec_type) != Type::I64x4 {
+                    return err(format!("type error in {}: i64x4_shuffle argument {} must be i64x4, got {}", f.name, i + 1, vec_type.as_str()));
+                }
+            }
+            for i in 2..6 {
+                match &args[i] {
+                    Expr::IntLit(lane) if (0..=7).contains(lane) => {}
+                    _ => return err(format!("type error in {}: i64x4_shuffle lane {} must be an integer literal in 0..=7", f.name, i - 1)),
+                }
+            }
+            return Ok(Type::I64x4);
+        }
+        if name == "i64x4_select" {
+            if args.len() != 3 {
+                return err(format!("type error in {}: i64x4_select expects mask, a, and b i64x4 arguments", f.name));
+            }
+            for (index, arg) in args.iter().enumerate() {
+                let actual = self.check_expr(arg, env, borrows, f)?;
+                if *peel_borrow(&actual) != Type::I64x4 {
+                    return err(format!("type error in {}: i64x4_select argument {} must be i64x4, got {}", f.name, index + 1, actual.as_str()));
+                }
+            }
+            return Ok(Type::I64x4);
+        }
+        if name == "i64x4_signmask" {
+            if args.len() != 1 {
+                return err(format!("type error in {}: i64x4_signmask expects 1 i64x4 argument", f.name));
+            }
+            let actual = self.check_expr(&args[0], env, borrows, f)?;
+            if *peel_borrow(&actual) != Type::I64x4 {
+                return err(format!("type error in {}: i64x4_signmask expects i64x4, got {}", f.name, actual.as_str()));
             }
             return Ok(Type::I32);
         }
@@ -3588,7 +3742,61 @@ fn wasm_type_entry(params: &[Type], result: Type) -> Vec<u8> {
     entry
 }
 
+pub fn type_contains_simd(typ: &Type) -> bool {
+    match typ {
+        Type::I64x4 => true,
+        Type::Array(inner, _) | Type::Slice(inner) | Type::MutSlice(inner) | Type::Borrow { elem: inner, .. } => {
+            type_contains_simd(inner)
+        }
+        Type::Tuple(items) => items.iter().any(type_contains_simd),
+        Type::Record(fields) => fields.iter().any(|(_, t)| type_contains_simd(t)),
+        _ => false,
+    }
+}
+
+pub fn module_uses_simd(module: &ModuleAst) -> bool {
+    fn expr_uses_simd(expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(name, args) => {
+                name.starts_with("i64x4_") || args.iter().any(expr_uses_simd)
+            }
+            Expr::Unary(_, inner) | Expr::Borrow { target: inner, .. } | Expr::Field(inner, _) | Expr::TupleIndex(inner, _) => {
+                expr_uses_simd(inner)
+            }
+            Expr::Binary(_, l, r) | Expr::Index(l, r) => expr_uses_simd(l) || expr_uses_simd(r),
+            Expr::If(c, t, e) => expr_uses_simd(c) || block_uses_simd(t) || block_uses_simd(e),
+            Expr::ArrayLit(items) => items.iter().any(expr_uses_simd),
+            Expr::RecordLit(fields) => fields.iter().any(|(_, v)| expr_uses_simd(v)),
+            Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|e| expr_uses_simd(e)),
+            Expr::Match(s, arms) => expr_uses_simd(s) || arms.iter().any(|a| block_uses_simd(&a.body)),
+            _ => false,
+        }
+    }
+    fn block_uses_simd(block: &Block) -> bool {
+        for stmt in block {
+            let hit = match stmt {
+                Stmt::Let { typ, expr, .. } => typ.as_ref().is_some_and(type_contains_simd) || expr_uses_simd(expr),
+                Stmt::Assign { expr, .. } => expr_uses_simd(expr),
+                Stmt::IndexAssign { array, index, expr } => expr_uses_simd(array) || expr_uses_simd(index) || expr_uses_simd(expr),
+                Stmt::ExprStmt(e) | Stmt::FinalExpr(e) | Stmt::Return(e) => expr_uses_simd(e),
+                Stmt::While { cond, body } => expr_uses_simd(cond) || block_uses_simd(body),
+                Stmt::Break | Stmt::Continue => false,
+            };
+            if hit { return true; }
+        }
+        false
+    }
+    module.functions.iter().any(|f| {
+        f.params.iter().any(|p| type_contains_simd(&p.typ))
+            || type_contains_simd(&f.return_type)
+            || block_uses_simd(&f.body)
+    })
+}
+
 pub fn compile_wasm(module: &ModuleAst) -> Result<Vec<u8>> {
+    if module_uses_simd(module) {
+        return err("wasm backend does not yet support i64x4 SIMD; use the LLVM backend");
+    }
     let mut import_specs: Vec<(&str, Vec<Type>, Type)> = Vec::new();
     if module_uses_function(module, "print") {
         import_specs.push(("print", vec![Type::Str], Type::Unit));

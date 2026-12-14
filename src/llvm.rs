@@ -15,6 +15,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
     match peel_borrow(typ) {
         Type::I32 => Ok("i32"),
         Type::I64 => Ok("i64"),
+        Type::I64x4 => Ok("<4 x i64>"),
         Type::Bool => Ok("i1"),
         Type::Str
         | Type::Array(_, _)
@@ -34,6 +35,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
 fn zero_value(typ: &Type) -> Result<&'static str> {
     match peel_borrow(typ) {
         Type::I32 | Type::I64 => Ok("0"),
+        Type::I64x4 => Ok("zeroinitializer"),
         Type::Bool => Ok("false"),
         Type::Str
         | Type::Array(_, _)
@@ -51,9 +53,9 @@ fn zero_value(typ: &Type) -> Result<&'static str> {
 
 fn signedness(typ: &Type) -> Result<()> {
     match typ {
-        Type::I32 | Type::I64 => Ok(()),
+        Type::I32 | Type::I64 | Type::I64x4 => Ok(()),
         other => err(format!(
-            "llvm arithmetic requires integers, got {}",
+            "llvm arithmetic requires integers or i64x4, got {}",
             other.as_str()
         )),
     }
@@ -80,6 +82,7 @@ fn array_conversion_compatible(from: &Type, to: &Type) -> bool {
 fn element_stride(typ: &Type) -> Result<u64> {
     match peel_borrow(typ) {
         Type::I32 | Type::Bool => Ok(4),
+        Type::I64x4 => Ok(32),
         Type::I64
         | Type::Str
         | Type::Array(_, _)
@@ -288,6 +291,26 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "i64" {
                     return Ok(Type::I64);
                 }
+                if matches!(
+                    name.as_str(),
+                    "i64x4_splat"
+                        | "i64x4_new"
+                        | "i64x4_load"
+                        | "i64x4_replace"
+                        | "i64x4_shuffle"
+                        | "i64x4_select"
+                ) {
+                    return Ok(Type::I64x4);
+                }
+                if name == "i64x4_extract" {
+                    return Ok(Type::I64);
+                }
+                if name == "i64x4_signmask" {
+                    return Ok(Type::I32);
+                }
+                if name == "i64x4_store" {
+                    return Ok(Type::Unit);
+                }
                 if name == "len" || name == "arg_count" {
                     return Ok(Type::I32);
                 }
@@ -468,6 +491,52 @@ impl<'m> FunctionCompiler<'m> {
         )
     }
 
+    fn compile_array_range_bounds_check(
+        &mut self,
+        array: &str,
+        index: &str,
+        width: u64,
+    ) -> Result<String> {
+        let lenptr = self.fresh_temp();
+        let len = self.fresh_temp();
+        let wide = self.fresh_temp();
+        let end = self.fresh_temp();
+        let nonnegative = self.fresh_temp();
+        let inrange = self.fresh_temp();
+        let validindex = self.fresh_temp();
+        let valid_label = self.fresh_label("array.range.valid");
+        let invalid_label = self.fresh_label("array.range.invalid");
+        self.emit(format!("{lenptr} = bitcast i8* {array} to i64*"));
+        self.emit(format!("{len} = load i64, i64* {lenptr}"));
+        self.emit(format!("{wide} = sext i32 {index} to i64"));
+        self.emit(format!("{end} = add i64 {wide}, {width}"));
+        self.emit(format!("{nonnegative} = icmp sge i32 {index}, 0"));
+        self.emit(format!("{inrange} = icmp sle i64 {end}, {len}"));
+        self.emit(format!("{validindex} = and i1 {nonnegative}, {inrange}"));
+        self.emit(format!(
+            "br i1 {validindex}, label %{valid_label}, label %{invalid_label}"
+        ));
+        self.terminated = true;
+        self.emit_label(&invalid_label);
+        self.emit("call void @abort()");
+        self.emit("unreachable");
+        self.terminated = true;
+        self.emit_label(&valid_label);
+        Ok(wide)
+    }
+
+    fn emit_i64x4_splat(&mut self, scalar: &str) -> String {
+        let v0 = self.fresh_temp();
+        let res = self.fresh_temp();
+        self.emit(format!(
+            "{v0} = insertelement <4 x i64> undef, i64 {scalar}, i32 0"
+        ));
+        self.emit(format!(
+            "{res} = shufflevector <4 x i64> {v0}, <4 x i64> undef, <4 x i32> zeroinitializer"
+        ));
+        res
+    }
+
     fn compile_array_bounds_check(
         &mut self,
         array: &str,
@@ -532,6 +601,12 @@ impl<'m> FunctionCompiler<'m> {
                     self.emit(format!("{temp} = load i64, i64* {casted}"));
                     Ok((temp, Type::I64))
                 }
+                Type::I64x4 => {
+                    let temp = self.fresh_temp();
+                    self.emit(format!("{casted} = bitcast i8* {byteptr} to <4 x i64>*"));
+                    self.emit(format!("{temp} = load <4 x i64>, <4 x i64>* {casted}, align 8"));
+                    Ok((temp, Type::I64x4))
+                }
                 Type::Bool => {
                     let raw = self.fresh_temp();
                     let temp = self.fresh_temp();
@@ -576,6 +651,10 @@ impl<'m> FunctionCompiler<'m> {
             Type::I64 => {
                 self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
                 self.emit(format!("store i64 {value}, i64* {casted}"));
+            }
+            Type::I64x4 => {
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to <4 x i64>*"));
+                self.emit(format!("store <4 x i64> {value}, <4 x i64>* {casted}, align 8"));
             }
             Type::Bool => {
                 let wide = self.fresh_temp();
@@ -807,7 +886,15 @@ impl<'m> FunctionCompiler<'m> {
                     }
                     return Ok((temp, Type::Bool));
                 }
-                let rhs = self.compile_conversion(rhs, &lhs.1)?;
+                let rhs = if lhs.1 == Type::I64x4
+                    && rhs.1 == Type::I64
+                    && matches!(op.as_str(), "<<" | ">>" | ">>>")
+                {
+                    let splatted = self.emit_i64x4_splat(&rhs.0);
+                    (splatted, Type::I64x4)
+                } else {
+                    self.compile_conversion(rhs, &lhs.1)?
+                };
                 let temp = self.fresh_temp();
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
@@ -828,9 +915,16 @@ impl<'m> FunctionCompiler<'m> {
                         };
                         let llvm = llvm_type(&lhs.1)?;
                         let rhs_operand = if matches!(op.as_str(), "<<" | ">>" | ">>>") {
-                            let mask = if lhs.1 == Type::I64 { 63 } else { 31 };
                             let masked = self.fresh_temp();
-                            self.emit(format!("{masked} = and {llvm} {}, {mask}", rhs.0));
+                            if lhs.1 == Type::I64x4 {
+                                self.emit(format!(
+                                    "{masked} = and <4 x i64> {}, <i64 63, i64 63, i64 63, i64 63>",
+                                    rhs.0
+                                ));
+                            } else {
+                                let mask = if lhs.1 == Type::I64 { 63 } else { 31 };
+                                self.emit(format!("{masked} = and {llvm} {}, {mask}", rhs.0));
+                            }
                             masked
                         } else {
                             rhs.0
@@ -873,6 +967,121 @@ impl<'m> FunctionCompiler<'m> {
                     );
                 }
                 match name.as_str() {
+                    "i64x4_splat" => {
+                        let val = self.compile_expr(&args[0])?;
+                        let res = self.emit_i64x4_splat(&val.0);
+                        return Ok((res, Type::I64x4));
+                    }
+                    "i64x4_new" => {
+                        let a0 = self.compile_expr(&args[0])?;
+                        let a1 = self.compile_expr(&args[1])?;
+                        let a2 = self.compile_expr(&args[2])?;
+                        let a3 = self.compile_expr(&args[3])?;
+                        let t0 = self.fresh_temp();
+                        let t1 = self.fresh_temp();
+                        let t2 = self.fresh_temp();
+                        let t3 = self.fresh_temp();
+                        self.emit(format!("{t0} = insertelement <4 x i64> undef, i64 {}, i32 0", a0.0));
+                        self.emit(format!("{t1} = insertelement <4 x i64> {t0}, i64 {}, i32 1", a1.0));
+                        self.emit(format!("{t2} = insertelement <4 x i64> {t1}, i64 {}, i32 2", a2.0));
+                        self.emit(format!("{t3} = insertelement <4 x i64> {t2}, i64 {}, i32 3", a3.0));
+                        return Ok((t3, Type::I64x4));
+                    }
+                    "i64x4_load" => {
+                        let arr = self.compile_expr(&args[0])?;
+                        let idx = self.compile_expr(&args[1])?;
+                        let wide = self.compile_array_range_bounds_check(&arr.0, &idx.0, 4)?;
+                        let scaled = self.fresh_temp();
+                        let offset = self.fresh_temp();
+                        let byteptr = self.fresh_temp();
+                        let casted = self.fresh_temp();
+                        let res = self.fresh_temp();
+                        self.emit(format!("{scaled} = mul i64 {wide}, 8"));
+                        self.emit(format!("{offset} = add i64 {scaled}, 8"));
+                        self.emit(format!("{byteptr} = getelementptr i8, i8* {}, i64 {offset}", arr.0));
+                        self.emit(format!("{casted} = bitcast i8* {byteptr} to <4 x i64>*"));
+                        self.emit(format!("{res} = load <4 x i64>, <4 x i64>* {casted}, align 8"));
+                        return Ok((res, Type::I64x4));
+                    }
+                    "i64x4_store" => {
+                        let arr = self.compile_expr(&args[0])?;
+                        let idx = self.compile_expr(&args[1])?;
+                        let val = self.compile_expr(&args[2])?;
+                        let wide = self.compile_array_range_bounds_check(&arr.0, &idx.0, 4)?;
+                        let scaled = self.fresh_temp();
+                        let offset = self.fresh_temp();
+                        let byteptr = self.fresh_temp();
+                        let casted = self.fresh_temp();
+                        self.emit(format!("{scaled} = mul i64 {wide}, 8"));
+                        self.emit(format!("{offset} = add i64 {scaled}, 8"));
+                        self.emit(format!("{byteptr} = getelementptr i8, i8* {}, i64 {offset}", arr.0));
+                        self.emit(format!("{casted} = bitcast i8* {byteptr} to <4 x i64>*"));
+                        self.emit(format!("store <4 x i64> {}, <4 x i64>* {casted}, align 8", val.0));
+                        return Ok(("void".to_string(), Type::Unit));
+                    }
+                    "i64x4_extract" => {
+                        let vec = self.compile_expr(&args[0])?;
+                        let Expr::IntLit(lane) = args[1] else {
+                            return err("i64x4_extract lane must be a constant integer in 0..=3");
+                        };
+                        let res = self.fresh_temp();
+                        self.emit(format!("{res} = extractelement <4 x i64> {}, i32 {lane}", vec.0));
+                        return Ok((res, Type::I64));
+                    }
+                    "i64x4_replace" => {
+                        let vec = self.compile_expr(&args[0])?;
+                        let Expr::IntLit(lane) = args[1] else {
+                            return err("i64x4_replace lane must be a constant integer in 0..=3");
+                        };
+                        let val = self.compile_expr(&args[2])?;
+                        let res = self.fresh_temp();
+                        self.emit(format!("{res} = insertelement <4 x i64> {}, i64 {}, i32 {lane}", vec.0, val.0));
+                        return Ok((res, Type::I64x4));
+                    }
+                    "i64x4_shuffle" => {
+                        let a = self.compile_expr(&args[0])?;
+                        let b = self.compile_expr(&args[1])?;
+                        let mut lanes = [0i32; 4];
+                        for i in 0..4 {
+                            let Expr::IntLit(lane) = args[i + 2] else {
+                                return err("i64x4_shuffle lanes must be constant integers in 0..=7");
+                            };
+                            lanes[i] = lane;
+                        }
+                        let res = self.fresh_temp();
+                        self.emit(format!(
+                            "{res} = shufflevector <4 x i64> {}, <4 x i64> {}, <4 x i32> <i32 {}, i32 {}, i32 {}, i32 {}>",
+                            a.0, b.0, lanes[0], lanes[1], lanes[2], lanes[3]
+                        ));
+                        return Ok((res, Type::I64x4));
+                    }
+                    "i64x4_select" => {
+                        let mask = self.compile_expr(&args[0])?;
+                        let a = self.compile_expr(&args[1])?;
+                        let b = self.compile_expr(&args[2])?;
+                        let not_mask = self.fresh_temp();
+                        let t1 = self.fresh_temp();
+                        let t2 = self.fresh_temp();
+                        let res = self.fresh_temp();
+                        self.emit(format!(
+                            "{not_mask} = xor <4 x i64> {}, <i64 -1, i64 -1, i64 -1, i64 -1>",
+                            mask.0
+                        ));
+                        self.emit(format!("{t1} = and <4 x i64> {}, {}", mask.0, a.0));
+                        self.emit(format!("{t2} = and <4 x i64> {not_mask}, {}", b.0));
+                        self.emit(format!("{res} = or <4 x i64> {t1}, {t2}"));
+                        return Ok((res, Type::I64x4));
+                    }
+                    "i64x4_signmask" => {
+                        let vec = self.compile_expr(&args[0])?;
+                        let cmp = self.fresh_temp();
+                        let bits = self.fresh_temp();
+                        let res = self.fresh_temp();
+                        self.emit(format!("{cmp} = icmp slt <4 x i64> {}, zeroinitializer", vec.0));
+                        self.emit(format!("{bits} = bitcast <4 x i1> {cmp} to i4"));
+                        self.emit(format!("{res} = zext i4 {bits} to i32"));
+                        return Ok((res, Type::I32));
+                    }
                     "tuple" => {
                         let tuple = self.compile_composite_allocation(args.len())?;
                         let mut types = Vec::new();
@@ -3135,12 +3344,24 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
 }
 
 pub fn write_llvm_executable(module: &ModuleAst, output: &Path) -> Result<()> {
+    write_llvm_executable_with_cpu(module, output, None)
+}
+
+pub fn write_llvm_executable_with_cpu(
+    module: &ModuleAst,
+    output: &Path,
+    cpu: Option<&str>,
+) -> Result<()> {
     let ir = compile_llvm_ir(module)?;
     let ir_path = output.with_extension("ll");
     fs::write(&ir_path, ir)
         .map_err(|e| CompileError(format!("failed to write {}: {e}", ir_path.display())))?;
-    let status = Command::new("clang")
-        .arg("-O3")
+    let mut cmd = Command::new("clang");
+    cmd.arg("-O3");
+    if let Some(target_cpu) = cpu {
+        cmd.arg(format!("-march={target_cpu}"));
+    }
+    let status = cmd
         .arg("-nostdlib")
         .arg("-static")
         .arg("-Wl,-z,noseparate-code")

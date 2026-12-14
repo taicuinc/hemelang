@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use heme::codebase;
 use heme::compiler::{self, compile_wasm, load_module, typecheck};
-use heme::llvm::{compile_llvm_ir, write_llvm_executable};
+use heme::llvm::{compile_llvm_ir, write_llvm_executable_with_cpu};
 use heme::native::write_native_executable;
 
 fn usage() {
@@ -14,7 +14,7 @@ fn usage() {
     eprintln!("  heme check <input.heme>");
     eprintln!("  heme compile <input.heme> [-o output.wasm]");
     eprintln!("  heme native <input.heme> [-o output]");
-    eprintln!("  heme llvm <input.heme> [-o output]");
+    eprintln!("  heme llvm <input.heme> [--cpu native] [-o output]");
     eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
     eprintln!("  heme ingest <input.heme> [--db .heme/codebase.db]");
     eprintln!("  heme worktree create <name> [--parent main] [--db .heme/codebase.db]");
@@ -79,7 +79,8 @@ fn run() -> Result<(), String> {
         "llvm" => {
             let module = parse_checked(input)?;
             let out = output_arg(&args, PathBuf::from(input).with_extension(""));
-            write_llvm_executable(&module, &out).map_err(|e| e.to_string())?;
+            let cpu = args.iter().position(|a| a == "--cpu").and_then(|i| args.get(i + 1)).map(String::as_str);
+            write_llvm_executable_with_cpu(&module, &out, cpu).map_err(|e| e.to_string())?;
             let size = fs::metadata(&out).map_err(|e| e.to_string())?.len();
             println!("wrote {} ({size} bytes)", out.display());
         }
