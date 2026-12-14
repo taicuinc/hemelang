@@ -658,7 +658,7 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
 }
 
 fn infer_binary(op: str, left: TypeNode, right: TypeNode, ctx: CheckCtx) -> InferResult {
-  if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+  if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
     if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1) {
       InferResult::Inferred(left)
     } else {

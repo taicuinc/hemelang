@@ -1,6 +1,8 @@
-# Exact banded multiword bit-parallel Myers Levenshtein edit distance
+# Exact dynamic-band multiword bit-parallel Myers Levenshtein edit distance
 # over the same deterministic 4096-byte inputs as levenshtein_argv.
-# Uses 64-bit Myers bit-vectors with Ukkonen exponential band doubling.
+# Uses 64-bit Myers bit-vectors with compact alphabet-indexed peq,
+# a 4 KiB bigram lower bound for initial Ukkonen threshold k, and
+# Edlib-style online k tightening + dynamic first/last block shrinking.
 
 fn parse_i32(s: str) -> i32 {
   let mut i = 0;
@@ -18,63 +20,123 @@ fn levenshtein_myers(a: str, b: str, n: i32) -> i32 {
   } else {
     0
   };
-  let num_blocks = (n + 63) >> 6;
-  let mut peq = array(256 * num_blocks, i64(0));
+  let mut start = 0;
+  while start < n && a[start] == b[start] {
+    start = start + 1;
+  }
+  let mut end = n;
+  while end > start && a[end - 1] == b[end - 1] {
+    end = end - 1;
+  }
+  let m = end - start;
+  if m <= 0 {
+    return 0;
+  } else {
+    0
+  };
+
+  let num_blocks = (m + 63) >> 6;
+  let last_blk_id = num_blocks - 1;
   let zero64 = i64(0);
   let one64 = i64(1);
   let all_ones = i64(-1);
   let shift63 = i64(63);
 
-  let mut i = 0;
-  while i < n {
-    let idx = a[i] * num_blocks + (i >> 6);
-    peq[idx] = peq[idx] | (one64 << i64(i & 63));
-    i = i + 1;
+  let mut cmap = array(256, 0);
+  let mut next_base = num_blocks;
+  let mut k = 64;
+  if m > 256 {
+    let mut qcnt = array(1024, 0);
+    let mut pa = a[start];
+    let mut pb = b[start];
+    cmap[pa] = next_base;
+    next_base = next_base + num_blocks;
+    let mut qi = start + 1;
+    while qi < end {
+      let ca = a[qi];
+      let cb = b[qi];
+      if cmap[ca] == 0 {
+        cmap[ca] = next_base;
+        next_base = next_base + num_blocks;
+      } else { };
+      let ha = ((pa << 5) + ca) & 1023;
+      let hb = ((pb << 5) + cb) & 1023;
+      qcnt[ha] = qcnt[ha] + 1;
+      qcnt[hb] = qcnt[hb] - 1;
+      pa = ca;
+      pb = cb;
+      qi = qi + 1;
+    }
+    let mut l1 = 0;
+    let mut qt = 0;
+    while qt < 1024 {
+      let v = qcnt[qt];
+      l1 = l1 + (if v < 0 { 0 - v } else { v });
+      qt = qt + 1;
+    }
+    let lb = (l1 + 3) >> 2;
+    let est = ((lb + (lb >> 3) + 63) >> 6) << 6;
+    if est > k { k = est; } else { };
+  } else {
+    let mut qi = start;
+    while qi < end {
+      let ca = a[qi];
+      if cmap[ca] == 0 {
+        cmap[ca] = next_base;
+        next_base = next_base + num_blocks;
+      } else { };
+      qi = qi + 1;
+    }
+  };
+  if k > m { k = m; } else { };
+
+  let mut peq = array(next_base, zero64);
+  let mut blk_i = 0;
+  let mut pos = start;
+  while blk_i < num_blocks {
+    let blk_end = if pos + 64 < end { pos + 64 } else { end };
+    let mut bit = one64;
+    while pos < blk_end {
+      let idx = cmap[a[pos]] + blk_i;
+      peq[idx] = peq[idx] | bit;
+      bit = bit + bit;
+      pos = pos + 1;
+    }
+    blk_i = blk_i + 1;
   }
 
-  let last_rem = n - ((num_blocks - 1) << 6);
-  let last_bit = one64 << i64(last_rem - 1);
+  let last_rem = m - (last_blk_id << 6);
+  let last_shift = i64(last_rem - 1);
   let mut vp = array(num_blocks, all_ones);
   let mut vn = array(num_blocks, zero64);
+  let mut score = array(num_blocks, 0);
 
-  let mut k = 64;
-  let mut result = n;
+  let mut result = m;
   let mut done = false;
   while !done {
-    let h = if k >= n { n } else { k >> 1 };
+    let h = if k >= m { m } else { k >> 1 };
+    let mut first_blk = 0;
+    let mut last_blk = if (h >> 6) >= num_blocks { last_blk_id } else { h >> 6 };
     let mut r = 0;
-    while r < num_blocks {
+    while r <= last_blk {
       vp[r] = all_ones;
       vn[r] = zero64;
+      score[r] = if r == last_blk_id { m } else { (r + 1) << 6 };
       r = r + 1;
     }
 
-    let mut prev_last = if (h >> 6) >= num_blocks { num_blocks - 1 } else { h >> 6 };
-    let mut last_score = if prev_last == num_blocks - 1 {
-      n
-    } else {
-      (prev_last + 1) << 6
-    };
-
+    let mut k_cur = k;
+    let mut aborted = false;
     let mut j = 1;
-    while j <= n {
-      let first_blk = if j - 1 > h { (j - 1 - h) >> 6 } else { 0 };
-      let raw_last = (j + h) >> 6;
-      let last_blk = if raw_last >= num_blocks { num_blocks - 1 } else { raw_last };
-      while prev_last < last_blk {
-        prev_last = prev_last + 1;
-        let height = if prev_last == num_blocks - 1 { last_rem } else { 64 };
-        last_score = last_score + height;
-      }
-
-      let base = b[j - 1] * num_blocks;
+    while j <= m {
+      let base = cmap[b[start + j - 1]];
       let mut hp_in = one64;
       let mut hn_in = zero64;
-      let mut last_hp = zero64;
-      let mut last_hn = zero64;
+      let end_full_excl = if last_blk == last_blk_id { last_blk } else { last_blk + 1 };
       let mut blk = first_blk;
-      while blk <= last_blk {
-        let eq = peq[base + blk];
+      let mut pidx = base + first_blk;
+      while blk < end_full_excl {
+        let eq = peq[pidx];
         let vpb = vp[blk];
         let vnb = vn[blk];
         let eq_or_hn = eq | hn_in;
@@ -82,41 +144,108 @@ fn levenshtein_myers(a: str, b: str, n: i32) -> i32 {
         let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
         let hp = vnb | ((d0 | vpb) ^ all_ones);
         let hn = vpb & d0;
-        last_hp = hp;
-        last_hn = hn;
-        let hp_out = (hp >> shift63) & one64;
-        let hn_out = (hn >> shift63) & one64;
-        let hp_shift = (hp << one64) | hp_in;
-        let hn_shift = (hn << one64) | hn_in;
+        let hp_out = hp >>> shift63;
+        let hn_out = hn >>> shift63;
+        let hp_shift = (hp + hp) | hp_in;
+        let hn_shift = (hn + hn) | hn_in;
         vp[blk] = hn_shift | ((xv | hp_shift) ^ all_ones);
         vn[blk] = hp_shift & xv;
+        score[blk] = score[blk] + i32(hp_out - hn_out);
         hp_in = hp_out;
         hn_in = hn_out;
         blk = blk + 1;
+        pidx = pidx + 1;
+      }
+      if last_blk == last_blk_id {
+        let eq = peq[pidx];
+        let vpb = vp[last_blk];
+        let vnb = vn[last_blk];
+        let eq_or_hn = eq | hn_in;
+        let xv = eq | vnb;
+        let d0 = (((eq_or_hn & vpb) + vpb) ^ vpb) | eq_or_hn | vnb;
+        let hp = vnb | ((d0 | vpb) ^ all_ones);
+        let hn = vpb & d0;
+        let hp_shift = (hp + hp) | hp_in;
+        let hn_shift = (hn + hn) | hn_in;
+        vp[last_blk] = hn_shift | ((xv | hp_shift) ^ all_ones);
+        vn[last_blk] = hp_shift & xv;
+        score[last_blk] = score[last_blk] + i32(((hp >>> last_shift) & one64) - ((hn >>> last_shift) & one64));
+      } else { };
+
+      let rem_c = m - j;
+      if rem_c < k_cur {
+        let r_end_last = if last_blk == last_blk_id { m } else { (last_blk + 1) << 6 };
+        let rem_r = m - r_end_last;
+        let ub = score[last_blk] + (if rem_c > rem_r { rem_c } else { rem_r });
+        if ub < k_cur { k_cur = ub; } else { };
+      } else { };
+
+      let mut shrunk_empty = false;
+      while last_blk >= first_blk {
+        let r_end = if last_blk == last_blk_id { m } else { (last_blk + 1) << 6 };
+        let r_start = (last_blk << 6) + 1;
+        let min_f = if r_start > j {
+          score[last_blk] - r_end + (r_start << 1) - j
+        } else {
+          score[last_blk] - r_end + j
+        };
+        if min_f > k_cur {
+          if last_blk == first_blk {
+            shrunk_empty = true;
+            break;
+          } else {
+            last_blk = last_blk - 1;
+          };
+        } else {
+          break;
+        };
+      }
+      if shrunk_empty {
+        aborted = true;
+        break;
+      } else { };
+
+      while first_blk <= last_blk {
+        let r_end = if first_blk == last_blk_id { m } else { (first_blk + 1) << 6 };
+        if r_end <= j && score[first_blk] - r_end + j > k_cur {
+          first_blk = first_blk + 1;
+        } else {
+          break;
+        };
       }
 
-      last_score = if last_blk == num_blocks - 1 {
-        if (last_hp & last_bit) != zero64 {
-          last_score + 1
-        } else {
-          if (last_hn & last_bit) != zero64 {
-            last_score - 1
-          } else {
-            last_score
-          }
-        }
-      } else {
-        last_score + i32(hp_in) - i32(hn_in)
-      };
+      if first_blk > last_blk {
+        aborted = true;
+        break;
+      } else { };
+
+      if last_blk < last_blk_id {
+        let r_end = (last_blk + 1) << 6;
+        let diff = if r_end > j { r_end - j } else { j - r_end };
+        if score[last_blk] + diff <= k_cur {
+          last_blk = last_blk + 1;
+          vp[last_blk] = all_ones;
+          vn[last_blk] = zero64;
+          let ht = if last_blk == last_blk_id { last_rem } else { 64 };
+          score[last_blk] = score[last_blk - 1] + ht;
+        } else { };
+      } else { };
+
       j = j + 1;
     }
 
-    if last_score <= k || k >= n {
-      result = last_score;
+    if !aborted && last_blk == last_blk_id && score[last_blk_id] <= k_cur {
+      result = score[last_blk_id];
       done = true;
     } else {
-      k = k << 1;
-    }
+      if k >= m {
+        result = score[last_blk_id];
+        done = true;
+      } else {
+        k = k << 1;
+        if k > m { k = m; } else { };
+      }
+    };
   }
   result
 }

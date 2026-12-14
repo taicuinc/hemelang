@@ -170,7 +170,53 @@ fn levenshtein_myers_matches_classical_dp_exhaustively() {
         cases.push((a, b, n, exp));
     }
 
-    // Build Heme harness running all 120 small/edge/random cases and returning 0 on exact match,
+    // 2b. Adversarial cases exercising m > 256 (q=2 heuristic path), maximal diagonal shift,
+    // prefix/suffix trimming, exact k boundaries, and loose-bound binary alphabet.
+    for &(n, shift) in &[(64usize, 32usize), (65, 33), (128, 64), (129, 65), (300, 1), (300, 64), (300, 150)] {
+        let a = make_ascii_string(&mut rng, n, 26);
+        let tail = make_ascii_string(&mut rng, shift, 26);
+        let b = format!("{}{}", &a[shift..], tail);
+        let exp = classical_dp(a.as_bytes(), b.as_bytes(), n);
+        cases.push((a.clone(), b.clone(), n, exp));
+        cases.push((b, a, n, exp));
+    }
+    // Identical and shared-prefix/suffix strings with n = 350
+    {
+        let n = 350usize;
+        let a = make_ascii_string(&mut rng, n, 26);
+        cases.push((a.clone(), a.clone(), n, 0));
+        let mut b_bytes = a.as_bytes().to_vec();
+        for pos in [100usize, 150, 200, 220, 250] {
+            b_bytes[pos] = if b_bytes[pos] == b'a' { b'b' } else { b'a' };
+        }
+        let b = String::from_utf8(b_bytes).unwrap();
+        let exp = classical_dp(a.as_bytes(), b.as_bytes(), n);
+        cases.push((a, b, n, exp));
+    }
+    // Loose q=2 bound (binary alphabet, n = 360) and disjoint (d == n)
+    for &(n, alpha, edits) in &[(360usize, 2usize, 180usize), (360, 2, 40), (320, 26, 320)] {
+        let a = make_ascii_string(&mut rng, n, alpha);
+        let mut b_bytes = a.as_bytes().to_vec();
+        for _ in 0..edits {
+            let op = rng.range(3);
+            let pos = rng.range(n);
+            let ch = b'a' + (rng.range(alpha) as u8);
+            if op == 0 {
+                b_bytes[pos] = ch;
+            } else if op == 1 {
+                b_bytes.remove(pos);
+                b_bytes.push(ch);
+            } else {
+                b_bytes.insert(pos, ch);
+                b_bytes.pop();
+            }
+        }
+        let b = String::from_utf8(b_bytes).unwrap();
+        let exp = classical_dp(a.as_bytes(), b.as_bytes(), n);
+        cases.push((a, b, n, exp));
+    }
+
+    // Build Heme harness running all edge/random/adversarial cases and returning 0 on exact match,
     // or (case_index + 1) on the first mismatch.
     let mut harness = String::new();
     harness.push_str(&myers_fn);
