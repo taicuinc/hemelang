@@ -240,3 +240,63 @@ fn direct_native_exit42_preserves_minimal_binary_size() {
         "exit42 direct-native static ELF must stay 283 bytes (zero unused syscall/vDSO bloat)"
     );
 }
+
+#[test]
+fn vdso_clock_and_syscalls_work_alongside_par_map_worker_pool() {
+    let source = r#"
+fn work(x: i32) -> i32 {
+    let mut tmp = array(4, x);
+    tmp[0] + tmp[1] + tmp[2] + tmp[3]
+}
+
+fn main() -> i32 with clock, fs {
+    # First epoch spawns the LLVM worker pool (clone/futex/arch_prctl + TLS slabs)
+    # BEFORE lazy vDSO clock resolution has ever run.
+    let first = par_map i in 0..256 {
+        work(i)
+    };
+    if first[10] != 40 { return 1; } else {};
+
+    # Now resolve vDSO clock_gettime lazily and run 10,000 monotonic calls.
+    let mut prev = sys_clock_gettime_ns(1);
+    if sys_is_err(prev) || prev <= 0i64 { return 2; } else {};
+    let mut k = 0;
+    while k < 10000 {
+        let now = sys_clock_gettime_ns(1);
+        if sys_is_err(now) || now < prev { return 3; } else {};
+        prev = now;
+        k = k + 1;
+    }
+
+    # Second par_map epoch + TLS-allocated syscall read_file after vDSO init.
+    let second = par_map i in 0..256 {
+        first[i] + 1
+    };
+    if second[10] != 41 { return 4; } else {};
+
+    let comm = read_file("/proc/self/comm");
+    if len(comm) == 0 { return 5; } else {};
+
+    let after = clock_monotonic_ns();
+    if after < prev { return 6; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("par_map_vdso", source, &[], false);
+    assert_eq!(code, 0);
+
+    // Effects (including clock syscalls) must remain forbidden inside pure par_map bodies.
+    let forbidden = r#"
+fn main() -> i32 with clock {
+    let bad = par_map i in 0..8 {
+        i32(sys_clock_gettime_ns(1))
+    };
+    bad[0]
+}
+"#;
+    let module = parse(forbidden).expect("parse should succeed");
+    assert!(
+        typecheck(&module).is_err(),
+        "sys_clock_gettime_ns must remain forbidden inside pure par_map body"
+    );
+}

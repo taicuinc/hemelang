@@ -4242,8 +4242,8 @@ failed:
 "#;
 
 const LLVM_SYSCALL_RUNTIME_IR: &str = r#"
-@heme_vdso_clock_gettime = internal global i8* null
-@heme_vdso_probed = internal global i32 0
+@heme_vdso_clock_gettime = internal global i8* null, align 8
+@heme_vdso_probed = internal global i32 0, align 4
 @.vdso_cg_name = private constant [21 x i8] c"__vdso_clock_gettime\00"
 
 define internal i1 @heme_rt_cstr_eq_vdso_cg(i8* %s) {
@@ -4276,16 +4276,28 @@ mismatch:
 
 define internal i8* @heme_rt_vdso_resolve_clock_gettime() noinline {
 entry:
-  %probed = load i32, i32* @heme_vdso_probed
-  %already = icmp ne i32 %probed, 0
-  br i1 %already, label %cached, label %probe
+  %probed = load atomic i32, i32* @heme_vdso_probed acquire, align 4
+  %ready = icmp eq i32 %probed, 2
+  br i1 %ready, label %cached, label %try_claim
 
 cached:
-  %fn_cached = load i8*, i8** @heme_vdso_clock_gettime
+  %fn_cached = load atomic i8*, i8** @heme_vdso_clock_gettime monotonic, align 8
   ret i8* %fn_cached
 
+try_claim:
+  %claim = cmpxchg i32* @heme_vdso_probed, i32 0, i32 1 acq_rel acquire
+  %won = extractvalue { i32, i1 } %claim, 1
+  br i1 %won, label %probe, label %contended
+
+contended:
+  %prev = extractvalue { i32, i1 } %claim, 0
+  %now_ready = icmp eq i32 %prev, 2
+  br i1 %now_ready, label %cached, label %fallback_now
+
+fallback_now:
+  ret i8* null
+
 probe:
-  store i32 1, i32* @heme_vdso_probed
   %argv = load i8**, i8*** @heme_argv
   %argv_null = icmp eq i8** %argv, null
   br i1 %argv_null, label %fail, label %walk_env
@@ -4471,10 +4483,12 @@ sym_cont:
 sym_found:
   %fn_addr = add i64 %bias, %st_val
   %fn_ptr = inttoptr i64 %fn_addr to i8*
-  store i8* %fn_ptr, i8** @heme_vdso_clock_gettime
+  store atomic i8* %fn_ptr, i8** @heme_vdso_clock_gettime monotonic, align 8
+  store atomic i32 2, i32* @heme_vdso_probed release, align 4
   ret i8* %fn_ptr
 
 fail:
+  store atomic i32 2, i32* @heme_vdso_probed release, align 4
   ret i8* null
 }
 
@@ -4482,12 +4496,12 @@ define internal i64 @heme_rt_sys_clock_gettime_ns(i32 %clock_id) {
 entry:
   %ts = alloca [2 x i64], align 8
   %tsptr = bitcast [2 x i64]* %ts to i8*
-  %probed = load i32, i32* @heme_vdso_probed
-  %already = icmp ne i32 %probed, 0
-  br i1 %already, label %load_cached, label %do_resolve
+  %probed = load atomic i32, i32* @heme_vdso_probed acquire, align 4
+  %ready = icmp eq i32 %probed, 2
+  br i1 %ready, label %load_cached, label %do_resolve
 
 load_cached:
-  %fn_fast = load i8*, i8** @heme_vdso_clock_gettime
+  %fn_fast = load atomic i8*, i8** @heme_vdso_clock_gettime monotonic, align 8
   br label %dispatch
 
 do_resolve:

@@ -42,9 +42,10 @@ This document tracks the incremental PR sequence for Heme's no-libc Linux syscal
 - Emit static `seccomp-bpf` allowlists + `PR_SET_NO_NEW_PRIVS` and Landlock rulesets derived directly from the transitive effect graph already recorded in `.heme.artifact`.
 - Static-PIE (`ET_DYN`) + guard pages for direct-native ELF hardening.
 
-## Integration Boundaries with Concurrent Work (`PR #40`: Structured Parallelism)
+## Integration Boundaries with PR #40 (Structured Parallelism — Merged)
 
-To avoid merge conflicts with concurrent LLVM runtime changes in `PR #40` (`devin/1797251601-structured-parallelism`):
-1. **Isolated Runtime IR Block:** All new syscall and vDSO LLVM helpers live in a standalone `LLVM_SYSCALL_RUNTIME_IR` constant appended after `LLVM_RUNTIME_IR`, leaving `MAIN_WRAPPER_IR`, `@heme_heap_*`, and `@heme_rt_malloc` untouched.
-2. **Zero `_start` Assembly Changes:** Lazy vDSO resolution walks `envp` and `auxv` starting from the existing `@heme_argv + @heme_argc + 1` pointers already saved by `heme_start`.
-3. **Thread-Safety Note for PR #40 Integration:** When `par_map` worker threads run concurrently with `clock_*`, `@heme_vdso_probed` and `@heme_vdso_clock_gettime` should either be initialized once on the main thread before spawning workers (recommended: call `@heme_rt_vdso_resolve_clock_gettime()` in `heme_rt_par_init_pool` if present) or use relaxed atomic loads/stores.
+PR #40 (`0206230`) introduced a no-libc LLVM worker pool (`clone`/`futex`/`arch_prctl`), TLS-per-thread heap slabs (`%fs:0` → `@heme_tls_slabs`), and thread-safe write-once atomic memoization. PR #45 integrates with it explicitly:
+1. **Isolated Runtime IR Block:** All syscall and vDSO LLVM helpers live in `LLVM_SYSCALL_RUNTIME_IR` appended after `LLVM_RUNTIME_IR`, leaving `MAIN_WRAPPER_IR`, `@heme_tls_slabs`, `@heme_rt_par_*`, and `@heme_rt_malloc` untouched.
+2. **TLS-Per-Thread Allocation & Future Scoped Heap Reset:** `heme_rt_sys_read` and `heme_rt_read_file` allocate exclusively through `@heme_rt_malloc` (per-thread `%fs:0` slab) and return the allocated string/record to the caller so escape analysis preserves them across any future scoped heap reset. `heme_rt_sys_clock_gettime_ns` performs zero heap allocations.
+3. **Worker Pool & `_start` Compatibility:** `heme_start` preserves `@heme_argc` and `@heme_argv` after `arch_prctl(ARCH_SET_FS)`. Lazy vDSO resolution walks `@heme_argv + @heme_argc + 1` and works identically before and after `par_map` initializes worker threads.
+4. **Thread-Safe Write-Once vDSO Memoization:** `@heme_vdso_probed` (`0 = unprobed`, `1 = probing`, `2 = ready`) and `@heme_vdso_clock_gettime` use acquire/release atomics (`cmpxchg acq_rel acquire` + `store release`), matching PR #40's memoization protocol with zero extra overhead on the x86-64 fast path.
