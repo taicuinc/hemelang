@@ -4610,11 +4610,29 @@ pub fn compile_native_elf_with_metadata(
     }
 
     let entry_len = 43usize;
+
+    // Machine-artifact slot layout v1: functions are emitted in final lowered
+    // module order immediately after `_start`. Each function occupies a fixed-capacity
+    // slot whose size is deterministic from its used byte length:
+    //   max(16, align_up(used_bytes + 8, 16))
+    // This guarantees 8..=23 bytes of 0xCC slack in every slot while bounding
+    // padding overhead below 24 bytes per function. Slots are contiguous and
+    // never reordered, so equal-length patches preserve every range boundary.
+    const SLOT_GRANULARITY: usize = 16;
+    const SLOT_MINIMUM_SLACK: usize = 8;
+    let slot_capacity = |used_bytes: usize| -> usize {
+        std::cmp::max(
+            SLOT_GRANULARITY,
+            align_up((used_bytes + SLOT_MINIMUM_SLACK) as u64, SLOT_GRANULARITY as u64) as usize,
+        )
+    };
+    let capacities: Vec<usize> = bodies.iter().map(|(_, body)| slot_capacity(body.len())).collect();
+
     let mut offsets = HashMap::new();
     let mut cursor = entry_len;
-    for (name, body) in &bodies {
+    for ((name, _), capacity) in bodies.iter().zip(capacities.iter()) {
         offsets.insert(name.clone(), cursor);
-        cursor += body.len();
+        cursor += capacity;
     }
 
     let mut image = Vec::new();
@@ -4631,9 +4649,12 @@ pub fn compile_native_elf_with_metadata(
     let entry_patch_pos = 29usize;
 
     let mut starts = HashMap::new();
-    for (name, body) in &bodies {
-        starts.insert(name.clone(), image.len());
+    for ((name, body), capacity) in bodies.iter().zip(capacities.iter()) {
+        let start = image.len();
+        debug_assert_eq!(start, offsets[name]);
+        starts.insert(name.clone(), start);
         image.extend_from_slice(body);
+        image.resize(image.len() + (capacity - body.len()), 0xcc);
     }
 
     fn patch_at(image: &mut [u8], pos: usize, target: usize) {
@@ -4731,7 +4752,12 @@ pub fn compile_native_elf_with_metadata(
     }
 
     let mut fn_metas = Vec::with_capacity(bodies.len());
-    for (f, (name, body)) in module.functions.iter().zip(bodies.iter()) {
+    for ((f, (name, body)), capacity) in module
+        .functions
+        .iter()
+        .zip(bodies.iter())
+        .zip(capacities.iter())
+    {
         let start = starts[name];
         let file_offset = (code_offset + start) as u64;
         fn_metas.push(EmbeddedFunctionMeta {
@@ -4741,7 +4767,7 @@ pub fn compile_native_elf_with_metadata(
             vaddr: base_vaddr + file_offset,
             image_relative_va: file_offset,
             used_bytes: body.len() as u64,
-            capacity_bytes: None,
+            capacity_bytes: Some(*capacity as u64),
             def_hash: sha256_prefixed(canonical_function(f).as_bytes()),
             effects: f.effects.clone(),
             param_count: f.params.len(),
@@ -4766,7 +4792,7 @@ pub fn compile_native_elf_with_metadata(
             entry_offset: code_offset as u64,
             entry_length: entry_len as u64,
         },
-        slotted: false,
+        slotted: true,
         functions: fn_metas,
     };
 

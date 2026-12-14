@@ -385,6 +385,15 @@ pub fn compute_trap_padding(bytes: &[u8], slotted: bool) -> TrapPaddingStats {
     }
 }
 
+fn compute_slotted_trap_padding(slot_bytes: &[u8], used_bytes: u64) -> TrapPaddingStats {
+    let used_len = (used_bytes as usize).min(slot_bytes.len());
+    let slack = &slot_bytes[used_len..];
+    let mut stats = compute_trap_padding(slack, true);
+    stats.total_bytes = slot_bytes.len() as u64;
+    stats.ud2_sequences = slot_bytes.windows(2).filter(|w| *w == [0x0f, 0x0b]).count() as u64;
+    stats
+}
+
 pub fn observe_elf_file(path: &Path, range_filter: Option<&str>) -> std::io::Result<ArtifactObservation> {
     let bytes = fs::read(path)?;
     let sidecar_path = sidecar_manifest_path(path);
@@ -997,8 +1006,43 @@ pub fn observe_elf_bytes_with_sidecar(
             "unknown".to_string()
         };
 
+        if embedded.slotted {
+            // With exact slot metadata, INT3 padding counters come only from
+            // declared slack bytes rather than heuristic byte scans of live code.
+            overall_trap_padding.int3_bytes = 0;
+            overall_trap_padding.trailing_int3_bytes = 0;
+            overall_trap_padding.int3_runs = 0;
+            overall_trap_padding.max_int3_run = 0;
+            overall_trap_padding.trap_padded_slots_detected = false;
+        }
+        let executable_end = executable_ranges
+            .iter()
+            .map(|er| er.segment_file_offset + er.segment_size)
+            .max();
+        let mut observed_extents: Vec<(u64, u64, &str)> = Vec::new();
+
         for f in &embedded.functions {
-            let span_end = f.file_offset.checked_add(f.used_bytes);
+            let capacity_valid = if embedded.slotted {
+                f.capacity_bytes.map_or(false, |cap| cap >= f.used_bytes)
+            } else {
+                f.capacity_bytes.map_or(true, |cap| cap >= f.used_bytes)
+            };
+            if !capacity_valid {
+                diagnostics.push(diag_error(
+                    "invalid-slot-capacity",
+                    format!(
+                        "metadata range {} has used_bytes {} but invalid capacity_bytes {:?}",
+                        f.range_id, f.used_bytes, f.capacity_bytes
+                    ),
+                ));
+                continue;
+            }
+            let observed_len = if embedded.slotted {
+                f.capacity_bytes.unwrap_or(f.used_bytes)
+            } else {
+                f.used_bytes
+            };
+            let span_end = f.file_offset.checked_add(observed_len);
             let in_exec = span_end.map_or(false, |end| {
                 end <= file_size
                     && executable_ranges.iter().any(|er| {
@@ -1011,13 +1055,40 @@ pub fn observe_elf_bytes_with_sidecar(
                     "metadata-range-out-of-bounds",
                     format!(
                         "metadata range {} [{}..+{}) is outside executable PT_LOAD bounds",
-                        f.range_id, f.file_offset, f.used_bytes
+                        f.range_id, f.file_offset, observed_len
                     ),
                 ));
                 continue;
             }
-            let slice = &bytes[f.file_offset as usize..(f.file_offset + f.used_bytes) as usize];
-            let tp = compute_trap_padding(slice, embedded.slotted);
+            if let Some(end) = span_end {
+                observed_extents.push((f.file_offset, end, f.range_id.as_str()));
+            }
+            let slice = &bytes[f.file_offset as usize..(f.file_offset + observed_len) as usize];
+            let tp = if embedded.slotted {
+                compute_slotted_trap_padding(slice, f.used_bytes)
+            } else {
+                compute_trap_padding(slice, false)
+            };
+            if embedded.slotted {
+                let slack_start = f.used_bytes as usize;
+                if slice[slack_start..].iter().any(|&b| b != 0xcc) {
+                    diagnostics.push(diag_error(
+                        "noncanonical-slot-padding",
+                        format!(
+                            "metadata range {} has non-0xCC bytes in declared fixed-capacity slack",
+                            f.range_id
+                        ),
+                    ));
+                }
+                overall_trap_padding.int3_bytes += tp.int3_bytes;
+                overall_trap_padding.int3_runs += tp.int3_runs;
+                overall_trap_padding.max_int3_run = overall_trap_padding
+                    .max_int3_run
+                    .max(tp.max_int3_run);
+                if span_end == executable_end {
+                    overall_trap_padding.trailing_int3_bytes = tp.trailing_int3_bytes;
+                }
+            }
             if tp.trap_padded_slots_detected {
                 overall_trap_padding.trap_padded_slots_detected = true;
             }
@@ -1047,6 +1118,18 @@ pub fn observe_elf_bytes_with_sidecar(
                 }),
                 trap_padding: tp,
             });
+        }
+
+        observed_extents.sort_by_key(|(start, _, _)| *start);
+        for pair in observed_extents.windows(2) {
+            let (_, end, range_id) = pair[0];
+            let (next_start, _, next_range_id) = pair[1];
+            if next_start < end {
+                diagnostics.push(diag_error(
+                    "metadata-ranges-overlap",
+                    format!("metadata ranges {range_id} and {next_range_id} overlap"),
+                ));
+            }
         }
     } else {
         limitations.push(

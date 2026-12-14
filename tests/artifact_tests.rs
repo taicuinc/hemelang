@@ -4,12 +4,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use heme::artifact::{
-    observe_elf_bytes, observe_elf_bytes_with_sidecar, observe_elf_file, sha256_prefixed,
-    sidecar_manifest_path, EMBEDDED_META_SCHEMA, METADATA_SECTION_NAME, OBSERVE_SCHEMA,
+    observe_elf_bytes, observe_elf_bytes_with_sidecar, observe_elf_file, serialize_embedded_metadata,
+    sha256_prefixed, sidecar_manifest_path, EMBEDDED_META_SCHEMA, METADATA_SECTION_NAME, OBSERVE_SCHEMA,
 };
 use heme::compiler::{parse, typecheck};
 use heme::native::{
-    compile_native_elf, compile_native_elf_with_embedded_metadata,
+    compile_native_elf, compile_native_elf_with_embedded_metadata, compile_native_elf_with_metadata,
     write_native_executable_with_manifest,
 };
 
@@ -141,8 +141,20 @@ fn main() -> i32 with args {
     assert_eq!(r_double.boundary_source, "embedded_metadata");
     assert_eq!(r_double.provenance, "compiled");
     assert_eq!(r_double.profile, "P2-candidate");
-    assert!(!r_double.slotted);
-    assert_eq!(r_double.capacity_bytes, None);
+    assert!(r_double.slotted);
+    let double_capacity = r_double.capacity_bytes.expect("slotted function missing capacity");
+    assert!(double_capacity > r_double.used_bytes);
+    assert_eq!(double_capacity % 16, 0);
+    let double_slack = double_capacity - r_double.used_bytes;
+    let expected_capacity = std::cmp::max(16, (r_double.used_bytes + 8 + 15) & !15);
+    assert_eq!(double_capacity, expected_capacity);
+    assert_eq!(r_double.slack_bytes, Some(double_slack));
+    assert!((8..=23).contains(&double_slack));
+    let padding_start = (r_double.file_offset + r_double.used_bytes) as usize;
+    let padding_end = (r_double.file_offset + double_capacity) as usize;
+    assert!(elf1[padding_start..padding_end]
+        .iter()
+        .all(|&b| b == 0xcc));
     assert!(r_double.used_bytes > 0);
     assert_eq!(r_double.param_count, Some(1));
     assert_eq!(r_double.return_type.as_deref(), Some("i32"));
@@ -150,11 +162,14 @@ fn main() -> i32 with args {
     assert_eq!(
         r_double.digest,
         sha256_prefixed(
-            &elf1[r_double.file_offset as usize..(r_double.file_offset + r_double.used_bytes) as usize]
+            &elf1[r_double.file_offset as usize..(r_double.file_offset + double_capacity) as usize]
         )
     );
+    assert_eq!(r_double.trap_padding.total_bytes, double_capacity);
+    assert_eq!(r_double.trap_padding.trailing_int3_bytes, double_slack);
+    assert!(r_double.trap_padding.trap_padded_slots_detected);
     assert_eq!(r_main.effects, vec!["args".to_string()]);
-    assert_eq!(r_main.file_offset, r_double.file_offset + r_double.used_bytes);
+    assert_eq!(r_main.file_offset, r_double.file_offset + double_capacity);
 
     // JSON serialization check
     let compact = obs.to_json(false);
@@ -193,7 +208,10 @@ fn main() -> i32 with console {
     assert_eq!(obs.segments.len(), 4, "expected RX, R rodata, RW heap, PT_GNU_STACK");
     assert_eq!(obs.segments[1].permissions, "R--");
     assert!(obs.trap_padding.ud2_sequences > 0, "expected ud2 bounds-check traps in array indexing");
-    assert!(!obs.trap_padding.trap_padded_slots_detected);
+    assert!(
+        obs.trap_padding.trap_padded_slots_detected,
+        "fixed-capacity slots should expose 0xCC trap padding"
+    );
 
     // Confirm binary still executes identically with embedded non-loaded metadata
     let out = Command::new(&path).output().unwrap();
@@ -219,7 +237,7 @@ fn observe_stripped_elf_preserves_loaded_digest_and_falls_back_cleanly() {
     assert!(full_obs.ok);
     assert!(full_obs.metadata.metadata_present);
 
-    // Direct compile_native_elf produces minimal metadata-less static ELF (283 bytes for folded fn)
+    // Direct compile_native_elf produces minimal metadata-less static ELF (291 bytes for folded fn)
     let stripped = compile_native_elf(&module).unwrap();
 
     let stripped_obs = observe_elf_bytes(&stripped, None);
@@ -461,17 +479,94 @@ fn sidecar_manifest_binds_to_exact_elf_digest() {
     let path = temp_path("sidecar-bind");
     write_native_executable_with_manifest(&module, &path, Some("inline.heme")).unwrap();
 
-    // Minimal ELF stays 283 bytes while sidecar provides exact metadata
-    assert_eq!(fs::metadata(&path).unwrap().len(), 283);
+    // Minimal ELF grows only by the main function's 8 bytes of deterministic slot slack.
+    assert_eq!(fs::metadata(&path).unwrap().len(), 291);
     let obs = observe_elf_file(&path, None).unwrap();
     assert!(obs.ok, "unexpected diagnostics: {:?}", obs.diagnostics);
     assert_eq!(obs.metadata.metadata_source.as_deref(), Some("sidecar_manifest"));
     assert_eq!(obs.metadata.source_path.as_deref(), Some("inline.heme"));
     assert_eq!(obs.range_candidates.len(), 1);
     assert_eq!(obs.range_candidates[0].range_id, "fn:main");
+    assert!(obs.range_candidates[0].slotted);
+    assert_eq!(obs.range_candidates[0].capacity_bytes, Some(16));
+    assert_eq!(obs.range_candidates[0].used_bytes, 8);
+    assert_eq!(obs.range_candidates[0].slack_bytes, Some(8));
 
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(sidecar_manifest_path(&path));
+}
+
+
+#[test]
+fn slotted_trap_padding_counts_declared_slack_not_code_bytes() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (mut elf, mut meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let f = &meta.functions[0];
+    let offset = f.file_offset as usize;
+    let slack = (f.capacity_bytes.unwrap() - f.used_bytes) as usize;
+
+    // A 0xCC byte inside the used instruction payload is not trap-padding.
+    elf[offset] = 0xcc;
+    meta.artifact_digest = Some(sha256_prefixed(&elf));
+    let sidecar = serialize_embedded_metadata(&meta);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&sidecar), None);
+    assert!(obs.ok, "unexpected diagnostics: {:?}", obs.diagnostics);
+    let range = &obs.range_candidates[0];
+    assert_eq!(range.slack_bytes, Some(slack as u64));
+    assert_eq!(range.trap_padding.int3_bytes, slack as u64);
+    assert_eq!(range.trap_padding.trailing_int3_bytes, slack as u64);
+    assert!(range.trap_padding.trap_padded_slots_detected);
+    assert_eq!(obs.trap_padding.int3_bytes, slack as u64);
+}
+
+#[test]
+fn reject_slotted_metadata_with_missing_or_shrunken_capacity() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (elf, meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    assert!(meta.slotted);
+    assert_eq!(meta.functions.len(), 1);
+
+    let mut missing = meta.clone();
+    missing.functions[0].capacity_bytes = None;
+    let missing_json = serialize_embedded_metadata(&missing);
+    let obs_missing = observe_elf_bytes_with_sidecar(&elf, Some(&missing_json), None);
+    assert!(!obs_missing.ok);
+    assert!(obs_missing.diagnostics.iter().any(|d| d.code == "invalid-slot-capacity"));
+
+    let mut shrunken = meta.clone();
+    shrunken.functions[0].capacity_bytes = Some(meta.functions[0].used_bytes - 1);
+    let shrunken_json = serialize_embedded_metadata(&shrunken);
+    let obs_shrunken = observe_elf_bytes_with_sidecar(&elf, Some(&shrunken_json), None);
+    assert!(!obs_shrunken.ok);
+    assert!(obs_shrunken.diagnostics.iter().any(|d| d.code == "invalid-slot-capacity"));
+}
+
+
+#[test]
+fn reject_noncanonical_slot_padding_and_overlapping_ranges() {
+    let module = parse("fn main() -> i32 { 42 }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (mut elf, mut meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    let f = &meta.functions[0];
+    let last_slack = (f.file_offset + f.capacity_bytes.unwrap() - 1) as usize;
+    elf[last_slack] = 0x90;
+    meta.artifact_digest = Some(sha256_prefixed(&elf));
+    let sidecar = serialize_embedded_metadata(&meta);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&sidecar), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-slot-padding"));
+
+    let module = parse("fn id(x: i32) -> i32 { x }\nfn main() -> i32 with args { id(arg_count()) }\n").unwrap();
+    typecheck(&module).unwrap();
+    let (elf, mut meta) = compile_native_elf_with_metadata(&module, None).unwrap();
+    assert_eq!(meta.functions.len(), 2);
+    meta.functions[1].file_offset = meta.functions[0].file_offset;
+    let sidecar = serialize_embedded_metadata(&meta);
+    let obs = observe_elf_bytes_with_sidecar(&elf, Some(&sidecar), None);
+    assert!(!obs.ok);
+    assert!(obs.diagnostics.iter().any(|d| d.code == "metadata-ranges-overlap"));
 }
 
 #[test]
