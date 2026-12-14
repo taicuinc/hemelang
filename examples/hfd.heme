@@ -196,7 +196,7 @@ fn hfd_process_entry(parentfd: i32, path: str, name: str, dtype: i32, pattern: s
     errno = hfd_write_entry(buf, path, name, kind == 16384, print0);
   } else {};
   if errno == 0 && kind == 16384 && (maxdepth < 0 || depth < maxdepth) {
-    let childdir_rc = sys_openat2(parentfd, name, 589824, 0, 0i64);
+    let childdir_rc = sys_openat(parentfd, name, 589824, 0);
     if sys_is_err(childdir_rc) {
       errno = sys_errno(childdir_rc);
     } else {
@@ -261,7 +261,7 @@ fn hfd_walk_fd(dirfd: i32, path: str, pattern: str, ext: str, typefilter: i32, h
 }
 
 fn hfd_walk_root(root: str, pattern: str, ext: str, typefilter: i32, hidden: bool, print0: bool, fullpath: bool, maxdepth: i32, splitdepth: i32, buf: ptr, worker: i32, workers: i32) -> i32 with fs, memory {
-  let dir_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+  let dir_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
   if sys_is_err(dir_rc) {
     sys_errno(dir_rc)
   } else {
@@ -277,7 +277,7 @@ fn hfd_wait_status_code(status: i32) -> i32 {
 }
 
 fn hfd_root_dir_count(root: str) -> i32 with fs {
-  let dir_rc = sys_openat2(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0, 0i64);
+  let dir_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
   if sys_is_err(dir_rc) {
     0
   } else {

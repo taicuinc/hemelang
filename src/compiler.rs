@@ -5131,6 +5131,7 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "arg", interface: "args", effect: "args", params: vec![hp("index", Type::I32)], result: Type::Str },
         HostImportSpec { name: "clock_monotonic_ns", interface: "clock", effect: "clock", params: vec![], result: Type::I64 },
         HostImportSpec { name: "sys_openat", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Str), hp("flags", Type::I32), hp("mode", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_openat_ptr", interface: "fs", effect: "fs", params: vec![hp("dirfd", Type::I32), hp("path", Type::Ptr), hp("flags", Type::I32), hp("mode", Type::I32)], result: Type::I64 },
         HostImportSpec { name: "sys_close", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
         HostImportSpec {
             name: "sys_read",

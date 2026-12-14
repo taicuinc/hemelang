@@ -1739,6 +1739,7 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_lseek"
                 || name == "sys_fstat_size"
                 || name == "sys_clock_gettime_ns"
+                || name == "sys_openat_ptr"
                 || name == "sys_openat2"
                 || name == "sys_openat2_ptr"
                 || name == "sys_mkdirat"
@@ -4258,6 +4259,23 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(done_patch, done);
     }
 
+    fn emit_sys_openat_ptr(&mut self) {
+        // Stack: [dirfd, pathptr, flags]; rax = mode. pathptr is already NUL-terminated data.
+        self.emit(b"\x41\x89\xc2"); // mov r10d,eax (mode)
+        self.emit(b"\x5a"); // pop rdx (flags)
+        self.emit(b"\x48\x63\xd2"); // movsxd rdx,edx
+        self.emit(b"\x5e"); // pop rsi (raw path pointer)
+        self.emit(b"\x5f"); // pop rdi (dirfd)
+        self.emit(b"\x48\x63\xff"); // movsxd rdi,edi
+        let loop_start = self.buf.len();
+        self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (SYS_openat)
+        self.emit(b"\x0f\x05"); // syscall
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74"); // je loop_start
+        self.emit(&[back as u8]);
+    }
+
     fn emit_sys_close(&mut self) {
         self.emit(b"\x48\x63\xf8"); // movsxd rdi,eax
         self.emit(b"\xb8\x03\x00\x00\x00"); // mov eax,3 (SYS_close)
@@ -6221,6 +6239,18 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[3])?;
                     self.emit_sys_statx();
+                    return Ok(());
+                }
+                if name == "sys_openat_ptr" {
+                    if args.len() != 4 { return err("native sys_openat_ptr expects 4 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[3])?;
+                    self.emit_sys_openat_ptr();
                     return Ok(());
                 }
                 if name == "sys_statx_ptr" {
