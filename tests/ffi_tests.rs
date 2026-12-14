@@ -49,10 +49,14 @@ int heme_neg8sum(int a, int b, int c, int d, int e, int f, int g, int h) {
 }
 void heme_unit(void) {}
 void *memcpy(void *dst, const void *src, unsigned long n);
-int heme_memcpy_probe(void) {
-  static char dst[4];
+void *memset(void *dst, int value, unsigned long n);
+void *memmove(void *dst, const void *src, unsigned long n);
+int heme_memory_probe(void) {
+  static char dst[6];
   memcpy(dst, "abc", 4);
-  return (unsigned char)dst[0] + (unsigned char)dst[1] + (unsigned char)dst[2] + (unsigned char)dst[3];
+  memset(dst + 3, 'd', 2);
+  memmove(dst + 1, dst, 4);
+  return dst[0] == 'a' && dst[1] == 'a' && dst[2] == 'b' && dst[3] == 'c' && dst[4] == 'd' && dst[5] == 0 ? 38 : 1;
 }
 "#).unwrap();
     let compiled = Command::new("clang")
@@ -165,16 +169,18 @@ fn main() -> i32 with ffi {
 }
 
 #[test]
-fn foreign_objects_use_runtime_memcpy_without_redefining_it() {
+fn foreign_objects_use_runtime_memory_functions_without_redefining_them() {
     let archive = build_fixture_archive();
     let source = r#"
-foreign "C" fn heme_memcpy_probe() -> i32;
-fn main() -> i32 with ffi { heme_memcpy_probe() }
+foreign "C" fn heme_memory_probe() -> i32;
+fn main() -> i32 with ffi { heme_memory_probe() }
 "#;
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
     let ir = compile_llvm_ir(&module).unwrap();
-    assert!(ir.contains("define i8* @memcpy"), "Heme must provide memcpy for compiler-generated and foreign object references");
+    for symbol in ["memcpy", "memset", "memmove"] {
+        assert!(ir.contains(&format!("define i8* @{symbol}")), "Heme must provide {symbol} for compiler-generated and foreign object references");
+    }
     let binary = temp_path("memcpy-contract");
     write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
     let output = exec_output_retry(&mut Command::new(&binary));
