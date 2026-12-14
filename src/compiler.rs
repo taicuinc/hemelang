@@ -3855,11 +3855,11 @@ impl<'a> WasmFunctionCompiler<'a> {
                     panic!("internal wasm backend error: par_map must infer MutSlice");
                 };
                 let element_type = *element_type_box;
-                let width = type_width(&element_type);
+                let width = type_width_for(&element_type, self.target.ptr_bytes());
                 let start_temp = self.alloc_temp();
                 let end_temp = self.alloc_temp();
                 let len_temp = self.alloc_temp();
-                let ptr_temp = self.alloc_temp();
+                let ptr_temp = self.alloc_ptr_temp();
                 let idx_temp = self.alloc_temp();
 
                 let mut out = self.encode_expr(start);
@@ -3919,15 +3919,16 @@ impl<'a> WasmFunctionCompiler<'a> {
                 // compute address ptr + idx * width, then body value, then store at offset 4
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::local_get(idx_temp));
-                out.extend(Self::i32_const(width as i32));
-                out.push(0x6c); // i32.mul
-                out.push(0x6a); // i32.add
+                out.extend(self.ptr_extend_i32_u());
+                out.extend(self.ptr_const(width as u64));
+                out.push(self.ptr_mul_op());
+                out.push(self.ptr_add_op());
 
                 self.scopes.push(HashMap::new());
                 self.scopes.last_mut().unwrap().insert(var.clone(), (var_local, Type::I32, false));
                 out.extend(self.encode_block(body));
                 self.scopes.pop();
-                out.extend(Self::typed_store(&element_type, 4));
+                out.extend(self.typed_store_for(&element_type, 4));
 
                 out.extend(Self::local_get(idx_temp));
                 out.extend(Self::i32_const(1));
@@ -3938,7 +3939,7 @@ impl<'a> WasmFunctionCompiler<'a> {
 
                 out.extend(Self::local_get(ptr_temp));
                 self.release_temp(idx_temp);
-                self.release_temp(ptr_temp);
+                self.release_ptr_temp(ptr_temp);
                 self.release_temp(len_temp);
                 self.release_temp(end_temp);
                 self.release_temp(start_temp);

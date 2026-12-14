@@ -3447,6 +3447,18 @@ fn wasm64_bootstrap_and_tir_wasm_full_feature_parity() {
         assert_eq!(run_tir64, *expected, "{label}: tir-wasm64");
     }
 
+    // Bootstrap wasm64 sequential lowering for `par_map` (including pointer-typed record elements).
+    let par_map_src = "fn main() -> i32 {\n\
+      let rs = par_map i in 1..4 { { a: i, b: i * i } };\n\
+      rs[0].a + rs[0].b + rs[1].a + rs[1].b + rs[2].a + rs[2].b\n\
+    }\n";
+    let par_map_mod = parse(par_map_src).unwrap();
+    typecheck(&par_map_mod).unwrap();
+    let par_map_w64 = compile_wasm_with_target(&par_map_mod, WasmTarget::Wasm64).unwrap();
+    validate_wasm64(&par_map_w64);
+    let (par_run, _, _) = run_wasm64_with_host(&par_map_w64, &[], &[], 1_000_000_000);
+    assert_eq!(par_run, WasmRun::Value(20), "bootstrap wasm64 par_map");
+
     for path in [&tir_stage, &tir_out, &input] {
         let _ = fs::remove_file(path);
     }
