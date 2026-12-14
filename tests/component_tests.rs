@@ -473,6 +473,30 @@ fn main() -> i32 with env, entropy {
 }
 
 #[test]
+fn wit_generation_includes_pipe_and_process_capabilities() {
+    let source = r#"
+fn main() -> i32 with pipe, process {
+  let p = sys_pipe2(0);
+  let argv = ["sh"];
+  let envp = array(0, "");
+  let exec_rc = sys_execve("/bin/sh", argv, envp);
+  let waited = sys_wait4(0, 0);
+  p.errno + i32(sys_dup(0) + sys_dup3(0, 1, 0) + sys_fork() + exec_rc) + waited.errno
+}
+"#;
+    let wit = generate_wit(&checked_module(source)).unwrap();
+    assert!(wit.contains("interface pipe {"), "{wit}");
+    assert!(wit.contains("sys-pipe2: func(pipe-flags: s32)"), "{wit}");
+    assert!(wit.contains("sys-dup3: func(oldfd: s32, newfd: s32, dup-flags: s32) -> s64;"), "{wit}");
+    assert!(wit.contains("interface process {"), "{wit}");
+    assert!(wit.contains("sys-fork: func() -> s64;"), "{wit}");
+    assert!(wit.contains("sys-execve: func(path: list<u8>, argv: list<list<u8>>, envp: list<list<u8>>) -> s64;"), "{wit}");
+    assert!(wit.contains("sys-wait4: func(pid: s32, options: s32)"), "{wit}");
+    let mut resolve = wit_parser::Resolve::new();
+    resolve.push_str("process-pipe-capabilities.wit", &wit).unwrap();
+}
+
+#[test]
 fn scalar_capability_import_is_lowered_into_core_env_instance() {
     let source = r#"
 fn main() -> i32 with args {
@@ -807,4 +831,31 @@ fn main() -> i32 { add(1, 2) }
     for path in [input, wit_out, component_out] {
         let _ = fs::remove_file(path);
     }
+}
+
+#[test]
+fn component_encoder_honestly_rejects_pipe_process_composite_capabilities() {
+    let pipe_source = r#"
+fn main() -> i32 with pipe {
+  sys_pipe2(0).errno
+}
+"#;
+    let error = compile_source_component_with_target(pipe_source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error.0.contains("component capability sys_pipe2 is not yet encodable because result type"),
+        "{error}"
+    );
+
+    let process_source = r#"
+fn main() -> i32 with process {
+  let argv = ["sh"];
+  let envp = array(0, "");
+  i32(sys_execve("/bin/sh", argv, envp))
+}
+"#;
+    let error = compile_source_component_with_target(process_source, WasmTarget::Wasm64).unwrap_err();
+    assert!(
+        error.0.contains("component capability sys_execve is not yet encodable because parameter path has type"),
+        "{error}"
+    );
 }

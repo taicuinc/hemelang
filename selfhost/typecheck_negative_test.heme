@@ -24,5 +24,6 @@ fn main() -> i32 with fs, console {
   errors = errors + expect_error("selfhost/testdata/missing-type.heme");
   errors = errors + expect_error("selfhost/testdata/unknown-effect.heme");
   errors = errors + expect_error("selfhost/testdata/missing-entropy.heme");
+  errors = errors + expect_error("selfhost/testdata/missing-process.heme");
   errors
 }

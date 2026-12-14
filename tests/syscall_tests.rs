@@ -810,3 +810,129 @@ fn main() -> i32 with args, fs {
     let _ = fs::remove_file(&path);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn pipe_dup_process_roundtrip_and_nonzero_exit_status() {
+    let source = r#"
+fn main() -> i32 with fs, pipe, process {
+    # O_CLOEXEC = 524288. The duplicated stdout endpoint below intentionally
+    # clears CLOEXEC so it survives execve; the original pipe ends do not.
+    let p = sys_pipe2(524288);
+    if p.errno != 0 { return 1; } else {};
+
+    let child_rc = sys_fork();
+    if sys_is_err(child_rc) { return 2; } else {};
+    if child_rc == 0i64 {
+        if sys_close(p.read_fd) != 0i64 { return 20; } else {};
+        if sys_dup3(p.write_fd, 1, 0) != 1i64 { return 21; } else {};
+        if sys_close(p.write_fd) != 0i64 { return 22; } else {};
+        let argv = ["sh", "-c", "printf $HEME_PIPE; exit 7"];
+        let envp = ["HEME_PIPE=pipe-child"];
+        let exec_rc = sys_execve("/bin/sh", argv, envp);
+        if sys_errno(exec_rc) == 0 { return 23; } else {};
+        return 24;
+    } else {};
+
+    if sys_close(p.write_fd) != 0i64 { return 3; } else {};
+    let dup_read = sys_dup(p.read_fd);
+    if sys_is_err(dup_read) { return 4; } else {};
+    # Closing the original pipe fd must not close the independently owned dup.
+    if sys_close(p.read_fd) != 0i64 { return 5; } else {};
+    let r = sys_read(i32(dup_read), 64);
+    if r.errno != 0 { return 6; } else {};
+    if r.data != "pipe-child" { return 7; } else {};
+    if sys_close(i32(dup_read)) != 0i64 { return 8; } else {};
+
+    let w = sys_wait4(i32(child_rc), 0);
+    if w.errno != 0 { return 9; } else {};
+    if w.pid != i32(child_rc) { return 10; } else {};
+    if (w.status & 255) != 0 { return 11; } else {};
+    if ((w.status & 65280) >> 8) != 7 { return 12; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("process_pipe_roundtrip", source, &[], false);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn pipe_process_errno_and_embedded_nul_boundaries() {
+    let source = r#"
+fn main() -> i32 with fs, pipe, process {
+    let badpipe = sys_pipe2(0 - 1);
+    if badpipe.errno != 22 { return 1; } else {};
+    if badpipe.read_fd != 0 || badpipe.write_fd != 0 { return 2; } else {};
+
+    if sys_errno(sys_dup(9999)) != 9 { return 3; } else {};
+    let p = sys_pipe2(0);
+    if p.errno != 0 { return 4; } else {};
+    if sys_errno(sys_dup3(p.read_fd, p.read_fd, 0)) != 22 { return 5; } else {};
+    if sys_close(p.read_fd) != 0i64 { return 6; } else {};
+    if sys_close(p.write_fd) != 0i64 { return 7; } else {};
+
+    let nochild = sys_wait4(0 - 1, 0);
+    if nochild.errno != 10 { return 8; } else {};
+    if nochild.pid != 0 || nochild.status != 0 { return 9; } else {};
+
+    let argv = ["sh"];
+    let envp = array(0, "");
+    let missing = sys_execve("/tmp/heme-definitely-missing", argv, envp);
+    if sys_errno(missing) != 2 { return 10; } else {};
+
+    let nulargv = [concat("sh\0x", "")];
+    let nulexec = sys_execve("/bin/sh", nulargv, envp);
+    if nulexec != 0i64 - 22i64 { return 11; } else {};
+    let nulenv = array(1, concat("A=B\0x", ""));
+    let nulenvexec = sys_execve("/bin/sh", argv, nulenv);
+    if nulenvexec != 0i64 - 22i64 { return 12; } else {};
+    let nulpath = sys_execve(concat("/bin/sh\0x", ""), argv, envp);
+    if nulpath != 0i64 - 22i64 { return 13; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("process_pipe_errors", source, &[], false);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn pipe_process_builtins_enforce_granular_effects() {
+    for (name, call) in [
+        ("sys_pipe2", "let _ = sys_pipe2(0);"),
+        ("sys_dup", "let _ = sys_dup(0);"),
+        ("sys_dup3", "let _ = sys_dup3(0, 1, 0);"),
+        ("sys_fork", "let _ = sys_fork();"),
+        ("sys_execve", "let argv = [\"sh\"]; let envp = array(0, \"\"); let _ = sys_execve(\"/bin/sh\", argv, envp);"),
+        ("sys_wait4", "let _ = sys_wait4(0, 0);"),
+    ] {
+        let src = format!("fn main() -> i32 {{ {call} 0 }}");
+        let module = parse(&src).expect("parse should succeed");
+        assert!(
+            typecheck(&module).is_err(),
+            "{name} should be rejected when its granular effect is missing"
+        );
+    }
+}
+
+#[test]
+fn pipe_process_imports_validate_in_wasm32_and_wasm64() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+    let source = r#"
+fn main() -> i32 with pipe, process {
+    let p = sys_pipe2(0);
+    let d = sys_dup(0);
+    let d3 = sys_dup3(0, 1, 0);
+    let f = sys_fork();
+    let argv = ["sh"];
+    let envp = array(0, "");
+    let e = sys_execve("/bin/sh", argv, envp);
+    let w = sys_wait4(0, 0);
+    if p.errno == 22 && d == d3 && f == e && w.errno == 10 { 1 } else { 0 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_wasm_with_target(&module, target).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    }
+}
