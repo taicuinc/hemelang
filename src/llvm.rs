@@ -3,7 +3,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::compiler::{peel_borrow, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Stmt, Type};
+use crate::compiler::{
+    collect_free_vars_block, peel_borrow, Block, CompileError, EnumDecl, Expr, Function, ModuleAst,
+    Stmt, Type,
+};
 
 pub type Result<T> = std::result::Result<T, CompileError>;
 
@@ -127,6 +130,9 @@ struct FunctionCompiler<'m> {
     loops: Vec<(String, String)>,
     tail_rec: Option<TailRecursionContext>,
     self_call_target: Option<(String, String)>,
+    fn_symbol: String,
+    par_counter: usize,
+    extra_functions: Vec<String>,
     proven_index_exprs: HashSet<usize>,
     proven_index_stmts: HashSet<usize>,
     proven_nsw_add_exprs: HashSet<usize>,
@@ -170,6 +176,9 @@ impl<'m> FunctionCompiler<'m> {
             loops: Vec::new(),
             tail_rec: None,
             self_call_target: None,
+            fn_symbol: String::new(),
+            par_counter: 0,
+            extra_functions: Vec::new(),
             proven_index_exprs: HashSet::new(),
             proven_index_stmts: HashSet::new(),
             proven_nsw_add_exprs: HashSet::new(),
@@ -414,6 +423,19 @@ impl<'m> FunctionCompiler<'m> {
                     }
                 }
                 Ok(result)
+            }
+            Expr::ParMap { var, body, .. } => {
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(
+                    var.clone(),
+                    Binding {
+                        ptr: String::new(),
+                        typ: Type::I32,
+                    },
+                );
+                let elem = self.infer_block(body)?;
+                self.scopes.pop();
+                Ok(Type::MutSlice(Box::new(elem)))
             }
         }
     }
@@ -1342,7 +1364,191 @@ impl<'m> FunctionCompiler<'m> {
             }
             Expr::Match(scrutinee, arms) => self.compile_match_expr(scrutinee, arms),
             Expr::Borrow { target, .. } => self.compile_expr(target),
+            Expr::ParMap { var, start, end, body } => {
+                self.compile_par_map(var, start, end, body)
+            }
         }
+    }
+
+    fn compile_par_map(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &Block,
+    ) -> Result<(String, Type)> {
+        self.scopes.push(HashMap::new());
+        self.scopes.last_mut().unwrap().insert(
+            var.to_string(),
+            Binding {
+                ptr: String::new(),
+                typ: Type::I32,
+            },
+        );
+        let element_type = self.infer_block(body)?;
+        self.scopes.pop();
+
+        let start_val = self.compile_expr(start)?;
+        let start_val = self.compile_conversion(start_val, &Type::I32)?;
+        let end_val = self.compile_expr(end)?;
+        let end_val = self.compile_conversion(end_val, &Type::I32)?;
+
+        let has_elems = self.fresh_temp();
+        let diff = self.fresh_temp();
+        let len32 = self.fresh_temp();
+        let len64 = self.fresh_temp();
+        let stride = element_stride(&element_type)?;
+        let data_bytes = self.fresh_temp();
+        let total_bytes = self.fresh_temp();
+        let out_ptr = self.fresh_temp();
+        let lenptr = self.fresh_temp();
+
+        self.emit(format!(
+            "{has_elems} = icmp sgt i32 {}, {}",
+            end_val.0, start_val.0
+        ));
+        self.emit(format!("{diff} = sub i32 {}, {}", end_val.0, start_val.0));
+        self.emit(format!("{len32} = select i1 {has_elems}, i32 {diff}, i32 0"));
+        self.emit(format!("{len64} = zext i32 {len32} to i64"));
+        self.emit(format!("{data_bytes} = mul i64 {len64}, {stride}"));
+        self.emit(format!("{total_bytes} = add i64 {data_bytes}, 8"));
+        self.emit(format!(
+            "{out_ptr} = call noalias i8* @heme_rt_malloc(i64 {total_bytes})"
+        ));
+        self.emit(format!("{lenptr} = bitcast i8* {out_ptr} to i64*"));
+        self.emit(format!("store i64 {len64}, i64* {lenptr}"));
+
+        // Collect captured free variables from outer scopes in deterministic order.
+        let mut bound = HashSet::new();
+        bound.insert(var.to_string());
+        let mut free_vars = Vec::new();
+        collect_free_vars_block(body, &bound, &mut free_vars);
+
+        let mut captures: Vec<(String, Type, String)> = Vec::new();
+        for name in free_vars {
+            if let Ok(binding) = self.lookup(&name) {
+                let llvm = llvm_type(&binding.typ)?;
+                let loaded = self.fresh_temp();
+                self.emit(format!("{loaded} = load {llvm}, {llvm}* {}", binding.ptr));
+                captures.push((name, binding.typ, loaded));
+            }
+        }
+
+        // Pack stack-allocated capture environment:
+        // slot 0 = out_ptr (i8*), slot 1 = start (i32), slots 2.. = captures.
+        let env_slots = 2 + captures.len();
+        let env_bytes = env_slots * 8;
+        let env_alloca = self.fresh_temp();
+        self.allocas.push_str(&format!(
+            "  {env_alloca} = alloca [{env_bytes} x i8], align 8\n"
+        ));
+        let env_ptr = self.fresh_temp();
+        self.emit(format!(
+            "{env_ptr} = bitcast [{env_bytes} x i8]* {env_alloca} to i8*"
+        ));
+
+        self.compile_composite_store(
+            &env_ptr,
+            0,
+            &Type::MutSlice(Box::new(element_type.clone())),
+            &out_ptr,
+        )?;
+        self.compile_composite_store(&env_ptr, 1, &Type::I32, &start_val.0)?;
+        for (idx, (_, cap_typ, cap_val)) in captures.iter().enumerate() {
+            self.compile_composite_store(&env_ptr, 2 + idx, cap_typ, cap_val)?;
+        }
+
+        // Outline worker function: void @worker(i32 %chunk_start, i32 %chunk_end, i8* %env)
+        self.par_counter += 1;
+        let worker_sym = format!("{}_par_{}", self.fn_symbol, self.par_counter);
+        let mut worker = FunctionCompiler::new(self._module, self.strings);
+        worker.fn_symbol = worker_sym.clone();
+
+        let (w_out, _) = worker.compile_composite_load(
+            "%env",
+            0,
+            &Type::MutSlice(Box::new(element_type.clone())),
+        )?;
+        let (w_base_start, _) = worker.compile_composite_load("%env", 1, &Type::I32)?;
+        for (idx, (cap_name, cap_typ, _)) in captures.iter().enumerate() {
+            let (loaded, _) = worker.compile_composite_load("%env", 2 + idx, cap_typ)?;
+            let slot = worker.fresh_alloca(cap_typ)?;
+            let llvm = llvm_type(cap_typ)?;
+            worker.emit(format!("store {llvm} {loaded}, {llvm}* {slot}"));
+            worker.scopes[0].insert(
+                cap_name.clone(),
+                Binding {
+                    ptr: slot,
+                    typ: cap_typ.clone(),
+                },
+            );
+        }
+
+        let idx_slot = worker.fresh_alloca(&Type::I32)?;
+        worker.emit(format!("store i32 %chunk_start, i32* {idx_slot}"));
+        let loop_cond = worker.fresh_label("par.cond");
+        let loop_body = worker.fresh_label("par.body");
+        let loop_exit = worker.fresh_label("par.exit");
+
+        worker.emit(format!("br label %{loop_cond}"));
+        worker.terminated = true;
+
+        worker.emit_label(&loop_cond);
+        let cur_idx = worker.fresh_temp();
+        let more = worker.fresh_temp();
+        worker.emit(format!("{cur_idx} = load i32, i32* {idx_slot}"));
+        worker.emit(format!("{more} = icmp slt i32 {cur_idx}, %chunk_end"));
+        worker.emit(format!(
+            "br i1 {more}, label %{loop_body}, label %{loop_exit}"
+        ));
+        worker.terminated = true;
+
+        worker.emit_label(&loop_body);
+        worker.scopes.push(HashMap::new());
+        worker.scopes.last_mut().unwrap().insert(
+            var.to_string(),
+            Binding {
+                ptr: idx_slot.clone(),
+                typ: Type::I32,
+            },
+        );
+        let elem_val = worker.compile_block(body)?;
+        worker.scopes.pop();
+        if !worker.terminated {
+            let Some((val_name, val_typ)) = elem_val else {
+                return err("llvm par_map body produced no value");
+            };
+            let converted = worker.compile_conversion((val_name, val_typ), &element_type)?;
+            let out_idx32 = worker.fresh_temp();
+            let out_idx64 = worker.fresh_temp();
+            worker.emit(format!("{out_idx32} = sub i32 {cur_idx}, {w_base_start}"));
+            worker.emit(format!("{out_idx64} = zext i32 {out_idx32} to i64"));
+            worker.compile_array_store(&w_out, &out_idx64, &element_type, &converted.0)?;
+            let next_idx = worker.fresh_temp();
+            worker.emit(format!("{next_idx} = add i32 {cur_idx}, 1"));
+            worker.emit(format!("store i32 {next_idx}, i32* {idx_slot}"));
+            worker.emit(format!("br label %{loop_cond}"));
+            worker.terminated = true;
+        }
+
+        worker.emit_label(&loop_exit);
+        worker.emit("ret void");
+
+        let mut worker_ir = format!(
+            "define internal void @{worker_sym}(i32 %chunk_start, i32 %chunk_end, i8* %env) nounwind {{\nentry:\n"
+        );
+        worker_ir.push_str(&worker.allocas);
+        worker_ir.push_str(&worker.body);
+        worker_ir.push_str("}\n\n");
+        self.extra_functions.extend(worker.extra_functions);
+        self.extra_functions.push(worker_ir);
+
+        self.emit(format!(
+            "call void @heme_rt_par_dispatch(i32 {}, i32 {}, void (i32, i32, i8*)* @{worker_sym}, i8* {env_ptr})",
+            start_val.0, end_val.0
+        ));
+
+        Ok((out_ptr, Type::MutSlice(Box::new(element_type))))
     }
 
     fn compile_block(&mut self, block: &Block) -> Result<Option<(String, Type)>> {
@@ -2331,6 +2537,13 @@ fn scan_expr_effects(expr: &Expr, effects: &mut BodyEffects) {
             }
             scan_expr_effects(target, effects);
         }
+        Expr::ParMap { var, start, end, body } => {
+            effects.has_loop = true;
+            effects.bound.insert(var.clone());
+            scan_expr_effects(start, effects);
+            scan_expr_effects(end, effects);
+            scan_block_effects(body, effects);
+        }
     }
 }
 
@@ -2469,6 +2682,10 @@ fn collect_expr_index_sites<'e>(expr: &'e Expr, sites: &mut Vec<IndexSite<'e>>) 
                 collect_block_index_sites(&arm.body, sites);
             }
         }
+        Expr::ParMap { start, end, .. } => {
+            collect_expr_index_sites(start, sites);
+            collect_expr_index_sites(end, sites);
+        }
     }
 }
 
@@ -2579,8 +2796,16 @@ fn compile_function(
     self_call_target: Option<(String, String)>,
     fn_attrs: &str,
 ) -> Result<String> {
+    let symbol = symbol_override.map(str::to_string).unwrap_or_else(|| {
+        if function.name == "main" {
+            "heme_user_main".to_string()
+        } else {
+            format!("heme_{}", function.name)
+        }
+    });
     let mut compiler = FunctionCompiler::new(module, strings);
     compiler.self_call_target = self_call_target;
+    compiler.fn_symbol = symbol.clone();
     let mut params = Vec::new();
     let mut param_slots = Vec::new();
     for param in &function.params {
@@ -2640,13 +2865,6 @@ fn compile_function(
         }
     }
     let result_type = llvm_type(&function.return_type)?;
-    let symbol = symbol_override.map(str::to_string).unwrap_or_else(|| {
-        if function.name == "main" {
-            "heme_user_main".to_string()
-        } else {
-            format!("heme_{}", function.name)
-        }
-    });
     let linkage = "internal ";
     let attrs_suffix = if fn_attrs.is_empty() {
         String::new()
@@ -2661,6 +2879,9 @@ fn compile_function(
     text.push_str(&compiler.allocas);
     text.push_str(&compiler.body);
     text.push_str("}\n\n");
+    for extra in compiler.extra_functions {
+        text.push_str(&extra);
+    }
     Ok(text)
 }
 
@@ -2799,6 +3020,11 @@ fn scan_expr_recursion(
                 scan_block_recursion(&arm.body, fn_name, arity, false, stats);
             }
         }
+        Expr::ParMap { start, end, body, .. } => {
+            scan_expr_recursion(start, fn_name, arity, false, stats);
+            scan_expr_recursion(end, fn_name, arity, false, stats);
+            scan_block_recursion(body, fn_name, arity, false, stats);
+        }
     }
 }
 
@@ -2891,6 +3117,11 @@ fn expr_calls_function(expr: &Expr, name: &str) -> bool {
             expr_calls_function(target, name)
                 || arms.iter().any(|arm| block_calls_function(&arm.body, name))
         }
+        Expr::ParMap { start, end, body, .. } => {
+            expr_calls_function(start, name)
+                || expr_calls_function(end, name)
+                || block_calls_function(body, name)
+        }
     }
 }
 
@@ -2981,6 +3212,10 @@ fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
             for arm in arms {
                 visit_block_exprs(&arm.body, visit);
             }
+        }        Expr::ParMap { start, end, body, .. } => {
+            visit_expr(start, visit);
+            visit_expr(end, visit);
+            visit_block_exprs(body, visit);
         }
     }
 }
@@ -3046,7 +3281,9 @@ fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<String>) -> Hash
         let mut direct = false;
         let mut called = HashSet::new();
         visit_block_exprs(&function.body, &mut |expr| match expr {
-            Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } => direct = true,
+            Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
+                direct = true
+            }
             Expr::Call(callee, _) if user.contains(callee.as_str()) => {
                 called.insert(callee.clone());
             }
@@ -3198,6 +3435,11 @@ fn collect_expr_strings(expr: &Expr, literals: &mut Vec<String>) {
                 collect_block_strings(&arm.body, literals);
             }
         }
+        Expr::ParMap { start, end, body, .. } => {
+            collect_expr_strings(start, literals);
+            collect_expr_strings(end, literals);
+            collect_block_strings(body, literals);
+        }
     }
 }
 
@@ -3258,6 +3500,18 @@ module asm ".globl _start\0A_start:\0A  movq (%rsp), %rdi\0A  leaq 8(%rsp), %rsi
 
 define void @heme_start(i64 %argc64, i8** %argv) {
 entry:
+  %tls0 = getelementptr [32 x [8 x i64]], [32 x [8 x i64]]* @heme_tls_slabs, i64 0, i64 0, i64 0
+  %tls0_int = ptrtoint i64* %tls0 to i64
+  store i64 %tls0_int, i64* %tls0
+  %arch = call i64 @heme_rt_syscall(i64 158, i64 4098, i64 %tls0_int, i64 0, i64 0, i64 0, i64 0)
+  %arch_bad = icmp ne i64 %arch, 0
+  br i1 %arch_bad, label %tls_fail, label %tls_ok
+
+tls_fail:
+  call void @abort()
+  unreachable
+
+tls_ok:
   %argc = trunc i64 %argc64 to i32
   store i32 %argc, i32* @heme_argc
   store i8** %argv, i8*** @heme_argv
@@ -3269,12 +3523,25 @@ entry:
 "#;
 
 const LLVM_RUNTIME_IR: &str = r#"
+module asm ".globl heme_rt_clone_thread\0Aheme_rt_clone_thread:\0A  subq $16, %rdi\0A  movq %rsi, 0(%rdi)\0A  movq %rdx, 8(%rdi)\0A  movq %rdi, %rsi\0A  movq $0x50f00, %rdi\0A  xorq %rdx, %rdx\0A  xorq %r10, %r10\0A  xorq %r8, %r8\0A  movq $56, %rax\0A  syscall\0A  testq %rax, %rax\0A  jnz .Lheme_clone_parent\0A  xorq %rbp, %rbp\0A  popq %rax\0A  popq %rdi\0A  call *%rax\0A  xorq %rdi, %rdi\0A  movq $60, %rax\0A  syscall\0A.Lheme_clone_parent:\0A  ret\0A"
+
+declare i64 @heme_rt_clone_thread(i8*, void (i8*)*, i8*)
+declare i64 @llvm.ctpop.i64(i64)
+
 @heme_argc = internal global i32 0
 @heme_argv = internal global i8** null
-@heme_heap_base = internal global i8* null
-@heme_heap_offset = internal global i64 0
-@heme_heap_end = internal global i64 0
-@heme_heap_dirty = internal global i64 0
+@heme_tls_slabs = internal global [32 x [8 x i64]] zeroinitializer, align 64
+
+@heme_par_active = internal global i32 0, align 4
+@heme_par_initialized = internal global i32 0, align 4
+@heme_par_num_workers = internal global i32 0, align 4
+@heme_par_epoch = internal global i32 0, align 4
+@heme_par_remaining = internal global i32 0, align 4
+@heme_par_fn = internal global void (i32, i32, i8*)* null, align 8
+@heme_par_env = internal global i8* null, align 8
+@heme_par_end = internal global i64 0, align 8
+@heme_par_next = internal global i64 0, align 8
+@heme_par_chunk = internal global i64 1, align 8
 
 define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {
 entry:
@@ -3294,18 +3561,25 @@ entry:
   %effective = select i1 %nonzero, i64 16, i64 %size
   %aligned0 = add i64 %effective, 15
   %aligned = and i64 %aligned0, -16
-  %offset = load i64, i64* @heme_heap_offset
-  %end = load i64, i64* @heme_heap_end
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %end_slot = getelementptr i64, i64* %slab, i64 3
+  %offset = load i64, i64* %off_slot
+  %end = load i64, i64* %end_slot
   %remaining = sub i64 %end, %offset
   %fits = icmp uge i64 %remaining, %aligned
   br i1 %fits, label %current, label %grow
 
 current:
-  %base = load i8*, i8** @heme_heap_base
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
   %ptr = getelementptr i8, i8* %base, i64 %offset
   %newoffset = add i64 %offset, %aligned
-  store i64 %newoffset, i64* @heme_heap_offset
-  %dirty = load i64, i64* @heme_heap_dirty
+  store i64 %newoffset, i64* %off_slot
+  %dirty_slot = getelementptr i64, i64* %slab, i64 4
+  %dirty = load i64, i64* %dirty_slot
   %reused = icmp ult i64 %offset, %dirty
   br i1 %reused, label %rezero, label %done
 
@@ -3325,6 +3599,14 @@ grow:
   %hugeround = and i64 %hugeround0, -2097152
   %capacity = select i1 %big, i64 %hugeround, i64 1048576
   %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)
+  %bad = icmp uge i64 %mapint, -4095
+  br i1 %bad, label %oom, label %mapok
+
+oom:
+  call void @abort()
+  unreachable
+
+mapok:
   br i1 %big, label %hugepages, label %mapped
 
 hugepages:
@@ -3333,38 +3615,295 @@ hugepages:
 
 mapped:
   %map = inttoptr i64 %mapint to i8*
-  store i8* %map, i8** @heme_heap_base
-  store i64 %aligned, i64* @heme_heap_offset
-  store i64 %capacity, i64* @heme_heap_end
-  store i64 0, i64* @heme_heap_dirty
+  store i64 %mapint, i64* %base_slot
+  store i64 %aligned, i64* %off_slot
+  store i64 %capacity, i64* %end_slot
+  %newdirty_slot = getelementptr i64, i64* %slab, i64 4
+  store i64 0, i64* %newdirty_slot
   ret i8* %map
 }
 
-; Entry mark for heap_scoped_functions wrappers. The wrappers only use this
-; and heme_rt_heap_reset, so the allocator state behind them can change shape.
+; Entry mark for heap_scoped_functions wrappers: the calling thread's bump
+; chunk base and offset from its TLS slab (slot 1 base, 2 offset, 3 end,
+; 4 dirty high-water mark).
 define internal { i8*, i64 } @heme_rt_heap_mark() {
 entry:
-  %base = load i8*, i8** @heme_heap_base
-  %offset = load i64, i64* @heme_heap_offset
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %offset = load i64, i64* %off_slot
   %withbase = insertvalue { i8*, i64 } undef, i8* %base, 0
   %mark = insertvalue { i8*, i64 } %withbase, i64 %offset, 1
   ret { i8*, i64 } %mark
 }
 
-; Rolls the bump pointer back to a heap_scoped_functions entry mark. Bytes of
-; the current chunk below heme_heap_dirty may hold dead data; heme_rt_malloc
-; zeroes them again before reuse, so fresh allocations always read as zero.
+; Rolls the calling thread's bump pointer back to a heap_scoped_functions entry
+; mark. Only this thread's slab is touched, so other workers' memory is never
+; reset. Bytes of the current chunk below the dirty mark may hold dead data;
+; heme_rt_malloc zeroes them again before reuse.
 define internal void @heme_rt_heap_reset(i8* %savedbase, i64 %savedoffset) {
 entry:
-  %base = load i8*, i8** @heme_heap_base
-  %offset = load i64, i64* @heme_heap_offset
-  %dirty = load i64, i64* @heme_heap_dirty
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %dirty_slot = getelementptr i64, i64* %slab, i64 4
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %offset = load i64, i64* %off_slot
+  %dirty = load i64, i64* %dirty_slot
   %same = icmp eq i8* %base, %savedbase
   %start = select i1 %same, i64 %savedoffset, i64 0
   %grew = icmp ugt i64 %offset, %dirty
   %newdirty = select i1 %grew, i64 %offset, i64 %dirty
-  store i64 %newdirty, i64* @heme_heap_dirty
-  store i64 %start, i64* @heme_heap_offset
+  store i64 %newdirty, i64* %dirty_slot
+  store i64 %start, i64* %off_slot
+  ret void
+}
+
+define internal i32 @heme_rt_detect_cpus() {
+entry:
+  %mask = alloca [16 x i64], align 8
+  %maski8 = bitcast [16 x i64]* %mask to i8*
+  %zero = call i8* @memset(i8* %maski8, i32 0, i64 128)
+  %maskint = ptrtoint i8* %maski8 to i64
+  %ret = call i64 @heme_rt_syscall(i64 204, i64 0, i64 128, i64 %maskint, i64 0, i64 0, i64 0)
+  %ok = icmp sgt i64 %ret, 0
+  br i1 %ok, label %count_init, label %fallback
+
+count_init:
+  br label %count_loop
+
+count_loop:
+  %i = phi i64 [ 0, %count_init ], [ %next_i, %count_body ]
+  %acc = phi i64 [ 0, %count_init ], [ %next_acc, %count_body ]
+  %more = icmp ult i64 %i, 16
+  br i1 %more, label %count_body, label %count_done
+
+count_body:
+  %elem_ptr = getelementptr [16 x i64], [16 x i64]* %mask, i64 0, i64 %i
+  %word = load i64, i64* %elem_ptr
+  %bits = call i64 @llvm.ctpop.i64(i64 %word)
+  %next_acc = add i64 %acc, %bits
+  %next_i = add i64 %i, 1
+  br label %count_loop
+
+count_done:
+  %at_least_one = icmp sgt i64 %acc, 0
+  %clamped_lo = select i1 %at_least_one, i64 %acc, i64 1
+  %too_many = icmp sgt i64 %clamped_lo, 32
+  %clamped = select i1 %too_many, i64 32, i64 %clamped_lo
+  %res = trunc i64 %clamped to i32
+  ret i32 %res
+
+fallback:
+  ret i32 1
+}
+
+define internal void @heme_rt_par_work_loop() {
+entry:
+  %fn = load void (i32, i32, i8*)*, void (i32, i32, i8*)** @heme_par_fn
+  %env = load i8*, i8** @heme_par_env
+  %end = load i64, i64* @heme_par_end
+  %chunk = load i64, i64* @heme_par_chunk
+  br label %steal
+
+steal:
+  %lo = atomicrmw add i64* @heme_par_next, i64 %chunk monotonic
+  %done = icmp sge i64 %lo, %end
+  br i1 %done, label %exit, label %run_chunk
+
+run_chunk:
+  %hi_raw = add i64 %lo, %chunk
+  %over = icmp sgt i64 %hi_raw, %end
+  %hi = select i1 %over, i64 %end, i64 %hi_raw
+  %lo32 = trunc i64 %lo to i32
+  %hi32 = trunc i64 %hi to i32
+  call void %fn(i32 %lo32, i32 %hi32, i8* %env)
+  br label %steal
+
+exit:
+  ret void
+}
+
+define internal void @heme_rt_par_worker(i8* %tls_ptr) {
+entry:
+  %tls_int = ptrtoint i8* %tls_ptr to i64
+  %tls_slot0 = bitcast i8* %tls_ptr to i64*
+  store i64 %tls_int, i64* %tls_slot0
+  %arch = call i64 @heme_rt_syscall(i64 158, i64 4098, i64 %tls_int, i64 0, i64 0, i64 0, i64 0)
+  %arch_bad = icmp ne i64 %arch, 0
+  br i1 %arch_bad, label %tls_fail, label %sleep_loop
+
+tls_fail:
+  call void @abort()
+  unreachable
+
+sleep_loop:
+  %seen = phi i32 [ 0, %entry ], [ %seen, %sleep_wait ], [ %seen, %sleep_pause ], [ %cur_epoch, %run_job ], [ %cur_epoch, %wake_main ]
+  %cur_epoch = load atomic i32, i32* @heme_par_epoch acquire, align 4
+  %changed = icmp ne i32 %cur_epoch, %seen
+  br i1 %changed, label %run_job, label %sleep_wait
+
+sleep_wait:
+  %epoch_addr = ptrtoint i32* @heme_par_epoch to i64
+  %seen64 = zext i32 %seen to i64
+  %fw = call i64 @heme_rt_syscall(i64 202, i64 %epoch_addr, i64 128, i64 %seen64, i64 0, i64 0, i64 0)
+  %fw_err = icmp slt i64 %fw, 0
+  br i1 %fw_err, label %sleep_pause, label %sleep_loop
+
+sleep_pause:
+  call void asm sideeffect "pause", "~{memory}"()
+  br label %sleep_loop
+
+run_job:
+  call void @heme_rt_par_work_loop()
+  %prev_rem = atomicrmw sub i32* @heme_par_remaining, i32 1 acq_rel
+  %is_last = icmp eq i32 %prev_rem, 1
+  br i1 %is_last, label %wake_main, label %sleep_loop
+
+wake_main:
+  %rem_addr = ptrtoint i32* @heme_par_remaining to i64
+  %wake = call i64 @heme_rt_syscall(i64 202, i64 %rem_addr, i64 129, i64 1, i64 0, i64 0, i64 0)
+  br label %sleep_loop
+}
+
+define internal void @heme_rt_par_init_pool() {
+entry:
+  %ncpus = call i32 @heme_rt_detect_cpus()
+  %target_workers = sub i32 %ncpus, 1
+  br label %spawn_loop
+
+spawn_loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %spawn_continue ]
+  %spawned = phi i32 [ 0, %entry ], [ %next_spawned, %spawn_continue ]
+  %more = icmp slt i32 %i, %target_workers
+  br i1 %more, label %spawn_one, label %spawn_done
+
+spawn_one:
+  %stack_int = call i64 @heme_rt_syscall(i64 9, i64 0, i64 1048576, i64 3, i64 34, i64 -1, i64 0)
+  %stack_bad = icmp uge i64 %stack_int, -4095
+  br i1 %stack_bad, label %spawn_fail, label %do_clone
+
+do_clone:
+  %stack_top_int = add i64 %stack_int, 1048576
+  %stack_top = inttoptr i64 %stack_top_int to i8*
+  %worker_slot_idx32 = add i32 %spawned, 1
+  %worker_slot_idx = zext i32 %worker_slot_idx32 to i64
+  %worker_tls_i64 = getelementptr [32 x [8 x i64]], [32 x [8 x i64]]* @heme_tls_slabs, i64 0, i64 %worker_slot_idx, i64 0
+  %worker_tls = bitcast i64* %worker_tls_i64 to i8*
+  %tid = call i64 @heme_rt_clone_thread(i8* %stack_top, void (i8*)* @heme_rt_par_worker, i8* %worker_tls)
+  %clone_ok = icmp sgt i64 %tid, 0
+  br i1 %clone_ok, label %spawn_ok, label %spawn_fail_unmap
+
+spawn_ok:
+  %inc_spawned = add i32 %spawned, 1
+  br label %spawn_continue
+
+spawn_fail_unmap:
+  %unmap = call i64 @heme_rt_syscall(i64 11, i64 %stack_int, i64 1048576, i64 0, i64 0, i64 0, i64 0)
+  br label %spawn_fail
+
+spawn_fail:
+  br label %spawn_continue
+
+spawn_continue:
+  %next_spawned = phi i32 [ %inc_spawned, %spawn_ok ], [ %spawned, %spawn_fail ]
+  %next_i = add i32 %i, 1
+  br label %spawn_loop
+
+spawn_done:
+  store i32 %spawned, i32* @heme_par_num_workers
+  store i32 1, i32* @heme_par_initialized
+  ret void
+}
+
+define internal void @heme_rt_par_dispatch(i32 %start, i32 %end, void (i32, i32, i8*)* %fn, i8* %env) {
+entry:
+  %start64 = sext i32 %start to i64
+  %end64 = sext i32 %end to i64
+  %count = sub i64 %end64, %start64
+  %empty = icmp sle i64 %count, 0
+  br i1 %empty, label %done, label %check_trivial
+
+check_trivial:
+  %single = icmp eq i64 %count, 1
+  br i1 %single, label %run_seq_unlocked, label %try_acquire
+
+try_acquire:
+  %acq = cmpxchg i32* @heme_par_active, i32 0, i32 1 acq_rel monotonic
+  %got = extractvalue { i32, i1 } %acq, 1
+  br i1 %got, label %ensure_init, label %run_seq_unlocked
+
+run_seq_unlocked:
+  call void %fn(i32 %start, i32 %end, i8* %env)
+  ret void
+
+ensure_init:
+  %inited = load i32, i32* @heme_par_initialized
+  %need_init = icmp eq i32 %inited, 0
+  br i1 %need_init, label %do_init, label %check_workers
+
+do_init:
+  call void @heme_rt_par_init_pool()
+  br label %check_workers
+
+check_workers:
+  %nworkers = load i32, i32* @heme_par_num_workers
+  %no_workers = icmp sle i32 %nworkers, 0
+  br i1 %no_workers, label %run_seq_locked, label %dispatch_par
+
+run_seq_locked:
+  call void %fn(i32 %start, i32 %end, i8* %env)
+  store atomic i32 0, i32* @heme_par_active release, align 4
+  ret void
+
+dispatch_par:
+  %total_threads32 = add i32 %nworkers, 1
+  %total_threads = sext i32 %total_threads32 to i64
+  %target_chunks = mul i64 %total_threads, 512
+  %raw_chunk = sdiv i64 %count, %target_chunks
+  %chunk_gt0 = icmp sgt i64 %raw_chunk, 0
+  %chunk = select i1 %chunk_gt0, i64 %raw_chunk, i64 1
+
+  store void (i32, i32, i8*)* %fn, void (i32, i32, i8*)** @heme_par_fn
+  store i8* %env, i8** @heme_par_env
+  store i64 %end64, i64* @heme_par_end
+  store i64 %chunk, i64* @heme_par_chunk
+  store atomic i64 %start64, i64* @heme_par_next monotonic, align 8
+  store atomic i32 %nworkers, i32* @heme_par_remaining monotonic, align 4
+
+  %old_epoch = atomicrmw add i32* @heme_par_epoch, i32 1 release
+  %epoch_addr = ptrtoint i32* @heme_par_epoch to i64
+  %wake = call i64 @heme_rt_syscall(i64 202, i64 %epoch_addr, i64 129, i64 2147483647, i64 0, i64 0, i64 0)
+
+  call void @heme_rt_par_work_loop()
+  br label %wait_workers
+
+wait_workers:
+  %rem = load atomic i32, i32* @heme_par_remaining acquire, align 4
+  %all_done = icmp eq i32 %rem, 0
+  br i1 %all_done, label %release_active, label %wait_futex
+
+wait_futex:
+  %rem_addr = ptrtoint i32* @heme_par_remaining to i64
+  %rem64 = zext i32 %rem to i64
+  %fw = call i64 @heme_rt_syscall(i64 202, i64 %rem_addr, i64 128, i64 %rem64, i64 0, i64 0, i64 0)
+  %fw_err = icmp slt i64 %fw, 0
+  br i1 %fw_err, label %wait_pause, label %wait_workers
+
+wait_pause:
+  call void asm sideeffect "pause", "~{memory}"()
+  br label %wait_workers
+
+release_active:
+  store atomic i32 0, i32* @heme_par_active release, align 4
+  ret void
+
+done:
   ret void
 }
 

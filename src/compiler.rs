@@ -31,10 +31,10 @@ pub struct Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match",
+    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match", "par_map",
 ];
 const THREE_CHAR: &[&str] = &[">>>"];
-const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>"];
+const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>", ".."];
 const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.";
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
@@ -291,6 +291,7 @@ pub enum Expr {
     EnumConstruct { enum_name: String, variant: String, payload: Option<Box<Expr>> },
     Match(Box<Expr>, Vec<MatchArm>),
     Borrow { target: Box<Expr>, mutable: bool },
+    ParMap { var: String, start: Box<Expr>, end: Box<Expr>, body: Block },
 }
 
 #[derive(Clone, Debug)]
@@ -777,6 +778,26 @@ impl<'a> Parser<'a> {
             }
             self.take(Some(")"))?;
             return Ok(Expr::Call("tuple".to_string(), args));
+        }
+        if self.accept("par_map") {
+            let var = self.take(Some("ident"))?.value;
+            let in_tok = self.take(Some("ident"))?;
+            if in_tok.value != "in" {
+                return err(format!(
+                    "parse error at {}:{}: expected 'in' after par_map binding {}, got '{}'",
+                    in_tok.line, in_tok.col, var, in_tok.value
+                ));
+            }
+            let start = self.parse_expr()?;
+            self.take(Some(".."))?;
+            let end = self.parse_expr()?;
+            let body = self.parse_block()?;
+            return Ok(Expr::ParMap {
+                var,
+                start: Box::new(start),
+                end: Box::new(end),
+                body,
+            });
         }
         if self.accept("match") {
             let scrutinee = self.parse_expr()?;
@@ -1744,6 +1765,86 @@ impl<'a> TypeChecker<'a> {
                     err(format!("type error in {}: if branches return {} and {}", f.name, tt.as_str(), et.as_str()))
                 }
             }
+            Expr::ParMap { var, start, end, body } => {
+                borrows.push(Vec::new());
+                let range_res = (|| -> Result<()> {
+                    let start_type = self.check_expr(start, env, borrows, f)?;
+                    if *peel_borrow(&start_type) != Type::I32 {
+                        return err(format!(
+                            "type error in {}: par_map range start must be i32, got {}",
+                            f.name, start_type.as_str()
+                        ));
+                    }
+                    let end_type = self.check_expr(end, env, borrows, f)?;
+                    if *peel_borrow(&end_type) != Type::I32 {
+                        return err(format!(
+                            "type error in {}: par_map range end must be i32, got {}",
+                            f.name, end_type.as_str()
+                        ));
+                    }
+                    Ok(())
+                })();
+                borrows.pop();
+                range_res?;
+
+                validate_no_return_in_par_block(body, &f.name)?;
+
+                let mut bound = HashSet::new();
+                bound.insert(var.clone());
+                let mut free_vars = Vec::new();
+                collect_free_vars_block(body, &bound, &mut free_vars);
+
+                borrows.push(Vec::new());
+                let body_res = (|| -> Result<Type> {
+                    let mut captured_scope = HashMap::new();
+                    for cap_name in &free_vars {
+                        if let Some((orig_type, _orig_mut, depth)) = self.lookup_with_depth(env, cap_name) {
+                            let place = BorrowPlace {
+                                root: cap_name.clone(),
+                                scope_depth: depth,
+                                path: Vec::new(),
+                            };
+                            self.check_can_shared_borrow(&place, borrows, f)?;
+                            let frozen = freeze_type_for_par(&orig_type, &self.enums, &f.name, cap_name)?;
+                            borrows.last_mut().unwrap().push(ActiveBorrow {
+                                place,
+                                mutable: false,
+                            });
+                            captured_scope.insert(cap_name.clone(), (frozen, false));
+                        }
+                    }
+                    let mut par_env = vec![captured_scope];
+                    let mut index_scope = HashMap::new();
+                    index_scope.insert(var.clone(), (Type::I32, false));
+                    par_env.push(index_scope);
+                    let mut par_borrows = vec![Vec::new()];
+                    let pure_f = Function {
+                        name: f.name.clone(),
+                        params: f.params.clone(),
+                        return_type: f.return_type.clone(),
+                        effects: Vec::new(),
+                        body: Vec::new(),
+                        start: f.start,
+                        end: f.end,
+                    };
+                    let elem_type = self.check_block(body, &mut par_env, &mut par_borrows, &pure_f)?;
+                    if matches!(elem_type, Type::Borrow { .. }) {
+                        return err(format!(
+                            "type error in {}: second-class borrow cannot escape par_map",
+                            f.name
+                        ));
+                    }
+                    if matches!(elem_type, Type::Unit | Type::Never) {
+                        return err(format!(
+                            "type error in {}: par_map body must return a value, got {}",
+                            f.name, elem_type.as_str()
+                        ));
+                    }
+                    Ok(Type::MutSlice(Box::new(elem_type)))
+                })();
+                borrows.pop();
+                body_res
+            }
         }
     }
 
@@ -1937,6 +2038,11 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
                 Ok(())
             }
             Expr::Match(scrutinee, _) => exprs(scrutinee, loop_depth, function_name),
+            Expr::ParMap { start, end, body, .. } => {
+                exprs(start, loop_depth, function_name)?;
+                exprs(end, loop_depth, function_name)?;
+                validate_loop_control_block(body, 0, function_name)
+            }
             _ => Ok(()),
         }
     }
@@ -1961,6 +2067,232 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
         }
     }
     Ok(())
+}
+
+fn validate_no_return_in_par_block(block: &Block, function_name: &str) -> Result<()> {
+    fn exprs(expr: &Expr, function_name: &str) -> Result<()> {
+        match expr {
+            Expr::Unary(_, inner) | Expr::Borrow { target: inner, .. } | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+                exprs(inner, function_name)
+            }
+            Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+                exprs(left, function_name)?;
+                exprs(right, function_name)
+            }
+            Expr::Call(_, args) | Expr::ArrayLit(args) => {
+                for arg in args { exprs(arg, function_name)?; }
+                Ok(())
+            }
+            Expr::RecordLit(fields) => {
+                for (_, value) in fields { exprs(value, function_name)?; }
+                Ok(())
+            }
+            Expr::EnumConstruct { payload, .. } => {
+                if let Some(payload) = payload { exprs(payload, function_name)?; }
+                Ok(())
+            }
+            Expr::If(cond, then_block, else_block) => {
+                exprs(cond, function_name)?;
+                validate_no_return_in_par_block(then_block, function_name)?;
+                validate_no_return_in_par_block(else_block, function_name)
+            }
+            Expr::Match(scrutinee, arms) => {
+                exprs(scrutinee, function_name)?;
+                for arm in arms {
+                    validate_no_return_in_par_block(&arm.body, function_name)?;
+                }
+                Ok(())
+            }
+            Expr::ParMap { start, end, body, .. } => {
+                exprs(start, function_name)?;
+                exprs(end, function_name)?;
+                validate_no_return_in_par_block(body, function_name)
+            }
+            _ => Ok(()),
+        }
+    }
+    for stmt in block {
+        match stmt {
+            Stmt::Return(_) => {
+                return err(format!("type error in {function_name}: return is not allowed inside par_map"));
+            }
+            Stmt::While { cond, body } => {
+                exprs(cond, function_name)?;
+                validate_no_return_in_par_block(body, function_name)?;
+            }
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                exprs(expr, function_name)?;
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                exprs(array, function_name)?;
+                exprs(index, function_name)?;
+                exprs(expr, function_name)?;
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn collect_free_vars_block(block: &Block, outer_bound: &HashSet<String>, out: &mut Vec<String>) {
+    let mut bound = outer_bound.clone();
+    for stmt in block {
+        match stmt {
+            Stmt::Let { name, expr, .. } => {
+                collect_free_vars_expr(expr, &bound, out);
+                bound.insert(name.clone());
+            }
+            Stmt::Assign { name, expr } => {
+                if !bound.contains(name) && !out.contains(name) {
+                    out.push(name.clone());
+                }
+                collect_free_vars_expr(expr, &bound, out);
+            }
+            Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                collect_free_vars_expr(expr, &bound, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_free_vars_expr(cond, &bound, out);
+                collect_free_vars_block(body, &bound, out);
+            }
+            Stmt::IndexAssign { array, index, expr } => {
+                collect_free_vars_expr(array, &bound, out);
+                collect_free_vars_expr(index, &bound, out);
+                collect_free_vars_expr(expr, &bound, out);
+            }
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+}
+
+fn collect_free_vars_expr(expr: &Expr, bound: &HashSet<String>, out: &mut Vec<String>) {
+    match expr {
+        Expr::Var(name) => {
+            if !bound.contains(name) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Unary(_, inner) | Expr::Borrow { target: inner, .. } | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
+            collect_free_vars_expr(inner, bound, out);
+        }
+        Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+            collect_free_vars_expr(left, bound, out);
+            collect_free_vars_expr(right, bound, out);
+        }
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
+            for arg in args {
+                collect_free_vars_expr(arg, bound, out);
+            }
+        }
+        Expr::RecordLit(fields) => {
+            for (_, value) in fields {
+                collect_free_vars_expr(value, bound, out);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(payload) = payload {
+                collect_free_vars_expr(payload, bound, out);
+            }
+        }
+        Expr::If(cond, then_block, else_block) => {
+            collect_free_vars_expr(cond, bound, out);
+            collect_free_vars_block(then_block, bound, out);
+            collect_free_vars_block(else_block, bound, out);
+        }
+        Expr::Match(scrutinee, arms) => {
+            collect_free_vars_expr(scrutinee, bound, out);
+            for arm in arms {
+                let mut arm_bound = bound.clone();
+                if let Some(binding) = &arm.binding {
+                    arm_bound.insert(binding.clone());
+                }
+                collect_free_vars_block(&arm.body, &arm_bound, out);
+            }
+        }
+        Expr::ParMap { var, start, end, body } => {
+            collect_free_vars_expr(start, bound, out);
+            collect_free_vars_expr(end, bound, out);
+            let mut inner_bound = bound.clone();
+            inner_bound.insert(var.clone());
+            collect_free_vars_block(body, &inner_bound, out);
+        }
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) => {}
+    }
+}
+
+fn type_contains_mutable_memory(
+    typ: &Type,
+    enums: &HashMap<String, EnumDecl>,
+    visited_enums: &mut HashSet<String>,
+) -> bool {
+    match typ {
+        Type::MutSlice(_) | Type::Array(_, _) | Type::Borrow { mutable: true, .. } => true,
+        Type::Slice(elem) | Type::Borrow { elem, mutable: false } => {
+            type_contains_mutable_memory(elem, enums, visited_enums)
+        }
+        Type::Tuple(items) => items.iter().any(|t| type_contains_mutable_memory(t, enums, visited_enums)),
+        Type::Record(fields) => fields.iter().any(|(_, t)| type_contains_mutable_memory(t, enums, visited_enums)),
+        Type::Enum(name) => {
+            if !visited_enums.insert(name.clone()) {
+                return false;
+            }
+            if let Some(decl) = enums.get(name) {
+                for variant in &decl.variants {
+                    if let Some(payload) = &variant.payload {
+                        if type_contains_mutable_memory(payload, enums, visited_enums) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => false,
+    }
+}
+
+fn freeze_type_for_par(
+    typ: &Type,
+    enums: &HashMap<String, EnumDecl>,
+    fn_name: &str,
+    cap_name: &str,
+) -> Result<Type> {
+    match typ {
+        Type::Borrow { mutable: true, .. } => err(format!(
+            "type error in {fn_name}: par_map cannot capture mutable borrow {cap_name}"
+        )),
+        Type::Borrow { elem, mutable: false } => Ok(Type::Borrow {
+            elem: Box::new(freeze_type_for_par(elem, enums, fn_name, cap_name)?),
+            mutable: false,
+        }),
+        Type::MutSlice(elem) | Type::Array(elem, _) | Type::Slice(elem) => Ok(Type::Slice(Box::new(
+            freeze_type_for_par(elem, enums, fn_name, cap_name)?,
+        ))),
+        Type::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(freeze_type_for_par(item, enums, fn_name, cap_name)?);
+            }
+            Ok(Type::Tuple(out))
+        }
+        Type::Record(fields) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                out.push((k.clone(), freeze_type_for_par(v, enums, fn_name, cap_name)?));
+            }
+            Ok(Type::Record(out))
+        }
+        Type::Enum(name) => {
+            let mut visited = HashSet::new();
+            if type_contains_mutable_memory(typ, enums, &mut visited) {
+                return err(format!(
+                    "type error in {fn_name}: par_map cannot capture enum {name} ({cap_name}) containing mutable array/slice memory"
+                ));
+            }
+            Ok(Type::Enum(name.clone()))
+        }
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Unit | Type::Never => Ok(typ.clone()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2240,6 +2572,11 @@ fn collect_expr_calls(expr: &Expr, out: &mut Vec<String>) {
         Expr::Match(scrutinee, arms) => {
             collect_expr_calls(scrutinee, out);
             for arm in arms { collect_block_calls(&arm.body, out); }
+        }
+        Expr::ParMap { start, end, body, .. } => {
+            collect_expr_calls(start, out);
+            collect_expr_calls(end, out);
+            collect_block_calls(body, out);
         }
         _ => {}
     }
@@ -3030,6 +3367,13 @@ impl<'a> WasmFunctionCompiler<'a> {
                 self.signatures[name].result.clone()
             },
             Expr::EnumConstruct { enum_name, .. } => Type::Enum(enum_name.clone()),
+            Expr::ParMap { var, body, .. } => {
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(var.clone(), (0, Type::I32, false));
+                let elem = self.infer_block(body);
+                self.scopes.pop();
+                Type::MutSlice(Box::new(elem))
+            }
             Expr::Match(scrutinee, arms) => {
                 let Type::Enum(enum_name) = self.infer_expr(scrutinee) else { return Type::I32; };
                 let Some(declaration) = self.enums.get(&enum_name).cloned() else { return Type::I32; };
@@ -3348,6 +3692,100 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.push(0x0b);
                 out
             }
+            Expr::ParMap { var, start, end, body } => {
+                let Type::MutSlice(element_type_box) = self.infer_expr(expr) else {
+                    panic!("internal wasm backend error: par_map must infer MutSlice");
+                };
+                let element_type = *element_type_box;
+                let width = type_width(&element_type);
+                let start_temp = self.alloc_temp();
+                let end_temp = self.alloc_temp();
+                let len_temp = self.alloc_temp();
+                let ptr_temp = self.alloc_temp();
+                let idx_temp = self.alloc_temp();
+
+                let mut out = self.encode_expr(start);
+                out.extend(Self::local_set(start_temp));
+                out.extend(self.encode_expr(end));
+                out.extend(Self::local_set(end_temp));
+
+                // len = if end > start { end - start } else { 0 }
+                out.extend(Self::local_get(end_temp));
+                out.extend(Self::local_get(start_temp));
+                out.push(0x4a); // i32.gt_s
+                out.extend([0x04, 0x7f]); // if (result i32)
+                out.extend(Self::local_get(end_temp));
+                out.extend(Self::local_get(start_temp));
+                out.push(0x6b); // i32.sub
+                out.push(0x05); // else
+                out.extend(Self::i32_const(0));
+                out.push(0x0b); // end
+                out.extend(Self::local_set(len_temp));
+
+                let max_count = ((i32::MAX as u32 - 4) / width) as i32;
+                out.extend(Self::local_get(len_temp));
+                out.extend(Self::i32_const(max_count));
+                out.push(0x4b); // i32.gt_u
+                out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+
+                let mut size_bytes = Self::local_get(len_temp);
+                size_bytes.extend(Self::i32_const(width as i32));
+                size_bytes.push(0x6c); // i32.mul
+                size_bytes.extend(Self::i32_const(4));
+                size_bytes.push(0x6a); // i32.add
+                out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+
+                out.extend(Self::local_get(ptr_temp));
+                out.extend(Self::local_get(len_temp));
+                out.extend(Self::i32_store(0));
+
+                out.extend(Self::i32_const(0));
+                out.extend(Self::local_set(idx_temp));
+
+                let var_local = self.locals.len();
+                self.locals.push(Type::I32);
+
+                out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+                self.structured_depth += 2;
+                out.extend(Self::local_get(idx_temp));
+                out.extend(Self::local_get(len_temp));
+                out.push(0x4e); // i32.ge_s
+                out.extend([0x0d, 0x01]); // br_if block
+
+                // var = start + idx
+                out.extend(Self::local_get(start_temp));
+                out.extend(Self::local_get(idx_temp));
+                out.push(0x6a); // i32.add
+                out.extend(Self::local_set(var_local));
+
+                // compute address ptr + idx * width, then body value, then store at offset 4
+                out.extend(Self::local_get(ptr_temp));
+                out.extend(Self::local_get(idx_temp));
+                out.extend(Self::i32_const(width as i32));
+                out.push(0x6c); // i32.mul
+                out.push(0x6a); // i32.add
+
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(var.clone(), (var_local, Type::I32, false));
+                out.extend(self.encode_block(body));
+                self.scopes.pop();
+                out.extend(Self::typed_store(&element_type, 4));
+
+                out.extend(Self::local_get(idx_temp));
+                out.extend(Self::i32_const(1));
+                out.push(0x6a); // i32.add
+                out.extend(Self::local_set(idx_temp));
+                out.extend([0x0c, 0x00, 0x0b, 0x0b]); // br loop; end loop; end block
+                self.structured_depth -= 2;
+
+                out.extend(Self::local_get(ptr_temp));
+                self.release_temp(idx_temp);
+                self.release_temp(ptr_temp);
+                self.release_temp(len_temp);
+                self.release_temp(end_temp);
+                self.release_temp(start_temp);
+                out
+            }
         }
     }
 
@@ -3499,6 +3937,11 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
                 exprs(scrutinee, out);
                 for arm in arms { block(&arm.body, out); }
             }
+            Expr::ParMap { start, end, body, .. } => {
+                exprs(start, out);
+                exprs(end, out);
+                block(body, out);
+            }
             _ => {}
         }
     }
@@ -3539,6 +3982,7 @@ pub fn module_uses_function(module: &ModuleAst, wanted: &str) -> bool {
             Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value, wanted)),
             Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|payload| exprs(payload, wanted)),
             Expr::Match(scrutinee, arms) => exprs(scrutinee, wanted) || arms.iter().any(|arm| block(&arm.body, wanted)),
+            Expr::ParMap { start, end, body, .. } => exprs(start, wanted) || exprs(end, wanted) || block(body, wanted),
             _ => false,
         }
     }
@@ -3785,6 +4229,13 @@ pub fn canonical_expr(expr: &Expr) -> String {
             )).collect::<Vec<_>>().join(",")
         ),
         Expr::Borrow { target, mutable } => format!("[\"borrow\",{mutable},{}]", canonical_expr(target)),
+        Expr::ParMap { var, start, end, body } => format!(
+            "[\"par_map\",{},{},{},{}]",
+            json_quote(var),
+            canonical_expr(start),
+            canonical_expr(end),
+            canonical_block(body)
+        ),
     }
 }
 
