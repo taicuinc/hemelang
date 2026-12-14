@@ -146,6 +146,11 @@ fn called_functions(f: &Function) -> HashSet<String> {
                 walk_expr(scrutinee, names);
                 for arm in arms { walk_block(&arm.body, names); }
             }
+            Expr::ParMap { start, end, body, .. } => {
+                walk_expr(start, names);
+                walk_expr(end, names);
+                walk_block(body, names);
+            }
             _ => {}
         }
     }
@@ -206,6 +211,11 @@ fn type_dependencies(f: &Function) -> HashSet<String> {
                     names.insert(arm.enum_name.clone());
                     walk_block(&arm.body, names);
                 }
+            }
+            Expr::ParMap { start, end, body, .. } => {
+                walk_expr(start, names);
+                walk_expr(end, names);
+                walk_block(body, names);
             }
             _ => {}
         }
@@ -388,6 +398,14 @@ fn pretty_expr(expr: &Expr) -> String {
                 format!("(&{})", pretty_expr(target))
             }
         }
+        Expr::ParMap { var, start, end, body } => {
+            format!(
+                "par_map {var} in {}..{} {{ {} }}",
+                pretty_expr(start),
+                pretty_expr(end),
+                pretty_block(body)
+            )
+        }
     }
 }
 
@@ -507,6 +525,21 @@ fn merge_expr(base: &Expr, ours: &Expr, theirs: &Expr) -> Option<Expr> {
             let then_block = merge_block(bt, ot, tt)?;
             let else_block = merge_block(be, oe, te)?;
             Some(Expr::If(Box::new(cond), then_block, else_block))
+        }
+        (
+            Expr::ParMap { var: bv, start: bs, end: be, body: bb },
+            Expr::ParMap { var: ov, start: os, end: oe, body: ob },
+            Expr::ParMap { var: tv, start: ts, end: te, body: tb },
+        ) if bv == ov && bv == tv => {
+            let start = merge_expr(bs, os, ts)?;
+            let end = merge_expr(be, oe, te)?;
+            let body = merge_block(bb, ob, tb)?;
+            Some(Expr::ParMap {
+                var: ov.clone(),
+                start: Box::new(start),
+                end: Box::new(end),
+                body,
+            })
         }
         (Expr::ArrayLit(bitems), Expr::ArrayLit(oitems), Expr::ArrayLit(titems))
             if bitems.len() == oitems.len() && bitems.len() == titems.len() =>
