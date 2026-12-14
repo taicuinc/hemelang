@@ -17,6 +17,75 @@ fn cerr(message: impl Into<String>) -> CompileError {
     CompileError(message.into())
 }
 
+const MAX_FLAT_PARAMS: usize = 16;
+
+const WIT_KEYWORDS: &[&str] = &[
+    "use",
+    "type",
+    "func",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "s8",
+    "s16",
+    "s32",
+    "s64",
+    "f32",
+    "f64",
+    "char",
+    "resource",
+    "own",
+    "borrow",
+    "record",
+    "flags",
+    "variant",
+    "enum",
+    "bool",
+    "string",
+    "option",
+    "result",
+    "future",
+    "stream",
+    "error-context",
+    "list",
+    "map",
+    "_",
+    "as",
+    "from",
+    "static",
+    "interface",
+    "tuple",
+    "world",
+    "import",
+    "export",
+    "package",
+    "constructor",
+    "include",
+    "with",
+    "async",
+];
+
+fn wit_name_key(name: &str) -> String {
+    name.chars()
+        .filter(|ch| *ch != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn validate_wit_name(name: &str, what: &str) -> Result<String> {
+    let normalized = wit_ident(name);
+    if WIT_KEYWORDS
+        .iter()
+        .any(|keyword| wit_name_key(&normalized) == wit_name_key(keyword))
+    {
+        return Err(cerr(format!(
+            "WIT boundary error: {what} {name} normalizes to WIT keyword {normalized}; keyword-colliding boundary names are not supported"
+        )));
+    }
+    Ok(normalized)
+}
+
 pub fn wit_ident(name: &str) -> String {
     let mut out = String::new();
     let mut previous_dash = false;
@@ -46,55 +115,6 @@ pub fn wit_ident(name: &str) -> String {
     if out.as_bytes()[0].is_ascii_digit() {
         out.insert(0, 'x');
     }
-    const KEYWORDS: &[&str] = &[
-        "use",
-        "type",
-        "func",
-        "u8",
-        "u16",
-        "u32",
-        "u64",
-        "s8",
-        "s16",
-        "s32",
-        "s64",
-        "f32",
-        "f64",
-        "char",
-        "resource",
-        "own",
-        "borrow",
-        "record",
-        "flags",
-        "variant",
-        "enum",
-        "bool",
-        "string",
-        "option",
-        "result",
-        "future",
-        "stream",
-        "error-context",
-        "list",
-        "map",
-        "_",
-        "as",
-        "from",
-        "static",
-        "interface",
-        "tuple",
-        "world",
-        "import",
-        "export",
-        "package",
-        "constructor",
-        "include",
-        "with",
-        "async",
-    ];
-    if KEYWORDS.contains(&out.as_str()) {
-        out.insert(0, '%');
-    }
     out
 }
 
@@ -121,16 +141,20 @@ impl<'a> WitTypeRenderer<'a> {
         }
     }
 
-    fn fresh_type_name(&mut self, base: &str) -> String {
-        let base = wit_ident(base);
+    fn fresh_type_name(&mut self, base: &str) -> Result<String> {
+        let base = validate_wit_name(base, "type name")?;
         let mut name = base.clone();
         let mut suffix = 2usize;
-        while self.used_type_names.contains(&name) {
+        while self
+            .used_type_names
+            .iter()
+            .any(|existing| wit_name_key(existing) == wit_name_key(&name))
+        {
             name = format!("{base}-{suffix}");
             suffix += 1;
         }
         self.used_type_names.push(name.clone());
-        name
+        Ok(name)
     }
 
     fn render(&mut self, typ: &Type) -> Result<String> {
@@ -138,8 +162,13 @@ impl<'a> WitTypeRenderer<'a> {
             Type::I32 => Ok("s32".to_string()),
             Type::I64 => Ok("s64".to_string()),
             Type::Bool => Ok("bool".to_string()),
-            Type::Str => Ok("string".to_string()),
+            Type::Str => Ok("list<u8>".to_string()),
             Type::Array(elem, len) => {
+                if *len > u32::MAX as usize {
+                    return Err(cerr(format!(
+                        "WIT boundary type error: fixed array length {len} exceeds the u32 range representable in WIT"
+                    )));
+                }
                 let elem = self.render(elem)?;
                 Ok(format!("list<{elem}, {len}>"))
             }
@@ -177,14 +206,14 @@ impl<'a> WitTypeRenderer<'a> {
             return Ok(name.clone());
         }
         self.next_anonymous += 1;
-        let name = self.fresh_type_name(&format!("heme-record-{}", self.next_anonymous));
+        let name = self.fresh_type_name(&format!("heme-record-{}", self.next_anonymous))?;
         let mut rendered = Vec::new();
         let mut seen_fields = HashSet::new();
         for (field_name, field_type) in fields {
-            let wit_field_name = wit_ident(field_name);
-            if !seen_fields.insert(wit_field_name.clone()) {
+            let wit_field_name = validate_wit_name(field_name, "record field")?;
+            if !seen_fields.insert(wit_name_key(&wit_field_name)) {
                 return Err(cerr(format!(
-                    "WIT boundary type error: record fields normalize to duplicate name {wit_field_name}"
+                    "WIT boundary type error: record fields have canonically duplicate WIT names around {wit_field_name}"
                 )));
             }
             let ty = self.render(field_type)?;
@@ -210,14 +239,14 @@ impl<'a> WitTypeRenderer<'a> {
                 "WIT boundary type error: recursive enum type {enum_name} cannot cross a component boundary"
             )));
         }
-        let name = self.fresh_type_name(enum_name);
+        let name = self.fresh_type_name(enum_name)?;
         let mut cases = Vec::new();
         let mut seen_cases = HashSet::new();
         for variant in &declaration.variants {
-            let case_name = wit_ident(&variant.name);
-            if !seen_cases.insert(case_name.clone()) {
+            let case_name = validate_wit_name(&variant.name, "variant case")?;
+            if !seen_cases.insert(wit_name_key(&case_name)) {
                 return Err(cerr(format!(
-                    "WIT boundary type error: variants in enum {enum_name} normalize to duplicate name {case_name}"
+                    "WIT boundary type error: variants in enum {enum_name} have canonically duplicate WIT names around {case_name}"
                 )));
             }
             if let Some(payload) = &variant.payload {
@@ -257,10 +286,10 @@ fn render_wit_function(
     let mut rendered_params = Vec::new();
     let mut seen_params = HashSet::new();
     for param in params {
-        let param_name = wit_ident(&param.name);
-        if !seen_params.insert(param_name.clone()) {
+        let param_name = validate_wit_name(&param.name, "parameter")?;
+        if !seen_params.insert(wit_name_key(&param_name)) {
             return Err(cerr(format!(
-                "WIT boundary error in {name}: parameters normalize to duplicate name {param_name}"
+                "WIT boundary error in {name}: parameters have canonically duplicate WIT names around {param_name}"
             )));
         }
         let ty = renderer.render(&param.typ)?;
@@ -273,7 +302,7 @@ fn render_wit_function(
     };
     Ok(format!(
         "{}: func({}){};",
-        wit_ident(name),
+        validate_wit_name(name, "function")?,
         rendered_params.join(", "),
         result_suffix
     ))
@@ -337,10 +366,10 @@ pub fn generate_wit(module: &ModuleAst) -> Result<String> {
     let mut exports = Vec::new();
     let mut seen_exports = HashSet::new();
     for function in &module.functions {
-        let export_name = wit_ident(&function.name);
-        if !seen_exports.insert(export_name.clone()) {
+        let export_name = validate_wit_name(&function.name, "exported function")?;
+        if !seen_exports.insert(wit_name_key(&export_name)) {
             return Err(cerr(format!(
-                "WIT boundary error: exported functions normalize to duplicate name {export_name}"
+                "WIT boundary error: exported functions have canonically duplicate WIT names around {export_name}"
             )));
         }
         let params = function
@@ -405,18 +434,25 @@ fn component_scalar_type(typ: &Type) -> Result<ComponentValType> {
 fn validate_component_function_boundary(module: &ModuleAst) -> Result<()> {
     let mut seen_exports = HashSet::new();
     for function in &module.functions {
-        let export_name = wit_ident(&function.name);
-        if !seen_exports.insert(export_name.clone()) {
+        let export_name = validate_wit_name(&function.name, "exported function")?;
+        if !seen_exports.insert(wit_name_key(&export_name)) {
             return Err(cerr(format!(
-                "component encoder boundary error: exported functions normalize to duplicate name {export_name}"
+                "component encoder boundary error: exported functions have canonically duplicate WIT names around {export_name}"
+            )));
+        }
+        if function.params.len() > MAX_FLAT_PARAMS {
+            return Err(cerr(format!(
+                "component encoder boundary error in {}: {} parameters exceed the canonical ABI maximum of {MAX_FLAT_PARAMS} flat scalar parameters",
+                function.name,
+                function.params.len()
             )));
         }
         let mut seen_params = HashSet::new();
         for param in &function.params {
-            let param_name = wit_ident(&param.name);
-            if !seen_params.insert(param_name.clone()) {
+            let param_name = validate_wit_name(&param.name, "parameter")?;
+            if !seen_params.insert(wit_name_key(&param_name)) {
                 return Err(cerr(format!(
-                    "component encoder boundary error in {}: parameters normalize to duplicate name {param_name}",
+                    "component encoder boundary error in {}: parameters have canonically duplicate WIT names around {param_name}",
                     function.name
                 )));
             }
@@ -441,10 +477,17 @@ fn validate_component_function_boundary(module: &ModuleAst) -> Result<()> {
 
 fn validate_component_imports(imports: &[HostImportSpec]) -> Result<()> {
     for import in imports {
+        if import.params.len() > MAX_FLAT_PARAMS {
+            return Err(cerr(format!(
+                "component capability {} is not encodable because {} parameters exceed the canonical ABI maximum of {MAX_FLAT_PARAMS} flat scalar parameters",
+                import.name,
+                import.params.len()
+            )));
+        }
         for param in &import.params {
             if scalar_valtype(&param.typ).is_none() {
                 return Err(cerr(format!(
-                    "component capability {} is not yet encodable because parameter {} has type {}; string and composite lowering are the next component-model slice",
+                    "component capability {} is not yet encodable because parameter {} has type {}; byte-string and composite lowering are the next component-model slice",
                     import.name,
                     param.name,
                     param.typ.as_str()
@@ -453,7 +496,7 @@ fn validate_component_imports(imports: &[HostImportSpec]) -> Result<()> {
         }
         if import.result != Type::Unit && scalar_valtype(&import.result).is_none() {
             return Err(cerr(format!(
-                "component capability {} is not yet encodable because result type {}; string and composite lifting are the next component-model slice",
+                "component capability {} is not yet encodable because result type {}; byte-string and composite lifting are the next component-model slice",
                 import.name,
                 import.result.as_str()
             )));

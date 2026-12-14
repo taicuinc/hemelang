@@ -36,7 +36,7 @@ fn main() -> i32 with args, console {
     let wit = generate_wit(&module).unwrap();
     assert!(wit.contains("package heme:component@0.1.0;"));
     assert!(wit.contains("interface console {"));
-    assert!(wit.contains("print: func(message: string);"));
+    assert!(wit.contains("print: func(message: list<u8>);"));
     assert!(wit.contains("interface args {"));
     assert!(wit.contains("arg-count: func() -> s32;"));
     assert!(wit.contains("import console;"));
@@ -106,6 +106,144 @@ fn echo(first_value: i32) -> i32 {
         })
         .expect("echo export");
     assert_eq!(function.params[0].name, "first-value");
+}
+
+#[test]
+fn component_enforces_canonical_abi_flat_parameter_limit() {
+    let params16 = (0..16)
+        .map(|index| format!("p{index}: i32"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let valid = format!("fn wide({params16}) -> i32 {{ p0 }}\n");
+    let component = compile_source_component_with_target(&valid, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+
+    let params17 = (0..17)
+        .map(|index| format!("p{index}: i32"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let invalid = format!("fn wide({params17}) -> i32 {{ p0 }}\n");
+    let error = compile_source_component_with_target(&invalid, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("canonical ABI maximum of 16 flat scalar parameters"),
+        "{error}"
+    );
+}
+
+#[test]
+fn wit_rejects_canonical_name_collisions_in_boundary_names() {
+    let record_source = r#"
+fn f(x: { fooBar: i32, foobar: i32 }) -> i32 {
+  x.fooBar + x.foobar
+}
+"#;
+    let error = generate_wit(&checked_module(record_source)).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("record fields have canonically duplicate WIT names"),
+        "{error}"
+    );
+
+    let variant_source = r#"
+enum Choice {
+  FooBar,
+  Foobar,
+}
+fn choose(x: i32) -> Choice {
+  Choice::FooBar
+}
+"#;
+    let error = generate_wit(&checked_module(variant_source)).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("variants in enum Choice have canonically duplicate WIT names"),
+        "{error}"
+    );
+
+    let param_source = r#"
+fn f(fooBar: i32, foobar: i32) -> i32 {
+  fooBar + foobar
+}
+"#;
+    let error = generate_wit(&checked_module(param_source)).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("parameters have canonically duplicate WIT names"),
+        "{error}"
+    );
+}
+
+#[test]
+fn keyword_colliding_boundary_names_are_rejected() {
+    let source = "fn interface(x: i32) -> i32 { x }\n";
+    let error = generate_wit(&checked_module(source)).unwrap_err();
+    assert!(
+        error.0.contains("normalizes to WIT keyword interface"),
+        "{error}"
+    );
+    let error = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap_err();
+    assert!(
+        error.0.contains("normalizes to WIT keyword interface"),
+        "{error}"
+    );
+}
+
+#[test]
+fn generated_type_names_use_canonical_uniqueness() {
+    let source = r#"
+enum FooBar {
+  A,
+}
+enum Foobar {
+  B,
+}
+fn f(x: FooBar) -> FooBar { x }
+fn g(y: Foobar) -> Foobar { y }
+"#;
+    let wit = generate_wit(&checked_module(source)).unwrap();
+    assert!(wit.contains("variant foo-bar"), "{wit}");
+    assert!(wit.contains("variant foobar-2"), "{wit}");
+    let mut resolve = wit_parser::Resolve::new();
+    resolve.push_str("canonical-types.wit", &wit).unwrap();
+}
+
+#[test]
+fn wit_rejects_fixed_array_lengths_above_u32() {
+    let source = "fn f(xs: [i32; 4294967296]) -> i32 { 0 }\n";
+    let error = generate_wit(&checked_module(source)).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("fixed array length 4294967296 exceeds the u32 range"),
+        "{error}"
+    );
+}
+
+#[test]
+fn wit_generation_includes_modern_env_and_entropy_capabilities() {
+    let source = r#"
+fn main() -> i32 with env, entropy {
+  let random = sys_getrandom(4);
+  random.errno + sys_envp_count() + len(sys_envp(0)) + i32(sys_auxv(3i64))
+}
+"#;
+    let wit = generate_wit(&checked_module(source)).unwrap();
+    assert!(wit.contains("interface entropy {"), "{wit}");
+    assert!(wit.contains("sys-getrandom: func(count: s32)"), "{wit}");
+    assert!(wit.contains("interface env {"), "{wit}");
+    assert!(wit.contains("sys-envp-count: func() -> s32;"), "{wit}");
+    assert!(
+        wit.contains("sys-envp: func(index: s32) -> list<u8>;"),
+        "{wit}"
+    );
+    assert!(wit.contains("sys-auxv: func(key: s64) -> s64;"), "{wit}");
+    let mut resolve = wit_parser::Resolve::new();
+    resolve.push_str("modern-capabilities.wit", &wit).unwrap();
 }
 
 #[test]
@@ -222,7 +360,7 @@ fn f(foo_bar: i32, fooBar: i32) -> i32 {
     assert!(
         error
             .0
-            .contains("parameters normalize to duplicate name foo-bar"),
+            .contains("parameters have canonically duplicate WIT names around foo-bar"),
         "{error}"
     );
 }
@@ -251,12 +389,12 @@ fn main() -> i32 with fs {
     let module = checked_module(source);
     let wit = generate_wit(&module).unwrap();
     assert!(wit.contains("record heme-record-1"));
-    assert!(wit.contains("data: string,"));
+    assert!(wit.contains("data: list<u8>,"));
     assert!(wit.contains("errno: s32,"));
     assert!(wit.contains("variant choice"));
     assert!(wit.contains("empty,"));
     assert!(wit.contains("value(s32),"));
-    assert!(wit.contains("export pair: func(x: s32) -> tuple<s32, string>;"));
+    assert!(wit.contains("export pair: func(x: s32) -> tuple<s32, list<u8>>;"));
 
     let mut resolve = wit_parser::Resolve::new();
     resolve
@@ -354,21 +492,21 @@ fn main() -> i32 {
 #[test]
 fn wit_and_component_reject_export_name_collisions() {
     let source = r#"
-fn foo_bar() -> i32 { 1 }
-fn fooBar() -> i32 { 2 }
+fn fooBar() -> i32 { 1 }
+fn foobar() -> i32 { 2 }
 "#;
     let module = checked_module(source);
     assert!(
         generate_wit(&module)
             .unwrap_err()
             .0
-            .contains("duplicate name foo-bar")
+            .contains("canonically duplicate WIT names")
     );
     assert!(
         compile_source_component_with_target(source, WasmTarget::Wasm32)
             .unwrap_err()
             .0
-            .contains("duplicate name foo-bar")
+            .contains("canonically duplicate WIT names")
     );
 }
 
