@@ -1725,7 +1725,7 @@ impl<'a> FunctionEmitter<'a> {
             },
             Expr::Call(name, args) => if name == "tuple" {
                 Type::Tuple(args.iter().map(|arg| self.infer_expr_type(arg)).collect())
-            } else if name == "len" || name == "i32" || name == "sys_errno" {
+            } else if name == "len" || name == "i32" || name == "sys_errno" || name == "str_find" || name == "str_find_byte" {
                 Type::I32
             } else if name == "sys_is_err" {
                 Type::Bool
@@ -1750,8 +1750,15 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_dup3"
                 || name == "sys_fork"
                 || name == "sys_execve"
+                || name == "sys_atomic_add"
+                || name == "sys_write_ptr"
+                || name == "sys_ptr_read_i64"
             {
                 Type::I64
+            } else if name == "sys_mmap_shared" || name == "sys_mmap_private" {
+                Type::Ptr
+            } else if name == "sys_exit" || name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_i64" {
+                Type::Unit
             } else if name == "sys_envp_count" {
                 Type::I32
             } else if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
@@ -1762,7 +1769,7 @@ impl<'a> FunctionEmitter<'a> {
                 sys_pipe_result_type()
             } else if name == "sys_wait4" {
                 sys_wait_result_type()
-            } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" || name == "sys_envp" {
+            } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" || name == "sys_envp" || name == "read_file_at" {
                 Type::Str
             } else {
                 self.signatures[name].result.clone()
@@ -1945,9 +1952,6 @@ impl<'a> FunctionEmitter<'a> {
             self.compile_linearized_recursion(&shape)?;
             return Ok((self.buf, self.call_patches, self.string_patches));
         }
-        if self.f.params.len() > ARG_REGS.len() {
-            return err("native bootstrap backend supports at most six integer arguments");
-        }
         if self.frameless {
             if let Some(param) = self.f.params.first() {
                 self.emit_push_reg(Reg::R12);
@@ -1974,10 +1978,19 @@ impl<'a> FunctionEmitter<'a> {
 
             // Resolve parameter locations and move incoming ARG_REG_ENUMS cycle-safely.
             let mut resolved_params: Vec<(Reg, VarLoc, Type, String)> = Vec::new();
+            let mut stack_params: Vec<(VarLoc, Type, String)> = Vec::new();
             for (index, param) in self.f.params.iter().enumerate() {
-                let ploc = self.plan.param_locs[index].clone();
-                let loc = self.resolve_plan_loc(&ploc);
-                resolved_params.push((ARG_REG_ENUMS[index], loc, param.typ.clone(), param.name.clone()));
+                if index < ARG_REG_ENUMS.len() {
+                    let ploc = self.plan.param_locs[index].clone();
+                    let loc = self.resolve_plan_loc(&ploc);
+                    resolved_params.push((ARG_REG_ENUMS[index], loc, param.typ.clone(), param.name.clone()));
+                } else {
+                    let slot = self.alloc_raw_slot();
+                    let incoming_disp = 16 + ((index - ARG_REG_ENUMS.len()) as i32) * 8;
+                    self.emit_mov_r_rbp(Reg::Rax, incoming_disp, true);
+                    self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true);
+                    stack_params.push((VarLoc::Slot(slot), param.typ.clone(), param.name.clone()));
+                }
             }
             // First store any stack-allocated params (never clobbers incoming arg regs).
             for (src_reg, loc, typ, _) in &resolved_params {
@@ -2019,6 +2032,9 @@ impl<'a> FunctionEmitter<'a> {
                 }
             }
             for (_, loc, typ, name) in resolved_params {
+                self.bind_var(&name, loc, typ, false);
+            }
+            for (loc, typ, name) in stack_params {
                 self.bind_var(&name, loc, typ, false);
             }
         }
@@ -2200,51 +2216,71 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xc9"); // leave, without the ret emitted by a normal epilogue
     }
 
-    fn encode_call_arguments(&mut self, args: &[Expr]) -> Result<()> {
-        if args.len() > ARG_REGS.len() {
-            return err("native bootstrap backend supports at most six integer arguments");
-        }
-        if args.len() == 1 {
-            self.encode_expr(&args[0])?;
-            self.emit(b"\x48\x89\xc7"); // mov rdi,rax
-        } else {
-            const CALL_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
-            let tail_direct = args.len() >= 2 && args[1..].iter().all(|arg| match arg {
-                Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
-                Expr::Var(vname) => self.lookup(vname).map(|info| match info.loc {
-                    VarLoc::Const(_) | VarLoc::Slot(_) => true,
-                    VarLoc::Reg(r) => TIER1_REGS.contains(&r),
-                }).unwrap_or(false),
-                _ => false,
-            });
-            if tail_direct {
+    fn encode_call_arguments(&mut self, args: &[Expr]) -> Result<usize> {
+        if args.len() <= ARG_REGS.len() {
+            if args.len() == 1 {
                 self.encode_expr(&args[0])?;
-                self.emit_mov_rr(CALL_REGS[0], Reg::Rax, true);
-                for (i, arg) in args[1..].iter().enumerate() {
-                    let dst = CALL_REGS[i + 1];
-                    match arg {
-                        Expr::IntLit(v) => self.emit_mov_r_imm(dst, *v as i64, true),
-                        Expr::I64Lit(v) => self.emit_mov_r_imm(dst, *v, true),
-                        Expr::BoolLit(b) => self.emit_mov_r_imm(dst, if *b { 1 } else { 0 }, true),
-                        Expr::Var(vname) => {
-                            let info = self.lookup(vname)?;
-                            self.load_var_to_reg(&info, dst);
+                self.emit(b"\x48\x89\xc7"); // mov rdi,rax
+            } else {
+                const CALL_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+                let tail_direct = args.len() >= 2 && args[1..].iter().all(|arg| match arg {
+                    Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+                    Expr::Var(vname) => self.lookup(vname).map(|info| match info.loc {
+                        VarLoc::Const(_) | VarLoc::Slot(_) => true,
+                        VarLoc::Reg(r) => TIER1_REGS.contains(&r),
+                    }).unwrap_or(false),
+                    _ => false,
+                });
+                if tail_direct {
+                    self.encode_expr(&args[0])?;
+                    self.emit_mov_rr(CALL_REGS[0], Reg::Rax, true);
+                    for (i, arg) in args[1..].iter().enumerate() {
+                        let dst = CALL_REGS[i + 1];
+                        match arg {
+                            Expr::IntLit(v) => self.emit_mov_r_imm(dst, *v as i64, true),
+                            Expr::I64Lit(v) => self.emit_mov_r_imm(dst, *v, true),
+                            Expr::BoolLit(b) => self.emit_mov_r_imm(dst, if *b { 1 } else { 0 }, true),
+                            Expr::Var(vname) => {
+                                let info = self.lookup(vname)?;
+                                self.load_var_to_reg(&info, dst);
+                            }
+                            _ => unreachable!(),
                         }
-                        _ => unreachable!(),
+                    }
+                } else {
+                    for arg in args {
+                        self.encode_expr(arg)?;
+                        self.emit(b"\x50");
+                    }
+                    for reg in ARG_REGS[..args.len()].iter().rev() {
+                        self.emit(pop_reg(reg));
                     }
                 }
-            } else {
-                for arg in args {
-                    self.encode_expr(arg)?;
-                    self.emit(b"\x50");
-                }
-                for reg in ARG_REGS[..args.len()].iter().rev() {
-                    self.emit(pop_reg(reg));
-                }
             }
+            return Ok(0);
         }
-        Ok(())
+
+        let mut slots = Vec::new();
+        for arg in args {
+            self.encode_expr(arg)?;
+            let slot = self.alloc_raw_slot();
+            self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true);
+            slots.push(slot);
+        }
+        for index in (ARG_REGS.len()..args.len()).rev() {
+            self.emit_mov_r_rbp(Reg::Rax, Self::slot_disp(slots[index]), true);
+            self.emit_push_reg(Reg::Rax);
+        }
+        for index in 0..ARG_REGS.len() {
+            self.emit_mov_r_rbp(Reg::Rax, Self::slot_disp(slots[index]), true);
+            self.emit_push_reg(Reg::Rax);
+        }
+        for reg in ARG_REGS.iter().rev() {
+            self.emit(pop_reg(reg));
+        }
+        Ok((args.len() - ARG_REGS.len()) * 8)
     }
+
 
     // Encodes an expression that is itself in tail position. Self-calls become
     // proper tail calls (`jmp` after frame teardown); if-expressions propagate
@@ -2252,6 +2288,9 @@ impl<'a> FunctionEmitter<'a> {
     // tail-position candidate and still needs ordinary encoding by the caller.
     fn encode_tail_expr(&mut self, expr: &Expr) -> Result<bool> {
         if self.heap_scoped {
+            return Ok(false);
+        }
+        if matches!(expr, Expr::Call(_, args) if args.len() > ARG_REGS.len()) {
             return Ok(false);
         }
         match expr {
@@ -3482,14 +3521,34 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_read_file(&mut self) {
+        self.emit_read_file_impl(false);
+    }
+
+    fn emit_read_file_at(&mut self) {
+        self.emit_read_file_impl(true);
+    }
+
+    fn emit_read_file_impl(&mut self, at_dirfd: bool) {
         const MIN_CAPACITY: i32 = 1024 * 1024;
+        if at_dirfd {
+            self.emit_pop_reg(Reg::Rdx); // directory fd argument, before saving registers
+        }
         self.emit_push_reg(Reg::Rbx);
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
-        self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
+        if at_dirfd {
+            self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
+            self.emit(b"\x49\x89\xd5"); // mov r13,rdx (dirfd until open completes)
+        } else {
+            self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
+        }
         self.emit_path_trap_if_embedded_nul(Reg::Rbx);
         let open_loop = self.buf.len();
-        self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
+        if at_dirfd {
+            self.emit(b"\x4c\x89\xef"); // mov rdi,r13 (dirfd)
+        } else {
+            self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
+        }
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (NUL-terminated path bytes)
         self.emit(b"\xba\x00\x00\x08\x00"); // mov edx,524288 (O_RDONLY|O_CLOEXEC)
         self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
@@ -3520,8 +3579,8 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4c\x89\xf0"); // mov rax,r14
         self.emit(b"\x48\xc7\xc2"); // mov rdx,MIN_CAPACITY
         self.emit(&i32bytes(MIN_CAPACITY));
-        self.emit(b"\x48\x39\xd0"); // cmp rax,rdx
-        self.emit(b"\x48\x0f\x42\xc2"); // cmovb rax,rdx
+        self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x48\x0f\x44\xc2"); // cmove rax,rdx
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (capacity)
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15 (output string)
         self.emit(b"\x48\x83\xc0\x05"); // add rax,5 (header + NUL)
@@ -4390,6 +4449,188 @@ impl<'a> FunctionEmitter<'a> {
 
     fn emit_sys_fork(&mut self) {
         self.emit_syscall_once(57); // fork
+    }
+
+
+    fn emit_jcc_back32(&mut self, opcode: u8, target: usize) {
+        self.emit(b"\x0f");
+        self.emit(&[opcode]);
+        let rel = target as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(rel));
+    }
+
+    fn emit_jmp_back32(&mut self, target: usize) {
+        self.emit(b"\xe9");
+        let rel = target as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(rel));
+    }
+
+    fn emit_str_find_byte(&mut self) {
+        // Inputs: rax=start; stack top is byte, below it the Heme string.
+        // Correct scalar direct-native implementation; LLVM carries SIMD.
+        self.emit(b"\x89\xc1"); // mov ecx,eax (pos/start)
+        self.emit_pop_reg(Reg::R11); // byte
+        self.emit_pop_reg(Reg::R10); // string object
+        self.emit(b"\x41\x8b\x12"); // mov edx,[r10] (len)
+        self.emit(b"\x83\xea\x01"); // sub edx,1 (last valid index)
+        self.emit(b"\x85\xc9"); // test ecx,ecx
+        let nonnegative = self.emit_jcc32(0x85); // jns clamped
+        self.emit(b"\x31\xc9"); // xor ecx,ecx
+        self.patch_rel32(nonnegative, self.buf.len());
+        let loop_start = self.buf.len();
+        self.emit(b"\x39\xd1"); // cmp ecx,edx
+        let miss_patch = self.emit_jcc32(0x8f); // jg miss
+        self.emit(b"\x49\x8d\x72\x04"); // lea rsi,[r10+4]
+        self.emit(b"\x8a\x04\x0e"); // mov al,[rsi+rcx]
+        self.emit(b"\x44\x38\xd8"); // cmp al,r11b
+        let hit_patch = self.emit_jcc32(0x84); // je hit
+        self.emit(b"\xff\xc1"); // inc ecx
+        self.emit_jmp_back32(loop_start);
+        let miss = self.buf.len();
+        self.patch_rel32(miss_patch, miss);
+        self.emit(b"\xb8\xff\xff\xff\xff"); // mov eax,-1
+        let done_patch = self.emit_jmp32();
+        let hit = self.buf.len();
+        self.patch_rel32(hit_patch, hit);
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
+    }
+
+    fn emit_str_find(&mut self) {
+        // Inputs: rax=start; stack top is needle object, below it haystack.
+        // Naive exact substring search for direct native; LLVM uses AVX2.
+        self.emit(b"\x89\xc1"); // mov ecx,eax (pos/start)
+        self.emit_pop_reg(Reg::R11); // needle object
+        self.emit_pop_reg(Reg::R10); // haystack object
+        self.emit(b"\x41\x8b\x12"); // mov edx,[r10] (haystack len)
+        self.emit(b"\x45\x8b\x0b"); // mov r9d,[r11] (needle len)
+        self.emit(b"\x49\x8d\x72\x04"); // lea rsi,[r10+4]
+        self.emit(b"\x49\x8d\x7b\x04"); // lea rdi,[r11+4]
+        self.emit(b"\x45\x85\xc9"); // test r9d,r9d
+        let nonempty_patch = self.emit_jcc32(0x85); // jne nonempty
+        self.emit(b"\x39\xd1"); // cmp ecx,edx
+        let empty_hit_patch = self.emit_jcc32(0x8e); // jle empty-hit
+        self.emit(b"\xb8\xff\xff\xff\xff"); // mov eax,-1
+        let empty_done_patch = self.emit_jmp32();
+        let empty_hit = self.buf.len();
+        self.patch_rel32(empty_hit_patch, empty_hit);
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+        let empty_done2_patch = self.emit_jmp32();
+        let nonempty = self.buf.len();
+        self.patch_rel32(nonempty_patch, nonempty);
+        self.emit(b"\x85\xc9"); // test ecx,ecx
+        let startok_patch = self.emit_jcc32(0x85); // jns startok
+        self.emit(b"\x31\xc9"); // xor ecx,ecx
+        self.patch_rel32(startok_patch, self.buf.len());
+        self.emit(b"\x44\x29\xca"); // sub edx,r9d (last valid start)
+        self.emit(b"\x39\xd1"); // cmp ecx,edx
+        let initial_miss_patch = self.emit_jcc32(0x8f); // jg miss
+        let outer = self.buf.len();
+        self.emit(b"\x39\xd1"); // cmp ecx,edx
+        let miss_patch = self.emit_jcc32(0x8f); // jg miss
+        self.emit(b"\x8a\x04\x0e"); // mov al,[rsi+rcx]
+        self.emit(b"\x3a\x07"); // cmp al,[rdi]
+        let next_patch = self.emit_jcc32(0x85); // jne next
+        self.emit(b"\x45\x31\xc0"); // xor r8d,r8d
+        let verify = self.buf.len();
+        self.emit(b"\x41\xff\xc0"); // inc r8d
+        self.emit(b"\x45\x39\xc8"); // cmp r8d,r9d
+        let hit_patch = self.emit_jcc32(0x8d); // jge hit
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+        self.emit(b"\x44\x01\xc0"); // add eax,r8d
+        self.emit(b"\x44\x8a\x14\x06"); // mov r10b,[rsi+rax]
+        self.emit(b"\x46\x3a\x14\x07"); // cmp r10b,[rdi+r8]
+        self.emit_jcc_back32(0x84, verify); // je verify
+        let next = self.buf.len();
+        self.patch_rel32(next_patch, next);
+        self.emit(b"\xff\xc1"); // inc ecx
+        self.emit_jmp_back32(outer);
+        let hit = self.buf.len();
+        self.patch_rel32(hit_patch, hit);
+        self.emit(b"\x89\xc8"); // mov eax,ecx
+        let hit_done_patch = self.emit_jmp32();
+        let miss = self.buf.len();
+        self.patch_rel32(initial_miss_patch, miss);
+        self.patch_rel32(miss_patch, miss);
+        self.emit(b"\xb8\xff\xff\xff\xff"); // mov eax,-1
+        let done = self.buf.len();
+        self.patch_rel32(empty_done_patch, done);
+        self.patch_rel32(empty_done2_patch, done);
+        self.patch_rel32(hit_done_patch, done);
+    }
+
+    fn emit_sys_ptr_read_i64(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // address
+        self.emit(b"\x48\x8b\x04\x02"); // mov rax,[rdx+rax]
+    }
+
+    fn emit_sys_ptr_write_i64(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // offset
+        self.emit_pop_reg(Reg::Rcx); // address
+        self.emit(b"\x48\x89\x04\x11"); // mov [rcx+rdx],rax
+        self.emit(b"\x31\xc0"); // xor eax,eax (unit)
+    }
+
+    fn emit_sys_ptr_write_byte(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // offset
+        self.emit_pop_reg(Reg::Rcx); // address
+        self.emit(b"\x88\x04\x11"); // mov [rcx+rdx],al
+        self.emit(b"\x31\xc0"); // xor eax,eax (unit)
+    }
+
+    fn emit_sys_ptr_write_str(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // offset
+        self.emit_pop_reg(Reg::Rcx); // address
+        self.emit(b"\x48\x8d\x3c\x11"); // lea rdi,[rcx+rdx] (dst)
+        self.emit(b"\x8b\x30"); // mov esi,[rax] (len)
+        self.emit(b"\x48\x8d\x48\x04"); // lea rcx,[rax+4] (src)
+        self.emit(b"\x45\x31\xc0"); // xor r8d,r8d
+        let loop_start = self.buf.len();
+        self.emit(b"\x41\x39\xf0"); // cmp r8d,esi
+        let done_patch = self.emit_jcc32(0x8d); // jge done
+        self.emit(b"\x46\x8a\x0c\x01"); // mov r9b,[rcx+r8]
+        self.emit(b"\x46\x88\x0c\x07"); // mov [rdi+r8],r9b
+        self.emit(b"\x41\xff\xc0"); // inc r8d
+        self.emit_jmp_back32(loop_start);
+        self.patch_rel32(done_patch, self.buf.len());
+        self.emit(b"\x31\xc0"); // xor eax,eax (unit)
+    }
+
+    fn emit_sys_write_ptr(&mut self) {
+        self.emit_pop_reg(Reg::R8); // offset
+        self.emit_pop_reg(Reg::R9); // address
+        self.emit_pop_reg(Reg::Rdi); // fd
+        self.emit(b"\x4b\x8d\x34\x08"); // lea rsi,[r8+r9]
+        self.emit(b"\x48\x89\xc2"); // mov rdx,rax (count)
+        self.emit_syscall_once(1);
+    }
+
+    fn emit_sys_mmap_flags(&mut self, flags: i32) {
+        self.emit(b"\x48\x89\xc6"); // mov rsi,rax (bytes)
+        self.emit(b"\x31\xff"); // xor edi,edi
+        self.emit(b"\xba\x03\x00\x00\x00"); // mov edx,3
+        self.emit(b"\x41\xba"); // mov r10d,flags
+        self.emit(&i32bytes(flags));
+        self.emit(b"\x41\xb8\xff\xff\xff\xff"); // mov r8d,-1
+        self.emit(b"\x45\x31\xc9"); // xor r9d,r9d
+        self.emit_syscall_once(9);
+        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
+        let ok_patch = self.emit_jcc32(0x82); // jb ok
+        self.emit(b"\x31\xc0"); // xor eax,eax
+        self.patch_rel32(ok_patch, self.buf.len());
+    }
+
+    fn emit_sys_atomic_add(&mut self) {
+        self.emit_pop_reg(Reg::Rdx); // address
+        self.emit(b"\xf0\x48\x0f\xc1\x02"); // lock xadd [rdx],rax
+    }
+
+    fn emit_sys_exit(&mut self) {
+        // rax = status; use exit_group so the whole forked worker image exits.
+        self.emit_movsxd_rr(Reg::Rdi, Reg::Rax);
+        self.emit(b"\xb8\xe7\x00\x00\x00"); // mov eax,231 (exit_group)
+        self.emit(b"\x0f\x05"); // syscall
     }
 
     fn emit_sys_wait4(&mut self) {
@@ -6005,6 +6246,14 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_sys_dup3();
                     return Ok(());
                 }
+                if name == "sys_exit" {
+                    if args.len() != 1 {
+                        return err("native sys_exit expects 1 argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_exit();
+                    return Ok(());
+                }
                 if name == "sys_fork" {
                     if !args.is_empty() {
                         return err("native sys_fork expects no arguments");
@@ -6119,6 +6368,98 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\x8b\x00"); // mov eax,[rax] (array length header)
                     return Ok(());
                 }
+                if name == "str_find_byte" {
+                    if args.len() != 3 { return err("native str_find_byte expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_str_find_byte();
+                    return Ok(());
+                }
+                if name == "str_find" {
+                    if args.len() != 3 { return err("native str_find expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_str_find();
+                    return Ok(());
+                }
+                if name == "read_file_at" {
+                    if args.len() != 2 { return err("native read_file_at expects 2 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_read_file_at();
+                    return Ok(());
+                }
+                if name == "sys_mmap_shared" || name == "sys_mmap_private" {
+                    if args.len() != 1 { return err("native sys_mmap expects 1 argument"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_sys_mmap_flags(if name == "sys_mmap_shared" { 33 } else { 34 });
+                    return Ok(());
+                }
+                if name == "sys_atomic_add" {
+                    if args.len() != 2 { return err("native sys_atomic_add expects 2 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_atomic_add();
+                    return Ok(());
+                }
+                if name == "sys_ptr_read_i64" {
+                    if args.len() != 2 { return err("native sys_ptr_read_i64 expects 2 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_sys_ptr_read_i64();
+                    return Ok(());
+                }
+                if name == "sys_ptr_write_i64" {
+                    if args.len() != 3 { return err("native sys_ptr_write_i64 expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_ptr_write_i64();
+                    return Ok(());
+                }
+                if name == "sys_ptr_write_byte" {
+                    if args.len() != 3 { return err("native sys_ptr_write_byte expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_ptr_write_byte();
+                    return Ok(());
+                }
+                if name == "sys_ptr_write_str" {
+                    if args.len() != 3 { return err("native sys_ptr_write_str expects 3 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_sys_ptr_write_str();
+                    return Ok(());
+                }
+                if name == "sys_write_ptr" {
+                    if args.len() != 4 { return err("native sys_write_ptr expects 4 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[3])?;
+                    self.emit_sys_write_ptr();
+                    return Ok(());
+                }
                 if name == "read_file" {
                     self.encode_expr(&args[0])?;
                     self.emit_read_file();
@@ -6148,10 +6489,13 @@ impl<'a> FunctionEmitter<'a> {
                         return self.encode_inline_self_call(args, body);
                     }
                 }
-                self.encode_call_arguments(args)?;
+                let stack_cleanup = self.encode_call_arguments(args)?;
                 self.emit(b"\xe8");
                 self.call_patches.push((self.buf.len(), name.clone()));
                 self.emit(b"\x00\x00\x00\x00");
+                if stack_cleanup != 0 {
+                    self.emit_alu_r_imm(AluOp::Add, Reg::Rsp, stack_cleanup as i32, true);
+                }
             }
             Expr::EnumConstruct { enum_name, variant, payload } => {
                 let declaration = self.enums.get(enum_name).expect("typechecked enum").clone();
