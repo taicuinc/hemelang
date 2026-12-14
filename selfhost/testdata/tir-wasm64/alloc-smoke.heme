@@ -1,0 +1,25 @@
+enum V {
+  A,
+  B((i32, i64))
+}
+
+fn value(v: V) -> i32 {
+  match v {
+    V::A => { 0 }
+    V::B(p) => { p.0 + i32(p.1) }
+  }
+}
+
+fn main() -> i32 {
+  let s = concat("he", "me");
+  let sub = substring(s, 1, 2);
+  let one = byte_string(65);
+  let bs = bytepack([65, 66, 67]);
+  let r = { a: 3, b: 4i64 };
+  let t = tuple(1, "x");
+  if s == "heme" && sub == "em" && one == "A" && bs == "ABC" {
+    r.a + i32(r.b) + t.0 + len(t.1) + bs[1] + value(V::B(tuple(2, 3i64)))
+  } else {
+    0
+  }
+}

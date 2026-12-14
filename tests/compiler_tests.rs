@@ -3464,6 +3464,110 @@ fn wasm64_bootstrap_and_tir_wasm_full_feature_parity() {
     }
 }
 
+fn compile_tir_fixture_with_retry(driver: &PathBuf, input: &PathBuf, output: &PathBuf, wasm64: bool) {
+    let mut attempt = 0;
+    loop {
+        let mut command = Command::new(driver);
+        command.arg(input).arg(output);
+        if wasm64 {
+            command.arg("--wasm64");
+        }
+        match command.output() {
+            Ok(result) => {
+                assert_eq!(
+                    result.status.code(),
+                    Some(0),
+                    "{}: TIR{} compile failed: {}",
+                    input.display(),
+                    if wasm64 { "-wasm64" } else { "-wasm32" },
+                    String::from_utf8_lossy(&result.stdout)
+                );
+                return;
+            }
+            Err(error) if error.raw_os_error() == Some(26) && attempt < 49 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => panic!("failed to run TIR driver: {error}"),
+        }
+    }
+}
+
+fn run_wasmtime_sparse_main(engine: &wasmtime::Engine, wasm: &[u8]) -> Result<(i64, usize), ()> {
+    use wasmtime::{Instance, Module, Store, Val};
+
+    let module = Module::new(engine, wasm).unwrap();
+    let mut store = Store::new(engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let main = instance.get_func(&mut store, "main").unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let result_ty = main.ty(&store).results().next().unwrap();
+    let mut results = [Val::default_for_ty(&result_ty).unwrap()];
+    match main.call(&mut store, &[], &mut results) {
+        Ok(()) => {
+            let value = if let Some(v) = results[0].i32() {
+                v as i64
+            } else {
+                results[0].unwrap_i64()
+            };
+            Ok((value, memory.data_size(&store)))
+        }
+        Err(_) => Err(()),
+    }
+}
+
+#[test]
+fn tir_wasm64_large_memory_sparse_regressions() {
+    let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
+    typecheck(&tir_driver).unwrap();
+    let tir_stage = temp_path("tir-wasm64-bigmem-stage");
+    write_native_executable(&tir_driver, &tir_stage).unwrap();
+
+    let mut config = wasmtime::Config::new();
+    config.wasm_memory64(true);
+    // Keep the engine's virtual-memory growth reservation small. The fixtures
+    // grow memory once and then touch only boundary pages, so a passing run
+    // exercises sparse >4 GiB addressing without multi-GiB host RSS.
+    config.memory_reservation_for_growth(1 << 20);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+
+    let fixture_dir = PathBuf::from("selfhost/testdata/tir-wasm64");
+    let wasm32_out = temp_path("tir-wasm64-bigmem-w32.wasm");
+    let wasm64_out = temp_path("tir-wasm64-bigmem-w64.wasm");
+    let compile_pair = |fixture: &str| {
+        let input = fixture_dir.join(fixture);
+        compile_tir_fixture_with_retry(&tir_stage, &input, &wasm32_out, false);
+        compile_tir_fixture_with_retry(&tir_stage, &input, &wasm64_out, true);
+        let wasm32 = fs::read(&wasm32_out).unwrap();
+        let wasm64 = fs::read(&wasm64_out).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm32).unwrap();
+        validate_wasm64(&wasm64);
+        (wasm32, wasm64)
+    };
+
+    let (smoke32, smoke64) = compile_pair("alloc-smoke.heme");
+    assert_eq!(run_wasmtime_sparse_main(&engine, &smoke32).unwrap().0, 80, "alloc smoke wasm32");
+    assert_eq!(run_wasmtime_sparse_main(&engine, &smoke64).unwrap().0, 80, "alloc smoke wasm64");
+
+    for (fixture, expected) in [("bigmem-i32.heme", 10), ("bigmem-i64.heme", 11)] {
+        let (wasm32, wasm64) = compile_pair(fixture);
+        assert!(run_wasmtime_sparse_main(&engine, &wasm32).is_err(), "{fixture}: wasm32 byte-size guard must trap");
+        let (value, memory_len) = run_wasmtime_sparse_main(&engine, &wasm64).unwrap_or_else(|_| panic!("{fixture}: wasm64 sparse run trapped"));
+        assert_eq!(value, expected, "{fixture}: sparse boundary value");
+        assert!(memory_len > 4 * 1024 * 1024 * 1024, "{fixture}: memory length {memory_len} did not cross 4 GiB");
+    }
+
+    for fixture in ["bigmem-oob.heme", "negative-array-len.heme"] {
+        let (wasm32, wasm64) = compile_pair(fixture);
+        assert!(run_wasmtime_sparse_main(&engine, &wasm32).is_err(), "{fixture}: wasm32 must trap");
+        assert!(run_wasmtime_sparse_main(&engine, &wasm64).is_err(), "{fixture}: wasm64 must trap");
+    }
+
+    for path in [&tir_stage, &wasm32_out, &wasm64_out] {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[test]
 fn wasm64_real_host_syscalls_and_cli_target() {
     use heme::compiler::{compile_wasm_with_target, WasmTarget};

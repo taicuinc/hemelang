@@ -421,7 +421,8 @@ fn tw_aggregate(buf: [mut i32], st: TwState, x: { fields: [mut i32], order: [mut
   let m = elab_module(b);
   let layout = tir_layout(m, ty);
   let offsets = tir_layout_offsets(layout);
-  let mut out = tw_call_rt(tw_i32c(tw_i32c(buf, tir_layout_heap_size(layout)), len(x.fields)), st, 16);
+  let is64 = tw_ptr_bytes(st) == 8;
+  let mut out = tw_call_rt(tw_i32c(tw_ptrc(buf, tir_layout_heap_size(layout), is64), len(x.fields)), st, 16);
   let mut i = 0;
   while i < len(x.order) {
     let slot = x.order[i];
@@ -465,7 +466,8 @@ fn tw_variant(buf: [mut i32], st: TwState, x: { enum_id: i32, payload: i32, tag:
   let b = tw_b(st);
   let m = elab_module(b);
   let layout = tir_layout(m, ty);
-  let mut out = tw_call_rt(tw_i32c(tw_i32c(buf, tir_layout_heap_size(layout)), x.tag), st, 16);
+  let is64 = tw_ptr_bytes(st) == 8;
+  let mut out = tw_call_rt(tw_i32c(tw_ptrc(buf, tir_layout_heap_size(layout), is64), x.tag), st, 16);
   if x.payload >= 0 {
     let pty = elab_expr_ty(b, x.payload);
     if tw_valtype_for(pty, tw_ptr_bytes(st)) == 0 {
@@ -635,7 +637,7 @@ fn tw_func_code(st: TwState, func: i32) -> TwEmit {
 #
 # Allocation and data primitives are emitted once per module as internal
 # functions at index rt + k:
-#   0 alloc(size) -> ptr             8-aligned bump allocation; memory.grow on demand, trap on failure
+#   0 alloc(size: ptr) -> ptr        8-aligned bump allocation; memory.grow on demand, trap on failure
 #   1 array_alloc(count, stride, payload) -> ptr   length header written; trap on bad count
 #   2 array_new32(count, init)       3 array_new64(count, init: i64)   (fill skipped when init is 0)
 #   4 load32(arr, i)  5 load64(arr, i)  6 load8(str, i)                trap unless 0 <= i < len
@@ -643,7 +645,7 @@ fn tw_func_code(st: TwState, func: i32) -> TwEmit {
 #   9 init32(arr, i, v) -> arr  10 init64(arr, i, v: i64) -> arr       array-literal stores
 #  11 str_eq  12 concat  13 substring (trap unless 0 <= start, 0 <= n, start + n <= len)
 #  14 byte_string  15 bytepack
-#  16 agg_alloc(size, header) -> ptr
+#  16 agg_alloc(size: ptr, header) -> ptr
 #  17 put32(ptr, offset, v) -> ptr  18 put64(ptr, offset, v: i64) -> ptr
 # The heap pointer lives at address 0 (as in the existing backend); fresh heap
 # memory is never reused, so it is already zero.
@@ -657,11 +659,15 @@ fn tw_rt_entry(locals: [i32], body: [mut i32]) -> [mut i32] {
 fn tw_rt_type(k: i32, is64: bool) -> [mut i32] {
   let e = wbuf_new(8);
   let p = if is64 { 126 } else { 127 };
-  if k == 0 || k == 14 { return wbuf_bytes(e, [96, 1, 127, 1, p], 0); } else {
+  if k == 0 { return wbuf_bytes(e, [96, 1, p, 1, p], 0); } else {
+  };
+  if k == 14 { return wbuf_bytes(e, [96, 1, 127, 1, p], 0); } else {
   };
   if k == 1 { return wbuf_bytes(e, [96, 3, 127, 127, 127, 1, p], 0); } else {
   };
-  if k == 2 || k == 16 { return wbuf_bytes(e, [96, 2, 127, 127, 1, p], 0); } else {
+  if k == 2 { return wbuf_bytes(e, [96, 2, 127, 127, 1, p], 0); } else {
+  };
+  if k == 16 { return wbuf_bytes(e, [96, 2, p, 127, 1, p], 0); } else {
   };
   if k == 3 { return wbuf_bytes(e, [96, 2, 127, 126, 1, p], 0); } else {
   };
@@ -686,13 +692,13 @@ fn tw_rt_type(k: i32, is64: bool) -> [mut i32] {
   wbuf_bytes(e, [96, 1, p, 1, p], 0)
 }
 
-# size = param 0 (i32), ptr = local 1 (ptr), end = local 2 (ptr).
+# size = param 0 (ptr), ptr = local 1 (ptr), end = local 2 (ptr).
 fn tw_rt_alloc(e: [mut i32], is64: bool) -> [mut i32] {
   let load_cur = if is64 { [66, 0, 41, 3, 0] } else { [65, 0, 40, 2, 0] };
   let store_cur = if is64 { [55, 3, 0] } else { [54, 2, 0] };
   let a = tw_ptrc(wbuf_push(tw_ptrc(wbuf_bytes(e, load_cur, 0), 7, is64), tw_padd(is64)), 0 - 8, is64);
   let b = wbuf_bytes(wbuf_push(a, tw_pand(is64)), [33, 1, 32, 1, 32, 0], 0);
-  let c = wbuf_bytes(tw_ext(b, is64), [tw_padd(is64), 33, 2, 32, 2], 0);
+  let c = wbuf_bytes(b, [tw_padd(is64), 33, 2, 32, 2], 0);
   let d = wbuf_bytes(wbuf_bytes(c, load_cur, 0), [tw_pltu(is64), 4, 64, 0, 11], 0);
   let n1 = wbuf_push(tw_ptrc(wbuf_push(tw_ptrc(wbuf_push(tw_ptrc(wbuf_bytes(d, [32, 2], 0), 1, is64), tw_psub(is64)), 16, is64), tw_pshr(is64)), 1, is64), tw_padd(is64));
   let f = wbuf_bytes(n1, [63, 0, tw_pgtu(is64), 4, 64], 0);
@@ -703,6 +709,8 @@ fn tw_rt_alloc(e: [mut i32], is64: bool) -> [mut i32] {
 }
 
 # count = param 0 (i32), init = param 1, ptr = local 2 (ptr), i = local 3 (i32).
+# Counts stay i32 because Heme lengths are i32; byte sizes are widened inside
+# array_alloc on wasm64 before multiplication so large sparse arrays do not wrap.
 fn tw_rt_new(e: [mut i32], rt: i32, wide: bool, is64: bool) -> [mut i32] {
   let stride = if wide { 8 } else { 4 };
   let a = wbuf_bytes(tw_call(wbuf_bytes(e, [32, 0, 65, stride, 65, stride], 0), rt + 1), [33, 2, 32, 1], 0);
@@ -729,7 +737,7 @@ fn tw_rt_strings(k: i32, rt: i32, e: [mut i32], is64: bool) -> [mut i32] {
   };
   if k == 12 {
     let a = wbuf_bytes(e, [32, 0, 40, 2, 0, 33, 2, 32, 1, 40, 2, 0, 33, 3, 32, 2, 32, 3, 106, 34, 4, 32, 2, 73, 4, 64, 0, 11, 32, 4], 0);
-    let c = tw_call(wbuf_bytes(tw_i32c(a, 2147483642), [75, 4, 64, 0, 11, 32, 4, 65, 5, 106], 0), rt);
+    let c = tw_call(tw_ext(wbuf_bytes(tw_i32c(a, 2147483642), [75, 4, 64, 0, 11, 32, 4, 65, 5, 106], 0), is64), rt);
     let d1 = wbuf_push(tw_ptrc(wbuf_bytes(c, [34, 5, 32, 4, 54, 2, 0, 32, 5], 0), 4, is64), tw_padd(is64));
     let d2 = wbuf_push(tw_ptrc(wbuf_bytes(d1, [32, 0], 0), 4, is64), tw_padd(is64));
     let d3 = wbuf_bytes(tw_ext(wbuf_bytes(d2, [32, 2], 0), is64), [252, 10, 0, 0, 32, 5], 0);
@@ -741,18 +749,18 @@ fn tw_rt_strings(k: i32, rt: i32, e: [mut i32], is64: bool) -> [mut i32] {
   };
   if k == 13 {
     let a = wbuf_bytes(e, [32, 1, 65, 0, 72, 32, 2, 65, 0, 72, 114, 32, 1, 32, 2, 106, 32, 0, 40, 2, 0, 75, 114, 4, 64, 0, 11, 32, 2, 65, 5, 106], 0);
-    let c1 = wbuf_push(tw_ptrc(wbuf_bytes(tw_call(a, rt), [34, 3, 32, 2, 54, 2, 0, 32, 3], 0), 4, is64), tw_padd(is64));
+    let c1 = wbuf_push(tw_ptrc(wbuf_bytes(tw_call(tw_ext(a, is64), rt), [34, 3, 32, 2, 54, 2, 0, 32, 3], 0), 4, is64), tw_padd(is64));
     let c2 = wbuf_push(tw_ext(wbuf_bytes(wbuf_push(tw_ptrc(wbuf_bytes(c1, [32, 0], 0), 4, is64), tw_padd(is64)), [32, 1], 0), is64), tw_padd(is64));
     let c3 = wbuf_bytes(tw_ext(wbuf_bytes(c2, [32, 2], 0), is64), [252, 10, 0, 0, 32, 3], 0);
     return tw_rt_entry([1, 1, p], c3);
   } else {
   };
   if k == 14 {
-    return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(wbuf_bytes(e, [65, 6], 0), rt), [34, 1, 65, 1, 54, 2, 0, 32, 1, 32, 0, 58, 0, 4, 32, 1], 0));
+    return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(tw_ptrc(e, 6, is64), rt), [34, 1, 65, 1, 54, 2, 0, 32, 1, 32, 0, 58, 0, 4, 32, 1], 0));
   } else {
   };
   let a = tw_i32c(wbuf_bytes(e, [32, 0, 40, 2, 0, 34, 1], 0), 2147483642);
-  let c = tw_call(wbuf_bytes(a, [75, 4, 64, 0, 11, 32, 1, 65, 5, 106], 0), rt);
+  let c = tw_call(tw_ext(wbuf_bytes(a, [75, 4, 64, 0, 11, 32, 1, 65, 5, 106], 0), is64), rt);
   let d = wbuf_bytes(tw_ext(wbuf_bytes(c, [34, 2, 32, 1, 54, 2, 0, 2, 64, 3, 64, 32, 3, 32, 1, 79, 13, 1, 32, 2, 32, 3], 0), is64), [tw_padd(is64), 32, 0, 32, 3], 0);
   let f = wbuf_bytes(tw_ptrc(tw_ext(d, is64), 4, is64), [tw_pmul(is64), tw_padd(is64), 40, 2, 4, 58, 0, 4, 32, 3, 65, 1, 106, 33, 3, 12, 0, 11, 11, 32, 2], 0);
   tw_rt_entry([3, 1, 127, 1, p, 1, 127], f)
@@ -764,8 +772,17 @@ fn tw_rt_code(k: i32, rt: i32, is64: bool) -> [mut i32] {
   if k == 0 { return tw_rt_entry([1, 2, p], tw_rt_alloc(e, is64)); } else {
   };
   if k == 1 {
-    let a = wbuf_bytes(tw_i32c(wbuf_bytes(e, [32, 0], 0), 2147483647), [32, 2, 107, 32, 1, 110, 75, 4, 64, 0, 11, 32, 2, 32, 0, 32, 1, 108, 106], 0);
-    return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(a, rt), [34, 3, 32, 0, 54, 2, 0, 32, 3], 0));
+    if is64 {
+      # Element counts are signed i32 values. Reject negative counts, then compute
+      # payload + count * stride in pointer-width i64 arithmetic. A nonnegative
+      # i32 count cannot overflow i64 for the 4/8-byte strides emitted here.
+      let guard = wbuf_bytes(e, [32, 0, 65, 0, 72, 4, 64, 0, 11], 0);
+      let size = wbuf_bytes(tw_ext(wbuf_bytes(guard, [32, 2], 0), true), [32, 0, 173, 32, 1, 173, 126, 124], 0);
+      return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(size, rt), [34, 3, 32, 0, 54, 2, 0, 32, 3], 0));
+    } else {
+      let a = wbuf_bytes(tw_i32c(wbuf_bytes(e, [32, 0], 0), 2147483647), [32, 2, 107, 32, 1, 110, 75, 4, 64, 0, 11, 32, 2, 32, 0, 32, 1, 108, 106], 0);
+      return tw_rt_entry([1, 1, p], wbuf_bytes(tw_call(a, rt), [34, 3, 32, 0, 54, 2, 0, 32, 3], 0));
+    }
   } else {
   };
   if k == 2 || k == 3 { return tw_rt_entry([2, 1, p, 1, 127], tw_rt_new(e, rt, k == 3, is64)); } else {

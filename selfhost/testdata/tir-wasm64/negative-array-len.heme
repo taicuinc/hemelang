@@ -1,0 +1,4 @@
+fn main() -> i32 {
+  let xs = array(0 - 1, 0i64);
+  len(xs)
+}
