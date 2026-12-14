@@ -3063,9 +3063,18 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn encode_bump_alloc(&mut self, size_bytes: Vec<u8>, ptr_temp: usize) -> Vec<u8> {
+        self.encode_bump_alloc_sized(size_bytes, ptr_temp, false)
+    }
+
+    // When `size_ptr_width` is true, `size_bytes` already produces a pointer-width
+    // value (required for >4 GiB allocations on wasm64, where i32 byte-size math
+    // would wrap); otherwise it produces i32 and is zero-extended here.
+    fn encode_bump_alloc_sized(&mut self, size_bytes: Vec<u8>, ptr_temp: usize, size_ptr_width: bool) -> Vec<u8> {
         let size_temp = self.alloc_ptr_temp();
         let mut out = size_bytes;
-        out.extend(self.ptr_extend_i32_u());
+        if !size_ptr_width {
+            out.extend(self.ptr_extend_i32_u());
+        }
         if self.target.is_wasm64() {
             out.extend(self.ptr_const(7));
             out.push(0x7c); // i64.add
@@ -3800,43 +3809,68 @@ impl<'a> WasmFunctionCompiler<'a> {
                     out.extend(self.encode_expr(&args[1]));
                     out.extend(Self::local_set(init_temp));
 
-                    let max_count = ((i32::MAX as u32 - 4) / width) as i32;
-                    out.extend(Self::local_get(len_temp));
-                    out.extend(Self::i32_const(max_count));
-                    out.push(0x4b); // i32.gt_u (rejects negative counts and len * width + 4 overflow)
-                    out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+                    if self.target.is_wasm64() {
+                        // len is a signed i32 element count; the byte size is computed in
+                        // 64 bits so arrays spanning more than 4 GiB are addressable.
+                        out.extend(Self::local_get(len_temp));
+                        out.extend(Self::i32_const(0));
+                        out.push(0x48); // i32.lt_s
+                        out.extend([0x04, 0x40, 0x00, 0x0b]); // trap on negative length
+                        let mut size_bytes = Self::local_get(len_temp);
+                        size_bytes.extend(self.ptr_extend_i32_u());
+                        size_bytes.extend(self.ptr_const(width as u64));
+                        size_bytes.push(self.ptr_mul_op());
+                        size_bytes.extend(self.ptr_const(4));
+                        size_bytes.push(self.ptr_add_op());
+                        out.extend(self.encode_bump_alloc_sized(size_bytes, ptr_temp, true));
+                    } else {
+                        let max_count = ((i32::MAX as u32 - 4) / width) as i32;
+                        out.extend(Self::local_get(len_temp));
+                        out.extend(Self::i32_const(max_count));
+                        out.push(0x4b); // i32.gt_u (rejects negative counts and len * width + 4 overflow)
+                        out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
-                    let mut size_bytes = Self::local_get(len_temp);
-                    size_bytes.extend(Self::i32_const(width as i32));
-                    size_bytes.push(0x6c); // i32.mul
-                    size_bytes.extend(Self::i32_const(4));
-                    size_bytes.push(0x6a); // i32.add
-                    out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                        let mut size_bytes = Self::local_get(len_temp);
+                        size_bytes.extend(Self::i32_const(width as i32));
+                        size_bytes.push(0x6c); // i32.mul
+                        size_bytes.extend(Self::i32_const(4));
+                        size_bytes.push(0x6a); // i32.add
+                        out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                    }
 
                     out.extend(Self::local_get(ptr_temp));
                     out.extend(Self::local_get(len_temp));
                     out.extend(Self::i32_store(0));
-                    out.extend(Self::i32_const(0));
-                    out.extend(Self::local_set(index_temp));
 
-                    out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
-                    out.extend(Self::local_get(index_temp));
-                    out.extend(Self::local_get(len_temp));
-                    out.push(0x4e); // i32.ge_s
-                    out.extend([0x0d, 0x01]); // br_if block
-                    out.extend(Self::local_get(ptr_temp));
-                    out.extend(Self::local_get(index_temp));
-                    out.extend(self.ptr_extend_i32_u());
-                    out.extend(self.ptr_const(width as u64));
-                    out.push(self.ptr_mul_op());
-                    out.push(self.ptr_add_op());
-                    out.extend(Self::local_get(init_temp));
-                    out.extend(self.typed_store_for(&element_type, 4));
-                    out.extend(Self::local_get(index_temp));
-                    out.extend(Self::i32_const(1));
-                    out.push(0x6a); // i32.add
-                    out.extend(Self::local_set(index_temp));
-                    out.extend([0x0c, 0x00, 0x0b, 0x0b]); // br loop; end loop; end block
+                    // Zero-initializing element-by-element is redundant: linear memory is
+                    // zeroed by instantiation/growth and the leak-only bump arena never
+                    // recycles bytes, so fresh allocations are already zero. This holds
+                    // only for the numeric/bool zero literals (a zero bit pattern is a
+                    // valid value for exactly those types).
+                    let zero_init = matches!(&args[1], Expr::IntLit(0) | Expr::I64Lit(0) | Expr::BoolLit(false));
+                    if !zero_init {
+                        out.extend(Self::i32_const(0));
+                        out.extend(Self::local_set(index_temp));
+
+                        out.extend([0x02, 0x40, 0x03, 0x40]); // block void; loop void
+                        out.extend(Self::local_get(index_temp));
+                        out.extend(Self::local_get(len_temp));
+                        out.push(0x4e); // i32.ge_s
+                        out.extend([0x0d, 0x01]); // br_if block
+                        out.extend(Self::local_get(ptr_temp));
+                        out.extend(Self::local_get(index_temp));
+                        out.extend(self.ptr_extend_i32_u());
+                        out.extend(self.ptr_const(width as u64));
+                        out.push(self.ptr_mul_op());
+                        out.push(self.ptr_add_op());
+                        out.extend(Self::local_get(init_temp));
+                        out.extend(self.typed_store_for(&element_type, 4));
+                        out.extend(Self::local_get(index_temp));
+                        out.extend(Self::i32_const(1));
+                        out.push(0x6a); // i32.add
+                        out.extend(Self::local_set(index_temp));
+                        out.extend([0x0c, 0x00, 0x0b, 0x0b]); // br loop; end loop; end block
+                    }
 
                     out.extend(Self::local_get(ptr_temp));
                     self.release_temp(index_temp);
@@ -3902,18 +3936,32 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.push(0x0b); // end
                 out.extend(Self::local_set(len_temp));
 
-                let max_count = ((i32::MAX as u32 - 4) / width) as i32;
-                out.extend(Self::local_get(len_temp));
-                out.extend(Self::i32_const(max_count));
-                out.push(0x4b); // i32.gt_u
-                out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
+                if self.target.is_wasm64() {
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_const(0));
+                    out.push(0x48); // i32.lt_s
+                    out.extend([0x04, 0x40, 0x00, 0x0b]); // trap on negative length
+                    let mut size_bytes = Self::local_get(len_temp);
+                    size_bytes.extend(self.ptr_extend_i32_u());
+                    size_bytes.extend(self.ptr_const(width as u64));
+                    size_bytes.push(self.ptr_mul_op());
+                    size_bytes.extend(self.ptr_const(4));
+                    size_bytes.push(self.ptr_add_op());
+                    out.extend(self.encode_bump_alloc_sized(size_bytes, ptr_temp, true));
+                } else {
+                    let max_count = ((i32::MAX as u32 - 4) / width) as i32;
+                    out.extend(Self::local_get(len_temp));
+                    out.extend(Self::i32_const(max_count));
+                    out.push(0x4b); // i32.gt_u
+                    out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
-                let mut size_bytes = Self::local_get(len_temp);
-                size_bytes.extend(Self::i32_const(width as i32));
-                size_bytes.push(0x6c); // i32.mul
-                size_bytes.extend(Self::i32_const(4));
-                size_bytes.push(0x6a); // i32.add
-                out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                    let mut size_bytes = Self::local_get(len_temp);
+                    size_bytes.extend(Self::i32_const(width as i32));
+                    size_bytes.push(0x6c); // i32.mul
+                    size_bytes.extend(Self::i32_const(4));
+                    size_bytes.push(0x6a); // i32.add
+                    out.extend(self.encode_bump_alloc(size_bytes, ptr_temp));
+                }
 
                 out.extend(Self::local_get(ptr_temp));
                 out.extend(Self::local_get(len_temp));

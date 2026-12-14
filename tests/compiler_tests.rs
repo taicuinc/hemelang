@@ -6321,3 +6321,57 @@ fn main() -> i32 with args {
         "expected clang -O3 to promote both prev[k-1] and curr[k-1] into i32 PHIs"
     );
 }
+
+#[test]
+fn wasm_zero_init_elision_reads_untouched_elements_as_zero() {
+    use heme::compiler::{compile_source_wasm_with_target, WasmTarget};
+    // Regression coverage for the zero-fill elision: arrays created with
+    // array(n, 0) / array(n, 0i64) / array(n, false) skip the elementwise fill,
+    // so correctness relies on fresh linear memory actually being zero. Read
+    // untouched first/middle/last elements of each numeric/bool element type and
+    // verify they are observed as zero on both wasm32 and wasm64. A nonzero
+    // initializer (array(n, 1)) must still fill elementwise.
+    let source = "fn main() -> i32 {\n\
+        let xs = array(4096, 0);\n\
+        let ys = array(4096, 0i64);\n\
+        let zs = array(4096, false);\n\
+        let ones = array(256, 1);\n\
+        xs[0] + xs[2048] + xs[4095]\n\
+          + i32(ys[0]) + i32(ys[2048]) + i32(ys[4095])\n\
+          + (if zs[0] { 1 } else { 0 }) + (if zs[4095] { 1 } else { 0 })\n\
+          + (ones[0] + ones[255] - 2)\n\
+      }\n";
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_source_wasm_with_target(source, target).unwrap();
+        let (run, _, _) = match target {
+            WasmTarget::Wasm32 => {
+                let r = run_wasm_main(&wasm);
+                (r, Vec::new(), std::collections::HashMap::new())
+            }
+            WasmTarget::Wasm64 => run_wasm64_with_host(&wasm, &[], &[], 1_000_000_000),
+        };
+        assert_eq!(run, WasmRun::Value(0), "zero-init elements must read as zero on {target:?}");
+    }
+}
+
+#[test]
+fn wasm_zero_init_elision_isolated_per_allocation() {
+    use heme::compiler::{compile_source_wasm_with_target, WasmTarget};
+    // Allocations after earlier memory has been dirtied must still observe zeros:
+    // write nonzero data into a first array, then allocate a fresh zero-init
+    // array and confirm none of the dirtied bytes are observed through it.
+    let source = "fn main() -> i32 {\n\
+        let mut dirty = array(4096, 1);\n\
+        let xs = array(4096, 0);\n\
+        let ys = array(4096, 0i64);\n\
+        xs[0] + xs[4095] + i32(ys[0]) + i32(ys[4095])\n\
+      }\n";
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_source_wasm_with_target(source, target).unwrap();
+        let run = match target {
+            WasmTarget::Wasm32 => run_wasm_main(&wasm),
+            WasmTarget::Wasm64 => run_wasm64_with_host(&wasm, &[], &[], 1_000_000_000).0,
+        };
+        assert_eq!(run, WasmRun::Value(0), "fresh zero-init arrays must not observe dirty memory on {target:?}");
+    }
+}
