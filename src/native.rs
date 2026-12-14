@@ -2820,13 +2820,13 @@ impl<'a> FunctionEmitter<'a> {
 
     fn emit_vdso_probe_clock_gettime(&mut self) {
         // Lazily probes auxv AT_SYSINFO_EHDR (33) once per process using a
-        // 3-state atomic write-once protocol at [0x500018]:
+        // 3-state atomic write-once protocol at [0x504018]:
         //   0 = unprobed, 1 = probing (in progress), 2 = ready (published).
-        // Caches __vdso_clock_gettime at [0x500010] before releasing state = 2.
+        // Caches __vdso_clock_gettime at [0x504010] before releasing state = 2.
         // Fast path on x86-64 TSO is a single plain compare (zero lock overhead).
         // Preserves rbx, r12, r13, r14, rbp, r15.
-        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x500018], 2 (TSO acquire load)
-        self.emit(&(0x500018u32).to_le_bytes());
+        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x504018], 2 (TSO acquire load)
+        self.emit(&(0x504018u32).to_le_bytes());
         self.emit(b"\x02");
         self.emit(b"\x0f\x84"); // je already_probed
         let already_probed_patch = self.buf.len();
@@ -2835,8 +2835,8 @@ impl<'a> FunctionEmitter<'a> {
         // Atomically claim probe ownership: 0 -> 1.
         self.emit(b"\x31\xc0"); // xor eax,eax
         self.emit(b"\xb9\x01\x00\x00\x00"); // mov ecx,1
-        self.emit(b"\xf0\x0f\xb1\x0c\x25"); // lock cmpxchg dword [ABS 0x500018], ecx
-        self.emit(&(0x500018u32).to_le_bytes());
+        self.emit(b"\xf0\x0f\xb1\x0c\x25"); // lock cmpxchg dword [ABS 0x504018], ecx
+        self.emit(&(0x504018u32).to_le_bytes());
         self.emit(b"\x0f\x85"); // jne already_probed (lost race: state is 1 or 2)
         let lost_race_patch = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
@@ -3043,10 +3043,10 @@ impl<'a> FunctionEmitter<'a> {
         let sn5 = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
 
-        // Match! Store load_bias + st_value into [0x500010]
+        // Match! Store load_bias + st_value into [0x504010]
         self.emit(b"\x4c\x01\xe0"); // add rax,r12
-        self.emit(b"\x48\x89\x04\x25"); // mov [ABS 0x500010], rax
-        self.emit(&(0x500010u32).to_le_bytes());
+        self.emit(b"\x48\x89\x04\x25"); // mov [ABS 0x504010], rax
+        self.emit(&(0x504010u32).to_le_bytes());
         self.emit(b"\xe9"); // jmp probe_done
         let found_done = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
@@ -3067,9 +3067,9 @@ impl<'a> FunctionEmitter<'a> {
         for p in [fail0, fail1, fail2, fail3, fail4, fail5, fail6, fail7, fail8, found_done] {
             self.patch_rel32(p, probe_done);
         }
-        // Release-publish state = 2 (x86-64 TSO orders [0x500010] store before this store)
-        self.emit(b"\xc7\x04\x25"); // mov dword [ABS 0x500018], 2
-        self.emit(&(0x500018u32).to_le_bytes());
+        // Release-publish state = 2 (x86-64 TSO orders [0x504010] store before this store)
+        self.emit(b"\xc7\x04\x25"); // mov dword [ABS 0x504018], 2
+        self.emit(&(0x504018u32).to_le_bytes());
         self.emit(&2u32.to_le_bytes());
         self.emit_pop_reg(Reg::R14);
         self.emit_pop_reg(Reg::R13);
@@ -3092,17 +3092,17 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x48\x83\xe4\xf0"); // and rsp,-16 (16-byte align for vDSO SysV call)
         self.emit(b"\x48\x89\x44\x24\x10"); // mov [rsp+16],rax (save orig_rsp)
 
-        // Only read [0x500010] once state == 2 (TSO acquire); concurrent callers
+        // Only read [0x504010] once state == 2 (TSO acquire); concurrent callers
         // seeing state == 1 fall back cleanly to SYS_clock_gettime without racing.
-        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x500018], 2
-        self.emit(&(0x500018u32).to_le_bytes());
+        self.emit(b"\x83\x3c\x25"); // cmp dword [ABS 0x504018], 2
+        self.emit(&(0x504018u32).to_le_bytes());
         self.emit(b"\x02");
         self.emit(b"\x0f\x85"); // jne use_syscall
         let not_ready_patch = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
 
-        self.emit(b"\x48\x8b\x04\x25"); // mov rax,[ABS 0x500010] (vdso fn ptr)
-        self.emit(&(0x500010u32).to_le_bytes());
+        self.emit(b"\x48\x8b\x04\x25"); // mov rax,[ABS 0x504010] (vdso fn ptr)
+        self.emit(&(0x504010u32).to_le_bytes());
         self.emit(b"\x48\x85\xc0"); // test rax,rax
         self.emit(b"\x0f\x84"); // je use_syscall
         let use_syscall_patch = self.buf.len();

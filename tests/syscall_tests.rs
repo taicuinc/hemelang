@@ -312,3 +312,44 @@ fn main() -> i32 with clock {
         "sys_clock_gettime_ns must remain forbidden inside pure par_map body"
     );
 }
+
+
+#[test]
+fn direct_native_vdso_cache_does_not_overlap_linear_memo_slots() {
+    // Direct-native reserves 1024 linear-recursion memo slots at
+    // 0x500010..0x504010. The vDSO cache must live after that range; emitting it
+    // at 0x500010/0x500018 would let memoized fib() overwrite the cached vDSO
+    // pointer/state and vice versa.
+    let source = r#"
+fn fib(n: i32) -> i32 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn main() -> i32 with clock {
+    let before = sys_clock_gettime_ns(1);
+    if sys_is_err(before) { return 1; } else {};
+    let n = if before > 0i64 { 12 } else { 1 };
+    let x = fib(n);
+    let after = sys_clock_gettime_ns(1);
+    if sys_is_err(after) || after < before { return 2; } else {};
+    if x == 144 { 0 } else { 3 }
+}
+"#;
+    let module = parse(source).expect("parse should succeed");
+    typecheck(&module).expect("typecheck should succeed");
+    let elf = compile_native_elf(&module).expect("native compile should succeed");
+
+    // cmp dword [abs 0x504018], 2 is the vDSO state fast-path check.
+    let relocated_state_check = [0x83, 0x3c, 0x25, 0x18, 0x40, 0x50, 0x00, 0x02];
+    assert!(
+        elf.windows(relocated_state_check.len()).any(|w| w == relocated_state_check),
+        "direct-native vDSO cache should use the post-memo metadata range"
+    );
+
+    // Guard against regressing to the overlapping memo-slot address.
+    let overlapping_state_check = [0x83, 0x3c, 0x25, 0x18, 0x00, 0x50, 0x00, 0x02];
+    assert!(
+        !elf.windows(overlapping_state_check.len()).any(|w| w == overlapping_state_check),
+        "direct-native vDSO state overlaps the linear memo table"
+    );
+}
