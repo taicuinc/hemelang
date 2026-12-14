@@ -3250,6 +3250,47 @@ fn wasm32_real_host_syscalls_execute_end_to_end() {
 }
 
 #[test]
+fn wasm32_par_map_sequential_semantics() {
+    let cases: &[(&str, &str, i64)] = &[
+        (
+            "par-map-i32-captured",
+            "fn main() -> i32 {\n\
+               let scale = 3;\n\
+               let xs = par_map i in 1..6 { i * scale + 1 };\n\
+               let mut sum = 0;\n\
+               let mut j = 0;\n\
+               while j < len(xs) { sum = sum + xs[j]; j = j + 1; }\n\
+               sum\n\
+             }\n",
+            50,
+        ),
+        (
+            "par-map-i64-and-empty",
+            "fn main() -> i64 {\n\
+               let empty = par_map i in 5..2 { i64(i) };\n\
+               let xs = par_map i in 0..4 { i64(i) * i64(10) };\n\
+               i64(len(empty)) + xs[0] + xs[1] + xs[2] + xs[3]\n\
+             }\n",
+            60,
+        ),
+        (
+            "par-map-composite-records",
+            "fn main() -> i32 {\n\
+               let rs = par_map i in 1..4 { { a: i, b: i * i } };\n\
+               rs[0].a + rs[0].b + rs[1].a + rs[1].b + rs[2].a + rs[2].b\n\
+             }\n",
+            20,
+        ),
+    ];
+
+    for (label, source, expected) in cases {
+        let wasm = compile_source_wasm(source).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(run_wasm_main(&wasm), WasmRun::Value(*expected), "{label}");
+    }
+}
+
+#[test]
 fn semantic_merge_combines_independent_additions() {
     let base = "fn main() -> i32 { 1 }\n";
     let ours = "fn main() -> i32 { 1 }\n\nfn ours() -> i32 { 2 }\n";
