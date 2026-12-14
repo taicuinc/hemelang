@@ -4459,6 +4459,179 @@ fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
 }
 
 #[test]
+fn llvm_tail_recursion_elimination_preserves_arg_order_and_deep_stack() {
+    let source = "\
+fn sum_tail(n: i32, acc: i32) -> i32 {
+  if n <= 0 {
+    acc
+  } else {
+    sum_tail(n - 1, acc + n)
+  }
+}
+
+fn gcd_swap(a: i32, b: i32) -> i32 {
+  if b == 0 {
+    a
+  } else {
+    gcd_swap(b, a % b)
+  }
+}
+
+fn find_tail(n: i32, target: i32) -> i32 {
+  let mut k = 0;
+  while k < 2 {
+    if n == target {
+      return n;
+    } else {
+      k = k + 1;
+    };
+  }
+  if n <= 0 {
+    0
+  } else {
+    find_tail(n - 1, target)
+  }
+}
+
+fn len(x: i32) -> i32 {
+  if x == 0 {
+    len(\"abc\")
+  } else {
+    x
+  }
+}
+
+fn main() -> i32 {
+  let s = sum_tail(200000, 0);
+  let g = gcd_swap(1071, 462);
+  let f = find_tail(100, 37);
+  if g != 21 {
+    return 1;
+  } else {
+    0
+  };
+  if f != 37 {
+    return 2;
+  } else {
+    0
+  };
+  s & 127
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("tail.loop"), "expected tail-recursion loop label in IR");
+    assert!(
+        !ir.contains("heme.inline1.sum_tail"),
+        "pure tail-recursive function should not emit recursive inline helpers"
+    );
+    assert!(
+        !ir.contains("call i32 @heme_gcd_swap(") || ir.matches("call i32 @heme_gcd_swap(").count() == 1,
+        "gcd_swap should only be called from main, not recursively"
+    );
+
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("llvm-tre-test");
+        write_llvm_executable(&module, &bin).unwrap();
+        let status = run_executable(&bin);
+        let mut expected: i32 = 0;
+        for n in 1..=200_000i32 {
+            expected = expected.wrapping_add(n);
+        }
+        assert_eq!(status.code(), Some(expected & 127));
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+    }
+}
+
+#[test]
+fn llvm_bounded_recursive_inlining_preserves_multi_arg_and_side_effects() {
+    let source = "\
+fn ack(m: i32, n: i32) -> i32 {
+  if m == 0 {
+    n + 1
+  } else {
+    if n == 0 {
+      ack(m - 1, 1)
+    } else {
+      ack(m - 1, ack(m, n - 1))
+    }
+  }
+}
+
+fn comb(n: i32, k: i32) -> i32 {
+  if k == 0 || k == n {
+    1
+  } else {
+    comb(n - 1, k - 1) + comb(n - 1, k)
+  }
+}
+
+fn comb_inline1() -> i32 {
+  7
+}
+
+fn record_order(n: i32, log: [mut i32], idx: [mut i32]) -> i32 {
+  if n <= 0 {
+    0
+  } else {
+    let mut log_m = log;
+    let mut idx_m = idx;
+    let pos = idx_m[0];
+    log_m[pos] = n;
+    idx_m[0] = pos + 1;
+    record_order(n - 1, log_m, idx_m) + record_order(n - 2, log_m, idx_m)
+  }
+}
+
+fn main() -> i32 {
+  let a = ack(3, 4);
+  let c = comb(8, 3);
+  if a != 125 {
+    return 1;
+  } else {
+    0
+  };
+  if c != 56 || comb_inline1() != 7 {
+    return 2;
+  } else {
+    0
+  };
+  let mut log = array(16, 0);
+  let mut idx = array(1, 0);
+  let _ = record_order(3, log, idx);
+  if idx[0] != 4 || log[0] != 3 || log[1] != 2 || log[2] != 1 || log[3] != 1 {
+    return 3;
+  } else {
+    0
+  };
+  0
+}
+";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(
+        ir.contains("@heme.inline1.ack") && ir.contains("@heme.inline2.ack"),
+        "expected bounded 2-level recursive inline helpers for ack"
+    );
+    assert!(
+        ir.contains("alwaysinline nounwind"),
+        "expected alwaysinline nounwind on recursive inline helpers"
+    );
+
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let bin = temp_path("llvm-rec-inline-test");
+        write_llvm_executable(&module, &bin).unwrap();
+        let status = run_executable(&bin);
+        assert_eq!(status.code(), Some(0));
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(bin.with_extension("ll"));
+    }
+}
+
+#[test]
 fn logical_right_shift_lexing_parsing_precedence_formatting_and_typechecking() {
     // Lexing: >>> is a single token, distinct from >> and >; >>>> lexes as >>> followed by >.
     let tokens = lex("a >>> b >> c > d >>>> e").unwrap();
