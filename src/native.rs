@@ -4,7 +4,11 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::compiler::{array_element_type, collect_string_literals, enum_map, fold_constant_calls, remove_unreachable_functions, record_layout, signatures, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::artifact::{
+    serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path, EmbeddedArtifactMetadata,
+    EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
+};
+use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, remove_unreachable_functions, record_layout, signatures, tuple_layout, type_width, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -1740,7 +1744,74 @@ fn push_phdr(
     out.extend(p_align.to_le_bytes());
 }
 
+fn push_shdr(
+    out: &mut Vec<u8>,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+) {
+    out.extend(sh_name.to_le_bytes());
+    out.extend(sh_type.to_le_bytes());
+    out.extend(sh_flags.to_le_bytes());
+    out.extend(sh_addr.to_le_bytes());
+    out.extend(sh_offset.to_le_bytes());
+    out.extend(sh_size.to_le_bytes());
+    out.extend(sh_link.to_le_bytes());
+    out.extend(sh_info.to_le_bytes());
+    out.extend(sh_addralign.to_le_bytes());
+    out.extend(sh_entsize.to_le_bytes());
+}
+
 pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
+    let (bytes, _) = compile_native_elf_with_metadata(source_module, None)?;
+    Ok(bytes)
+}
+
+pub fn compile_native_elf_with_embedded_metadata(
+    source_module: &ModuleAst,
+    source_path: Option<&str>,
+) -> Result<Vec<u8>> {
+    let (mut out, mut embedded_meta) = compile_native_elf_with_metadata(source_module, source_path)?;
+    embedded_meta.artifact_digest = None;
+    let meta_bytes = serialize_embedded_metadata(&embedded_meta);
+
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    let meta_offset = out.len() as u64;
+    out.extend_from_slice(&meta_bytes);
+
+    let shstrtab_offset = out.len() as u64;
+    let shstrtab: &[u8] = b"\0.shstrtab\0.heme.artifact\0";
+    out.extend_from_slice(shstrtab);
+
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    let shoff = out.len() as u64;
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(&mut out, 1, 3, 0, 0, shstrtab_offset, shstrtab.len() as u64, 0, 0, 1, 0);
+    push_shdr(&mut out, 11, 1, 0, 0, meta_offset, meta_bytes.len() as u64, 0, 0, 1, 0);
+
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&3u16.to_le_bytes());
+    out[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+    Ok(out)
+}
+
+pub fn compile_native_elf_with_metadata(
+    source_module: &ModuleAst,
+    source_path: Option<&str>,
+) -> Result<(Vec<u8>, EmbeddedArtifactMetadata)> {
     let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
     let module = &folded_module;
     if !module.functions.iter().any(|f| f.name == "main") {
@@ -1878,25 +1949,146 @@ pub fn compile_native_elf(source_module: &ModuleAst) -> Result<Vec<u8>> {
         out.resize(rodata_offset as usize, 0);
         out.extend(rodata);
     }
-    Ok(out)
+
+    let mut fn_metas = Vec::with_capacity(bodies.len());
+    for (f, (name, body)) in module.functions.iter().zip(bodies.iter()) {
+        let start = starts[name];
+        let file_offset = (code_offset + start) as u64;
+        fn_metas.push(EmbeddedFunctionMeta {
+            range_id: format!("fn:{name}"),
+            name: name.clone(),
+            file_offset,
+            vaddr: base_vaddr + file_offset,
+            image_relative_va: file_offset,
+            used_bytes: body.len() as u64,
+            capacity_bytes: None,
+            def_hash: sha256_prefixed(canonical_function(f).as_bytes()),
+            effects: f.effects.clone(),
+            param_count: f.params.len(),
+            return_type: f.return_type.canonical_name(),
+            source_start: f.start,
+            source_end: f.end,
+        });
+    }
+    let embedded_meta = EmbeddedArtifactMetadata {
+        schema: EMBEDDED_META_SCHEMA.to_string(),
+        artifact_digest: Some(sha256_prefixed(&out)),
+        target: "linux-x86_64".to_string(),
+        backend: "direct-native".to_string(),
+        abi: "heme-sysv-r15-v1".to_string(),
+        provenance: "compiled".to_string(),
+        profile_hint: "P2-candidate".to_string(),
+        source_path: source_path.map(str::to_string),
+        base_vaddr,
+        envelope: EmbeddedEnvelopeMeta {
+            file_offset: 0,
+            code_offset: code_offset as u64,
+            entry_offset: code_offset as u64,
+            entry_length: entry_len as u64,
+        },
+        slotted: false,
+        functions: fn_metas,
+    };
+
+    Ok((out, embedded_meta))
+}
+
+fn create_unique_temp_synced(
+    base: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<std::path::PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = base.with_extension(format!("tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(CompileError(format!(
+                        "failed to write {}: {e}",
+                        temp_path.display()
+                    )));
+                }
+                if executable {
+                    let mode_res = file.metadata().and_then(|meta| {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(perms.mode() | 0o111);
+                        file.set_permissions(perms)
+                    });
+                    if let Err(e) = mode_res {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(CompileError(e.to_string()));
+                    }
+                }
+                if let Err(e) = file.sync_all() {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(CompileError(format!(
+                        "failed to sync {}: {e}",
+                        temp_path.display()
+                    )));
+                }
+                return Ok(temp_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CompileError(format!(
+                    "failed to write {}: {e}",
+                    temp_path.display()
+                )));
+            }
+        }
+    }
+    Err(CompileError(format!(
+        "failed to create unique staging file for {}",
+        base.display()
+    )))
+}
+
+fn write_executable_bytes(bytes: &[u8], output: &Path) -> Result<()> {
+    let temp_output = create_unique_temp_synced(output, bytes, true)?;
+    if let Err(e) = fs::rename(&temp_output, output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(format!("failed to install {}: {e}", output.display())));
+    }
+    Ok(())
 }
 
 pub fn write_native_executable(module: &ModuleAst, output: &Path) -> Result<()> {
     let bytes = compile_native_elf(module)?;
-    let temp_output = output.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp_output)
-            .map_err(|e| CompileError(format!("failed to write {}: {e}", temp_output.display())))?;
-        file.write_all(&bytes).map_err(|e| CompileError(format!("failed to write {}: {e}", temp_output.display())))?;
-        file.sync_all().map_err(|e| CompileError(format!("failed to sync {}: {e}", temp_output.display())))?;
+    write_executable_bytes(&bytes, output)
+}
+
+pub fn write_native_executable_with_manifest(
+    module: &ModuleAst,
+    output: &Path,
+    source_path: Option<&str>,
+) -> Result<()> {
+    let (bytes, meta) = compile_native_elf_with_metadata(module, source_path)?;
+    let sidecar = sidecar_manifest_path(output);
+    let meta_bytes = serialize_embedded_metadata(&meta);
+    let temp_sidecar = create_unique_temp_synced(&sidecar, &meta_bytes, false)?;
+    let temp_output = match create_unique_temp_synced(output, &bytes, true) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_sidecar);
+            return Err(err);
+        }
+    };
+    if let Err(e) = fs::rename(&temp_sidecar, &sidecar) {
+        let _ = fs::remove_file(&temp_sidecar);
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(format!("failed to install {}: {e}", sidecar.display())));
     }
-    fs::rename(&temp_output, output).map_err(|e| CompileError(format!("failed to install {}: {e}", output.display())))?;
-    let mut permissions = fs::metadata(output).map_err(|e| CompileError(e.to_string()))?.permissions();
-    permissions.set_mode(permissions.mode() | 0o111);
-    fs::set_permissions(output, permissions).map_err(|e| CompileError(e.to_string()))?;
+    if let Err(e) = fs::rename(&temp_output, output) {
+        let _ = fs::remove_file(&temp_output);
+        return Err(CompileError(format!("failed to install {}: {e}", output.display())));
+    }
     Ok(())
 }
