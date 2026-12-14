@@ -328,6 +328,7 @@ impl<'m> FunctionCompiler<'m> {
                     || name == "sys_fstat_size"
                     || name == "sys_clock_gettime_ns"
                     || name == "sys_openat2"
+                    || name == "sys_openat2_ptr"
                     || name == "sys_mkdirat"
                     || name == "sys_unlinkat"
                     || name == "sys_renameat2"
@@ -350,7 +351,7 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
                     return Ok(sys_bytes_result_type());
                 }
-                if name == "sys_statx" {
+                if name == "sys_statx" || name == "sys_statx_ptr" {
                     return Ok(sys_statx_result_type());
                 }
                 if name == "sys_pipe2" {
@@ -1456,6 +1457,20 @@ impl<'m> FunctionCompiler<'m> {
                         ));
                         return Ok((temp, sys_statx_result_type()));
                     }
+                    "sys_statx_ptr" => {
+                        if args.len() != 4 { return err("sys_statx_ptr expects (dirfd, pathptr, flags, mask)"); }
+                        let dirfd_raw = self.compile_expr(&args[0])?;
+                        let dirfd = self.compile_conversion(dirfd_raw, &Type::I32)?;
+                        let path = self.compile_expr(&args[1])?;
+                        if path.1 != Type::Ptr { return err("sys_statx_ptr path must be ptr"); }
+                        let flags_raw = self.compile_expr(&args[2])?;
+                        let flags = self.compile_conversion(flags_raw, &Type::I32)?;
+                        let mask_raw = self.compile_expr(&args[3])?;
+                        let mask = self.compile_conversion(mask_raw, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i8* @heme_rt_sys_statx_ptr(i32 {}, i8* {}, i32 {}, i32 {})", dirfd.0, path.0, flags.0, mask.0));
+                        return Ok((temp, sys_statx_result_type()));
+                    }
                     "sys_openat2" => {
                         if args.len() != 5 {
                             return err("sys_openat2 expects (dirfd, path, flags, mode, resolve)");
@@ -1477,6 +1492,22 @@ impl<'m> FunctionCompiler<'m> {
                             "{temp} = call i64 @heme_rt_sys_openat2(i32 {}, i8* {}, i32 {}, i32 {}, i64 {})",
                             dirfd.0, path.0, flags.0, mode.0, resolve.0
                         ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_openat2_ptr" => {
+                        if args.len() != 5 { return err("sys_openat2_ptr expects (dirfd, pathptr, flags, mode, resolve)"); }
+                        let dirfd_raw = self.compile_expr(&args[0])?;
+                        let dirfd = self.compile_conversion(dirfd_raw, &Type::I32)?;
+                        let path = self.compile_expr(&args[1])?;
+                        if path.1 != Type::Ptr { return err("sys_openat2_ptr path must be ptr"); }
+                        let flags_raw = self.compile_expr(&args[2])?;
+                        let flags = self.compile_conversion(flags_raw, &Type::I32)?;
+                        let mode_raw = self.compile_expr(&args[3])?;
+                        let mode = self.compile_conversion(mode_raw, &Type::I32)?;
+                        let resolve = self.compile_expr(&args[4])?;
+                        let resolve = self.compile_conversion(resolve, &Type::I64)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_sys_openat2_ptr(i32 {}, i8* {}, i32 {}, i32 {}, i64 {})", dirfd.0, path.0, flags.0, mode.0, resolve.0));
                         return Ok((temp, Type::I64));
                     }
                     "sys_mkdirat" => {
@@ -3700,7 +3731,9 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "sys_fstat_size"
             | "sys_clock_gettime_ns"
             | "sys_statx"
+            | "sys_statx_ptr"
             | "sys_openat2"
+            | "sys_openat2_ptr"
             | "sys_mkdirat"
             | "sys_unlinkat"
             | "sys_renameat2"
@@ -6244,6 +6277,32 @@ done:
   ret i64 %rc
 }
 
+define internal i64 @heme_rt_sys_openat2_ptr(i32 %dirfd, i8* %cpath, i32 %flags, i32 %mode, i64 %resolve) {
+entry:
+  %how = alloca [3 x i64], align 8
+  %flags64 = zext i32 %flags to i64
+  %mode64 = zext i32 %mode to i64
+  %fslot = getelementptr [3 x i64], [3 x i64]* %how, i64 0, i64 0
+  %mslot = getelementptr [3 x i64], [3 x i64]* %how, i64 0, i64 1
+  %rslot = getelementptr [3 x i64], [3 x i64]* %how, i64 0, i64 2
+  store i64 %flags64, i64* %fslot, align 8
+  store i64 %mode64, i64* %mslot, align 8
+  store i64 %resolve, i64* %rslot, align 8
+  %dirfd64 = sext i32 %dirfd to i64
+  %cpathint = ptrtoint i8* %cpath to i64
+  %howraw = bitcast [3 x i64]* %how to i8*
+  %howint = ptrtoint i8* %howraw to i64
+  br label %loop
+
+loop:
+  %rc = call i64 @heme_rt_syscall(i64 437, i64 %dirfd64, i64 %cpathint, i64 %howint, i64 24, i64 0, i64 0)
+  %is_eintr = icmp eq i64 %rc, -4
+  br i1 %is_eintr, label %loop, label %done
+
+done:
+  ret i64 %rc
+}
+
 define internal i64 @heme_rt_sys_mkdirat(i32 %dirfd, i8* %path, i32 %mode) {
 entry:
   %embedded = call i1 @heme_rt_path_has_embedded_nul(i8* %path)
@@ -6338,6 +6397,120 @@ valid_path:
 
 have_result:
   %rc = phi i64 [ -22, %invalid_path ], [ %sysrc, %valid_path ]
+  %failed = icmp uge i64 %rc, -4095
+  %rec = call noalias i8* @heme_rt_malloc(i64 72)
+  br i1 %failed, label %err, label %ok
+
+err:
+  %neg = sub i64 0, %rc
+  %errno = trunc i64 %neg to i32
+  %e8 = getelementptr i8, i8* %rec, i64 8
+  %e8p = bitcast i8* %e8 to i32*
+  store i32 %errno, i32* %e8p
+  %z0 = bitcast i8* %rec to i64*
+  store i64 0, i64* %z0
+  %z16 = getelementptr i8, i8* %rec, i64 16
+  %z16p = bitcast i8* %z16 to i64*
+  store i64 0, i64* %z16p
+  %z24 = getelementptr i8, i8* %rec, i64 24
+  %z24p = bitcast i8* %z24 to i64*
+  store i64 0, i64* %z24p
+  %z32 = getelementptr i8, i8* %rec, i64 32
+  %z32p = bitcast i8* %z32 to i64*
+  store i64 0, i64* %z32p
+  %z40 = getelementptr i8, i8* %rec, i64 40
+  %z40p = bitcast i8* %z40 to i64*
+  store i64 0, i64* %z40p
+  %z48 = getelementptr i8, i8* %rec, i64 48
+  %z48p = bitcast i8* %z48 to i64*
+  store i64 0, i64* %z48p
+  %z56 = getelementptr i8, i8* %rec, i64 56
+  %z56p = bitcast i8* %z56 to i64*
+  store i64 0, i64* %z56p
+  %z64 = getelementptr i8, i8* %rec, i64 64
+  %z64p = bitcast i8* %z64 to i64*
+  store i64 0, i64* %z64p
+  ret i8* %rec
+
+ok:
+  %e8ok = getelementptr i8, i8* %rec, i64 8
+  %eok = bitcast i8* %e8ok to i32*
+  store i32 0, i32* %eok
+  %nlinkb = getelementptr i8, i8* %straw, i64 16
+  %nlinkp = bitcast i8* %nlinkb to i32*
+  %nlink = load i32, i32* %nlinkp
+  %uidb = getelementptr i8, i8* %straw, i64 20
+  %uidp = bitcast i8* %uidb to i32*
+  %uid = load i32, i32* %uidp
+  %gidb = getelementptr i8, i8* %straw, i64 24
+  %gidp = bitcast i8* %gidb to i32*
+  %gid = load i32, i32* %gidp
+  %modeb = getelementptr i8, i8* %straw, i64 28
+  %modep = bitcast i8* %modeb to i32*
+  %moderaw = load i32, i32* %modep
+  %mode = and i32 %moderaw, 65535
+  %inob = getelementptr i8, i8* %straw, i64 32
+  %inop = bitcast i8* %inob to i64*
+  %ino = load i64, i64* %inop
+  %sizeb = getelementptr i8, i8* %straw, i64 40
+  %sizep = bitcast i8* %sizeb to i64*
+  %size = load i64, i64* %sizep
+  %mtsecb = getelementptr i8, i8* %straw, i64 112
+  %mtsecp = bitcast i8* %mtsecb to i64*
+  %mtsec = load i64, i64* %mtsecp
+  %mtnsecb = getelementptr i8, i8* %straw, i64 120
+  %mtnsecp = bitcast i8* %mtnsecb to i32*
+  %mtnsec32 = load i32, i32* %mtnsecp
+  %mtnsec = zext i32 %mtnsec32 to i64
+  %mtsecns = mul i64 %mtsec, 1000000000
+  %mtns = add i64 %mtsecns, %mtnsec
+
+  %blocksb = getelementptr i8, i8* %straw, i64 48
+  %blocksp = bitcast i8* %blocksb to i64*
+  %blocks = load i64, i64* %blocksp
+  %b0 = bitcast i8* %rec to i64*
+  store i64 %blocks, i64* %b0
+  %g8 = getelementptr i8, i8* %rec, i64 16
+  %g8p = bitcast i8* %g8 to i32*
+  store i32 %gid, i32* %g8p
+  %i16 = getelementptr i8, i8* %rec, i64 24
+  %i16p = bitcast i8* %i16 to i64*
+  store i64 %ino, i64* %i16p
+  %m24 = getelementptr i8, i8* %rec, i64 32
+  %m24p = bitcast i8* %m24 to i32*
+  store i32 %mode, i32* %m24p
+  %t32 = getelementptr i8, i8* %rec, i64 40
+  %t32p = bitcast i8* %t32 to i64*
+  store i64 %mtns, i64* %t32p
+  %n40 = getelementptr i8, i8* %rec, i64 48
+  %n40p = bitcast i8* %n40 to i32*
+  store i32 %nlink, i32* %n40p
+  %s48 = getelementptr i8, i8* %rec, i64 56
+  %s48p = bitcast i8* %s48 to i64*
+  store i64 %size, i64* %s48p
+  %u56 = getelementptr i8, i8* %rec, i64 64
+  %u56p = bitcast i8* %u56 to i32*
+  store i32 %uid, i32* %u56p
+  ret i8* %rec
+}
+
+define internal i8* @heme_rt_sys_statx_ptr(i32 %dirfd, i8* %path, i32 %flags, i32 %mask) {
+entry:
+  %st = alloca [32 x i64], align 8
+  %straw = bitcast [32 x i64]* %st to i8*
+  br label %valid_path
+
+valid_path:
+  %stint = ptrtoint i8* %straw to i64
+  %dirfd64 = sext i32 %dirfd to i64
+  %cpathint = ptrtoint i8* %path to i64
+  %flags64 = sext i32 %flags to i64
+  %mask64 = zext i32 %mask to i64
+  %sysrc = call i64 @heme_rt_syscall(i64 332, i64 %dirfd64, i64 %cpathint, i64 %flags64, i64 %mask64, i64 %stint, i64 0)
+  br label %have_result
+
+have_result:
+  %rc = add i64 %sysrc, 0
   %failed = icmp uge i64 %rc, -4095
   %rec = call noalias i8* @heme_rt_malloc(i64 72)
   br i1 %failed, label %err, label %ok

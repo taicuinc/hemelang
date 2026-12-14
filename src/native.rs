@@ -1740,6 +1740,7 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_fstat_size"
                 || name == "sys_clock_gettime_ns"
                 || name == "sys_openat2"
+                || name == "sys_openat2_ptr"
                 || name == "sys_mkdirat"
                 || name == "sys_unlinkat"
                 || name == "sys_renameat2"
@@ -1764,7 +1765,7 @@ impl<'a> FunctionEmitter<'a> {
                 Type::I32
             } else if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
                 sys_bytes_result_type()
-            } else if name == "sys_statx" {
+            } else if name == "sys_statx" || name == "sys_statx_ptr" {
                 sys_statx_result_type()
             } else if name == "sys_pipe2" {
                 sys_pipe_result_type()
@@ -4318,6 +4319,29 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(done_patch, done);
     }
 
+    fn emit_sys_openat2_ptr(&mut self) {
+        // Stack: [dirfd, pathptr, flags, mode]; rax = resolve. pathptr is already NUL-terminated data.
+        self.emit_mov_rr(Reg::R8, Reg::Rax, true); // resolve
+        self.emit_pop_reg(Reg::Rcx); // mode
+        self.emit_pop_reg(Reg::R9); // flags
+        self.emit_pop_reg(Reg::Rsi); // raw path pointer
+        self.emit_pop_reg(Reg::Rdi); // dirfd
+        self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        self.emit(b"\x48\x83\xec\x18"); // sub rsp,24
+        self.emit_store_mem(Reg::Rsp, 0, Reg::R9, true); // open_how.flags
+        self.emit_store_mem(Reg::Rsp, 8, Reg::Rcx, true); // open_how.mode
+        self.emit_store_mem(Reg::Rsp, 16, Reg::R8, true); // open_how.resolve
+        self.emit_mov_rr(Reg::Rdx, Reg::Rsp, true); // open_how pointer
+        self.emit_mov_r_imm(Reg::R10, 24, false); // sizeof(struct open_how)
+        let loop_start = self.buf.len();
+        self.emit_syscall_once(437); // openat2
+        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
+        let back = loop_start as i32 - (self.buf.len() as i32 + 2);
+        self.emit(b"\x74");
+        self.emit(&[back as u8]);
+        self.emit(b"\x48\x83\xc4\x18"); // add rsp,24
+    }
+
     fn emit_sys_mkdirat(&mut self) {
         // Stack: [dirfd, path]; rax = mode.
         self.emit_mov_rr(Reg::Rdx, Reg::Rax, false);
@@ -4820,6 +4844,14 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_sys_statx(&mut self) {
+        self.emit_sys_statx_impl(false);
+    }
+
+    fn emit_sys_statx_ptr(&mut self) {
+        self.emit_sys_statx_impl(true);
+    }
+
+    fn emit_sys_statx_impl(&mut self, raw_path: bool) {
         // Stack: [dirfd, path, flags]; rax = mask. Returns the typed stat record.
         let Type::Record(fields) = sys_statx_result_type() else { unreachable!() };
         let (offsets, total_bytes) = record_layout(&fields);
@@ -4837,16 +4869,20 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_push_reg(Reg::R13);
         self.emit(b"\x41\x54"); // push r12
         self.emit(b"\x48\x81\xec\x00\x01\x00\x00"); // sub rsp,256
-        let invalid_path = self.emit_path_embedded_nul_check(Reg::Rsi);
-        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
+        let invalid_path = if raw_path { usize::MAX } else { self.emit_path_embedded_nul_check(Reg::Rsi) };
+        if !raw_path {
+            self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
+        }
         self.emit_mov_rr(Reg::R8, Reg::Rsp, true); // struct statx *
         self.emit_syscall_once(332);
         self.emit_mov_rr(Reg::R13, Reg::Rax, true); // raw syscall result
         let have_result_patch = self.emit_jmp32();
 
-        let invalid_path_target = self.buf.len();
-        self.patch_rel32(invalid_path, invalid_path_target);
-        self.emit_mov_r_imm(Reg::R13, -22, true); // -EINVAL
+        if !raw_path {
+            let invalid_path_target = self.buf.len();
+            self.patch_rel32(invalid_path, invalid_path_target);
+            self.emit_mov_r_imm(Reg::R13, -22, true); // -EINVAL
+        }
 
         let have_result = self.buf.len();
         self.patch_rel32(have_result_patch, have_result);
@@ -6185,6 +6221,32 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[3])?;
                     self.emit_sys_statx();
+                    return Ok(());
+                }
+                if name == "sys_statx_ptr" {
+                    if args.len() != 4 { return err("native sys_statx_ptr expects 4 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[3])?;
+                    self.emit_sys_statx_ptr();
+                    return Ok(());
+                }
+                if name == "sys_openat2_ptr" {
+                    if args.len() != 5 { return err("native sys_openat2_ptr expects 5 arguments"); }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[2])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[3])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[4])?;
+                    self.emit_sys_openat2_ptr();
                     return Ok(());
                 }
                 if name == "sys_openat2" {
