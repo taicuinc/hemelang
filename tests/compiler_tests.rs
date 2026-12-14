@@ -5234,3 +5234,119 @@ fn main() -> i32 {
 "#);
     assert_eq!(code, Some(42));
 }
+
+
+#[test]
+fn native_regalloc_bce_not_and_shifts_preserve_exact_semantics() {
+    // Verify bitwise NOT lowering, variable & immediate shifts, wrapping i32/i64 arithmetic,
+    // array aliasing inside BCE-versioned loops, and break/continue inside versioned loops.
+    let ok_src = r#"
+fn compute_all(n: i32, seed: i32) -> i32 {
+  let mask32 = -1;
+  let mask64 = i64(-1);
+  let mut a = array(n, 0);
+  let mut alias = a;
+  let mut i = 0;
+  while i < n {
+    let v = (i * 17 + seed) ^ mask32;
+    let shifted = ((v << (i & 7)) ^ (v >>> ((i + 3) & 7))) ^ -1;
+    a[i] = shifted;
+    i = i + 1;
+  }
+  let mut acc = 0;
+  let mut j = 0;
+  while j < n {
+    if j == 2 {
+      j = j + 1;
+      continue;
+    } else {
+      0;
+    };
+    alias[j] = alias[j] + 1;
+    acc = acc + a[j];
+    if j == n - 1 {
+      break;
+    } else {
+      0;
+    };
+    j = j + 1;
+  }
+  let mut x64 = i64(seed) ^ mask64;
+  let mut k = 0;
+  while k < 16 {
+    let s = i64(k + 1);
+    let t = (x64 << s) ^ (x64 >>> s);
+    x64 = (t ^ i64(-1)) + i64(1);
+    k = k + 1;
+  }
+  (acc ^ i32(x64)) & 127
+}
+
+fn main() -> i32 {
+  compute_all(12, 37)
+}
+"#;
+    let ok_mod = parse(ok_src).unwrap();
+    typecheck(&ok_mod).unwrap();
+    let wasm = compile_wasm(&ok_mod).unwrap();
+    let WasmRun::Value(expected) = run_wasm_main(&wasm) else {
+        panic!("expected wasm value");
+    };
+    let ok_bin = temp_path("native-opt-ok");
+    write_native_executable(&ok_mod, &ok_bin).unwrap();
+    assert_eq!(run_executable(&ok_bin).code(), Some(expected as i32));
+    let _ = fs::remove_file(&ok_bin);
+
+    // Out-of-bounds cases inside BCE-candidate loops must still trap via slow fallback.
+    let trap_cases = [
+        // Upper bound exceeds array length
+        r#"
+fn main() -> i32 {
+  let a = array(4, 1);
+  let mut i = 0;
+  let mut s = 0;
+  while i < 5 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+        // Negative start index
+        r#"
+fn main() -> i32 {
+  let a = array(4, 1);
+  let mut i = -1;
+  let mut s = 0;
+  while i < 4 {
+    s = s + a[i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+        // Offset index base + i exceeds length
+        r#"
+fn main() -> i32 {
+  let a = array(6, 1);
+  let base = 4;
+  let mut i = 0;
+  let mut s = 0;
+  while i < 4 {
+    s = s + a[base + i];
+    i = i + 1;
+  }
+  s
+}
+"#,
+    ];
+    for (idx, trap_src) in trap_cases.iter().enumerate() {
+        let m = parse(trap_src).unwrap();
+        typecheck(&m).unwrap();
+        let bin = temp_path(&format!("native-opt-trap-{idx}"));
+        write_native_executable(&m, &bin).unwrap();
+        let status = run_executable(&bin);
+        let _ = fs::remove_file(&bin);
+        assert_eq!(status.code(), None, "expected bounds trap (signal) for case {idx}, got {status:?}");
+    }
+}
