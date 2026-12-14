@@ -4917,6 +4917,8 @@ impl<'a> FunctionEmitter<'a> {
             this.emit_load_mem(Reg::Rax, Reg::Rsp, source, false);
             this.emit_store_mem(Reg::Rbx, field_offset(field), Reg::Rax, false);
         };
+        copy_i32(self, 136, "dev_major");
+        copy_i32(self, 140, "dev_minor");
         copy_i32(self, 24, "gid");
         self.emit_load_mem(Reg::Rax, Reg::Rsp, 28, false); // stx_mode plus reserved padding
         self.emit_alu_r_imm(AluOp::And, Reg::Rax, 0xffff, false); // ABI exposes only the low 16 bits

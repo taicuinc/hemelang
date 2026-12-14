@@ -6431,17 +6431,16 @@ valid_path:
 have_result:
   %rc = phi i64 [ -22, %invalid_path ], [ %sysrc, %valid_path ]
   %failed = icmp uge i64 %rc, -4095
-  %rec = call noalias i8* @heme_rt_malloc(i64 72)
+  %rec = call noalias i8* @heme_rt_malloc(i64 88)
   br i1 %failed, label %err, label %ok
 
 err:
-  %neg = sub i64 0, %rc
-  %errno = trunc i64 %neg to i32
-  %e8 = getelementptr i8, i8* %rec, i64 8
-  %e8p = bitcast i8* %e8 to i32*
-  store i32 %errno, i32* %e8p
-  %z0 = bitcast i8* %rec to i64*
-  store i64 0, i64* %z0
+  %z0 = getelementptr i8, i8* %rec, i64 0
+  %z0p = bitcast i8* %z0 to i64*
+  store i64 0, i64* %z0p
+  %z8 = getelementptr i8, i8* %rec, i64 8
+  %z8p = bitcast i8* %z8 to i64*
+  store i64 0, i64* %z8p
   %z16 = getelementptr i8, i8* %rec, i64 16
   %z16p = bitcast i8* %z16 to i64*
   store i64 0, i64* %z16p
@@ -6463,12 +6462,29 @@ err:
   %z64 = getelementptr i8, i8* %rec, i64 64
   %z64p = bitcast i8* %z64 to i64*
   store i64 0, i64* %z64p
+  %z72 = getelementptr i8, i8* %rec, i64 72
+  %z72p = bitcast i8* %z72 to i64*
+  store i64 0, i64* %z72p
+  %z80 = getelementptr i8, i8* %rec, i64 80
+  %z80p = bitcast i8* %z80 to i64*
+  store i64 0, i64* %z80p
+  %neg = sub i64 0, %rc
+  %errno = trunc i64 %neg to i32
+  %e24 = getelementptr i8, i8* %rec, i64 24
+  %e24p = bitcast i8* %e24 to i32*
+  store i32 %errno, i32* %e24p
   ret i8* %rec
 
 ok:
-  %e8ok = getelementptr i8, i8* %rec, i64 8
-  %eok = bitcast i8* %e8ok to i32*
-  store i32 0, i32* %eok
+  %eok24 = getelementptr i8, i8* %rec, i64 24
+  %eokp = bitcast i8* %eok24 to i32*
+  store i32 0, i32* %eokp
+  %dmajorb = getelementptr i8, i8* %straw, i64 136
+  %dmajorp = bitcast i8* %dmajorb to i32*
+  %dmajor = load i32, i32* %dmajorp
+  %dminorb = getelementptr i8, i8* %straw, i64 140
+  %dminorp = bitcast i8* %dminorb to i32*
+  %dminor = load i32, i32* %dminorp
   %nlinkb = getelementptr i8, i8* %straw, i64 16
   %nlinkp = bitcast i8* %nlinkb to i32*
   %nlink = load i32, i32* %nlinkp
@@ -6488,6 +6504,9 @@ ok:
   %sizeb = getelementptr i8, i8* %straw, i64 40
   %sizep = bitcast i8* %sizeb to i64*
   %size = load i64, i64* %sizep
+  %blocksb = getelementptr i8, i8* %straw, i64 48
+  %blocksp = bitcast i8* %blocksb to i64*
+  %blocks = load i64, i64* %blocksp
   %mtsecb = getelementptr i8, i8* %straw, i64 112
   %mtsecp = bitcast i8* %mtsecb to i64*
   %mtsec = load i64, i64* %mtsecp
@@ -6498,42 +6517,41 @@ ok:
   %mtsecns = mul i64 %mtsec, 1000000000
   %mtns = add i64 %mtsecns, %mtnsec
 
-  %blocksb = getelementptr i8, i8* %straw, i64 48
-  %blocksp = bitcast i8* %blocksb to i64*
-  %blocks = load i64, i64* %blocksp
   %b0 = bitcast i8* %rec to i64*
   store i64 %blocks, i64* %b0
-  %g8 = getelementptr i8, i8* %rec, i64 16
-  %g8p = bitcast i8* %g8 to i32*
-  store i32 %gid, i32* %g8p
-  %i16 = getelementptr i8, i8* %rec, i64 24
-  %i16p = bitcast i8* %i16 to i64*
-  store i64 %ino, i64* %i16p
-  %m24 = getelementptr i8, i8* %rec, i64 32
-  %m24p = bitcast i8* %m24 to i32*
-  store i32 %mode, i32* %m24p
-  %t32 = getelementptr i8, i8* %rec, i64 40
-  %t32p = bitcast i8* %t32 to i64*
-  store i64 %mtns, i64* %t32p
-  %n40 = getelementptr i8, i8* %rec, i64 48
-  %n40p = bitcast i8* %n40 to i32*
-  store i32 %nlink, i32* %n40p
-  %s48 = getelementptr i8, i8* %rec, i64 56
-  %s48p = bitcast i8* %s48 to i64*
-  store i64 %size, i64* %s48p
-  %u56 = getelementptr i8, i8* %rec, i64 64
-  %u56p = bitcast i8* %u56 to i32*
-  store i32 %uid, i32* %u56p
+  %dm8 = getelementptr i8, i8* %rec, i64 8
+  %dm8p = bitcast i8* %dm8 to i32*
+  store i32 %dmajor, i32* %dm8p
+  %dn16 = getelementptr i8, i8* %rec, i64 16
+  %dn16p = bitcast i8* %dn16 to i32*
+  store i32 %dminor, i32* %dn16p
+  %g32 = getelementptr i8, i8* %rec, i64 32
+  %g32p = bitcast i8* %g32 to i32*
+  store i32 %gid, i32* %g32p
+  %i40 = getelementptr i8, i8* %rec, i64 40
+  %i40p = bitcast i8* %i40 to i64*
+  store i64 %ino, i64* %i40p
+  %m48 = getelementptr i8, i8* %rec, i64 48
+  %m48p = bitcast i8* %m48 to i32*
+  store i32 %mode, i32* %m48p
+  %t56 = getelementptr i8, i8* %rec, i64 56
+  %t56p = bitcast i8* %t56 to i64*
+  store i64 %mtns, i64* %t56p
+  %n64 = getelementptr i8, i8* %rec, i64 64
+  %n64p = bitcast i8* %n64 to i32*
+  store i32 %nlink, i32* %n64p
+  %s72 = getelementptr i8, i8* %rec, i64 72
+  %s72p = bitcast i8* %s72 to i64*
+  store i64 %size, i64* %s72p
+  %u80 = getelementptr i8, i8* %rec, i64 80
+  %u80p = bitcast i8* %u80 to i32*
+  store i32 %uid, i32* %u80p
   ret i8* %rec
 }
-
 define internal i8* @heme_rt_sys_statx_ptr(i32 %dirfd, i8* %path, i32 %flags, i32 %mask) {
 entry:
   %st = alloca [32 x i64], align 8
   %straw = bitcast [32 x i64]* %st to i8*
-  br label %valid_path
-
-valid_path:
   %stint = ptrtoint i8* %straw to i64
   %dirfd64 = sext i32 %dirfd to i64
   %cpathint = ptrtoint i8* %path to i64
@@ -6545,17 +6563,16 @@ valid_path:
 have_result:
   %rc = add i64 %sysrc, 0
   %failed = icmp uge i64 %rc, -4095
-  %rec = call noalias i8* @heme_rt_malloc(i64 72)
+  %rec = call noalias i8* @heme_rt_malloc(i64 88)
   br i1 %failed, label %err, label %ok
 
 err:
-  %neg = sub i64 0, %rc
-  %errno = trunc i64 %neg to i32
-  %e8 = getelementptr i8, i8* %rec, i64 8
-  %e8p = bitcast i8* %e8 to i32*
-  store i32 %errno, i32* %e8p
-  %z0 = bitcast i8* %rec to i64*
-  store i64 0, i64* %z0
+  %z0 = getelementptr i8, i8* %rec, i64 0
+  %z0p = bitcast i8* %z0 to i64*
+  store i64 0, i64* %z0p
+  %z8 = getelementptr i8, i8* %rec, i64 8
+  %z8p = bitcast i8* %z8 to i64*
+  store i64 0, i64* %z8p
   %z16 = getelementptr i8, i8* %rec, i64 16
   %z16p = bitcast i8* %z16 to i64*
   store i64 0, i64* %z16p
@@ -6577,12 +6594,29 @@ err:
   %z64 = getelementptr i8, i8* %rec, i64 64
   %z64p = bitcast i8* %z64 to i64*
   store i64 0, i64* %z64p
+  %z72 = getelementptr i8, i8* %rec, i64 72
+  %z72p = bitcast i8* %z72 to i64*
+  store i64 0, i64* %z72p
+  %z80 = getelementptr i8, i8* %rec, i64 80
+  %z80p = bitcast i8* %z80 to i64*
+  store i64 0, i64* %z80p
+  %neg = sub i64 0, %rc
+  %errno = trunc i64 %neg to i32
+  %e24 = getelementptr i8, i8* %rec, i64 24
+  %e24p = bitcast i8* %e24 to i32*
+  store i32 %errno, i32* %e24p
   ret i8* %rec
 
 ok:
-  %e8ok = getelementptr i8, i8* %rec, i64 8
-  %eok = bitcast i8* %e8ok to i32*
-  store i32 0, i32* %eok
+  %eok24 = getelementptr i8, i8* %rec, i64 24
+  %eokp = bitcast i8* %eok24 to i32*
+  store i32 0, i32* %eokp
+  %dmajorb = getelementptr i8, i8* %straw, i64 136
+  %dmajorp = bitcast i8* %dmajorb to i32*
+  %dmajor = load i32, i32* %dmajorp
+  %dminorb = getelementptr i8, i8* %straw, i64 140
+  %dminorp = bitcast i8* %dminorb to i32*
+  %dminor = load i32, i32* %dminorp
   %nlinkb = getelementptr i8, i8* %straw, i64 16
   %nlinkp = bitcast i8* %nlinkb to i32*
   %nlink = load i32, i32* %nlinkp
@@ -6602,6 +6636,9 @@ ok:
   %sizeb = getelementptr i8, i8* %straw, i64 40
   %sizep = bitcast i8* %sizeb to i64*
   %size = load i64, i64* %sizep
+  %blocksb = getelementptr i8, i8* %straw, i64 48
+  %blocksp = bitcast i8* %blocksb to i64*
+  %blocks = load i64, i64* %blocksp
   %mtsecb = getelementptr i8, i8* %straw, i64 112
   %mtsecp = bitcast i8* %mtsecb to i64*
   %mtsec = load i64, i64* %mtsecp
@@ -6612,35 +6649,37 @@ ok:
   %mtsecns = mul i64 %mtsec, 1000000000
   %mtns = add i64 %mtsecns, %mtnsec
 
-  %blocksb = getelementptr i8, i8* %straw, i64 48
-  %blocksp = bitcast i8* %blocksb to i64*
-  %blocks = load i64, i64* %blocksp
   %b0 = bitcast i8* %rec to i64*
   store i64 %blocks, i64* %b0
-  %g8 = getelementptr i8, i8* %rec, i64 16
-  %g8p = bitcast i8* %g8 to i32*
-  store i32 %gid, i32* %g8p
-  %i16 = getelementptr i8, i8* %rec, i64 24
-  %i16p = bitcast i8* %i16 to i64*
-  store i64 %ino, i64* %i16p
-  %m24 = getelementptr i8, i8* %rec, i64 32
-  %m24p = bitcast i8* %m24 to i32*
-  store i32 %mode, i32* %m24p
-  %t32 = getelementptr i8, i8* %rec, i64 40
-  %t32p = bitcast i8* %t32 to i64*
-  store i64 %mtns, i64* %t32p
-  %n40 = getelementptr i8, i8* %rec, i64 48
-  %n40p = bitcast i8* %n40 to i32*
-  store i32 %nlink, i32* %n40p
-  %s48 = getelementptr i8, i8* %rec, i64 56
-  %s48p = bitcast i8* %s48 to i64*
-  store i64 %size, i64* %s48p
-  %u56 = getelementptr i8, i8* %rec, i64 64
-  %u56p = bitcast i8* %u56 to i32*
-  store i32 %uid, i32* %u56p
+  %dm8 = getelementptr i8, i8* %rec, i64 8
+  %dm8p = bitcast i8* %dm8 to i32*
+  store i32 %dmajor, i32* %dm8p
+  %dn16 = getelementptr i8, i8* %rec, i64 16
+  %dn16p = bitcast i8* %dn16 to i32*
+  store i32 %dminor, i32* %dn16p
+  %g32 = getelementptr i8, i8* %rec, i64 32
+  %g32p = bitcast i8* %g32 to i32*
+  store i32 %gid, i32* %g32p
+  %i40 = getelementptr i8, i8* %rec, i64 40
+  %i40p = bitcast i8* %i40 to i64*
+  store i64 %ino, i64* %i40p
+  %m48 = getelementptr i8, i8* %rec, i64 48
+  %m48p = bitcast i8* %m48 to i32*
+  store i32 %mode, i32* %m48p
+  %t56 = getelementptr i8, i8* %rec, i64 56
+  %t56p = bitcast i8* %t56 to i64*
+  store i64 %mtns, i64* %t56p
+  %n64 = getelementptr i8, i8* %rec, i64 64
+  %n64p = bitcast i8* %n64 to i32*
+  store i32 %nlink, i32* %n64p
+  %s72 = getelementptr i8, i8* %rec, i64 72
+  %s72p = bitcast i8* %s72 to i64*
+  store i64 %size, i64* %s72p
+  %u80 = getelementptr i8, i8* %rec, i64 80
+  %u80p = bitcast i8* %u80 to i32*
+  store i32 %uid, i32* %u80p
   ret i8* %rec
 }
-
 define internal i8* @heme_rt_sys_getdents64(i32 %fd, i32 %max_bytes) {
 entry:
   %rec = call noalias i8* @heme_rt_malloc(i64 16)

@@ -42,22 +42,33 @@ fn hdu_unlock(shared: ptr) -> unit with memory {
   let _ = sys_atomic_add_at(shared, 64i64, 0i64 - 1i64);
 }
 
-fn hdu_inode_seen(shared: ptr, ino: i64) -> bool with memory, process {
-  let slots = 1048576i64;
-  let mut slot = ino % slots;
+fn hdu_same_filesystem(shared: ptr, st: { blocks: i64, dev_major: i32, dev_minor: i32, errno: i32, gid: i32, ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 }) -> bool with memory {
+  if sys_ptr_read_i64(shared, 88i64) == 1i64 {
+    sys_ptr_read_i64(shared, 72i64) == i64(st.dev_major) && sys_ptr_read_i64(shared, 80i64) == i64(st.dev_minor)
+  } else {
+    true
+  }
+}
+
+fn hdu_inode_seen(shared: ptr, ino: i64, dev_major: i32, dev_minor: i32) -> bool with memory, process {
+  let slots = 262144i64;
+  let key = ino + i64(dev_major) * 1048573i64 + i64(dev_minor);
+  let mut slot = key % slots;
   if slot < 0i64 { slot = slot + slots; } else {};
   let mut duplicate = false;
   let mut searching = true;
   hdu_lock(shared);
   while searching {
-    let pos = 128i64 + slot * 8i64;
+    let pos = 128i64 + slot * 24i64;
     let value = sys_ptr_read_i64(shared, pos);
-    if value == ino {
+    if value == ino && sys_ptr_read_i64(shared, pos + 8i64) == i64(dev_major) && sys_ptr_read_i64(shared, pos + 16i64) == i64(dev_minor) {
       duplicate = true;
       searching = false;
     } else {
       if value == 0i64 {
         sys_ptr_write_i64(shared, pos, ino);
+        sys_ptr_write_i64(shared, pos + 8i64, i64(dev_major));
+        sys_ptr_write_i64(shared, pos + 16i64, i64(dev_minor));
         searching = false;
       } else {
         slot = slot + 1i64;
@@ -69,7 +80,7 @@ fn hdu_inode_seen(shared: ptr, ino: i64) -> bool with memory, process {
   duplicate
 }
 
-fn hdu_count_entry(stats0: [mut i64], st: { blocks: i64, errno: i32, gid: i32, ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 }, kind: i32, apparent: bool) -> unit {
+fn hdu_count_entry(stats0: [mut i64], st: { blocks: i64, dev_major: i32, dev_minor: i32, errno: i32, gid: i32, ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 }, kind: i32, apparent: bool) -> unit {
   let mut stats = stats0;
   let disk = if apparent { st.size } else { (st.blocks + 1i64) / 2i64 };
   stats[0] = stats[0] + disk;
@@ -143,19 +154,22 @@ fn hdu_scan_fd(dirfd: i32, stats0: [mut i64], shared: ptr, apparent: bool, count
                 let isdir = kind == 16384;
                 let slot = if isdir { dir_index } else { entry_index };
                 let emit = if depth <= splitdepth { slot % workers == worker } else { true };
-                let recurse = if depth < splitdepth {
+                let mut recurse = if depth < splitdepth {
                   isdir
                 } else {
                   if depth == splitdepth { isdir && dir_index % workers == worker } else { isdir }
                 };
+                if recurse && !hdu_same_filesystem(shared, st) { recurse = false; } else {};
                 let regular = kind == 32768;
                 let mut countthis = true;
                 if emit && regular && st.nlink > 1 && !countlinks {
-                  if st.ino == stats[6] {
+                  if st.ino == stats[6] && i64(st.dev_major) == stats[7] && i64(st.dev_minor) == stats[8] {
                     countthis = false;
                   } else {
-                    countthis = !hdu_inode_seen(shared, st.ino);
+                    countthis = !hdu_inode_seen(shared, st.ino, st.dev_major, st.dev_minor);
                     stats[6] = st.ino;
+                    stats[7] = i64(st.dev_major);
+                    stats[8] = i64(st.dev_minor);
                   };
                 } else {};
                 if emit && countthis {
@@ -228,16 +242,18 @@ fn hdu_store_stats(shared: ptr, worker: i32, stats: [mut i64]) -> unit with memo
   }
 }
 
-fn hdu_counted_regular(stats: [mut i64], shared: ptr, st: { blocks: i64, errno: i32, gid: i32, ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 }, kind: i32, apparent: bool, countlinks: bool) -> unit with memory, process {
+fn hdu_counted_regular(stats: [mut i64], shared: ptr, st: { blocks: i64, dev_major: i32, dev_minor: i32, errno: i32, gid: i32, ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 }, kind: i32, apparent: bool, countlinks: bool) -> unit with memory, process {
   let mut s = stats;
   let regular = kind == 32768;
   let mut countthis = true;
   if regular && st.nlink > 1 && !countlinks {
-    if st.ino == s[6] {
+    if st.ino == s[6] && i64(st.dev_major) == s[7] && i64(st.dev_minor) == s[8] {
       countthis = false;
     } else {
-      countthis = !hdu_inode_seen(shared, st.ino);
+      countthis = !hdu_inode_seen(shared, st.ino, st.dev_major, st.dev_minor);
       s[6] = st.ino;
+      s[7] = i64(st.dev_major);
+      s[8] = i64(st.dev_minor);
     };
   } else {};
   if countthis { hdu_count_entry(s, st, kind, apparent); } else {};
@@ -374,7 +390,7 @@ fn hdu_enum_single_root(root: str, shared: ptr, stats0: [mut i64], apparent: boo
 }
 
 fn hdu_worker(root: str, shared: ptr, apparent: bool, countlinks: bool, worker: i32, workers: i32, splitdepth: i32, dynamic: bool, base_stats: [mut i64]) -> i32 with fs, memory, process {
-  let mut stats = array(7, 0i64);
+  let mut stats = array(9, 0i64);
   if dynamic && worker == 0 {
     let mut copyi = 0;
     while copyi < 6 {
@@ -431,11 +447,19 @@ fn hdu_wait_status_code(status: i32) -> i32 {
   if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
 }
 
-fn hdu_parallel_scan(root: str, apparent: bool, countlinks: bool) -> i32 with fs, memory, process {
+fn hdu_parallel_scan(root: str, apparent: bool, countlinks: bool, onefs: bool) -> i32 with fs, memory, process {
   let shared = sys_mmap_shared(16777216i64);
+  if onefs {
+    let rootdev = sys_statx(0 - 100, if len(root) == 0 { "." } else { root }, 16640, 1797);
+    if rootdev.errno == 0 {
+      sys_ptr_write_i64(shared, 72i64, i64(rootdev.dev_major));
+      sys_ptr_write_i64(shared, 80i64, i64(rootdev.dev_minor));
+      sys_ptr_write_i64(shared, 88i64, 1i64);
+    } else {};
+  } else {};
   let workers = 8;
   let rootdirs = hdu_root_dir_count(root);
-  let mut base_stats = array(7, 0i64);
+  let mut base_stats = array(9, 0i64);
   let taskcount = if rootdirs == 1 { hdu_enum_single_root(root, shared, base_stats, apparent, countlinks) } else { 0 - 1 };
   let dynamic = rootdirs == 1 && taskcount >= 0;
   let splitdepth = if rootdirs >= workers { 0 } else { 1 };
@@ -465,7 +489,7 @@ fn hdu_parallel_scan(root: str, apparent: bool, countlinks: bool) -> i32 with fs
   }
   if code == 0 {
     let rootst = sys_statx(0 - 100, if len(root) == 0 { "." } else { root }, 16640, 1797);
-    let mut totals = array(7, 0i64);
+    let mut totals = array(9, 0i64);
     let mut wi = 0;
     while wi < workers {
       let base = 8390000i64 + i64(wi) * 64i64;
@@ -493,6 +517,7 @@ fn main() -> i32 with args, fs, memory, process {
   let mut root = "";
   let mut apparent = false;
   let mut countlinks = false;
+  let mut onefs = false;
   let mut index = 1;
   let mut bad = false;
   while index < arg_count() && !bad {
@@ -503,8 +528,11 @@ fn main() -> i32 with args, fs, memory, process {
       if a == "-l" || a == "--count-links" {
         countlinks = true;
       } else {
-        if a == "-s" || a == "--summarize" || a == "-k" || a == "--si" || a == "-c" || a == "--total" {
+        if a == "-x" || a == "--one-file-system" {
+          onefs = true;
         } else {
+          if a == "-s" || a == "--summarize" || a == "-k" || a == "--si" || a == "-c" || a == "--total" {
+          } else {
           if a == "-j" || a == "--threads" {
             index = index + 1;
             if index >= arg_count() { bad = true; } else {};
@@ -517,12 +545,13 @@ fn main() -> i32 with args, fs, memory, process {
         };
       };
     };
+    };
     index = index + 1;
   }
   if bad {
     let _ = cli_write_stderr("usage: hdu [-s] [-k|-b|-a] [-l] [-j N] [PATH]\n");
     2
   } else {
-    hdu_parallel_scan(root, apparent, countlinks)
+    hdu_parallel_scan(root, apparent, countlinks, onefs)
   }
 }
