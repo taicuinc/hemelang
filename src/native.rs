@@ -2611,6 +2611,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
         self.emit(b"\x48\x89\xc3"); // mov rbx,rax (path object)
+        self.emit_path_trap_if_embedded_nul(Reg::Rbx);
         let open_loop = self.buf.len();
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (NUL-terminated path bytes)
@@ -2691,6 +2692,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (data object)
+        self.emit_path_trap_if_embedded_nul(Reg::Rbx);
         let open_loop = self.buf.len();
         self.emit(b"\x48\xc7\xc7\x9c\xff\xff\xff"); // mov rdi,-100 (AT_FDCWD)
         self.emit(b"\x48\x8d\x73\x04"); // lea rsi,[rbx+4] (path bytes)
@@ -3232,15 +3234,75 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x89\xc8"); // mov eax,ecx
     }
 
+    /// Scan the length-prefixed bytes of a Heme string and branch when a NUL
+    /// occurs before the declared end. Linux path syscalls consume C strings;
+    /// silently passing an embedded NUL would truncate the user-visible path.
+    /// Input: path object register. Clobbers r11 and flags only.
+    fn emit_path_embedded_nul_check(&mut self, path: Reg) -> usize {
+        self.emit_push_reg(Reg::Rbx);
+        self.emit_push_reg(Reg::Rcx);
+        self.emit_mov_rr(Reg::Rbx, path, true);
+        self.emit_load_mem(Reg::Rcx, Reg::Rbx, 0, false); // len, zero-extended
+        self.emit_alu_rr(AluOp::Xor, Reg::R11, Reg::R11, false);
+
+        let scan_loop = self.buf.len();
+        self.emit_alu_rr(AluOp::Cmp, Reg::R11, Reg::Rcx, true);
+        let valid_patch = self.emit_jcc32(0x83); // jae valid
+        self.emit(b"\x42\x80\x7c\x1b\x04\x00"); // cmp byte [rbx+r11+4],0
+        let embedded_patch = self.emit_jcc32(0x84); // je embedded
+        self.emit_alu_r_imm(AluOp::Add, Reg::R11, 1, true);
+        self.emit(b"\xe9");
+        let scan_back = scan_loop as i32 - (self.buf.len() as i32 + 4);
+        self.emit(&i32bytes(scan_back));
+
+        let valid = self.buf.len();
+        self.patch_rel32(valid_patch, valid);
+        self.emit_alu_rr(AluOp::Xor, Reg::R11, Reg::R11, false);
+        let restore_patch = self.emit_jmp32();
+
+        let embedded = self.buf.len();
+        self.patch_rel32(embedded_patch, embedded);
+        self.emit_mov_r_imm(Reg::R11, 1, false);
+
+        let restore = self.buf.len();
+        self.patch_rel32(restore_patch, restore);
+        self.emit_pop_reg(Reg::Rcx);
+        self.emit_pop_reg(Reg::Rbx);
+        self.emit_test_rr(Reg::R11, Reg::R11, false);
+        self.emit_jcc32(0x85) // jne embedded-nul error path
+    }
+
+    fn emit_path_trap_if_embedded_nul(&mut self, path: Reg) {
+        let invalid = self.emit_path_embedded_nul_check(path);
+        let valid_patch = self.emit_jmp32();
+        let invalid_target = self.buf.len();
+        self.patch_rel32(invalid, invalid_target);
+        self.emit(b"\x0f\x0b"); // ud2
+        let valid = self.buf.len();
+        self.patch_rel32(valid_patch, valid);
+    }
+
+    /// Trap before a caller-controlled syscall buffer allocation can run past
+    /// the direct-native backend's fixed static heap reservation.
+    /// Input: rax = allocation size. Clobbers r8 and flags only.
+    fn emit_static_heap_allocation_guard(&mut self) {
+        self.emit(b"\x4d\x89\xf8"); // mov r8,r15
+        self.emit_alu_rr(AluOp::Add, Reg::R8, Reg::Rax, true);
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::R8, DIRECT_NATIVE_HEAP_END as i32, true);
+        self.emit(b"\x76\x02"); // jbe +2 (in bounds)
+        self.emit(b"\x0f\x0b"); // ud2
+    }
+
     fn emit_sys_openat(&mut self) {
         // Stack: [dirfd, path, flags]; rax = mode
         self.emit(b"\x41\x89\xc2"); // mov r10d,eax (mode)
         self.emit(b"\x5a"); // pop rdx (flags)
         self.emit(b"\x48\x63\xd2"); // movsxd rdx,edx
         self.emit(b"\x5e"); // pop rsi (path)
-        self.emit(b"\x48\x83\xc6\x04"); // add rsi,4 (NUL-terminated bytes)
         self.emit(b"\x5f"); // pop rdi (dirfd)
         self.emit(b"\x48\x63\xff"); // movsxd rdi,edi
+        let invalid_path = self.emit_path_embedded_nul_check(Reg::Rsi);
+        self.emit(b"\x48\x83\xc6\x04"); // add rsi,4 (NUL-terminated bytes)
         let loop_start = self.buf.len();
         self.emit(b"\xb8\x01\x01\x00\x00"); // mov eax,257 (SYS_openat)
         self.emit(b"\x0f\x05"); // syscall
@@ -3248,6 +3310,14 @@ impl<'a> FunctionEmitter<'a> {
         let back = loop_start as i32 - (self.buf.len() as i32 + 2);
         self.emit(b"\x74"); // je loop_start
         self.emit(&[back as u8]);
+        let done_patch = self.emit_jmp32();
+
+        let invalid_target = self.buf.len();
+        self.patch_rel32(invalid_path, invalid_target);
+        self.emit_mov_r_imm(Reg::Rax, -22, true); // -EINVAL
+
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
     }
 
     fn emit_sys_close(&mut self) {
@@ -3284,9 +3354,10 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_pop_reg(Reg::Rcx); // mode
         self.emit_pop_reg(Reg::R9); // flags
         self.emit_pop_reg(Reg::Rsi); // path object
-        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_pop_reg(Reg::Rdi); // dirfd
         self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        let invalid_path = self.emit_path_embedded_nul_check(Reg::Rsi);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit(b"\x48\x83\xec\x18"); // sub rsp,24
         self.emit_store_mem(Reg::Rsp, 0, Reg::R9, true); // open_how.flags
         self.emit_store_mem(Reg::Rsp, 8, Reg::Rcx, true); // open_how.mode
@@ -3300,40 +3371,77 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x74");
         self.emit(&[back as u8]);
         self.emit(b"\x48\x83\xc4\x18"); // add rsp,24
+        let done_patch = self.emit_jmp32();
+
+        let invalid_target = self.buf.len();
+        self.patch_rel32(invalid_path, invalid_target);
+        self.emit_mov_r_imm(Reg::Rax, -22, true); // -EINVAL
+
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
     }
 
     fn emit_sys_mkdirat(&mut self) {
         // Stack: [dirfd, path]; rax = mode.
         self.emit_mov_rr(Reg::Rdx, Reg::Rax, false);
         self.emit_pop_reg(Reg::Rsi);
-        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_pop_reg(Reg::Rdi);
         self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        let invalid_path = self.emit_path_embedded_nul_check(Reg::Rsi);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_syscall_once(258);
+        let done_patch = self.emit_jmp32();
+
+        let invalid_target = self.buf.len();
+        self.patch_rel32(invalid_path, invalid_target);
+        self.emit_mov_r_imm(Reg::Rax, -22, true); // -EINVAL
+
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
     }
 
     fn emit_sys_unlinkat(&mut self) {
         // Stack: [dirfd, path]; rax = flags.
         self.emit_movsxd_rr(Reg::Rdx, Reg::Rax);
         self.emit_pop_reg(Reg::Rsi);
-        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_pop_reg(Reg::Rdi);
         self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        let invalid_path = self.emit_path_embedded_nul_check(Reg::Rsi);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_syscall_once(263);
+        let done_patch = self.emit_jmp32();
+
+        let invalid_target = self.buf.len();
+        self.patch_rel32(invalid_path, invalid_target);
+        self.emit_mov_r_imm(Reg::Rax, -22, true); // -EINVAL
+
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
     }
 
     fn emit_sys_renameat2(&mut self) {
         // Stack: [olddirfd, oldpath, newdirfd, newpath]; rax = flags.
         self.emit_mov_rr(Reg::R8, Reg::Rax, false);
         self.emit_pop_reg(Reg::R10); // newpath object
-        self.emit_alu_r_imm(AluOp::Add, Reg::R10, 4, true);
         self.emit_pop_reg(Reg::Rdx); // newdirfd
         self.emit_movsxd_rr(Reg::Rdx, Reg::Rdx);
         self.emit_pop_reg(Reg::Rsi); // oldpath object
-        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_pop_reg(Reg::Rdi); // olddirfd
         self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
+        let invalid_newpath = self.emit_path_embedded_nul_check(Reg::R10);
+        let invalid_oldpath = self.emit_path_embedded_nul_check(Reg::Rsi);
+        self.emit_alu_r_imm(AluOp::Add, Reg::R10, 4, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_syscall_once(316);
+        let done_patch = self.emit_jmp32();
+
+        let invalid_target = self.buf.len();
+        self.patch_rel32(invalid_newpath, invalid_target);
+        self.patch_rel32(invalid_oldpath, invalid_target);
+        self.emit_mov_r_imm(Reg::Rax, -22, true); // -EINVAL
+
+        let done = self.buf.len();
+        self.patch_rel32(done_patch, done);
     }
 
     fn emit_sys_ftruncate(&mut self) {
@@ -3361,17 +3469,25 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_pop_reg(Reg::Rdx); // flags
         self.emit_movsxd_rr(Reg::Rdx, Reg::Rdx);
         self.emit_pop_reg(Reg::Rsi); // path object
-        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_pop_reg(Reg::Rdi); // dirfd
         self.emit_movsxd_rr(Reg::Rdi, Reg::Rdi);
         self.emit_push_reg(Reg::Rbx);
         self.emit_push_reg(Reg::R13);
         self.emit(b"\x41\x54"); // push r12
         self.emit(b"\x48\x81\xec\x00\x01\x00\x00"); // sub rsp,256
+        let invalid_path = self.emit_path_embedded_nul_check(Reg::Rsi);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsi, 4, true);
         self.emit_mov_rr(Reg::R8, Reg::Rsp, true); // struct statx *
         self.emit_syscall_once(332);
         self.emit_mov_rr(Reg::R13, Reg::Rax, true); // raw syscall result
+        let have_result_patch = self.emit_jmp32();
 
+        let invalid_path_target = self.buf.len();
+        self.patch_rel32(invalid_path, invalid_path_target);
+        self.emit_mov_r_imm(Reg::R13, -22, true); // -EINVAL
+
+        let have_result = self.buf.len();
+        self.patch_rel32(have_result_patch, have_result);
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15
         self.emit(b"\x49\x83\xc7"); self.emit(&[total_bytes as u8]); // add r15,total_bytes
         self.emit_store_imm32_mem(Reg::Rbx, 0, fields.len() as i32);
@@ -3386,7 +3502,9 @@ impl<'a> FunctionEmitter<'a> {
             this.emit_store_mem(Reg::Rbx, field_offset(field), Reg::Rax, false);
         };
         copy_i32(self, 24, "gid");
-        copy_i32(self, 28, "mode");
+        self.emit_load_mem(Reg::Rax, Reg::Rsp, 28, false); // stx_mode plus reserved padding
+        self.emit_alu_r_imm(AluOp::And, Reg::Rax, 0xffff, false); // ABI exposes only the low 16 bits
+        self.emit_store_mem(Reg::Rbx, field_offset("mode"), Reg::Rax, false);
         copy_i32(self, 16, "nlink");
         copy_i32(self, 20, "uid");
         self.emit_load_mem(Reg::Rax, Reg::Rsp, 32, true); // stx_ino
@@ -3453,21 +3571,27 @@ impl<'a> FunctionEmitter<'a> {
 
         let check_zero = self.buf.len();
         self.patch_rel32(check_zero_patch, check_zero);
-        self.emit_test_rr(Reg::R14, Reg::R14, true);
-        let alloc_buf_patch = self.emit_jcc32(0x85); // jne alloc_buf
-        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
-        self.emit(b"\x49\x83\xc7\x08"); // add r15,8
-        self.emit_store_imm32_mem(Reg::R12, 0, 0);
-        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
-        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, false);
-        self.emit_store_imm32_mem(Reg::Rbx, 8, 0);
-        let zero_done = self.emit_jmp32();
+        let mut zero_done = None;
+        if kind == BufferSyscallKind::Getrandom {
+            self.emit_test_rr(Reg::R14, Reg::R14, true);
+            let alloc_buf_patch = self.emit_jcc32(0x85); // jne alloc_buf
+            self.emit(b"\x4d\x89\xfc"); // mov r12,r15
+            self.emit(b"\x49\x83\xc7\x08"); // add r15,8
+            self.emit_store_imm32_mem(Reg::R12, 0, 0);
+            self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
+            self.emit_store_mem(Reg::Rbx, 4, Reg::R12, false);
+            self.emit_store_imm32_mem(Reg::Rbx, 8, 0);
+            zero_done = Some((self.emit_jmp32(), alloc_buf_patch));
+        }
 
         let alloc_buf = self.buf.len();
-        self.patch_rel32(alloc_buf_patch, alloc_buf);
+        if let Some((_, alloc_buf_patch)) = zero_done {
+            self.patch_rel32(alloc_buf_patch, alloc_buf);
+        }
         self.emit(b"\x4d\x89\xfc"); // mov r12,r15
         self.emit(b"\x49\x8d\x46\x0c"); // lea rax,[r14+12]
         self.emit(b"\x48\x83\xe0\xf8"); // and rax,-8
+        self.emit_static_heap_allocation_guard();
         self.emit(b"\x49\x01\xc7"); // add r15,rax
 
         let loop_start = self.buf.len();
@@ -3505,7 +3629,9 @@ impl<'a> FunctionEmitter<'a> {
 
         let done = self.buf.len();
         self.patch_rel32(inv_done, done);
-        self.patch_rel32(zero_done, done);
+        if let Some((zero_done_patch, _)) = zero_done {
+            self.patch_rel32(zero_done_patch, done);
+        }
         self.patch_rel32(ok_done, done);
         self.emit_mov_rr(Reg::Rax, Reg::Rbx, true);
         self.emit(b"\x41\x5c"); // pop r12
@@ -3619,6 +3745,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4d\x89\xfc"); // mov r12,r15
         self.emit(b"\x49\x8d\x46\x0c"); // lea rax,[r14+12]
         self.emit(b"\x48\x83\xe0\xf8"); // and rax,-8
+        self.emit_static_heap_allocation_guard();
         self.emit(b"\x49\x01\xc7"); // add r15,rax
 
         let read_loop = self.buf.len();
@@ -5022,10 +5149,22 @@ const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
+const DIRECT_NATIVE_HEAP_BASE: u64 = 0x500000;
+const DIRECT_NATIVE_HEAP_SIZE: u64 = 1024 * 1024 * 1024;
+const DIRECT_NATIVE_HEAP_METADATA_BYTES: u64 = 16 + 65536;
+const DIRECT_NATIVE_HEAP_MEMSZ: u64 = align_up_const(
+    DIRECT_NATIVE_HEAP_SIZE + DIRECT_NATIVE_HEAP_METADATA_BYTES + ELF_PAGE_SIZE,
+    ELF_PAGE_SIZE,
+);
+const DIRECT_NATIVE_HEAP_END: u64 = DIRECT_NATIVE_HEAP_BASE + DIRECT_NATIVE_HEAP_MEMSZ;
+
+const fn align_up_const(value: u64, align: u64) -> u64 {
+    (value + align - 1) & !(align - 1)
+}
 
 fn align_up(value: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
-    (value + align - 1) & !(align - 1)
+    align_up_const(value, align)
 }
 
 fn push_phdr(
@@ -5225,9 +5364,8 @@ pub fn compile_native_elf_with_metadata(
         }
     }
 
-    let heap_size = 1024 * 1024 * 1024u64;
-    let heap_base = 0x500000u64;
-    let heap_memsz = align_up(heap_size + 16 + 65536 + ELF_PAGE_SIZE, ELF_PAGE_SIZE);
+    let heap_base = DIRECT_NATIVE_HEAP_BASE;
+    let heap_memsz = DIRECT_NATIVE_HEAP_MEMSZ;
     let image_end_vaddr = if has_rodata {
         align_up(rodata_vaddr + rodata.len() as u64, ELF_PAGE_SIZE)
     } else {

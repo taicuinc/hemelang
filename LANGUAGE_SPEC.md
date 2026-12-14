@@ -464,6 +464,7 @@ Implemented now:
 - type-polymorphic homogeneous arrays and read-only slice parameters plus primitive `len` and runtime-sized `array(len, initial)` allocation;
 - string length, byte indexing, deep equality, `concat`, `byte_string`, binary byte-vector packing through `bytepack`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
 - effect annotations enforced across function calls, including primitive `print` requiring `console`, native filesystem syscalls requiring `fs`, environment vector/auxv access requiring `env`, `getrandom` requiring `entropy`, and native `arg_count`/`arg` requiring `args` (general operations/handlers are not implemented yet);
+- Linux syscall boundary rules in the native backends: path-carrying `str` values are scanned before use as C strings, embedded NUL bytes yield `-EINVAL`/record `errno = 22` in non-trapping syscalls (never silent truncation), legacy `read_file`/`write_file` and out-of-range `sys_envp` indexes trap, and `sys_getdents64` forwards Linux `EINVAL` for zero or too-small positive counts;
 - direct WebAssembly binary emission;
 - direct static x86-64 Linux ELF machine-code emission, including direct open/read/write/close syscalls for file effects (bootstrap `read_file` reads at most 1MiB);
 - exported WASM functions validated as well-formed MVP modules;
