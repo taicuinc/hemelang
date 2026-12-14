@@ -489,10 +489,11 @@ fn tw_rt_type(k: i32) -> [mut i32] {
   wbuf_bytes(e, [96, 2, 127, 127, 1, 127], 0)
 }
 
-# size = param 0, ptr = local 1, end = local 2.
+# size = param 0, ptr = local 1, end = local 2. Trapping when end < the old
+# cursor catches both the 8-alignment and the size addition wrapping past 4 GiB.
 fn tw_rt_alloc(e: [mut i32]) -> [mut i32] {
   let a = tw_i32c(wbuf_bytes(e, [65, 0, 40, 2, 0, 65, 7, 106], 0), 0 - 8);
-  let c = wbuf_bytes(a, [113, 33, 1, 32, 1, 32, 0, 106, 33, 2, 32, 2, 32, 1, 73, 4, 64, 0, 11], 0);
+  let c = wbuf_bytes(a, [113, 33, 1, 32, 1, 32, 0, 106, 33, 2, 32, 2, 65, 0, 40, 2, 0, 73, 4, 64, 0, 11], 0);
   let d = wbuf_bytes(c, [32, 2, 65, 1, 107, 65, 16, 118, 65, 1, 106, 63, 0, 75, 4, 64], 0);
   let g = tw_i32c(wbuf_bytes(d, [32, 2, 65, 1, 107, 65, 16, 118, 65, 1, 106, 63, 0, 107, 64, 0], 0), 0 - 1);
   wbuf_bytes(g, [70, 4, 64, 0, 11, 11, 65, 0, 32, 2, 54, 2, 0, 32, 1], 0)
