@@ -29,6 +29,7 @@ fn main() -> i32 with fs, console {
   errors = errors + check_file("examples/file-effects.heme");
   errors = errors + check_file("examples/bytepack.heme");
   errors = errors + check_file("examples/args.heme");
+  errors = errors + check_file("selfhost/testdata/modern-syscalls.heme");
   errors = errors + check_file("selfhost/lexer.heme");
   errors = errors + check_file("selfhost/span.heme");
   errors = errors + check_file("selfhost/parser.heme");

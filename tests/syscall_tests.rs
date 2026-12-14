@@ -353,3 +353,184 @@ fn main() -> i32 with clock {
         "direct-native vDSO state overlaps the linear memo table"
     );
 }
+
+#[test]
+fn modern_filesystem_statx_openat2_and_directory_ops() {
+    let root = temp_bin_path("modern-fs");
+    fs::create_dir(&root).unwrap();
+    let root_str = root.to_string_lossy().to_string();
+    let file = root.join("file");
+    let file_str = file.to_string_lossy().to_string();
+    let renamed = root.join("renamed");
+    let renamed_str = renamed.to_string_lossy().to_string();
+
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let root = arg(1);
+    let file = arg(2);
+    let renamed = arg(3);
+
+    # Open the directory with openat2: O_RDONLY|O_CLOEXEC|O_DIRECTORY = 589824.
+    let dir_rc = sys_openat2(0 - 100, root, 589824, 0, 0i64);
+    if sys_is_err(dir_rc) { return 1; } else {};
+    let dirfd = i32(dir_rc);
+
+    # RESOLVE_BENEATH permits an interior file but rejects escape attempts with EXDEV (18).
+    let fd_rc = sys_openat2(dirfd, "file", 578, 420, 8i64);
+    if sys_is_err(fd_rc) { return 2; } else {};
+    let fd = i32(fd_rc);
+    if sys_write(fd, "abcde") != 5i64 { return 3; } else {};
+    if sys_fsync(fd) != 0i64 { return 4; } else {};
+    if sys_ftruncate(fd, 4i64) != 0i64 { return 5; } else {};
+    if sys_close(fd) != 0i64 { return 6; } else {};
+
+    let escape = sys_openat2(dirfd, "../escape", 0, 0, 8i64);
+    if sys_errno(escape) != 18 { return 7; } else {};
+
+    let st = sys_statx(dirfd, "file", 0, 2047);
+    if st.errno != 0 { return 8; } else {};
+    if st.size != 4i64 { return 9; } else {};
+    if st.ino <= 0i64 { return 10; } else {};
+    if st.nlink < 1 { return 11; } else {};
+    if st.mtime_ns <= 0i64 { return 12; } else {};
+    if (st.mode & 32768) == 0 { return 13; } else {};
+
+    if sys_renameat2(dirfd, "file", dirfd, "renamed", 0) != 0i64 { return 14; } else {};
+    let rst = sys_statx(dirfd, "renamed", 0, 2047);
+    if rst.errno != 0 || rst.size != 4i64 { return 15; } else {};
+
+    let entries = sys_getdents64(dirfd, 4096);
+    if entries.errno != 0 || len(entries.data) == 0 { return 16; } else {};
+    if sys_close(dirfd) != 0i64 { return 17; } else {};
+
+    # mkdirat/unlinkat cover mutation errno behavior exactly.
+    let subdir = concat(root, "/sub");
+    if sys_mkdirat(0 - 100, subdir, 493) != 0i64 { return 18; } else {};
+    if sys_unlinkat(0 - 100, subdir, 512) != 0i64 { return 19; } else {}; # AT_REMOVEDIR
+    if sys_unlinkat(0 - 100, renamed, 0) != 0i64 { return 20; } else {};
+
+    # Error paths stay raw Linux -errno values.
+    if sys_errno(sys_fsync(9999)) != 9 { return 21; } else {};
+    if sys_errno(sys_ftruncate(9999, 8i64)) != 9 { return 22; } else {};
+    let bad_dents = sys_getdents64(9999, 64);
+    if bad_dents.errno != 9 || len(bad_dents.data) != 0 { return 23; } else {};
+    let missing = sys_statx(0 - 100, concat(root, "/missing"), 0, 2047);
+    if missing.errno != 2 || missing.size != 0i64 { return 24; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("modern_fs", source, &[&root_str, &file_str, &renamed_str], false);
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn getrandom_envp_and_auxv_are_available_in_both_backends() {
+    let source = r#"
+fn main() -> i32 with env, entropy {
+    let random = sys_getrandom(32);
+    if random.errno != 0 || len(random.data) != 32 { return 1; } else {};
+    let empty = sys_getrandom(0);
+    if empty.errno != 0 || len(empty.data) != 0 { return 2; } else {};
+    let invalid = sys_getrandom(0 - 1);
+    if invalid.errno != 22 || len(invalid.data) != 0 { return 3; } else {};
+
+    let count = sys_envp_count();
+    if count < 1 { return 4; } else {};
+    if len(sys_envp(0)) == 0 { return 5; } else {};
+    let mut env_i = 0;
+    let mut found_path = 0;
+    while env_i < count {
+        let entry = sys_envp(env_i);
+        if len(entry) >= 5 {
+            if substring(entry, 0, 5) == "PATH=" { found_path = 1; } else {};
+        } else {};
+        env_i = env_i + 1;
+    }
+    if found_path != 1 { return 9; } else {};
+
+    # AT_PAGESZ=6, AT_RANDOM=25, AT_NULL=0.
+    if sys_auxv(6i64) != 4096i64 { return 6; } else {};
+    if sys_auxv(25i64) == 0i64 { return 7; } else {};
+    if sys_auxv(0i64) != 0i64 { return 8; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("env_entropy", source, &[], false);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn modern_syscall_builtins_enforce_effects() {
+    for (name, call) in [
+        ("sys_statx", "let _ = sys_statx(0 - 100, \"/tmp\", 0, 2047);"),
+        ("sys_openat2", "let _ = sys_openat2(0 - 100, \"/tmp\", 0, 0, 0i64);"),
+        ("sys_mkdirat", "let _ = sys_mkdirat(0 - 100, \"/tmp/x\", 0);"),
+        ("sys_unlinkat", "let _ = sys_unlinkat(0 - 100, \"/tmp/x\", 0);"),
+        ("sys_renameat2", "let _ = sys_renameat2(0 - 100, \"a\", 0 - 100, \"b\", 0);"),
+        ("sys_getdents64", "let _ = sys_getdents64(0, 1);"),
+        ("sys_ftruncate", "let _ = sys_ftruncate(0, 0i64);"),
+        ("sys_fsync", "let _ = sys_fsync(0);"),
+        ("sys_getrandom", "let _ = sys_getrandom(1);"),
+        ("sys_envp_count", "let _ = sys_envp_count();"),
+        ("sys_envp", "let _ = sys_envp(0);"),
+        ("sys_auxv", "let _ = sys_auxv(6i64);"),
+    ] {
+        let src = format!("fn main() -> i32 {{ {call} 0 }}");
+        let module = parse(&src).expect("parse should succeed");
+        assert!(
+            typecheck(&module).is_err(),
+            "{name} should be rejected when required effect is missing"
+        );
+    }
+}
+
+#[test]
+fn modern_syscall_imports_validate_in_wasm32_and_wasm64() {
+    use heme::compiler::{compile_wasm_with_target, WasmTarget};
+    let source = r#"
+fn main() -> i32 with fs, env, entropy {
+    let st = sys_statx(0 - 100, "/tmp", 0, 2047);
+    let fd = sys_openat2(0 - 100, "/tmp", 0, 0, 0i64);
+    let mk = sys_mkdirat(0 - 100, "/tmp/x", 493);
+    let un = sys_unlinkat(0 - 100, "/tmp/x", 512);
+    let rn = sys_renameat2(0 - 100, "a", 0 - 100, "b", 0);
+    let entries = sys_getdents64(0, 16);
+    let tr = sys_ftruncate(0, 0i64);
+    let sy = sys_fsync(0);
+    let random = sys_getrandom(4);
+    let count = sys_envp_count();
+    let first = sys_envp(0);
+    let pagesz = sys_auxv(6i64);
+    if st.errno == 22 && len(entries.data) == 0 && len(random.data) == 0 && count == 0 && len(first) == 0 && pagesz == 0i64 && fd == mk && un == rn && tr == sy { 1 } else { 0 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+        let wasm = compile_wasm_with_target(&module, target).unwrap();
+        wasmparser::Validator::new().validate_all(&wasm).unwrap();
+    }
+}
+
+#[test]
+fn write_file_uses_executable_cloexec_creation_mode_consistently() {
+    let path = temp_bin_path("write-mode-data");
+    let path_str = path.to_string_lossy().to_string();
+    let source = r#"
+fn main() -> i32 with args, fs {
+    let path = arg(1);
+    write_file(path, "abc");
+    let st = sys_statx(0 - 100, path, 0, 2047);
+    if st.errno != 0 { return 1; } else {};
+    if st.size != 3i64 { return 2; } else {};
+    # Preserve the executable creation mode needed by Heme-written compiler drivers.
+    if (st.mode & 64) == 0 { return 3; } else {};
+    if read_file(path) != "abc" { return 4; } else {};
+    0
+}
+"#;
+    let (code, _) = run_both_backends("write_mode", source, &[&path_str], false);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0);
+}
