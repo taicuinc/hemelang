@@ -67,6 +67,26 @@ def ensure_hawk_corpus(path):
             out.write("".join(rows))
 
 
+def ensure_hjq_corpus(path):
+    """Build the deterministic NDJSON access-log corpus used by hjq cases."""
+    p = Path(path)
+    if p.exists() and p.stat().st_size > 15_000_000:
+        return
+    with p.open("w") as out:
+        rows = []
+        for i in range(150_000):
+            status = 200 if i % 10 else 500 + (i % 3)
+            rows.append(
+                '{"id":%d,"user":{"id":%d,"name":"u%d"},"path":"/api/v1/items/%d","status":%d,"ms":%d,"method":"GET","ok":%s}\n'
+                % (i, 1000 + i % 500, i % 500, i % 1000, status, (i * 37) % 400 + 1, "true" if status < 400 else "false")
+            )
+            if len(rows) >= 10_000:
+                out.write("".join(rows))
+                rows.clear()
+        if rows:
+            out.write("".join(rows))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heme-bin", default=str(ROOT / "target" / "release" / "heme"))
@@ -78,8 +98,9 @@ def main():
     hfd = Path("/tmp/hfd")
     hdu = Path("/tmp/hdu")
     hawk = Path("/tmp/hawk")
+    hjq = Path("/tmp/hjq")
     # Prefer binaries already built by the caller; build missing ones with the Heme compiler.
-    for source, output in [("examples/hfd.heme", hfd), ("examples/hdu.heme", hdu), ("examples/hawk.heme", hawk)]:
+    for source, output in [("examples/hfd.heme", hfd), ("examples/hdu.heme", hdu), ("examples/hawk.heme", hawk), ("examples/hjq.heme", hjq)]:
         if not output.exists():
             subprocess.run([args.heme_bin, "llvm", str(ROOT / source), "-o", str(output)], check=True)
 
@@ -134,14 +155,27 @@ def main():
         }),
     ]
 
+    accesslog = "/tmp/access.ndjson"
+    ensure_hjq_corpus(accesslog)
+    jqquery = "select(.status >= 400) | {id: .user.id, path, ms}"
+    jq_cases = [
+        ("hjq-select-project", None, {
+            "hjq": [str(hjq), "-c", jqquery, accesslog],
+            "bjq": [str(blood / "bjq"), "-c", jqquery, accesslog],
+            "jq": ["jq", "-c", jqquery, accesslog],
+        }),
+    ]
+
     for name, cwd, commands in fd_cases:
         check_case(name, commands, cwd, lines_bytes)
     for name, cwd, commands in du_cases:
         check_case(name, commands, cwd, lambda p: p.stdout.strip())
     for name, cwd, commands in awk_cases:
         check_case(name, commands, cwd, lambda p: p.stdout.strip())
+    for name, cwd, commands in jq_cases:
+        check_case(name, commands, cwd, lambda p: p.stdout.strip())
 
-    for name, cwd, commands in fd_cases + du_cases + awk_cases:
+    for name, cwd, commands in fd_cases + du_cases + awk_cases + jq_cases:
         cases.append(bench_case(name, commands, cwd, args.rounds))
 
     result = {"rounds": args.rounds, "cases": cases}
