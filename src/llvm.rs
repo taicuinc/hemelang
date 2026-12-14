@@ -135,6 +135,7 @@ struct FunctionCompiler<'m> {
     extra_functions: Vec<String>,
     proven_index_exprs: HashSet<usize>,
     proven_index_stmts: HashSet<usize>,
+    proven_nsw_add_exprs: HashSet<usize>,
 }
 
 impl<'m> FunctionCompiler<'m> {
@@ -180,6 +181,7 @@ impl<'m> FunctionCompiler<'m> {
             extra_functions: Vec::new(),
             proven_index_exprs: HashSet::new(),
             proven_index_stmts: HashSet::new(),
+            proven_nsw_add_exprs: HashSet::new(),
         }
     }
 
@@ -532,12 +534,12 @@ impl<'m> FunctionCompiler<'m> {
     }
 
     fn compile_string_byte_load(&mut self, text: &str, index64: &str) -> Result<(String, Type)> {
-        let offset = self.fresh_temp();
+        let data = self.fresh_temp();
         let ptr = self.fresh_temp();
         let byte = self.fresh_temp();
         let temp = self.fresh_temp();
-        self.emit(format!("{offset} = add i64 {index64}, 4"));
-        self.emit(format!("{ptr} = getelementptr i8, i8* {text}, i64 {offset}"));
+        self.emit(format!("{data} = getelementptr inbounds i8, i8* {text}, i64 4"));
+        self.emit(format!("{ptr} = getelementptr inbounds i8, i8* {data}, i64 {index64}"));
         self.emit(format!("{byte} = load i8, i8* {ptr}"));
         self.emit(format!("{temp} = zext i8 {byte} to i32"));
         Ok((temp, Type::I32))
@@ -569,44 +571,54 @@ impl<'m> FunctionCompiler<'m> {
         self.compile_array_store(&array_value.0, &wide, &element, &value.0)
     }
 
+    fn compile_array_element_ptr(
+        &mut self,
+        array: &str,
+        index64: &str,
+        elem_llvm: &str,
+    ) -> String {
+        let data_i8 = self.fresh_temp();
+        let data_ptr = self.fresh_temp();
+        let elem_ptr = self.fresh_temp();
+        self.emit(format!("{data_i8} = getelementptr inbounds i8, i8* {array}, i64 8"));
+        self.emit(format!("{data_ptr} = bitcast i8* {data_i8} to {elem_llvm}*"));
+        self.emit(format!(
+            "{elem_ptr} = getelementptr inbounds {elem_llvm}, {elem_llvm}* {data_ptr}, i64 {index64}"
+        ));
+        elem_ptr
+    }
+
     fn compile_array_load(
         &mut self,
         array: &str,
         index64: &str,
         typ: &Type,
     ) -> Result<(String, Type)> {
-        let stride = element_stride(typ)?;
-        let scaled = self.fresh_temp();
-        let offset = self.fresh_temp();
-        let byteptr = self.fresh_temp();
-        let casted = self.fresh_temp();
-        self.emit(format!("{scaled} = mul i64 {index64}, {stride}"));
-        self.emit(format!("{offset} = add i64 {scaled}, 8"));
-        self.emit(format!("{byteptr} = getelementptr i8, i8* {array}, i64 {offset}"));
+        let _ = element_stride(typ)?;
         if Self::pointer_storage(typ) {
+            let elem_ptr = self.compile_array_element_ptr(array, index64, "i8*");
             let temp = self.fresh_temp();
-            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
-            self.emit(format!("{temp} = load i8*, i8** {casted}"));
+            self.emit(format!("{temp} = load i8*, i8** {elem_ptr}"));
             Ok((temp, typ.clone()))
         } else {
             match typ {
                 Type::I32 => {
+                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
                     let temp = self.fresh_temp();
-                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                    self.emit(format!("{temp} = load i32, i32* {casted}"));
+                    self.emit(format!("{temp} = load i32, i32* {elem_ptr}"));
                     Ok((temp, Type::I32))
                 }
                 Type::I64 => {
+                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i64");
                     let temp = self.fresh_temp();
-                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
-                    self.emit(format!("{temp} = load i64, i64* {casted}"));
+                    self.emit(format!("{temp} = load i64, i64* {elem_ptr}"));
                     Ok((temp, Type::I64))
                 }
                 Type::Bool => {
+                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
                     let raw = self.fresh_temp();
                     let temp = self.fresh_temp();
-                    self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                    self.emit(format!("{raw} = load i32, i32* {casted}"));
+                    self.emit(format!("{raw} = load i32, i32* {elem_ptr}"));
                     self.emit(format!("{temp} = icmp ne i32 {raw}, 0"));
                     Ok((temp, Type::Bool))
                 }
@@ -625,33 +637,26 @@ impl<'m> FunctionCompiler<'m> {
         typ: &Type,
         value: &str,
     ) -> Result<()> {
-        let stride = element_stride(typ)?;
-        let scaled = self.fresh_temp();
-        let offset = self.fresh_temp();
-        let byteptr = self.fresh_temp();
-        let casted = self.fresh_temp();
-        self.emit(format!("{scaled} = mul i64 {index64}, {stride}"));
-        self.emit(format!("{offset} = add i64 {scaled}, 8"));
-        self.emit(format!("{byteptr} = getelementptr i8, i8* {array}, i64 {offset}"));
+        let _ = element_stride(typ)?;
         if Self::pointer_storage(typ) {
-            self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
-            self.emit(format!("store i8* {value}, i8** {casted}"));
+            let elem_ptr = self.compile_array_element_ptr(array, index64, "i8*");
+            self.emit(format!("store i8* {value}, i8** {elem_ptr}"));
             return Ok(());
         }
         match typ {
             Type::I32 => {
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                self.emit(format!("store i32 {value}, i32* {casted}"));
+                let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
+                self.emit(format!("store i32 {value}, i32* {elem_ptr}"));
             }
             Type::I64 => {
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
-                self.emit(format!("store i64 {value}, i64* {casted}"));
+                let elem_ptr = self.compile_array_element_ptr(array, index64, "i64");
+                self.emit(format!("store i64 {value}, i64* {elem_ptr}"));
             }
             Type::Bool => {
                 let wide = self.fresh_temp();
                 self.emit(format!("{wide} = zext i1 {value} to i32"));
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
-                self.emit(format!("store i32 {wide}, i32* {casted}"));
+                let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
+                self.emit(format!("store i32 {wide}, i32* {elem_ptr}"));
             }
             other => {
                 return err(format!(
@@ -883,6 +888,12 @@ impl<'m> FunctionCompiler<'m> {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                         signedness(&lhs.1)?;
                         let instruction = match op.as_str() {
+                            "+" if self
+                                .proven_nsw_add_exprs
+                                .contains(&(expr as *const Expr as usize)) =>
+                            {
+                                "add nsw"
+                            }
                             "+" => "add",
                             "-" => "sub",
                             "*" => "mul",
@@ -998,7 +1009,19 @@ impl<'m> FunctionCompiler<'m> {
                             let cond_label = self.fresh_label("array.init.cond");
                             let body_label = self.fresh_label("array.init.body");
                             let end_label = self.fresh_label("array.init.end");
-                            self.emit(format!("br label %{cond_label}"));
+                            if matches!(element, Type::I32 | Type::I64 | Type::Bool) {
+                                // heme_rt_malloc only hands out never-reused bytes of fresh
+                                // anonymous mappings, which the kernel zero-fills; skipping
+                                // the fill also leaves untouched pages unfaulted.
+                                let llvm = llvm_type(&element)?;
+                                let is_zero = self.fresh_temp();
+                                self.emit(format!("{is_zero} = icmp eq {llvm} {}, 0", initial.0));
+                                self.emit(format!(
+                                    "br i1 {is_zero}, label %{end_label}, label %{cond_label}"
+                                ));
+                            } else {
+                                self.emit(format!("br label %{cond_label}"));
+                            }
                             self.terminated = true;
 
                             self.emit_label(&cond_label);
@@ -2375,11 +2398,15 @@ impl<'m> FunctionCompiler<'m> {
         self.terminated = true;
 
         self.emit_label(&fast_label);
+        let mut proven_nsw = HashSet::new();
+        proven_nsw.insert(step as *const Expr as usize);
         let saved_exprs = std::mem::replace(&mut self.proven_index_exprs, proven_exprs);
         let saved_stmts = std::mem::replace(&mut self.proven_index_stmts, proven_stmts);
+        let saved_nsw = std::mem::replace(&mut self.proven_nsw_add_exprs, proven_nsw);
         let fast = self.compile_while_loop(cond, body, false);
         self.proven_index_exprs = saved_exprs;
         self.proven_index_stmts = saved_stmts;
+        self.proven_nsw_add_exprs = saved_nsw;
         fast?;
         if !self.terminated {
             self.emit(format!("br label %{join_label}"));
@@ -3332,9 +3359,11 @@ entry:
   unreachable
 }
 
-define internal i8* @heme_rt_malloc(i64 %size) {
+define internal noalias i8* @heme_rt_malloc(i64 %size) noinline nounwind {
 entry:
-  %aligned0 = add i64 %size, 15
+  %nonzero = icmp eq i64 %size, 0
+  %effective = select i1 %nonzero, i64 16, i64 %size
+  %aligned0 = add i64 %effective, 15
   %aligned = and i64 %aligned0, -16
   %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
   %slab = inttoptr i64 %slab_int to i64*
@@ -3357,14 +3386,23 @@ current:
 
 grow:
   %big = icmp ugt i64 %aligned, 1048576
-  %capacity = select i1 %big, i64 %aligned, i64 1048576
+  %hugeround0 = add i64 %aligned, 2097151
+  %hugeround = and i64 %hugeround0, -2097152
+  %capacity = select i1 %big, i64 %hugeround, i64 1048576
   %mapint = call i64 @heme_rt_syscall(i64 9, i64 0, i64 %capacity, i64 3, i64 34, i64 -1, i64 0)
   %bad = icmp uge i64 %mapint, -4095
-  br i1 %bad, label %oom, label %mapped
+  br i1 %bad, label %oom, label %check_huge
 
 oom:
   call void @abort()
   unreachable
+
+check_huge:
+  br i1 %big, label %hugepages, label %mapped
+
+hugepages:
+  %advised = call i64 @heme_rt_syscall(i64 28, i64 %mapint, i64 %capacity, i64 14, i64 0, i64 0, i64 0)
+  br label %mapped
 
 mapped:
   %map = inttoptr i64 %mapint to i8*
@@ -3734,11 +3772,11 @@ equal:
   ret i32 0
 }
 
-define internal i8* @heme_rt_alloc_string(i32 %len) {
+define internal noalias i8* @heme_rt_alloc_string(i32 %len) {
 entry:
   %wide = zext i32 %len to i64
   %size = add i64 %wide, 5
-  %raw = call i8* @heme_rt_malloc(i64 %size)
+  %raw = call noalias i8* @heme_rt_malloc(i64 %size)
   %lenptr = bitcast i8* %raw to i32*
   store i32 %len, i32* %lenptr
   ret i8* %raw
@@ -3960,7 +3998,7 @@ entry:
   %len32 = load i32, i32* %lenptr
   %len64 = zext i32 %len32 to i64
   %size = add i64 %len64, 1
-  %raw = call i8* @heme_rt_malloc(i64 %size)
+  %raw = call noalias i8* @heme_rt_malloc(i64 %size)
   %src = getelementptr i8, i8* %text, i64 4
   call void @heme_rt_memcpy(i8* %raw, i8* %src, i64 %len64)
   %nul = getelementptr i8, i8* %raw, i64 %len64

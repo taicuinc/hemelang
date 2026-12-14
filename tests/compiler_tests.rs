@@ -5120,6 +5120,52 @@ fn main() -> i32 {
 }
 
 #[test]
+fn llvm_heap_lazy_zero_and_large_allocations_keep_values() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    // Runtime-zero initial values skip the fill loop; a large (hugepage-advised)
+    // allocation followed by small ones must not overlap or lose values.
+    let module = parse(r#"
+fn main() -> i32 {
+  let zero = i64(0);
+  let mut big = array(700000, zero);
+  big[699999] = 5i64;
+  let mut ones = array(400000, 1);
+  let mut flags = array(10, 1 == 2);
+  flags[3] = true;
+  let mut small = array(16, i64(0));
+  small[15] = 9i64;
+  let mut i = 0;
+  let mut acc = 0i64;
+  while i < len(big) {
+    acc = acc + big[i];
+    i = i + 1;
+  }
+  let mut j = 0;
+  let mut count = 0;
+  while j < len(ones) {
+    count = count + ones[j];
+    j = j + 1;
+  }
+  let flag = if flags[3] { 1 } else { 0 };
+  let other = if flags[2] { 100 } else { 0 };
+  i32(acc) + i32(small[15]) + i32(small[0]) + (count - 400000) + flag + other + i32(big[0]) + 27
+}
+"#).unwrap();
+    typecheck(&module).unwrap();
+    let path = temp_path("llvm-heap-lazy-zero");
+    write_llvm_executable(&module, &path).unwrap();
+    let status = run_executable(&path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("ll"));
+    assert_eq!(status.code(), Some(42));
+}
+
+
+#[test]
+
+
 fn llvm_range_versioned_loops_keep_results_and_traps() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;
@@ -5445,4 +5491,159 @@ fn main() -> i32 {
         let _ = fs::remove_file(&bin);
         assert_eq!(status.code(), None, "expected bounds trap (signal) for case {idx}, got {status:?}");
     }
+}
+
+#[test]
+fn llvm_array_noalias_preserves_aliasing_and_promotes_recurrences() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let run = |name: &str, source: &str| {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        let ir = compile_llvm_ir(&module).unwrap();
+        let path = temp_path(name);
+        write_llvm_executable(&module, &path).unwrap();
+        let status = run_executable(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+        (ir, status.code())
+    };
+
+    // 1. Reference-like mutable array/slice aliasing must remain sound:
+    //    local alias rebinding, same-array helper args, and conditional aliasing.
+    let (_, code) = run("llvm-alias-soundness", r#"
+fn propagate(src: [mut i32], dst: [mut i32], n: i32) -> i32 {
+  let mut out = dst;
+  let mut i = 1;
+  while i < n {
+    out[i] = src[i - 1] + 2;
+    i = i + 1;
+  }
+  src[n - 1]
+}
+
+fn cond_alias(flag: bool) -> i32 {
+  let mut a = array(5, 1);
+  let mut b = if flag { a } else { array(5, 10) };
+  let mut i = 1;
+  while i < 5 {
+    b[i] = a[i - 1] + 3;
+    i = i + 1;
+  }
+  a[4] + b[4]
+}
+
+fn main() -> i32 {
+  let mut a = array(6, 1);
+  let mut b = a;
+  let mut i = 1;
+  while i < 6 {
+    b[i] = a[i - 1] + 2;
+    i = i + 1;
+  }
+  let r1 = a[5];
+
+  let c = array(4, 1);
+  let r2 = propagate(c, c, 4);
+
+  let r3 = cond_alias(true);
+  let r4 = cond_alias(false);
+
+  r1 + r2 + r3 + r4 - 7
+}
+"#);
+    assert_eq!(code, Some(42));
+
+    // 2. Distinct local allocations swapped across an outer loop (Wagner-Fischer
+    //    recurrence) must preserve noalias so LLVM -O3 promotes both prev[k-1]
+    //    and curr[k-1] into registers (leaving only one i32 load in the inner loop).
+    let (ir, code) = run("llvm-noalias-recurrence", r#"
+fn min3(a: i32, b: i32, c: i32) -> i32 {
+  let m = if a < b { a } else { b };
+  if m < c { m } else { c }
+}
+
+fn lev(s1: str, s2: str) -> i32 {
+  let m = len(s1);
+  let n = len(s2);
+  let mut prev = array(n + 1, 0);
+  let mut curr = array(n + 1, 0);
+  let mut j = 0;
+  while j <= n {
+    prev[j] = j;
+    j = j + 1;
+  }
+  let mut i = 1;
+  while i <= m {
+    curr[0] = i;
+    let c1 = s1[i - 1];
+    let mut k = 1;
+    while k <= n {
+      let cost = if c1 == s2[k - 1] { 0 } else { 1 };
+      curr[k] = min3(prev[k] + 1, curr[k - 1] + 1, prev[k - 1] + cost);
+      k = k + 1;
+    }
+    let tmp = prev;
+    prev = curr;
+    curr = tmp;
+    i = i + 1;
+  }
+  prev[n]
+}
+
+fn main() -> i32 with args {
+  let d = if arg_count() > 2 {
+    lev(arg(1), arg(2))
+  } else {
+    lev("kitten", "sitting") * 10 + lev("intention", "execution") * 2 + 2
+  };
+  d
+}
+"#);
+    assert_eq!(code, Some(42));
+    assert!(
+        ir.contains("define internal noalias i8* @heme_rt_malloc(i64 %size) noinline"),
+        "expected noalias noinline heme_rt_malloc"
+    );
+    assert!(
+        ir.contains("getelementptr inbounds i32, i32*"),
+        "expected typed inbounds array element GEP"
+    );
+    assert!(
+        ir.contains("add nsw i32"),
+        "expected proven-nsw increment in versioned fast loop"
+    );
+
+    let ir_path = temp_path("llvm-noalias-opt-in").with_extension("ll");
+    let opt_path = temp_path("llvm-noalias-opt-out").with_extension("ll");
+    fs::write(&ir_path, &ir).unwrap();
+    let status = Command::new("clang")
+        .args(["-O3", "-S", "-emit-llvm"])
+        .arg(&ir_path)
+        .arg("-o")
+        .arg(&opt_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let opt_ir = fs::read_to_string(&opt_path).unwrap();
+    let _ = fs::remove_file(&ir_path);
+    let _ = fs::remove_file(&opt_path);
+    // In the optimized inner loop of lev, both prev[k-1] and curr[k-1] should
+    // be carried in i32 phi nodes so there is at most one `load i32` in the
+    // recurrence loop body.
+    let mut found_promoted_loop = false;
+    for block in opt_ir.split("\n\n") {
+        let i32_phis = block.matches("= phi i32").count();
+        let i32_loads = block.matches("= load i32,").count();
+        let i32_stores = block.matches("store i32 ").count();
+        if i32_phis >= 2 && i32_loads == 1 && i32_stores == 1 && block.contains("select i1") {
+            found_promoted_loop = true;
+            break;
+        }
+    }
+    assert!(
+        found_promoted_loop,
+        "expected clang -O3 to promote both prev[k-1] and curr[k-1] into i32 PHIs"
+    );
 }
