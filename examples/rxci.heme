@@ -1,0 +1,8 @@
+import "lib/regex";
+fn main() -> i32 {
+  let c = regex_compile("^[a-z]+$");
+  let mut bad = 0;
+  if regex_match_compiled(c, "README") { bad = 1; } else {};
+  if !regex_match_compiled_icase(c, "README") { bad = 2; } else {};
+  bad
+}

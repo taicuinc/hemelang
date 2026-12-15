@@ -1,0 +1,18 @@
+import "lib/regex";
+fn main() -> i32 {
+  let mut bad = 0;
+  if !regex_match("abc", "xxabcxx") { bad = 1; } else {};
+  if regex_match("abc", "abx") { bad = 2; } else {};
+  if !regex_match("a.c", "abc") { bad = 3; } else {};
+  if !regex_match("ab*c", "ac") { bad = 4; } else {};
+  if !regex_match("ab+c", "abbbbc") { bad = 5; } else {};
+  if !regex_match("ab?c", "ac") { bad = 6; } else {};
+  if !regex_match("fn |impl |struct ", "impl thing") { bad = 7; } else {};
+  if !regex_match("fn (main|test)", "fn test") { bad = 8; } else {};
+  if !regex_match("[a-z]+[0-9]", "abc7") { bad = 9; } else {};
+  if regex_match("[^a-z]", "abc") { bad = 10; } else {};
+  if !regex_match("^abc$", "abc") { bad = 11; } else {};
+  if regex_match("^abc$", "xabc") { bad = 12; } else {};
+  if !regex_match("fn\\s+main", "fn  main") { bad = 13; } else {};
+  bad
+}

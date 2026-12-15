@@ -54,7 +54,7 @@ The resulting native executable is not a Heme bytecode interpreter or wrapper bi
 
 ## Pure-Heme CLI tools
 
-The `examples/` directory contains command-line tools implemented in Heme itself, not host-language wrappers: `hgrep` (parallel fixed-string grep), `hfd` (parallel find), `hdu` (parallel disk usage), `hawk` (integer-field awk benchmark subset), and `hjq` (select/projection jq benchmark subset). Install them with:
+The `examples/` directory contains command-line tools implemented in Heme itself, not host-language wrappers: `hgrep` (parallel fixed-string grep), `hfd` (parallel find with a pure-Heme regex/glob matcher), `hdu` (parallel disk usage), `hawk` (integer-field awk benchmark subset), and `hjq` (select/projection jq benchmark subset). Install them with:
 
 ```sh
 scripts/install_cli_tools.sh
