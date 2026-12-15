@@ -426,6 +426,9 @@ fn main() -> i32 with args, fs, memory {
     if st.nlink < 1 { return 11; } else {};
     if st.mtime_ns <= 0i64 { return 12; } else {};
     if (st.mode & 32768) == 0 { return 13; } else {};
+    let dst = sys_statx(dirfd, ".", 0, 2047);
+    if dst.errno != 0 { return 30; } else {};
+    if st.dev_major != dst.dev_major || st.dev_minor != dst.dev_minor { return 31; } else {};
 
     if sys_renameat2(dirfd, "file", dirfd, "renamed", 0) != 0i64 { return 14; } else {};
     let rst = sys_statx(dirfd, "renamed", 0, 2047);

@@ -1141,6 +1141,8 @@ pub fn sys_bytes_result_type() -> Type {
 pub fn sys_statx_result_type() -> Type {
     Type::Record(vec![
         ("blocks".to_string(), Type::I64),
+        ("dev_major".to_string(), Type::I32),
+        ("dev_minor".to_string(), Type::I32),
         ("errno".to_string(), Type::I32),
         ("gid".to_string(), Type::I32),
         ("ino".to_string(), Type::I64),
