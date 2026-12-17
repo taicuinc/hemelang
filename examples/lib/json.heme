@@ -47,14 +47,12 @@ fn json_keyword(s: str, start: i32, end: i32, word: str) -> bool {
   k == len(word)
 }
 
-fn json_error(cursor: [mut i32], code: i32) -> Json {
-  let mut c = cursor;
+fn json_error(c: &mut [mut i32], code: i32) -> Json {
   if c[1] == 0 { c[1] = code; }
   Json::Null
 }
 
-fn json_parse(s: str, cursor: [mut i32], end: i32, depth: i32) -> Json {
-  let mut c = cursor;
+fn json_parse(s: str, c: &mut [mut i32], end: i32, depth: i32) -> Json {
   let i = json_skip(s, c[0], end);
   c[0] = i;
   if i == end { return json_error(c, 2); }
@@ -114,8 +112,7 @@ fn json_parse(s: str, cursor: [mut i32], end: i32, depth: i32) -> Json {
   Json::Number({ n: num_read(s, i, next), source: substring(s, i, next - i) })
 }
 
-fn json_document(s: str, cursor: [mut i32], end: i32) -> Json {
-  let mut c = cursor;
+fn json_document(s: str, c: &mut [mut i32], end: i32) -> Json {
   let value = json_parse(s, c, end, 0);
   if c[1] != 0 { return Json::Null; }
   c[0] = json_skip(s, c[0], end);
@@ -238,21 +235,21 @@ fn json_render(v: Json, format: JsonFormat, depth: i32) -> str {
   let order = if object && format.sort { json_order(keys, json_empty()) } else { unused };
   let pretty = format.indent != "";
   let line = if pretty { concat("\n", text_repeat(format.indent, depth + 1)) } else { "" };
-  let out = text_builder();
-  text_add(out, if object { "{" } else { "[" });
+  let mut out = text_builder();
+  text_push(&mut out, if object { "{" } else { "[" });
   let mut i = 0;
   while i < len(items) {
     let j = if len(order) == 0 { i } else { order[i] };
-    if i > 0 { text_add(out, ","); }
-    text_add(out, line);
+    if i > 0 { text_push(&mut out, ","); }
+    text_push(&mut out, line);
     if object {
-      text_add(out, json_quote_mode(keys[j], format.ascii));
-      text_add(out, if pretty { ": " } else { ":" });
+      text_push(&mut out, json_quote_mode(keys[j], format.ascii));
+      text_push(&mut out, if pretty { ": " } else { ":" });
     }
-    text_add(out, json_render(items[j], format, depth + 1));
+    text_push(&mut out, json_render(items[j], format, depth + 1));
     i += 1;
   }
-  if pretty { text_add(out, concat("\n", text_repeat(format.indent, depth))); }
-  text_add(out, if object { "}" } else { "]" });
+  if pretty { text_push(&mut out, concat("\n", text_repeat(format.indent, depth))); }
+  text_push(&mut out, if object { "}" } else { "]" });
   text_finish(out)
 }

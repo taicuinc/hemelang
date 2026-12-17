@@ -849,6 +849,24 @@ fn hawk_subset_compile_and_validate_on_direct_native_and_llvm() {
             );
         }
         let file = large.to_str().unwrap();
+        // An earlier record separator must win over a later field
+        // separator in the same word. A digit separator ends the number
+        // even when four ASCII digits would otherwise decode together.
+        let packed = temp_path("hawk-packed");
+        for (field, record, data, expected) in [
+            ("-F,", r"RS=\n", "x,1234\nlongprefix,-0012\nmissing\n,0005\n", "314112\n"),
+            ("-F2", r"RS=\n", "longprefix21234,tail\n", "256\n"),
+            ("-F,", "RS=2", "longprefix,12342unused2", "256\n"),
+        ] {
+            fs::write(&packed, data.repeat(256)).unwrap();
+            let args = [field, "-v", record, "{s+=$2}END{print s}", packed.to_str().unwrap()];
+            assert_eq!(
+                run_cli(bin, &args, b""),
+                (0, expected.as_bytes().to_vec(), vec![]),
+                "hawk/{backend} {field} {record}"
+            );
+        }
+        fs::remove_file(packed).unwrap();
         for workers in ["1", "4"] {
             let p = r#"BEGIN{s=1}{s=$2+s; ++n; v-=3} END{print n,s,v,NR,FNR,NF,$0,length(RT)}"#;
             let got = run_cli(bin, &["-j", workers, "-F,", p, file], b"");
@@ -1142,6 +1160,20 @@ fn hjq_subset_compile_and_validate_on_direct_native_and_llvm() {
                 "{\"x\":\"☃\"}\n",
                 0,
             ),
+            // "nested" and "neatly" share the first two bytes. A cache
+            // hit must check every byte, the parent, the quote and colon.
+            (
+                r#"{"m":1,"neatly":{"x":7},"nested":{"m":0,"x":9},"more":0}"#,
+                "{\"x\":9}\n",
+                0,
+            ),
+            (
+                r#"{"m" : 1, "nested" : {"x" : 12}, "suffix": 1.25e2}"#,
+                "{\"x\":12}\n",
+                0,
+            ),
+            (r#"{"m" 1,"nested":{"x":7}}"#, "", 5),
+            (r#"{"m":0,"ignored":12e+}"#, "", 5),
             (r#"{"m":0,"ignored":[1,]}"#, "", 5),
         ] {
             fs::write(&bulk, [&data[..], extra.as_bytes()].concat()).unwrap();
@@ -1636,6 +1668,39 @@ fn hgrep_byte_patterns_stream_boundaries_and_recursive_work_distribution() {
         );
     }
 
+    // One line crosses two complete worker partitions. Preserve output
+    // order and numbering even when those workers have no lines to emit.
+    let large = temp_path("hgrep-partitions");
+    let file = large.to_str().unwrap();
+    let mut bytes = b"hit\n\n".to_vec();
+    bytes.resize(6_500_000, b'x');
+    bytes.extend_from_slice(b"\nhit\n");
+    bytes.resize(8_388_611, b'y');
+    bytes.extend_from_slice(b"\nhit");
+    fs::write(&large, &bytes).unwrap();
+    for threads in ["-j1", "-j4"] {
+        for (flags, expected) in [
+            ("-n", b"1:hit\n4:hit\n6:hit\n".as_slice()),
+            ("-c", b"3\n"),
+            ("-F", b"hit\nhit\nhit\n"),
+        ] {
+            assert_case(
+                &bins, "hgrep", &[threads, flags, "hit", file], b"",
+                (0, expected.to_vec(), vec![]),
+            );
+        }
+    }
+    assert_case(
+        &bins, "hgrep", &["-j4", "-l", "hit", file], b"",
+        (0, format!("{file}\n").into_bytes(), vec![]),
+    );
+    assert_case(
+        &bins, "hgrep", &["-j4", "-lx", "hi", file], b"",
+        (1, vec![], vec![]),
+    );
+    assert_eq!(fs::read(&large).unwrap(), bytes);
+    fs::remove_file(large).unwrap();
+
     let root = temp_path("hgrep-tree");
     let repo = root.join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -1950,7 +2015,8 @@ fn hdu_ranked_totals_hardlinks_filters_and_cycles() {
 #[test]
 fn count_modes_preserve_word_boundaries_and_support_sparse_files() {
     let hwc = compile_app("hwc");
-    let mut bytes = vec![b'x'; 131_130];
+    // The first word continues across the 256 KiB read boundary.
+    let mut bytes = vec![b'x'; 262_144 + 58];
     bytes.extend_from_slice(b"\t\r\none\x0bword\x0cstill\x00here\nlast");
     assert_case(&hwc, "hwc", &["-w"], &bytes, (0, b"5\n".to_vec(), vec![]));
     assert_case(
@@ -1967,7 +2033,7 @@ fn count_modes_preserve_word_boundaries_and_support_sparse_files() {
         &bytes,
         (0, format!("2 5 {} -\n", bytes.len()).into_bytes(), vec![]),
     );
-    let input = temp_path("hwc-mapped");
+    let input = temp_path("hwc-chunks");
     fs::write(&input, &bytes).unwrap();
     let path = input.to_str().unwrap();
     assert_case(

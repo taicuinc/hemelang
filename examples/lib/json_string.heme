@@ -73,23 +73,23 @@ fn json_quote_mode(text: str, ascii: bool) -> str {
     pos += 1;
   }
   if pos == len(text) { return concat("\"", concat(text, "\"")); }
-  let out = text_builder();
-  text_add(out, "\"");
+  let mut out = text_builder();
+  text_push(&mut out, "\"");
   let mut start = 0;
   while pos < len(text) {
     let ch = text[pos];
     let width = if ch < 128 { 1 } else { json_utf8_width(text, pos) };
     if width == 0 || ch < 32 || ch == 34 || ch == 92 || ch == 127 || (ascii && ch >= 128) {
-      if pos > start { text_add(out, substring(text, start, pos - start)); }
-      if width == 0 { text_add(out, "\\ufffd"); }
-      else if ch >= 128 { text_add(out, json_ascii_escape(json_codepoint(text, pos, width))); }
-      else { text_add(out, json_escape_byte(ch)); }
+      if pos > start { text_push(&mut out, substring(text, start, pos - start)); }
+      if width == 0 { text_push(&mut out, "\\ufffd"); }
+      else if ch >= 128 { text_push(&mut out, json_ascii_escape(json_codepoint(text, pos, width))); }
+      else { text_push(&mut out, json_escape_byte(ch)); }
       pos += if width > 0 { width } else { 1 };
       start = pos;
     } else { pos += width; }
   }
-  if pos > start { text_add(out, substring(text, start, pos - start)); }
-  text_add(out, "\"");
+  if pos > start { text_push(&mut out, substring(text, start, pos - start)); }
+  text_push(&mut out, "\"");
   text_finish(out)
 }
 
@@ -111,8 +111,7 @@ fn json_read_hex(text: str, index: i32, end: i32) -> i32 {
 
 # Decode a quoted token. On success, state[0] is just after the closing
 # quote. Report the first malformed escape or truncated UTF-8 sequence.
-fn json_read_string(text: str, cursor: [mut i32], end: i32) -> str {
-  let mut state = cursor;
+fn json_read_string(text: str, state: &mut [mut i32], end: i32) -> str {
   let start = state[0] + 1;
   let mut i = start;
   while i < end {
@@ -121,13 +120,13 @@ fn json_read_string(text: str, cursor: [mut i32], end: i32) -> str {
     if ch < 32 || ch == 92 || ch >= 128 { break; }
     i += 1;
   }
-  let output = text_builder();
+  let mut output = text_builder();
   let mut left = start;
   while i < end {
     let ch = text[i];
     if ch < 32 { break; }
     if ch == 34 || ch == 92 {
-      if i > left { text_add(output, substring(text, left, i - left)); }
+      if i > left { text_push(&mut output, substring(text, left, i - left)); }
       if ch == 34 { state[0] = i + 1; return text_finish(output); }
       if end - i < 2 { break; }
       let esc = text[i + 1];
@@ -143,12 +142,12 @@ fn json_read_string(text: str, cursor: [mut i32], end: i32) -> str {
           i += 6;
           n = 65536 + ((n - 55296) << 10) + low - 56320;
         }
-        text_add(output, json_utf8(n));
+        text_push(&mut output, json_utf8(n));
       } else {
         let k = str_find_byte("\"\\/bfnrt", esc, 0);
         if k < 0 { i -= 1; break; }
         let escapes = [34, 92, 47, 8, 12, 10, 13, 9];
-        text_add(output, byte_string(escapes[k]));
+        text_push(&mut output, byte_string(escapes[k]));
       }
       left = i;
     } else if ch >= 128 {

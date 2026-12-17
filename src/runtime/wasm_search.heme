@@ -1,5 +1,14 @@
 # The Wasm emitter appends these private helpers after the exported functions.
 # Byte offsets refer to the payload of a length-prefixed Heme string.
+fn wasm_count_byte(text: str, byte: i32, start: i32, end: i32) -> i32 {
+  if byte < 0 || byte > 255 || start < 0 || start >= end || end > len(text) { return 0; }
+  let mut count = 0;
+  for i in start..end {
+    if text[i] == byte { count += 1; }
+  }
+  count
+}
+
 fn str_find_byte(text: str, byte: i32, start: i32) -> i32 {
   if start < 0 { return -1; }
   let target = byte & 255;

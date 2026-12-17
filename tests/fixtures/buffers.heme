@@ -1,0 +1,38 @@
+fn fill(b: ByteBuffer) -> bool with buffer {
+  buf_write_i64(b, 1i64, 0x01020101000100ffi64)
+}
+
+fn main() -> i32 with buffer, process {
+  let b = buf_private(16392i64);
+  if buf_closed(b) || buf_size(b) != 16392i64 || !fill(b) { return 1; }
+  if buf_read_i64(b, 1i64) != 0x01020101000100ffi64 { return 2; }
+  if buf_count_byte(b, 1i64, 8i64, 1) != 4i64 || buf_read_byte(b, 1i64) != 255 { return 3; }
+  if buf_count_byte(b, 9i64, 16383i64, 0) != 16383i64 { return 4; }
+  if buf_find_byte(b, 0i64, 9i64, 2) != 7i64 { return 5; }
+  if buf_write_byte(b, -1i64, 1) || buf_write_byte(b, 16392i64, 1) { return 6; }
+  if buf_write_i64(b, 16385i64, 0i64) || buf_read_byte(b, -1i64) != -1 { return 7; }
+  if buf_range(b, 0x7fffffffffffffffi64, 4i64) || buf_range(b, 4i64, -1i64) { return 8; }
+  if buf_write_str_range(b, 9i64, "abc", 1, 3) || buf_write_str(b, 16391i64, "abc") { return 9; }
+  if buf_write_str_range(b, 9i64, "abc", 2147483647, 2) { return 10; }
+  if buf_write_str_range(b, 9i64, "abc", -1, 2) { return 11; }
+  if !buf_write_i64(b, 11i64, 4i64) || !buf_write_str_range(b, 15i64, "xa\0bzy", 1, 4) { return 12; }
+  let snap = buf_string(b, 11i64);
+  if !buf_write_byte(b, 15i64, 0) || snap != "a\0bz" { return 13; }
+  if !buf_write_i64(b, 16384i64, 2147483647i64) || buf_string(b, 16384i64) != "" { return 14; }
+  if buf_string(b, 16391i64) != "" || buf_atomic_add_at(b, 11i64, 1i64) != -1i64 { return 15; }
+  let alias = b;
+  if buf_close(b) != 0i64 || !buf_closed(alias) || buf_close(alias) != -9i64 { return 16; }
+  if fill(alias) || buf_read_byte(b, 1i64) != -1 || buf_count_byte(b, 0i64, 64i64, 0) != 0i64 { return 17; }
+  if snap != "a\0bz" || !buf_closed(buf_private(-1i64)) { return 18; }
+  let queue = buf_shared(8i64);
+  if buf_atomic_add_at(queue, 0i64, 4i64) != 0i64 || buf_read_i64(queue, 0i64) != 4i64 { return 19; }
+  if buf_close(queue) != 0i64 { return 20; }
+  if buf_text_word("a12345678", 1i64) != 0x3837363534333231i64 { return 21; }
+  if buf_text_word("a12345678", 2i64) != 0i64 || buf_text_word("12345678", -1i64) != 0i64 { return 22; }
+  let tiny = buf_private(7i64);
+  if buf_write_i64(tiny, 0i64, 4i64) || buf_read_i64(tiny, 0i64) != 0i64 { return 23; }
+  if buf_find_byte(tiny, 0i64, 7i64, 256) != -1i64 || buf_count_byte(tiny, 0i64, 7i64, 256) != 0i64 { return 24; }
+  if !buf_range(tiny, 7i64, 0i64) || buf_range(tiny, 7i64, 1i64) || buf_close(tiny) != 0i64 { return 25; }
+  if buf_range(tiny, 0i64, 0i64) || buf_write_str(tiny, 0i64, "") { return 26; }
+  0
+}

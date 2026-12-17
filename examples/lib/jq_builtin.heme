@@ -1,7 +1,7 @@
 import "jq_array";
 import "jq_scalar";
 
-fn jq_walk(c: JCtx, v: Json, filter: i32, depth: i32) -> Json {
+fn jq_walk(c: &mut JCtx, v: Json, filter: i32, depth: i32) -> Json {
   if depth > 256 { return jq_error(c, "walk nesting limit exceeded"); }
   let xs = json_items(v);
   let mut value = v;
@@ -18,7 +18,7 @@ fn jq_walk(c: JCtx, v: Json, filter: i32, depth: i32) -> Json {
   jq_first(jq_eval(c, filter, value))
 }
 
-fn jq_recurse(c: JCtx, v: Json, filter: i32, path: Json, list: JsonList, depth: i32) -> JsonList {
+fn jq_recurse(c: &mut JCtx, v: Json, filter: i32, path: Json, list: JsonList, depth: i32) -> JsonList {
   if depth > 256 { jq_error(c, "recursion limit exceeded"); return list; }
   let mut out = list;
   let paths = json_kind(path) == 5;
@@ -46,7 +46,7 @@ fn jq_recurse(c: JCtx, v: Json, filter: i32, path: Json, list: JsonList, depth: 
   out
 }
 
-fn jq_quantify(c: JCtx, node: JNode, v: Json, all: bool) -> Json {
+fn jq_quantify(c: &mut JCtx, node: JNode, v: Json, all: bool) -> Json {
   if node.y == 0 && json_kind(v) < 5 { return jq_error(c, "expected an array or object"); }
   let xs = if node.y == 0 { json_items(v) } else { jq_eval(c, node.x, v) };
   let filter = if node.y == 0 { node.x } else { node.y };
@@ -63,7 +63,7 @@ fn jq_quantify(c: JCtx, node: JNode, v: Json, all: bool) -> Json {
   json_bool(all)
 }
 
-fn jq_range_call(c: JCtx, n: JNode, v: Json, limit: i32) -> [Json] {
+fn jq_range_call(c: &mut JCtx, n: JNode, v: Json, limit: i32) -> [Json] {
   let from = if n.y == 0 { json_one(jq_integer(0)) } else { jq_eval(c, n.x, v) };
   let to = jq_eval(c, if n.y == 0 { n.x } else { n.y }, v);
   let steps = if n.z == 0 { json_one(jq_integer(1)) } else { jq_eval(c, n.z, v) };
@@ -74,7 +74,8 @@ fn jq_range_call(c: JCtx, n: JNode, v: Json, limit: i32) -> [Json] {
     while j < len(to) && out.size < limit {
       let mut k = 0;
       while k < len(steps) && out.size < limit {
-        out = json_extend(out, jq_range(c, from[i], to[j], steps[k], limit - out.size));
+        let step = jq_range(c, from[i], to[j], steps[k], limit - out.size);
+        out = json_extend(out, step);
         k += 1;
       }
       j += 1;
@@ -84,7 +85,7 @@ fn jq_range_call(c: JCtx, n: JNode, v: Json, limit: i32) -> [Json] {
   json_finish(out)
 }
 
-fn jq_take_n(c: JCtx, id: i32, v: Json, count: i32) -> [Json] {
+fn jq_take_n(c: &mut JCtx, id: i32, v: Json, count: i32) -> [Json] {
   if count <= 0 { return json_empty(); }
   let node = c.nodes[id];
   if node.op == "call" && node.text == "range" { return jq_range_call(c, node, v, count); }
@@ -98,7 +99,7 @@ fn jq_take_n(c: JCtx, id: i32, v: Json, count: i32) -> [Json] {
   if count >= len(xs) { xs } else { json_part(xs, 0, count) }
 }
 
-fn jq_builtin(c: JCtx, n: JNode, v: Json) -> [Json] {
+fn jq_builtin(c: &mut JCtx, n: JNode, v: Json) -> [Json] {
   let name = n.text;
   let k = json_kind(v);
   if name == "empty" { return json_empty(); }

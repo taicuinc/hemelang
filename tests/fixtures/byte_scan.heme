@@ -1,0 +1,25 @@
+import "../../examples/lib/byte_scan";
+
+fn main() -> i32 {
+  # Every decimal quartet including leading zeroes. Set the upper bits to
+  # a non-ASCII pattern to exercise the low-half mask on signed words.
+  for i in 0..10000 {
+    let word = 0x80ff807f30303030i64 + i64(i / 1000) +
+               (i64((i / 100) % 10) << 8i64) + (i64((i / 10) % 10) << 16i64) +
+               (i64(i % 10) << 24i64);
+    if scan_four_digits(word) != i64(i) { return 1; }
+  }
+  for lane in 0..8 {
+    let shift = i64(lane * 8);
+    for ch in 0..256 {
+      let word = scan_ones() ^ (i64(ch ^ 1) << shift);
+      if (scan_zero_bytes(word) != 0i64) != (ch == 0) { return 2; }
+      if ch == 0 && scan_first(scan_zero_bytes(word)) != i64(lane) { return 4; }
+      if lane < 4 && (ch < 48 || ch > 57) {
+        let bad = 0x30303030i64 ^ (i64(ch ^ 48) << shift);
+        if scan_four_digits(bad) != -1i64 { return 3; }
+      }
+    }
+  }
+  0
+}

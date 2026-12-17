@@ -4,8 +4,9 @@ pub type TextBuilder = { chunks: [mut str], count: [mut i32] };
 
 fn text_builder() -> TextBuilder { { chunks: array(32, ""), count: array(1, 0) } }
 
-fn text_append(b: TextBuilder, piece: str) -> TextBuilder {
-  if len(piece) == 0 { return b; }
+# Borrow the builder for one append. The caller keeps ownership.
+fn text_push(b: &mut TextBuilder, piece: str) -> unit {
+  if len(piece) == 0 { return; }
   let mut n = b.count[0];
   let mut i = 0;
   let mut part = piece;
@@ -16,7 +17,12 @@ fn text_append(b: TextBuilder, piece: str) -> TextBuilder {
   }
   b.chunks[i] = part;
   b.count[0] = b.count[0] + 1;
-  b
+}
+
+fn text_append(b: TextBuilder, piece: str) -> TextBuilder {
+  let mut out = b;
+  text_push(&mut out, piece);
+  out
 }
 
 # Compatibility for programs that mutate a shared builder. Strict code
@@ -47,6 +53,13 @@ fn text_repeat(piece: str, count: i32) -> str {
     if n > 0 { chunk = concat(chunk, chunk); }
   }
   result
+}
+
+# Count occurrences of a byte in the entire string, including embedded zeros.
+# A byte outside 0..255 gives zero. Use str_count_byte(text, byte, start, end)
+# to count within a half-open range without allocating a substring.
+fn text_count_byte(text: str, byte: i32) -> i32 {
+  str_count_byte(text, byte, 0, len(text))
 }
 
 fn text_lower(ch: i32) -> i32 {

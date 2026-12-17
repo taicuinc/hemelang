@@ -27,6 +27,7 @@ TRIPLE = "wasm32-unknown-unknown"
 WASM = PLAYGROUND / TRIPLE / "release" / "heme_playground.wasm"
 HEME = TARGET / "release" / "heme"
 TOOLS = ["hjq", "hawk", "hgrep", "hfd", "hdu", "hwc", "hcat"]
+EFFECTS = dict(row.split() for row in (ROOT / "scripts/cli-effects.txt").read_text().splitlines())
 EXAMPLES = {
     "Hello": HERE / "examples" / "hello.heme",
     "Effects": HERE / "examples" / "effects.heme",
@@ -66,7 +67,7 @@ def tool_sources():
     for tool in TOOLS:
         entry = f"examples/{tool}.heme"
         checked = subprocess.check_output(
-            [HEME, "check", entry, "--json", "--symbols"], cwd=ROOT
+            [HEME, "check", entry, "--json", "--symbols", "--strict", "--allow", EFFECTS[tool]], cwd=ROOT
         )
         by_file = {}
         for symbol in json.loads(checked)["symbols"]:
@@ -104,7 +105,8 @@ def compile_tools(js, catalogue):
         for name in TOOLS:
             write(wrapper, f'import "{name}";\n' + read(HERE / "host.heme"))
             module = root / (name + ".wasm")
-            subprocess.run([HEME, "compile", wrapper, "-o", module], cwd=root, check=True)
+            subprocess.run([HEME, "compile", wrapper, "-o", module, "--strict",
+                            "--allow", EFFECTS[name]], cwd=root, check=True)
             write(js / (name + ".js"), f'window.HEME.tools.{name}="{encode(module)}";\n')
 
 
@@ -116,7 +118,7 @@ def add_to_zip(archive, name, data, executable=False):
 
 def build_source_bundle(assets, catalogue):
     files = set(catalogue["files"]) | {"examples/start.heme", "examples/fib.heme",
-                                       "scripts/install_cli_tools.sh"}
+                                       "scripts/install_cli_tools.sh", "scripts/cli-effects.txt"}
     with ZipFile(assets / "heme-tools.zip", "w") as bundle:
         for name in sorted(files):
             add_to_zip(bundle, "heme-tools/" + name, (ROOT / name).read_bytes(),

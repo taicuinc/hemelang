@@ -15,6 +15,28 @@ define internal i1 @heme_rt_valid_scan(i64 %start, i64 %size, i32 %byte) {
   ret i1 %valid
 }
 
+; Check both endpoints against the string header before forming a payload
+; address. The shared scanner rejects bytes outside 0..255.
+define internal i32 @heme_rt_str_count_byte(i8* %text, i32 %byte, i32 %start, i32 %end) {
+entry:
+  %header = bitcast i8* %text to i32*
+  %len = load i32, i32* %header, align 1
+  %ordered = icmp ult i32 %start, %end
+  %inside = icmp ule i32 %end, %len
+  %valid = and i1 %ordered, %inside
+  br i1 %valid, label %scan, label %empty
+scan:
+  %base = getelementptr i8, i8* %text, i64 4
+  %size = sub nuw i32 %end, %start
+  %off = zext i32 %start to i64
+  %n = zext i32 %size to i64
+  %count = call i64 @heme_rt_sys_ptr_count_byte(i8* %base, i64 %off, i64 %n, i32 %byte)
+  %result = trunc i64 %count to i32
+  ret i32 %result
+empty:
+  ret i32 0
+}
+
 define internal i64 @heme_rt_sys_ptr_count_byte(i8* %address, i64 %start, i64 %size, i32 %byte) {
 entry:
   %valid = call i1 @heme_rt_valid_scan(i64 %start, i64 %size, i32 %byte)

@@ -3,70 +3,70 @@ import "cli";
 # Bounded streaming window. Only incomplete records remain between
 # refills. State holds fd, start, end, EOF, errno. The leading four
 # bytes before the live window are available for a Heme string header.
-pub type CliStream = { data: ptr, state: [mut i32], capacity: i32 };
+pub type CliStream = { data: ByteBuffer, state: [mut i32], capacity: i32 };
 
-fn cli_stream(capacity: i32) -> CliStream with memory {
-  { capacity: capacity, data: sys_mmap_private(i64(capacity) + 8i64), state: array(5, 0) }
+fn cli_stream(capacity: i32) -> CliStream with buffer {
+  { capacity: capacity, data: buf_private(i64(capacity) + 8i64), state: array(5, 0) }
 }
 
-fn cli_reset(input: CliStream, fd: i32) -> unit with memory {
-  let mut s = input.state;
-  s[0] = fd;
-  s[1] = 0;
-  s[2] = 0;
-  s[3] = 0;
-  s[4] = if sys_ptr_is_null(input.data) { 12 } else { 0 };
+fn cli_reset(input: &mut CliStream, fd: i32) -> unit with buffer {
+  input.state[0] = fd;
+  input.state[1] = 0;
+  input.state[2] = 0;
+  input.state[3] = 0;
+  input.state[4] = if buf_closed(input.data) { 12 } else { 0 };
 }
 
-fn cli_release(input: CliStream) -> unit with memory {
-  if !sys_ptr_is_null(input.data) { sys_munmap(input.data, i64(input.capacity) + 8i64); }
+fn cli_release(input: &CliStream) -> unit with buffer {
+  if !buf_closed(input.data) { buf_close(input.data); }
 }
 
-fn cli_header(data: ptr, pos: i64, n: i32) -> unit with memory {
-  sys_ptr_write_byte(data, pos, n & 255);
-  sys_ptr_write_byte(data, pos + 1i64, (n >>> 8) & 255);
-  sys_ptr_write_byte(data, pos + 2i64, (n >>> 16) & 255);
-  sys_ptr_write_byte(data, pos + 3i64, (n >>> 24) & 255);
+fn cli_header(data: ByteBuffer, pos: i64, n: i32) -> unit with buffer {
+  buf_write_byte(data, pos, n & 255);
+  buf_write_byte(data, pos + 1i64, (n >>> 8) & 255);
+  buf_write_byte(data, pos + 2i64, (n >>> 16) & 255);
+  buf_write_byte(data, pos + 3i64, (n >>> 24) & 255);
 }
 
-# Borrowed until the next consume or refill. Copy retained values.
-fn cli_window(input: CliStream) -> str with memory {
-  let s = input.state;
-  if s[1] == s[2] { return ""; }
-  let off = i64(s[1]);
-  cli_header(input.data, off, s[2] - s[1]);
-  sys_memory_str(input.data, off)
+# Return an immutable snapshot of exactly the requested live bytes. The
+# mapping can be consumed, refilled or released without invalidating it.
+fn cli_prefix(input: &CliStream, count: i32) -> str with buffer {
+  if count <= 0 || count > input.state[2] - input.state[1] { return ""; }
+  let off = i64(input.state[1]);
+  cli_header(input.data, off, count);
+  buf_string(input.data, off)
 }
 
-fn cli_consume(input: CliStream, count: i32) -> unit {
-  let mut s = input.state;
-  s[1] = s[1] + count;
+fn cli_window(input: &CliStream) -> str with buffer {
+  cli_prefix(input, input.state[2] - input.state[1])
 }
 
-fn cli_fill(input: CliStream) -> bool with fs, memory {
-  let mut s = input.state;
-  if s[3] != 0 || s[4] != 0 { return false; }
-  if s[1] == s[2] { s[1] = 0; s[2] = 0; }
-  if s[1] != 0 && input.capacity - s[2] < 65536 {
-    let tail = cli_window(input);
-    let copy = substring(tail, 0, len(tail));
-    sys_ptr_write_str(input.data, 4i64, copy);
-    s[1] = 0;
-    s[2] = len(copy);
+fn cli_consume(input: &mut CliStream, count: i32) -> unit {
+  input.state[1] = input.state[1] + count;
+}
+
+fn cli_fill(input: &mut CliStream) -> bool with fs, buffer {
+  if input.state[3] != 0 || input.state[4] != 0 { return false; }
+  if input.state[1] == input.state[2] { input.state[1] = 0; input.state[2] = 0; }
+  if input.state[1] != 0 && input.capacity - input.state[2] < 65536 {
+    let copy = cli_window(input);
+    buf_write_str(input.data, 4i64, copy);
+    input.state[1] = 0;
+    input.state[2] = len(copy);
   }
-  let room = input.capacity - s[2];
-  if room == 0 { s[4] = 75; return false; }
+  let room = input.capacity - input.state[2];
+  if room == 0 { input.state[4] = 75; return false; }
   while true {
     let bytes = if room < 65536 { room } else { 65536 };
-    let got = sys_read_ptr(s[0], input.data, 4i64 + i64(s[2]), i64(bytes));
+    let got = buf_read(input.state[0], input.data, 4i64 + i64(input.state[2]), i64(bytes));
     if sys_is_err(got) {
       if sys_errno(got) == 4 { continue; }
-      s[4] = sys_errno(got);
+      input.state[4] = sys_errno(got);
       return false;
     }
-    if got == 0i64 { s[3] = 1; return false; }
-    s[2] = s[2] + i32(got);
-    sys_ptr_write_byte(input.data, 4i64 + i64(s[2]), 0);
+    if got == 0i64 { input.state[3] = 1; return false; }
+    input.state[2] = input.state[2] + i32(got);
+    buf_write_byte(input.data, 4i64 + i64(input.state[2]), 0);
     return true;
   }
   false
@@ -74,13 +74,14 @@ fn cli_fill(input: CliStream) -> bool with fs, memory {
 
 # Locate one record with a literal single-byte separator. Return its
 # length, including zero for a blank record. -1 means EOF or read error.
-fn cli_record(input: CliStream, sep: i32) -> i32 with fs, memory {
+fn cli_record(input: &mut CliStream, sep: i32) -> i32 with fs, buffer {
   let mut start = 0;
   while input.state[4] == 0 {
-    let data = cli_window(input);
-    let end = str_find_byte(data, sep, start);
-    if end >= 0 { return end; }
-    start = len(data);
+    let base = 4i64 + i64(input.state[1]);
+    let limit = input.state[2] - input.state[1];
+    let end = buf_find_byte(input.data, base + i64(start), i64(limit - start), sep);
+    if end >= 0i64 { return i32(end - base); }
+    start = limit;
     if !cli_fill(input) {
       if input.state[4] == 0 && start != 0 { return start; }
       break;

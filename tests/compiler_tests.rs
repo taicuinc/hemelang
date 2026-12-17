@@ -7944,12 +7944,12 @@ fn all_seven_tools_compile_to_both_wasm_widths_without_search_imports() {
                 match payload.unwrap() {
                     wasmparser::Payload::ImportSection(section) => {
                         for import in section.into_imports() {
-                            assert!(!matches!(import.unwrap().name, "str_find" | "str_find_byte"));
+                            assert!(!matches!(import.unwrap().name, "str_find" | "str_find_byte" | "str_count_byte"));
                         }
                     }
                     wasmparser::Payload::ExportSection(section) => {
                         for export in section {
-                            assert!(!matches!(export.unwrap().name, "str_find" | "str_find_byte"));
+                            assert!(!matches!(export.unwrap().name, "str_find" | "str_find_byte" | "str_count_byte"));
                         }
                     }
                     _ => {}

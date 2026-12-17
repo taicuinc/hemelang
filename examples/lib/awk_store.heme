@@ -9,9 +9,9 @@ pub type AwVal = { kind: i32, num: f64, text: str };
 # in the process's private mapping. A scalar slot is kind, numeric bits,
 # string offset, and array head (each 8 bytes). Array nodes also contain
 # a key offset, owner, next bucket link and previous array link.
-pub type AwHeap = { data: ptr, free: [mut i32], refs: [mut i32], buckets: [mut i32], fields: i32 };
-pub type AwIo = { input: CliStream, out: ptr, other: [CliStream], files: [mut i32] };
-pub type AwRun = { plan: AwPlan, heap: AwHeap, io: AwIo, state: [mut i32], ranges: [mut i32] };
+pub type AwHeap = { data: ByteBuffer, free: [mut i32], refs: [mut i32], buckets: [mut i32], fields: i32 };
+pub type AwIo = { input: CliStream, out: ByteBuffer, other: [mut CliStream], files: [mut i32] };
+pub type AwRun = { plan: AwPlan, heap: AwHeap, io: AwIo, state: [mut i32], ranges: [mut i32], work: [mut i32] };
 
 fn aw_empty() -> AwVal { { kind: 0, num: 0.0, text: "" } }
 fn aw_num(x: f64) -> AwVal { { kind: 1, num: x, text: "" } }
@@ -45,14 +45,14 @@ fn aw_abort(message: str) -> unit with fs, process {
   sys_exit(2);
 }
 
-fn aw_die(r: AwRun, message: str) -> unit with fs, memory, process {
+fn aw_die(r: &mut AwRun, message: str) -> unit with fs, buffer, process {
   cli_flush(r.io.out);
   aw_abort(message);
 }
 
-fn aw_heap(symbols: i32) -> AwHeap with fs, memory, process {
-  let data = sys_mmap_private(536870912i64);
-  if sys_ptr_is_null(data) { aw_abort("unable to reserve variable storage"); }
+fn aw_heap(symbols: i32) -> AwHeap with fs, buffer, process {
+  let data = buf_private(536870912i64);
+  if buf_closed(data) { aw_abort("unable to reserve variable storage"); }
   let mut refs = array(symbols + 64, 0);
   let mut i = 1;
   while i < len(refs) { refs[i] = i * 32; i += 1; }
@@ -64,86 +64,82 @@ fn aw_heap(symbols: i32) -> AwHeap with fs, memory, process {
   { buckets: array(65536, 0), data: data, fields: base, free: free, refs: refs }
 }
 
-fn aw_read(h: AwHeap, pos: i32) -> i32 with memory {
-  i32(sys_ptr_read_i64(h.data, i64(pos)))
+fn aw_read(h: &AwHeap, pos: i32) -> i32 with buffer {
+  i32(buf_read_i64(h.data, i64(pos)))
 }
 
-fn aw_write(h: AwHeap, pos: i32, value: i32) -> unit with memory {
-  sys_ptr_write_i64(h.data, i64(pos), i64(value));
+fn aw_write(h: &AwHeap, pos: i32, value: i32) -> unit with buffer {
+  buf_write_i64(h.data, i64(pos), i64(value));
 }
 
-fn aw_alloc(h: AwHeap, bytes: i32) -> i32 with fs, memory, process {
+fn aw_alloc(h: &mut AwHeap, bytes: i32) -> i32 with fs, buffer, process {
   if bytes < 0 || bytes > 268435448 { aw_abort("value exceeds storage limit"); }
-  let mut free = h.free;
+
   let mut cls = 4;
   while (1 << cls) < bytes + 8 { cls += 1; }
-  let mut off = free[cls];
-  if off != 0 { free[cls] = aw_read(h, off); }
+  let mut off = h.free[cls];
+  if off != 0 { h.free[cls] = aw_read(h, off); }
   else {
-    let pos = free[0];
+    let pos = h.free[0];
     let end = pos + (1 << cls);
     if end > 536870912 { aw_abort("variable storage exhausted"); }
-    free[0] = end;
+    h.free[0] = end;
     aw_write(h, pos, cls);
     off = pos + 8;
   }
   off
 }
 
-fn aw_free(h: AwHeap, off: i32) -> unit with memory {
+fn aw_free(h: &mut AwHeap, off: i32) -> unit with buffer {
   if off == 0 { return; }
-  let mut free = h.free;
+
   let cls = aw_read(h, off - 8);
-  aw_write(h, off, free[cls]);
-  free[cls] = off;
+  aw_write(h, off, h.free[cls]);
+  h.free[cls] = off;
 }
 
-fn aw_save_str(h: AwHeap, s: str) -> i32 with fs, memory, process {
+fn aw_save_str(h: &mut AwHeap, s: str) -> i32 with fs, buffer, process {
   if len(s) == 0 { return 0; }
   let pos = aw_alloc(h, len(s) + 4);
   aw_write(h, pos, len(s));
-  sys_ptr_write_str(h.data, i64(pos + 4), s);
+  buf_write_str(h.data, i64(pos + 4), s);
   pos
 }
 
-fn aw_view(h: AwHeap, off: i32) -> str with memory {
-  if off == 0 { "" } else { sys_memory_str(h.data, i64(off)) }
+fn aw_copy(h: &AwHeap, off: i32) -> str with buffer {
+  if off == 0 { "" } else { buf_string(h.data, i64(off)) }
 }
 
-fn aw_copy(h: AwHeap, off: i32) -> str with memory {
-  let s = aw_view(h, off);
-  if len(s) == 0 { "" } else { substring(s, 0, len(s)) }
-}
-
-fn aw_init_slot(h: AwHeap, slot: i32) -> unit with memory {
+fn aw_init_slot(h: &AwHeap, slot: i32) -> unit with buffer {
   aw_write(h, slot, 0);
   aw_write(h, slot + 8, 0);
   aw_write(h, slot + 16, 0);
   aw_write(h, slot + 24, 0);
 }
 
-fn aw_put(h: AwHeap, slot: i32, v: AwVal) -> unit with fs, memory, process {
+fn aw_put(h: &mut AwHeap, slot: i32, v: AwVal) -> unit with fs, buffer, process {
   let old = aw_read(h, slot + 16);
   let saved = aw_save_str(h, v.text);
   aw_write(h, slot, v.kind);
-  sys_ptr_write_i64(h.data, i64(slot + 8), f64_bits(v.num));
+  buf_write_i64(h.data, i64(slot + 8), f64_bits(v.num));
   aw_write(h, slot + 16, saved);
   aw_free(h, old);
 }
 
-fn aw_load(h: AwHeap, slot: i32) -> AwVal with memory {
+fn aw_load(h: &AwHeap, slot: i32) -> AwVal with buffer {
   if slot == 0 { return aw_empty(); }
   let k = aw_read(h, slot);
-  let num = f64_from_bits(sys_ptr_read_i64(h.data, i64(slot + 8)));
+  let num = f64_from_bits(buf_read_i64(h.data, i64(slot + 8)));
   let s = if k >= 2 { aw_copy(h, aw_read(h, slot + 16)) } else { "" };
   { kind: k, num: num, text: s }
 }
 
-fn aw_set(r: AwRun, id: i32, v: AwVal) -> unit with fs, memory, process {
-  aw_put(r.heap, r.heap.refs[id], v);
+fn aw_set(r: &mut AwRun, id: i32, v: AwVal) -> unit with fs, buffer, process {
+  let slot = r.heap.refs[id];
+  aw_put(&mut r.heap, slot, v);
 }
-fn aw_get(r: AwRun, id: i32) -> AwVal with memory { aw_load(r.heap, r.heap.refs[id]) }
-fn aw_n(r: AwRun, id: i32) -> f64 with memory { aw_as_num(aw_get(r, id)) }
+fn aw_get(r: &mut AwRun, id: i32) -> AwVal with buffer { aw_load(&r.heap, r.heap.refs[id]) }
+fn aw_n(r: &mut AwRun, id: i32) -> f64 with buffer { aw_as_num(aw_get(r, id)) }
 
 fn aw_hash(owner: i32, key: str) -> i32 {
   let mut hash = owner;
@@ -152,12 +148,11 @@ fn aw_hash(owner: i32, key: str) -> i32 {
   (hash ^ (hash >>> 16)) & 65535
 }
 
-fn aw_element(h: AwHeap, owner: i32, key: str, create: bool) -> i32 with fs, memory, process {
-  let mut buckets = h.buckets;
+fn aw_element(h: &mut AwHeap, owner: i32, key: str, create: bool) -> i32 with fs, buffer, process {
   let index = aw_hash(owner, key);
-  let mut pos = buckets[index];
+  let mut pos = h.buckets[index];
   while pos != 0 {
-    if aw_read(h, pos + 40) == owner && aw_view(h, aw_read(h, pos + 32)) == key { return pos; }
+    if aw_read(h, pos + 40) == owner && aw_copy(h, aw_read(h, pos + 32)) == key { return pos; }
     pos = aw_read(h, pos + 48);
   }
   if !create { return 0; }
@@ -167,25 +162,25 @@ fn aw_element(h: AwHeap, owner: i32, key: str, create: bool) -> i32 with fs, mem
   aw_write(h, pos + 24, head);
   aw_write(h, pos + 32, aw_save_str(h, key));
   aw_write(h, pos + 40, owner);
-  aw_write(h, pos + 48, buckets[index]);
+  aw_write(h, pos + 48, h.buckets[index]);
   aw_write(h, pos + 56, 0);
   if head != 0 { aw_write(h, head + 56, pos); }
   aw_write(h, owner + 24, pos);
-  buckets[index] = pos;
+  h.buckets[index] = pos;
   pos
 }
 
-fn aw_delete(h: AwHeap, pos: i32) -> unit with memory {
+fn aw_delete(h: &mut AwHeap, pos: i32) -> unit with buffer {
   if pos == 0 { return; }
   let key = aw_read(h, pos + 32);
   let owner = aw_read(h, pos + 40);
-  let index = aw_hash(owner, aw_view(h, key));
-  let mut buckets = h.buckets;
-  let mut cur = buckets[index];
+  let index = aw_hash(owner, aw_copy(h, key));
+
+  let mut cur = h.buckets[index];
   let mut prev = 0;
   while cur != pos { prev = cur; cur = aw_read(h, cur + 48); }
   let next = aw_read(h, pos + 48);
-  if prev == 0 { buckets[index] = next; } else { aw_write(h, prev + 48, next); }
+  if prev == 0 { h.buckets[index] = next; } else { aw_write(h, prev + 48, next); }
   let before = aw_read(h, pos + 56);
   let after = aw_read(h, pos + 24);
   if before == 0 { aw_write(h, owner + 24, after); }
@@ -196,7 +191,7 @@ fn aw_delete(h: AwHeap, pos: i32) -> unit with memory {
   aw_free(h, pos);
 }
 
-fn aw_clear(h: AwHeap, owner: i32) -> unit with memory {
+fn aw_clear(h: &mut AwHeap, owner: i32) -> unit with buffer {
   let mut cur = aw_read(h, owner + 24);
   while cur != 0 {
     let next = aw_read(h, cur + 24);
@@ -205,7 +200,7 @@ fn aw_clear(h: AwHeap, owner: i32) -> unit with memory {
   }
 }
 
-fn aw_count(h: AwHeap, owner: i32) -> i32 with memory {
+fn aw_count(h: &AwHeap, owner: i32) -> i32 with buffer {
   let mut n = 0;
   let mut cur = aw_read(h, owner + 24);
   while cur != 0 { n += 1; cur = aw_read(h, cur + 24); }

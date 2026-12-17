@@ -6,6 +6,8 @@ use std::fmt;
 // The browser compiler also includes this module from its own crate root.
 #[path = "compiler/affine.rs"]
 pub(crate) mod affine;
+#[path = "compiler/buffers.rs"]
+pub mod buffers;
 #[path = "compiler/diagnostics.rs"]
 pub mod diagnostics;
 #[path = "compiler/ownership.rs"]
@@ -16,7 +18,7 @@ pub mod sources;
 pub(crate) mod tasks;
 
 pub const EFFECTS: &[&str] = &[
-    "args", "clock", "console", "env", "entropy", "ffi", "fs", "memory", "pipe", "process",
+    "args", "buffer", "clock", "console", "env", "entropy", "ffi", "fs", "memory", "pipe", "process",
 ];
 
 #[derive(Debug, Clone)]
@@ -757,7 +759,7 @@ impl<'a> Parser<'a> {
             }
             self.take(None)?;
             let name = self.take(Some("ident"))?;
-            if self.aliases.contains_key(&name.value)
+            if name.value == buffers::TYPE || self.aliases.contains_key(&name.value)
                 || imported_enums.contains(&name.value)
                 || !matches!(
                     Type::parse(&name.value, name.line, name.col)?,
@@ -1670,7 +1672,7 @@ fn validate_type_names(
                 validate_type_names(item, known, false)?;
             }
         }
-        Type::Enum(name) if !known(name) => {
+        Type::Enum(name) if name != buffers::TYPE && !known(name) => {
             return err(format!("type error: unknown enum type {name}"));
         }
         _ => {}
@@ -1765,8 +1767,9 @@ pub fn numeric_result(name: &str) -> Option<Type> {
 }
 
 pub fn is_intrinsic_function_name(name: &str) -> bool {
-    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "str_find_byte" | "str_find" | "tuple" | "sys_is_err" | "sys_errno")
+    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "str_find_byte" | "str_count_byte" | "str_find" | "tuple" | "sys_is_err" | "sys_errno")
         || numeric_result(name).is_some()
+        || buffers::intrinsic(name)
         || all_host_import_specs().iter().any(|spec| spec.name == name)
 }
 
@@ -1818,8 +1821,21 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn new_tracked(module: &'a ModuleAst, index: &mut Option<usize>) -> Result<Self> {
+        Self::new_inner(module, index, false)
+    }
+
+    fn new_inner(module: &'a ModuleAst, index: &mut Option<usize>, buffer_runtime: bool) -> Result<Self> {
         let mut functions = HashMap::new();
         insert_host_import_signatures(&mut functions);
+        if !buffer_runtime {
+            buffers::register(&mut functions);
+            buffers::check_names(module)?;
+        }
+        functions.insert("str_count_byte".to_string(), Signature {
+            params: vec![Type::Str, Type::I32, Type::I32, Type::I32],
+            result: Type::I32,
+            effects: vec![],
+        });
         functions.insert("sys_is_err".to_string(), Signature {
             params: vec![Type::I64],
             result: Type::Bool,
@@ -1832,6 +1848,9 @@ impl<'a> TypeChecker<'a> {
         });
         let mut enums = HashMap::new();
         for declaration in &module.enums {
+            if !buffer_runtime && declaration.name == buffers::TYPE {
+                return err("type error: ByteBuffer is an opaque runtime type");
+            }
             if declaration.variants.is_empty() {
                 return err(format!("type error: enum {} has no variants", declaration.name));
             }
@@ -2604,7 +2623,9 @@ impl<'a> TypeChecker<'a> {
                     let Type::Enum(enum_name) = peel_borrow(&scrutinee_type).clone() else {
                         return err(format!("type error in {}: match requires an enum, got {}", f.name, type_name));
                     };
-                    let declaration = self.enums.get(&enum_name).expect("validated enum type").clone();
+                    let Some(declaration) = self.enums.get(&enum_name).cloned() else {
+                        return err(format!("type error in {}: cannot match opaque {enum_name}", f.name));
+                    };
                     let mut seen = HashSet::new();
                     let mut result: Option<Type> = None;
                     for arm in arms {
@@ -2949,6 +2970,11 @@ impl<'a> TypeChecker<'a> {
                 ));
             }
         }
+        // A named loan cannot be rebound, stored in a value, or returned by
+        // a function. Reborrow it when the callee starts, after nested calls
+        // in the other arguments finish. Explicit &mut places (which may
+        // involve an index expression) still borrow at their evaluation site.
+        let mut reborrows = Vec::new();
         for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
             let actual = self.check_expr(arg, env, borrows, f)?;
             if !types_compatible(expected, &actual) {
@@ -2959,6 +2985,10 @@ impl<'a> TypeChecker<'a> {
                 match expected {
                     Type::Borrow { mutable, .. } => {
                         if let Some(place) = self.extract_place(arg, env) {
+                            if matches!(arg, Expr::Var(_)) && matches!(actual, Type::Borrow { .. }) {
+                                reborrows.push(ActiveBorrow { place, mutable: *mutable });
+                                continue;
+                            }
                             if *mutable {
                                 self.check_can_mut_borrow(&place, borrows, f)?;
                             } else {
@@ -2978,6 +3008,17 @@ impl<'a> TypeChecker<'a> {
                     _ => {}
                 }
             }
+        }
+        // All loans passed into the same call must still be disjoint if
+        // any of them is exclusive. This also checks explicit projections.
+        for loan in reborrows {
+            self.check_can_read(&loan.place, borrows, f)?;
+            if loan.mutable {
+                self.check_can_mut_borrow(&loan.place, borrows, f)?;
+            } else {
+                self.check_can_shared_borrow(&loan.place, borrows, f)?;
+            }
+            borrows.last_mut().unwrap().push(loan);
         }
         Ok(sig.result.clone())
     }
@@ -3308,6 +3349,7 @@ fn scoped_functions(module: &ModuleAst, memoized: &HashSet<String>, wasm: bool) 
                         | "print"
                         | "str_find"
                         | "str_find_byte"
+                        | "str_count_byte"
                         | "sys_is_err"
                         | "sys_errno"
                         | "sys_atomic_add"
@@ -4587,7 +4629,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.push(0x6a); // i32.add
         out.extend(Self::local_get(src_temp));
         out.extend(Self::i32_load(0));
-        out.push(0x4a); // i32.gt_s
+        out.push(0x4b); // i32.gt_u, including sums past signed i32::MAX
         out.push(0x72); // i32.or
         out.extend([0x04, 0x40, 0x00, 0x0b]); // if void { unreachable }
 
@@ -4821,7 +4863,7 @@ impl<'a> WasmFunctionCompiler<'a> {
             },
             Expr::Call(name, args) => if name == "tuple" {
                 Type::Tuple(args.iter().map(|arg| self.infer_expr(arg)).collect())
-            } else if matches!(name.as_str(), "len" | "i32" | "str_find_byte" | "str_find") {
+            } else if matches!(name.as_str(), "len" | "i32" | "str_find_byte" | "str_count_byte" | "str_find") {
                 Type::I32
             } else if name == "array" {
                 Type::MutSlice(Box::new(self.infer_expr(&args[1])))
@@ -6116,6 +6158,10 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
 }
 
 pub fn host_imports_used(module: &ModuleAst) -> Vec<HostImportSpec> {
+    linked_host_imports(&buffers::link(module))
+}
+
+fn linked_host_imports(module: &ModuleAst) -> Vec<HostImportSpec> {
     all_host_import_specs()
         .into_iter()
         .filter(|spec| module_uses_function(module, spec.name))
@@ -6132,7 +6178,7 @@ pub(crate) struct WasmMemoryLayout {
 }
 
 pub(crate) fn wasm_memory_layout(module: &ModuleAst, target: WasmTarget) -> WasmMemoryLayout {
-    let strings = collect_string_literals(module);
+    let strings = collect_string_literals(&buffers::link(module));
     let mut next_string_offset = 16u32;
     for value in strings {
         next_string_offset = (next_string_offset + 3) & !3;
@@ -6164,20 +6210,34 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
     if !module.foreigns.is_empty() {
         return err("wasm backend does not yet support foreign function declarations; use the llvm backend");
     }
+    let exported_functions = module.functions.len();
+    let linked = buffers::link(module);
+    let module = linked.as_ref();
     // Search is pure and requires no host capability. Emit a single copy per
     // module using the same pointer width and bounds checks as user code.
     // Keep these functions out of the export section and the public interface.
     let needs_find = module_uses_function(module, "str_find");
-    let helpers = if needs_find || module_uses_function(module, "str_find_byte") {
+    let needs_byte = needs_find || module_uses_function(module, "str_find_byte");
+    let needs_count = module_uses_function(module, "str_count_byte");
+    let helpers = if needs_byte || needs_count {
         let mut runtime = parse(include_str!("runtime/wasm_search.heme"))?;
         typecheck(&runtime)?;
-        runtime.functions.retain(|f| needs_find || f.name == "str_find_byte");
+        runtime.functions.retain_mut(|f| match f.name.as_str() {
+            "str_find" => needs_find,
+            "str_find_byte" => needs_byte,
+            "wasm_count_byte" => {
+                // The public intrinsic name is reserved during type checking.
+                f.name = "str_count_byte".into();
+                needs_count
+            }
+            _ => unreachable!("unexpected private search helper"),
+        });
         runtime.functions
     } else {
         Vec::new()
     };
     let functions = || module.functions.iter().chain(helpers.iter());
-    let import_specs = host_imports_used(module)
+    let import_specs = linked_host_imports(module)
         .into_iter()
         .map(|spec| (
             spec.name,
@@ -6275,7 +6335,7 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
     } else {
         Some((memory_section, global_section))
     };
-    let mut exports = module.functions.iter().enumerate().map(|(index, f)| {
+    let mut exports = module.functions.iter().take(exported_functions).enumerate().map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
         out.extend(uleb((index + imported_functions) as u64));

@@ -116,28 +116,28 @@ fn aw_number_text(n: f64, format: str) -> str {
   aw_render(spec.code, spec.width, spec.prec, spec.flags, n, "")
 }
 
-fn aw_text(r: AwRun, v: AwVal) -> str with memory {
+fn aw_text(r: &mut AwRun, v: AwVal) -> str with buffer {
   if v.kind != 1 { return v.text; }
   aw_number_text(v.num, aw_get(r, 12).text)
 }
 
-fn aw_print_text(r: AwRun, v: AwVal) -> str with memory {
+fn aw_print_text(r: &mut AwRun, v: AwVal) -> str with buffer {
   if v.kind != 1 { return v.text; }
   aw_number_text(v.num, aw_get(r, 13).text)
 }
 
-fn aw_s(r: AwRun, id: i32) -> str with memory { aw_text(r, aw_get(r, id)) }
+fn aw_s(r: &mut AwRun, id: i32) -> str with buffer { aw_text(r, aw_get(r, id)) }
 
-fn aw_sprintf(r: AwRun, fmt: str, values: [AwVal], first: i32) -> str with fs, memory, process {
-  let out = text_builder();
+fn aw_sprintf(r: &mut AwRun, fmt: str, values: [AwVal], first: i32) -> str with fs, buffer, process {
+  let mut out = text_builder();
   let mut arg = first;
   let mut i = 0;
   while i < len(fmt) {
     let pct = str_find_byte(fmt, 37, i);
-    if pct < 0 { text_add(out, substring(fmt, i, len(fmt) - i)); break; }
-    if pct > i { text_add(out, substring(fmt, i, pct - i)); }
+    if pct < 0 { text_push(&mut out, substring(fmt, i, len(fmt) - i)); break; }
+    if pct > i { text_push(&mut out, substring(fmt, i, pct - i)); }
     i = pct + 1;
-    if i < len(fmt) && fmt[i] == 37 { text_add(out, "%"); i += 1; continue; }
+    if i < len(fmt) && fmt[i] == 37 { text_push(&mut out, "%"); i += 1; continue; }
     let spec = aw_format_spec(fmt, i);
     if str_find_byte("diouxXfeEgGFcs", spec.code, 0) < 0 { aw_die(r, "invalid printf conversion"); }
     let mut width = spec.width;
@@ -156,7 +156,7 @@ fn aw_sprintf(r: AwRun, fmt: str, values: [AwVal], first: i32) -> str with fs, m
     if arg >= len(values) { aw_die(r, "missing printf argument"); }
     let v = values[arg];
     let s = if spec.code == 115 || (spec.code == 99 && v.kind == 2) { aw_text(r, v) } else { "" };
-    text_add(out, aw_render(spec.code, width, prec, spec.flags, aw_as_num(v), s));
+    text_push(&mut out, aw_render(spec.code, width, prec, spec.flags, aw_as_num(v), s));
     arg += 1;
     i = spec.end;
   }

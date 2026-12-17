@@ -21,6 +21,27 @@ fn image_crc32(table: [i32], bytes: [i32], lo: i32, hi: i32) -> i32 {
   c ^ -1
 }
 
+# Signature, IHDR and the start of a single stored zlib stream. Both
+# the in-memory and streaming encoders use this exact prefix.
+fn image_png_header(width: i32, height: i32, compressed: i32, table: [i32]) -> [i32] {
+  let mut out = array(43, 0);
+  image_be32(&mut out, 0, 0x89504e47);
+  image_be32(&mut out, 4, 0x0d0a1a0a);
+  image_be32(&mut out, 8, 13);
+  image_be32(&mut out, 12, 0x49484452);
+  image_be32(&mut out, 16, width);
+  image_be32(&mut out, 20, height);
+  out[24] = 8;
+  out[25] = 6;
+  let header_crc = image_crc32(table, out, 12, 29);
+  image_be32(&mut out, 29, header_crc);
+  image_be32(&mut out, 33, compressed);
+  image_be32(&mut out, 37, 0x49444154);
+  out[41] = 0x78;
+  out[42] = 1;
+  out
+}
+
 fn image_png(width: i32, height: i32, pixels: [i32]) -> ImagePng {
   if width < 1 || height < 1 || i64(width) * i64(height) != i64(len(pixels)) {
     return ImagePng::InvalidShape;
@@ -34,20 +55,8 @@ fn image_png(width: i32, height: i32, pixels: [i32]) -> ImagePng {
   if size > 536870909i64 { return ImagePng::TooLarge; }
   let table = crc32_table();
   let mut out = array(i32(size), 0);
-  image_be32(&mut out, 0, 0x89504e47);
-  image_be32(&mut out, 4, 0x0d0a1a0a);
-  image_be32(&mut out, 8, 13);
-  image_be32(&mut out, 12, 0x49484452);
-  image_be32(&mut out, 16, width);
-  image_be32(&mut out, 20, height);
-  out[24] = 8;
-  out[25] = 6;
-  let header_crc = image_crc32(table, out, 12, 29);
-  image_be32(&mut out, 29, header_crc);
-  image_be32(&mut out, 33, i32(compressed));
-  image_be32(&mut out, 37, 0x49444154);
-  out[41] = 0x78;
-  out[42] = 1;
+  let header = image_png_header(width, height, i32(compressed), table);
+  for i in 0..43 { out[i] = header[i]; }
   let mut pos = 43;
   let mut left = i32(raw);
   let mut row = 0;

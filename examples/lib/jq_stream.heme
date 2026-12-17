@@ -6,14 +6,14 @@ pub type JOptions = {
   format: JsonFormat, raw: bool, slurp: bool, null_input: bool, raw_output: bool,
   separator: str, unbuffered: bool, exit_status: bool, jobs: i32
 };
-pub type JRun = { plan: JPlan, options: JOptions, output: ptr, status: [mut i32] };
+pub type JRun = { plan: JPlan, options: JOptions, output: ByteBuffer, status: [mut i32], total: [mut i64] };
 
 fn jq_report(msg: str, code: i32) -> i32 with fs {
   cli_write_stderr(concat("hjq: ", concat(msg, "\n")));
   code
 }
 
-fn jq_emit(run: JRun, v: Json) -> i32 with fs, memory {
+fn jq_emit(run: &mut JRun, v: Json) -> i32 with fs, buffer {
   let opts = run.options;
   let raw = opts.raw_output && json_kind(v) == 4;
   let text = if raw { json_text(v) } else { json_render(v, opts.format, 0) };
@@ -24,14 +24,14 @@ fn jq_emit(run: JRun, v: Json) -> i32 with fs, memory {
      (opts.unbuffered && cli_flush(run.output) != 0) {
     return jq_report("write failed", 2);
   }
-  let mut status = run.status;
-  status[0] = if json_truth(v) { 0 } else { 1 };
+
+  run.status[0] = if json_truth(v) { 0 } else { 1 };
   0
 }
 
-fn jq_process(run: JRun, value: Json) -> i32 with fs, memory {
-  let c = jq_context(run.plan);
-  let values = jq_eval(c, run.plan.root, value);
+fn jq_process(run: &mut JRun, value: Json) -> i32 with fs, buffer {
+  let mut c = jq_context(run.plan);
+  let values = jq_eval(&mut c, run.plan.root, value);
   if c.error[0] != "" {
     cli_flush(run.output);
     return jq_report(c.error[0], 5);
@@ -48,8 +48,7 @@ fn jq_process(run: JRun, value: Json) -> i32 with fs, memory {
 # Locate one complete JSON text, including multiline and adjacent texts.
 # Retain scan state across refills. The parser validates grammar, UTF-8,
 # numeric literals, escapes and matching delimiters within that window.
-fn jq_frame(input: CliStream, skipped: [mut i64]) -> i32 with fs, memory {
-  let mut spaces = skipped;
+fn jq_frame(input: &mut CliStream, spaces: &mut [mut i64]) -> i32 with fs, buffer {
   spaces[0] = 0i64;
   let mut i = 0;
   let mut depth = 0;
@@ -57,14 +56,19 @@ fn jq_frame(input: CliStream, skipped: [mut i64]) -> i32 with fs, memory {
   let mut escaped = false;
   let mut primitive = false;
   while input.state[4] == 0 {
-    let s = cli_window(input);
+    let base = 4i64 + i64(input.state[1]);
+    let size = input.state[2] - input.state[1];
     if i == 0 {
-      let skip = json_skip(s, 0, len(s));
+      let mut skip = 0;
+      while skip < size && json_space(buf_read_byte(input.data, base + i64(skip))) { skip += 1; }
       if skip > 0 { spaces[0] = spaces[0] + i64(skip); cli_consume(input, skip); continue; }
-      if len(s) > 0 { primitive = s[0] != 91 && s[0] != 123 && s[0] != 34; }
+      if size > 0 {
+        let first = buf_read_byte(input.data, base);
+        primitive = first != 91 && first != 123 && first != 34;
+      }
     }
-    while i < len(s) {
-      let ch = s[i];
+    while i < size {
+      let ch = buf_read_byte(input.data, base + i64(i));
       if primitive {
         if i > 0 && (json_space(ch) || ch == 34 || ch == 91 || ch == 123) { return i; }
       } else if quote {
@@ -94,10 +98,11 @@ fn jq_parse_error(name: str, offset: i64, cursor: [i32]) -> i32 with fs {
 
 # A scalar return and immutable plan give each input its own heap scope.
 # No tokens, strings or graph nodes are retained across records.
-fn jq_record(run: JRun, text: str, count: i32, name: str, offset: i64) -> i32 with fs, memory {
-  if run.options.raw { return jq_process(run, Json::Text(substring(text, 0, count))); }
-  let cursor = array(2, 0);
-  let v = json_document(text, cursor, count);
+fn jq_record(run: &mut JRun, input: &CliStream, count: i32, name: str, offset: i64) -> i32 with fs, buffer {
+  let text = cli_prefix(input, count);
+  if run.options.raw { return jq_process(run, Json::Text(text)); }
+  let mut cursor = array(2, 0);
+  let v = json_document(text, &mut cursor, count);
   if cursor[1] != 0 {
     cli_flush(run.output);
     return jq_parse_error(name, offset, cursor);
@@ -107,56 +112,53 @@ fn jq_record(run: JRun, text: str, count: i32, name: str, offset: i64) -> i32 wi
 
 # Keep parsing in a scalar-returning scope so each record's tree and
 # evaluation temporaries can be reclaimed before reading the next one.
-fn jq_count_record(run: JRun, scan: JScanPlan, text: str, count: i32,
-                   name: str, offset: i64) -> i32 with fs, memory {
-  let cursor = array(2, 0);
-  let value = json_document(text, cursor, count);
+fn jq_count_record(run: &mut JRun, scan: JScanPlan, input: &CliStream, count: i32,
+                   name: str, offset: i64) -> i32 with fs, buffer {
+  let text = cli_prefix(input, count);
+  let mut cursor = array(2, 0);
+  let value = json_document(text, &mut cursor, count);
   if cursor[1] != 0 { return jq_parse_error(name, offset, cursor); }
-  let mut total = scan.total;
-  if scan.count_filter == 1 { total[0] = total[0] + 1i64; return 0; }
-  let c = jq_context(run.plan);
-  let values = jq_eval(c, scan.count_filter, value);
+  if scan.count_filter == 1 { run.total[0] = run.total[0] + 1i64; return 0; }
+  let mut c = jq_context(run.plan);
+  let values = jq_eval(&mut c, scan.count_filter, value);
   if c.error[0] != "" { return jq_report(c.error[0], 5); }
-  total[0] = total[0] + i64(len(values));
+  run.total[0] = run.total[0] + i64(len(values));
   0
 }
 
-fn jq_read_stream(run: JRun, scan: JScanPlan, input: CliStream, fd: i32, path: str,
-                  slurped: JsonList, raw: TextBuilder, code: [mut i32], start: i64) -> JsonList with fs, memory {
-  let mut err = code;
+fn jq_read_stream(run: &mut JRun, scan: JScanPlan, input: &mut CliStream, fd: i32, path: str,
+                  slurped: JsonList, raw: &mut TextBuilder, err: &mut [mut i32], start: i64) -> JsonList with fs, buffer {
   let opts = run.options;
   let mut list = slurped;
   if opts.raw && opts.slurp {
     let data = cli_read_fd(fd);
     if data.errno != 0 { cli_report_error("hjq", path, data.errno); err[0] = 2; }
-    else { text_add(raw, data.data); }
+    else { text_push(raw, data.data); }
     return list;
   }
   cli_reset(input, fd);
   let mut offset = start;
   if !opts.raw && start == 0i64 && cli_fill(input) {
-    let head = cli_window(input);
-    if len(head) > 0 && head[0] == 239 {
-      while len(cli_window(input)) < 3 && cli_fill(input) { }
-      let s = cli_window(input);
+    if input.state[2] > 0 && buf_read_byte(input.data, 4i64) == 239 {
+      while input.state[2] < 3 && cli_fill(input) { }
+      let s = cli_prefix(input, 3);
       if len(s) >= 3 && s[1] == 187 && s[2] == 191 { cli_consume(input, 3); offset = 3i64; }
     }
   }
-  let skipped = array(1, 0i64);
+  let mut skipped = array(1, 0i64);
   while err[0] == 0 {
-    let n = if opts.raw { cli_record(input, 10) } else { jq_frame(input, skipped) };
+    let n = if opts.raw { cli_record(input, 10) } else { jq_frame(input, &mut skipped) };
     offset += skipped[0];
     if n < 0 { break; }
-    let s = cli_window(input);
     if scan.count_filter != 0 {
-      err[0] = jq_count_record(run, scan, s, n, path, offset);
+      err[0] = jq_count_record(run, scan, input, n, path, offset);
     } else if opts.slurp {
-      let cursor = array(2, 0);
-      let value = json_document(s, cursor, n);
+      let mut cursor = array(2, 0);
+      let value = json_document(cli_prefix(input, n), &mut cursor, n);
       if cursor[1] != 0 { err[0] = jq_parse_error(path, offset, cursor); break; }
       list = json_push(list, value);
-    } else { err[0] = jq_record(run, s, n, path, offset); }
-    let consumed = if opts.raw && n < len(s) { n + 1 } else { n };
+    } else { err[0] = jq_record(run, input, n, path, offset); }
+    let consumed = if opts.raw && n < input.state[2] - input.state[1] { n + 1 } else { n };
     cli_consume(input, consumed);
     offset += i64(consumed);
   }
@@ -167,7 +169,7 @@ fn jq_read_stream(run: JRun, scan: JScanPlan, input: CliStream, fd: i32, path: s
   list
 }
 
-fn jq_run(run: JRun, files: [str], count: i32) -> i32 with fs, memory, process {
+fn jq_run(run: &mut JRun, files: [str], count: i32) -> i32 with fs, buffer, process {
   let opts = run.options;
   if opts.null_input { return jq_process(run, Json::Null); }
   let count_filter = if opts.slurp && !opts.raw { js_count_filter(run.plan) } else { 0 };
@@ -175,9 +177,9 @@ fn jq_run(run: JRun, files: [str], count: i32) -> i32 with fs, memory, process {
   let projection = !opts.slurp && !opts.raw && !opts.unbuffered && !opts.format.sort &&
                    !opts.format.ascii && (!scan.object || opts.format.indent == "");
   let optimized = (projection || count_filter != 0) && scan.outputs > 0;
-  let input = cli_stream(67108864);
+  let mut input = cli_stream(67108864);
   let mut list = json_list(0);
-  let raw = text_builder();
+  let mut raw = text_builder();
   let mut err = array(1, 0);
   let mut i = 0;
   while i < count && err[0] == 0 {
@@ -186,16 +188,16 @@ fn jq_run(run: JRun, files: [str], count: i32) -> i32 with fs, memory, process {
     let mut start = 0i64;
     if optimized {
       if cli_flush(run.output) != 0 { start = -2i64; }
-      else { start = js_file(scan, i32(fd), opts.jobs, run.status); }
+      else { start = js_file(scan, i32(fd), opts.jobs, &mut run.status, &mut run.total); }
     }
     if start == -2i64 { err[0] = jq_report("file or output error", 2); }
-    else if start >= 0i64 { list = jq_read_stream(run, scan, input, i32(fd), files[i], list, raw, err, start); }
+    else if start >= 0i64 { list = jq_read_stream(run, scan, &mut input, i32(fd), files[i], list, &mut raw, &mut err, start); }
     cli_close_input(i32(fd));
     i += 1;
   }
-  cli_release(input);
+  cli_release(&input);
   if err[0] != 0 { return err[0]; }
-  if count_filter != 0 { return jq_emit(run, json_num(f64(scan.total[0]))); }
+  if count_filter != 0 { return jq_emit(run, json_num(f64(run.total[0]))); }
   if opts.slurp {
     return jq_process(run, if opts.raw { Json::Text(text_finish(raw)) } else { Json::List(json_finish(list)) });
   }

@@ -59,7 +59,11 @@ printf '%s\n' 'import "pkg:numbers"; fn main() -> i32 { twice(21) }' >'hello wor
 "$bin/heme" artifact verify linked --source 'hello world/linked.heme' --locked --allow pure
 rm 'hello world/linked.heme'
 "$bin/heme" pkg remove 'hello world' numbers
-"$bin/heme" check "$package/examples/hcat.heme" --strict --allow args,fs
+while read -r tool effects; do
+  "$bin/heme" check "$package/examples/$tool.heme" --strict --allow "$effects" </dev/null
+done < "$package/scripts/cli-effects.txt"
+"$bin/heme" std png_stream --json >png_stream.json
+equal "$("$bin/hjq" -c '.modules[0].strict' png_stream.json)" true png-stream-strict
 "$bin/heme" std io --json >io.json
 equal "$("$bin/hjq" -c '.modules[0].strict' io.json)" true io-strict
 "$bin/heme" std matrix --find matmul --json >matrix.json

@@ -12,12 +12,12 @@ type JBuilder = {
 pub type JScanPlan = {
   keys: [str], next: [i32], heads: [i32], children: [i32], slots: i32,
   predicates: [JPredicate], conditions: i32, fields: [JProjection],
-  outputs: i32, object: bool, raw: bool, separator: str, count_filter: i32, total: [mut i64]
+  outputs: i32, object: bool, raw: bool, separator: str, count_filter: i32
 };
 
 fn js_bucket(slot: i32, first: i32) -> i32 { (slot << 4) + (first & 15) }
 
-fn js_child(b: JBuilder, parent: i32, key: str) -> i32 {
+fn js_child(b: &mut JBuilder, parent: i32, key: str) -> i32 {
   if parent == 0 { return 0; }
   let bucket = js_bucket(parent, if len(key) == 0 { 0 } else { key[0] });
   let mut id = b.heads[bucket];
@@ -25,22 +25,19 @@ fn js_child(b: JBuilder, parent: i32, key: str) -> i32 {
     if b.keys[id] == key { return id; }
     id = b.next[id];
   }
-  let mut count = b.count;
-  id = count[0];
+
+  id = b.count[0];
   if id >= len(b.keys) { return 0; }
-  let mut keys = b.keys;
-  let mut heads = b.heads;
-  let mut next = b.next;
-  let mut children = b.children;
-  keys[id] = key;
-  next[id] = heads[bucket];
-  heads[bucket] = id;
-  children[parent] = 1;
-  count[0] = id + 1;
+
+  b.keys[id] = key;
+  b.next[id] = b.heads[bucket];
+  b.heads[bucket] = id;
+  b.children[parent] = 1;
+  b.count[0] = id + 1;
   id
 }
 
-fn js_path(p: JPlan, b: JBuilder, start: i32, id: i32, depth: i32) -> i32 {
+fn js_path(p: JPlan, b: &mut JBuilder, start: i32, id: i32, depth: i32) -> i32 {
   if id == 1 { return start; }
   if depth > 48 { return 0; }
   let n = p.nodes[id];
@@ -57,7 +54,7 @@ fn js_path(p: JPlan, b: JBuilder, start: i32, id: i32, depth: i32) -> i32 {
   0
 }
 
-fn js_predicate(p: JPlan, b: JBuilder, start: i32, id: i32, depth: i32) -> bool {
+fn js_predicate(p: JPlan, b: &mut JBuilder, start: i32, id: i32, depth: i32) -> bool {
   if depth > 32 { return false; }
   let n = p.nodes[id];
   if n.op == "and" {
@@ -84,11 +81,10 @@ fn js_predicate(p: JPlan, b: JBuilder, start: i32, id: i32, depth: i32) -> bool 
     if len(raw) > 15 || (json_as_num(value) == 0.0 &&
        (str_find_byte(raw, 101, 0) >= 0 || str_find_byte(raw, 69, 0) >= 0)) { return false; }
   }
-  let mut preds = b.predicates;
-  let mut count = b.count;
-  if count[1] == len(preds) { return false; }
-  preds[count[1]] = {slot: slot, op: op, kind: kind, number: json_as_num(value), text: json_text(value)};
-  count[1] = count[1] + 1;
+
+  if b.count[1] == len(b.predicates) { return false; }
+  b.predicates[b.count[1]] = {slot: slot, op: op, kind: kind, number: json_as_num(value), text: json_text(value)};
+  b.count[1] = b.count[1] + 1;
   true
 }
 
@@ -113,7 +109,7 @@ fn js_plan(p: JPlan, raw: bool, sep: str, count_filter: i32) -> JScanPlan {
   let blank: JPredicate = {slot: 0, op: "", kind: 0, number: 0.0, text: ""};
   let mut count = array(2, 0);
   count[0] = 2;
-  let b: JBuilder = {
+  let mut b: JBuilder = {
     keys: array(130, ""), heads: array(130 * 16, 0), next: array(130, 0),
     children: array(130, 0), predicates: array(32, blank), count: count
   };
@@ -126,22 +122,22 @@ fn js_plan(p: JPlan, raw: bool, sep: str, count_filter: i32) -> JScanPlan {
     let here = p.nodes[id];
     let first = p.nodes[here.x];
     if first.op == "call" && first.text == "select" {
-      if !js_predicate(p, b, start, first.x, 0) { start = 0; }
-    } else { start = js_path(p, b, start, here.x, 0); }
+      if !js_predicate(p, &mut b, start, first.x, 0) { start = 0; }
+    } else { start = js_path(p, &mut b, start, here.x, 0); }
     id = here.y;
   }
   let object = p.nodes[id].op == "object";
   if count_filter != 0 && start > 0 {
     let final = p.nodes[id];
     if final.op == "call" && final.text == "select" {
-      if js_predicate(p, b, start, final.x, 0) { outputs = 1; }
-    } else if js_path(p, b, start, id, 0) > 0 { outputs = 1; }
+      if js_predicate(p, &mut b, start, final.x, 0) { outputs = 1; }
+    } else if js_path(p, &mut b, start, id, 0) > 0 { outputs = 1; }
   } else if start > 0 && object {
     let mut item = p.nodes[id].x;
     while item > 0 {
       let n = p.nodes[item];
       if outputs == len(fields) || n.x != 0 { outputs = 0; break; }
-      let slot = js_path(p, b, start, n.y, 0);
+      let slot = js_path(p, &mut b, start, n.y, 0);
       let mut k = 0;
       while k < outputs && n.text != names[k] { k += 1; }
       if k < outputs || slot == 0 { outputs = 0; break; }
@@ -152,11 +148,11 @@ fn js_plan(p: JPlan, raw: bool, sep: str, count_filter: i32) -> JScanPlan {
       item = p.link[item];
     }
   } else if start > 0 {
-    let slot = js_path(p, b, start, id, 0);
+    let slot = js_path(p, &mut b, start, id, 0);
     if slot > 1 { fields[0] = {slot: slot, label: ""}; outputs = 1; }
   }
-  { keys: b.keys, heads: b.heads, next: b.next, children: b.children, slots: count[0],
-    predicates: b.predicates, conditions: count[1], fields: fields, outputs: outputs,
+  { keys: b.keys, heads: b.heads, next: b.next, children: b.children, slots: b.count[0],
+    predicates: b.predicates, conditions: b.count[1], fields: fields, outputs: outputs,
     object: object, raw: raw && !object, separator: sep,
-    count_filter: count_filter, total: array(1, 0i64) }
+    count_filter: count_filter }
 }

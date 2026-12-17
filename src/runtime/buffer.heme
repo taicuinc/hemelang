@@ -1,0 +1,133 @@
+# Compiler-private representation. User programs see the opaque ByteBuffer
+# type and the signatures below. They cannot construct or unpack a handle.
+# This single live length is shared by copies, outside the mapping it
+# protects. Zero denotes a failed allocation or a closed handle.
+enum ByteBuffer { Handle({data: ptr, length: [i64; 1]}) }
+
+fn buf_private(bytes: i64) -> ByteBuffer with memory {
+  let n = if bytes > 0i64 { bytes } else { 0i64 };
+  let p = sys_mmap_private(n);
+  ByteBuffer::Handle({data: p, length: [if sys_ptr_is_null(p) { 0i64 } else { n }]})
+}
+
+fn buf_shared(bytes: i64) -> ByteBuffer with memory, process {
+  let n = if bytes > 0i64 { bytes } else { 0i64 };
+  let p = sys_mmap_shared(n);
+  ByteBuffer::Handle({data: p, length: [if sys_ptr_is_null(p) { 0i64 } else { n }]})
+}
+
+# Private copy-on-write mapping. Only regular file ranges present at open
+# time are accepted. The file must remain untruncated until buf_close.
+fn buf_map_file(fd: i32, start: i64, bytes: i64) -> ByteBuffer with fs, memory {
+  let info = sys_statx(fd, "", 4096, 515);
+  if info.errno != 0 || (info.mode & 61440) != 32768 ||
+      start < 0i64 || bytes <= 0i64 || bytes > info.size || start > info.size - bytes {
+    return buf_private(0i64);
+  }
+  let p = sys_mmap_file(fd, start, bytes);
+  ByteBuffer::Handle({data: p, length: [if sys_ptr_is_null(p) { 0i64 } else { bytes }]})
+}
+
+fn buf_size(b: ByteBuffer) -> i64 with memory {
+  match b { ByteBuffer::Handle(x) => { x.length[0] } }
+}
+
+fn buf_closed(b: ByteBuffer) -> bool with memory { buf_size(b) == 0i64 }
+
+# Avoid adding two caller-controlled signed offsets before checking the range.
+fn buf_range(b: ByteBuffer, offset: i64, size: i64) -> bool with memory {
+  let capacity = buf_size(b);
+  capacity > 0i64 && offset >= 0i64 && size >= 0i64 && size <= capacity && offset <= capacity - size
+}
+
+fn buf_close(b: ByteBuffer) -> i64 with memory {
+  match b {
+    ByteBuffer::Handle(x) => {
+      let size = x.length[0];
+      if size == 0i64 { return -9i64; }
+      x.length[0] = 0i64;
+      sys_munmap(x.data, size)
+    }
+  }
+}
+
+fn buf_read_byte(b: ByteBuffer, offset: i64) -> i32 with memory {
+  if offset < 0i64 || offset >= buf_size(b) { return -1; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_read_byte(x.data, offset) } }
+}
+
+fn buf_read_i64(b: ByteBuffer, offset: i64) -> i64 with memory {
+  if offset < 0i64 || offset > buf_size(b) - 8i64 { return 0i64; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_read_i64(x.data, offset) } }
+}
+
+fn buf_write_byte(b: ByteBuffer, offset: i64, value: i32) -> bool with memory {
+  if offset < 0i64 || offset >= buf_size(b) { return false; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_write_byte(x.data, offset, value); true } }
+}
+
+fn buf_write_i64(b: ByteBuffer, offset: i64, value: i64) -> bool with memory {
+  if offset < 0i64 || offset > buf_size(b) - 8i64 { return false; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_write_i64(x.data, offset, value); true } }
+}
+
+fn buf_write_str_range(b: ByteBuffer, offset: i64, text: str, start: i32, n: i32) -> bool with memory {
+  if start < 0 || n < 0 || n > len(text) || start > len(text) - n || !buf_range(b, offset, i64(n)) {
+    return false;
+  }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_write_str_range(x.data, offset, text, start, n); true } }
+}
+
+fn buf_write_str(b: ByteBuffer, offset: i64, text: str) -> bool with memory {
+  if !buf_range(b, offset, i64(len(text))) { return false; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_write_str(x.data, offset, text); true } }
+}
+
+# Read a length-prefixed byte string as an independent immutable snapshot.
+# Verify both the header and the payload. Never return a view into the map.
+fn buf_string(b: ByteBuffer, offset: i64) -> str with memory {
+  if !buf_range(b, offset, 4i64) { return ""; }
+  match b {
+    ByteBuffer::Handle(x) => {
+      # Some hosts copy the string as soon as sys_memory_str is called.
+      # Validate the little-endian header before calling into any host.
+      let n = sys_ptr_read_byte(x.data, offset) |
+              (sys_ptr_read_byte(x.data, offset + 1i64) << 8) |
+              (sys_ptr_read_byte(x.data, offset + 2i64) << 16) |
+              (sys_ptr_read_byte(x.data, offset + 3i64) << 24);
+      if n <= 0 || n > 2147483642 || !buf_range(b, offset + 4i64, i64(n)) { return ""; }
+      substring(sys_memory_str(x.data, offset), 0, n)
+    }
+  }
+}
+
+# Checked unaligned little-endian load from immutable bytes.
+fn buf_text_word(text: str, offset: i64) -> i64 with memory {
+  if offset < 0i64 || offset > i64(len(text)) - 8i64 { return 0i64; }
+  sys_ptr_read_i64(sys_str_ptr(text, 0), offset)
+}
+
+fn buf_count_byte(b: ByteBuffer, offset: i64, size: i64, byte: i32) -> i64 with memory {
+  if !buf_range(b, offset, size) { return 0i64; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_count_byte(x.data, offset, size, byte) } }
+}
+
+fn buf_find_byte(b: ByteBuffer, offset: i64, size: i64, byte: i32) -> i64 with memory {
+  if !buf_range(b, offset, size) { return -1i64; }
+  match b { ByteBuffer::Handle(x) => { sys_ptr_find_byte(x.data, offset, size, byte) } }
+}
+
+fn buf_atomic_add_at(b: ByteBuffer, offset: i64, delta: i64) -> i64 with memory {
+  if (offset & 7i64) != 0i64 || !buf_range(b, offset, 8i64) { return -1i64; }
+  match b { ByteBuffer::Handle(x) => { sys_atomic_add_at(x.data, offset, delta) } }
+}
+
+fn buf_write(fd: i32, b: ByteBuffer, offset: i64, size: i64) -> i64 with memory, fs {
+  if !buf_range(b, offset, size) { return -22i64; }
+  match b { ByteBuffer::Handle(x) => { sys_write_ptr(fd, x.data, offset, size) } }
+}
+
+fn buf_read(fd: i32, b: ByteBuffer, offset: i64, size: i64) -> i64 with memory, fs {
+  if !buf_range(b, offset, size) { return -22i64; }
+  match b { ByteBuffer::Handle(x) => { sys_read_ptr(fd, x.data, offset, size) } }
+}

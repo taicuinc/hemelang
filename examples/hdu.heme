@@ -8,10 +8,10 @@ type FileStat = { blocks: i64, dev_major: i32, dev_minor: i32, errno: i32, gid: 
                   ino: i64, mode: i32, mtime_ns: i64, nlink: i32, size: i64, uid: i32 };
 type HduEntry = { disk: i64, size: i64, major: i32, minor: i32, ino: i64,
                   kind: i32, links: i32, error: i32 };
-type HduScan = { shared: ptr, rows: ptr, rank: bool, maxdepth: i32, links: bool, follow: bool,
+type HduScan = { shared: ByteBuffer, rows: ByteBuffer, rank: bool, maxdepth: i32, links: bool, follow: bool,
                  caches: bool, onefs: bool, major: i32, minor: i32, kernel: [i64],
                  patterns: [str], excludes: i32, base: i32 };
-type HduRanking = { indices: [mut i64], start: i32, count: i32 };
+type HduRanking = { indices: [i64], start: i32, count: i32 };
 type HduFormat = { apparent: bool, unit: i64, human: bool, si: bool, paths: bool,
                    zero: bool, flat: bool, json: bool, top: i32, order: i32, minimum: i64 };
 
@@ -38,24 +38,25 @@ fn hdu_stat(st: FileStat) -> HduEntry {
 
 # Read the optional snapshot at the end of an extended directory record.
 # An ordinary dirent (including every Linux record) uses statx instead.
-fn hdu_metadata(fd: i32, data: str, pos: i32, width: i32, follow: bool) -> HduEntry with fs, memory {
+fn hdu_metadata(fd: i32, data: str, pos: i32, width: i32, follow: bool) -> HduEntry with fs, buffer {
   let tag = data[pos + 18];
   if (tag & 128) != 0 && width >= 64 && !(follow && (tag & 127) == 10) {
-    let ptr0 = sys_str_ptr(data, pos);
     let tail = i64(width) - 40i64;
-    return { disk: sys_ptr_read_i64(ptr0, tail + 8i64) * 512i64, size: sys_ptr_read_i64(ptr0, tail),
-             major: i32(sys_ptr_read_i64(ptr0, tail + 16i64)), minor: i32(sys_ptr_read_i64(ptr0, tail + 24i64)),
-             ino: sys_ptr_read_i64(ptr0, 0i64), kind: (tag & 127) << 12,
-             links: i32(sys_ptr_read_i64(ptr0, tail + 32i64)), error: 0 };
+    return { disk: buf_text_word(data, i64(pos) + tail + 8i64) * 512i64, size: buf_text_word(data, i64(pos) + tail),
+             major: i32(buf_text_word(data, i64(pos) + tail + 16i64)), minor: i32(buf_text_word(data, i64(pos) + tail + 24i64)),
+             ino: buf_text_word(data, i64(pos)), kind: (tag & 127) << 12,
+             links: i32(buf_text_word(data, i64(pos) + tail + 32i64)), error: 0 };
   }
   let flags = if follow { 16384 } else { 16640 };
-  hdu_stat(sys_statx_ptr(fd, sys_str_ptr(data, pos + 19), flags, 1797))
+  let end = dir_name_end(data, pos + 19, pos + width);
+  let name = if end < 0 { "" } else { substring(data, pos + 19, end - pos - 19) };
+  hdu_stat(sys_statx(fd, name, flags, 1797))
 }
 
 # Shared layout: next job at 0, packed row bytes at 8, row count at 16,
 # ticket lock at 64/128, per-worker totals at 256, and inode slots at 8192.
 # An occupied bit is separate from the key: inode number zero is valid.
-fn hdu_seen(shared: ptr, entry: HduEntry) -> i32 with memory, process {
+fn hdu_seen(shared: ByteBuffer, entry: HduEntry) -> i32 with buffer, process {
   let slots = 1048576i64;
   let key = entry.ino + i64(entry.major) * 1048573i64 + i64(entry.minor);
   let mut slot = key % slots;
@@ -65,17 +66,17 @@ fn hdu_seen(shared: ptr, entry: HduEntry) -> i32 with memory, process {
   cli_output_lock(shared);
   while left > 0i64 {
     let pos = 8192i64 + slot * 32i64;
-    if sys_ptr_read_i64(shared, pos) == 0i64 {
-      sys_ptr_write_i64(shared, pos, 1i64);
-      sys_ptr_write_i64(shared, pos + 8i64, entry.ino);
-      sys_ptr_write_i64(shared, pos + 16i64, i64(entry.major));
-      sys_ptr_write_i64(shared, pos + 24i64, i64(entry.minor));
+    if buf_read_i64(shared, pos) == 0i64 {
+      buf_write_i64(shared, pos, 1i64);
+      buf_write_i64(shared, pos + 8i64, entry.ino);
+      buf_write_i64(shared, pos + 16i64, i64(entry.major));
+      buf_write_i64(shared, pos + 24i64, i64(entry.minor));
       result = 0;
       break;
     }
-    if sys_ptr_read_i64(shared, pos + 8i64) == entry.ino &&
-       sys_ptr_read_i64(shared, pos + 16i64) == i64(entry.major) &&
-       sys_ptr_read_i64(shared, pos + 24i64) == i64(entry.minor) {
+    if buf_read_i64(shared, pos + 8i64) == entry.ino &&
+       buf_read_i64(shared, pos + 16i64) == i64(entry.major) &&
+       buf_read_i64(shared, pos + 24i64) == i64(entry.minor) {
       result = 1;
       break;
     }
@@ -158,30 +159,28 @@ fn hdu_row_capacity() -> i64 { 1073741824i64 }
 # Rows contain no process-local addresses. Workers reserve disjoint space;
 # the parent reads the variable-length log only after all workers exit.
 fn hdu_record(cfg: HduScan, path: str, depth: i32, kind: i32,
-              disk: i64, size: i64, count: i64) -> i32 with memory {
+              disk: i64, size: i64, count: i64) -> i32 with buffer {
   if !cfg.rank || depth > cfg.maxdepth { return 0; }
   let width = (44i64 + i64(len(path))) / 8i64 * 8i64;
-  let pos = sys_atomic_add_at(cfg.shared, 8i64, width);
+  let pos = buf_atomic_add_at(cfg.shared, 8i64, width);
   if pos + width > hdu_row_capacity() { return 75; }
-  sys_ptr_write_i64(cfg.rows, pos, disk);
-  sys_ptr_write_i64(cfg.rows, pos + 8i64, size);
-  sys_ptr_write_i64(cfg.rows, pos + 16i64, count);
-  sys_ptr_write_i64(cfg.rows, pos + 24i64, i64(depth) * 65536i64 + i64(kind));
-  sys_ptr_write_i64(cfg.rows, pos + 32i64, i64(len(path)));
-  sys_ptr_write_str(cfg.rows, pos + 36i64, path);
-  sys_ptr_write_byte(cfg.rows, pos + 36i64 + i64(len(path)), 0);
-  let _ = sys_atomic_add_at(cfg.shared, 16i64, 1i64);
+  buf_write_i64(cfg.rows, pos, disk);
+  buf_write_i64(cfg.rows, pos + 8i64, size);
+  buf_write_i64(cfg.rows, pos + 16i64, count);
+  buf_write_i64(cfg.rows, pos + 24i64, i64(depth) * 65536i64 + i64(kind));
+  buf_write_i64(cfg.rows, pos + 32i64, i64(len(path)));
+  buf_write_str(cfg.rows, pos + 36i64, path);
+  buf_write_byte(cfg.rows, pos + 36i64 + i64(len(path)), 0);
+  let _ = buf_atomic_add_at(cfg.shared, 16i64, 1i64);
   0
 }
 
-fn hdu_error(stats0: [mut i64], path: str, error: i32) -> unit with fs {
-  let mut stats = stats0;
+fn hdu_error(stats: &mut [mut i64], path: str, error: i32) -> unit with fs {
   stats[5] = stats[5] + 1i64;
   cli_report_error("hdu", path, error);
 }
 
-fn hdu_file(cfg: HduScan, stats0: [mut i64], entry: HduEntry, path: str, depth: i32) -> unit with fs, memory, process {
-  let mut stats = stats0;
+fn hdu_file(cfg: HduScan, stats: &mut [mut i64], entry: HduEntry, path: str, depth: i32) -> unit with fs, buffer, process {
   if !cfg.links && (entry.links > 1 || cfg.follow) {
     if stats[7] == entry.ino && stats[8] == i64(entry.major) && stats[9] == i64(entry.minor) && stats[10] != 0i64 { return; }
     let seen = hdu_seen(cfg.shared, entry);
@@ -203,14 +202,13 @@ fn hdu_file(cfg: HduScan, stats0: [mut i64], entry: HduEntry, path: str, depth: 
 }
 
 fn hdu_descend(parent: i32, name: str, path: str, entry: HduEntry, depth: i32, cfg: HduScan,
-               stats: [mut i64], lineage: HduAncestors) -> unit with fs, memory, process {
+               stats: &mut [mut i64], lineage: HduAncestors) -> unit with fs, buffer, process {
   let _ = hdu_folder(parent, name, path, entry, depth, cfg, stats, lineage, false, HduJobs::End);
 }
 
 fn hdu_folder(parent: i32, name: str, path: str, entry: HduEntry, depth: i32, cfg: HduScan,
-              stats0: [mut i64], lineage: HduAncestors, defer: bool, pending: HduJobs)
-              -> HduJobs with fs, memory, process {
-  let mut stats = stats0;
+              stats: &mut [mut i64], lineage: HduAncestors, defer: bool, pending: HduJobs)
+              -> HduJobs with fs, buffer, process {
   let mut jobs = pending;
   let mut chain = lineage;
   if cfg.follow {
@@ -281,9 +279,9 @@ fn hdu_folder(parent: i32, name: str, path: str, entry: HduEntry, depth: i32, cf
   jobs
 }
 
-fn hdu_drain(cfg: HduScan, tasks: [mut HduJobs], stats: [mut i64]) -> unit with fs, memory, process {
+fn hdu_drain(cfg: HduScan, tasks: [HduJobs], stats: &mut [mut i64]) -> unit with fs, buffer, process {
   while true {
-    let index = sys_atomic_add(cfg.shared, 1i64);
+    let index = buf_atomic_add_at(cfg.shared, 0i64, 1i64);
     if index >= i64(len(tasks)) { break; }
     match tasks[i32(index)] {
       HduJobs::End => { hdu_error(stats, "work queue", 5); break; }
@@ -294,8 +292,7 @@ fn hdu_drain(cfg: HduScan, tasks: [mut HduJobs], stats: [mut i64]) -> unit with 
   }
 }
 
-fn hdu_scan(root: str, entry: HduEntry, cfg: HduScan, workers: i32, totals0: [mut i64]) -> i32 with fs, memory, process {
-  let mut totals = totals0;
+fn hdu_scan(root: str, entry: HduEntry, cfg: HduScan, workers: i32, totals: &mut [mut i64]) -> i32 with fs, buffer, process {
   if hdu_skip_device(cfg, entry) { return 0; }
   if entry.kind != 16384 {
     hdu_file(cfg, totals, entry, root, 0);
@@ -337,11 +334,11 @@ fn hdu_scan(root: str, entry: HduEntry, cfg: HduScan, workers: i32, totals0: [mu
       let pid = sys_fork();
       if sys_is_err(pid) { break; }
       if pid == 0i64 {
-        let stats = array(11, 0i64);
-        hdu_drain(cfg, tasks, stats);
+        let mut stats = array(11, 0i64);
+        hdu_drain(cfg, tasks, &mut stats);
         let mut k = 0;
         while k < 6 {
-          sys_ptr_write_i64(cfg.shared, 256i64 + i64(running * 64 + k * 8), stats[k]);
+          buf_write_i64(cfg.shared, 256i64 + i64(running * 64 + k * 8), stats[k]);
           k += 1;
         }
         sys_exit(0);
@@ -360,7 +357,7 @@ fn hdu_scan(root: str, entry: HduEntry, cfg: HduScan, workers: i32, totals0: [mu
     while worker < running {
       let mut k = 0;
       while k < 6 {
-        totals[k] = totals[k] + sys_ptr_read_i64(cfg.shared, 256i64 + i64(worker * 64 + k * 8));
+        totals[k] = totals[k] + buf_read_i64(cfg.shared, 256i64 + i64(worker * 64 + k * 8));
         k += 1;
       }
       worker += 1;
@@ -402,15 +399,15 @@ fn hdu_summary(path: str, bytes: i64, fmt: HduFormat) -> i32 with fs {
   cli_write_stdout(concat(amount, concat("\t", concat(path, "\n"))))
 }
 
-fn hdu_before(rows: ptr, a: i64, b: i64, fmt: HduFormat) -> bool with memory {
+fn hdu_before(rows: ByteBuffer, a: i64, b: i64, fmt: HduFormat) -> bool with buffer {
   if fmt.order != 1 {
     let offset = if fmt.order == 2 { 16i64 } else if fmt.apparent { 8i64 } else { 0i64 };
-    let left = sys_ptr_read_i64(rows, a + offset);
-    let right = sys_ptr_read_i64(rows, b + offset);
+    let left = buf_read_i64(rows, a + offset);
+    let right = buf_read_i64(rows, b + offset);
     if left != right { return left > right; }
   }
-  let left_path = sys_memory_str(rows, a + 32i64);
-  let right_path = sys_memory_str(rows, b + 32i64);
+  let left_path = buf_string(rows, a + 32i64);
+  let right_path = buf_string(rows, b + 32i64);
   # Size ties use the basename first. Resolve equal names by the full
   # path to keep the output independent of worker completion order.
   if fmt.order != 1 {
@@ -422,8 +419,7 @@ fn hdu_before(rows: ptr, a: i64, b: i64, fmt: HduFormat) -> bool with memory {
 
 # Keep an index of row offsets. Extracting the best k rows takes O(n + k log n);
 # neither paths nor stats move while the heap is reordered.
-fn hdu_sift(rows: ptr, heap0: [mut i64], from: i32, count: i32, fmt: HduFormat) -> unit with memory {
-  let mut heap = heap0;
+fn hdu_sift(rows: ByteBuffer, heap: &mut [mut i64], from: i32, count: i32, fmt: HduFormat) -> unit with buffer {
   let mut i = from;
   let value = heap[i];
   while 2 * i + 1 < count {
@@ -436,8 +432,8 @@ fn hdu_sift(rows: ptr, heap0: [mut i64], from: i32, count: i32, fmt: HduFormat) 
   heap[i] = value;
 }
 
-fn hdu_rank(cfg: HduScan, fmt: HduFormat) -> HduRanking with memory {
-  let total = i32(sys_ptr_read_i64(cfg.shared, 16i64));
+fn hdu_rank(cfg: HduScan, fmt: HduFormat) -> HduRanking with buffer {
+  let total = i32(buf_read_i64(cfg.shared, 16i64));
   let mut indices = array(total, 0i64);
   let mut count = 0;
   let mut i = 0;
@@ -445,18 +441,18 @@ fn hdu_rank(cfg: HduScan, fmt: HduFormat) -> HduRanking with memory {
   let mut directory_count = 0;
   let offset = if fmt.apparent { 8i64 } else { 0i64 };
   while i < total {
-    if sys_ptr_read_i64(cfg.rows, pos + offset) >= fmt.minimum {
+    if buf_read_i64(cfg.rows, pos + offset) >= fmt.minimum {
       indices[count] = pos;
-      if sys_ptr_read_i64(cfg.rows, pos + 24i64) % 65536i64 == 16384i64 { directory_count += 1; }
+      if buf_read_i64(cfg.rows, pos + 24i64) % 65536i64 == 16384i64 { directory_count += 1; }
       count += 1;
     }
-    pos += (44i64 + i64(len(sys_memory_str(cfg.rows, pos + 32i64)))) / 8i64 * 8i64;
+    pos += (44i64 + i64(len(buf_string(cfg.rows, pos + 32i64)))) / 8i64 * 8i64;
     i += 1;
   }
   i = count / 2;
   while i > 0 {
     i -= 1;
-    hdu_sift(cfg.rows, indices, i, count, fmt);
+    hdu_sift(cfg.rows, &mut indices, i, count, fmt);
   }
   let mut dirs = 0;
   let mut files = 0;
@@ -465,12 +461,12 @@ fn hdu_rank(cfg: HduScan, fmt: HduFormat) -> HduRanking with memory {
     if (fmt.flat || fmt.paths) && !fmt.json && dirs + files >= fmt.top { break; }
     if (dirs >= fmt.top || dirs == directory_count) && (files >= fmt.top || files == count - directory_count) { break; }
     let best = indices[0];
-    let kind = sys_ptr_read_i64(cfg.rows, best + 24i64) % 65536i64;
+    let kind = buf_read_i64(cfg.rows, best + 24i64) % 65536i64;
     if kind == 16384i64 { dirs += 1; } else { files += 1; }
     left -= 1;
     indices[0] = indices[left];
     indices[left] = best;
-    if left > 0 { hdu_sift(cfg.rows, indices, 0, left, fmt); }
+    if left > 0 { hdu_sift(cfg.rows, &mut indices, 0, left, fmt); }
   }
   { indices: indices, start: left, count: count }
 }
@@ -500,19 +496,19 @@ fn hdu_json_number(key: str, value: i64) -> str {
   concat(concat(concat(",\"", key), "\":"), cli_count_to_string(value))
 }
 
-fn hdu_row(out: ptr, rows: ptr, pos: i64, total: i64, fmt: HduFormat, comma: bool) -> i32 with fs, memory {
-  let path = sys_memory_str(rows, pos + 32i64);
+fn hdu_row(out: ByteBuffer, rows: ByteBuffer, pos: i64, total: i64, fmt: HduFormat, comma: bool) -> i32 with fs, buffer {
+  let path = buf_string(rows, pos + 32i64);
   if fmt.paths {
     let error = cli_append(out, path);
     if error != 0 { return error; }
     return cli_append(out, if fmt.zero { "\0" } else { "\n" });
   }
-  let kind_depth = sys_ptr_read_i64(rows, pos + 24i64);
+  let kind_depth = buf_read_i64(rows, pos + 24i64);
   let kind = i32(kind_depth % 65536i64);
   let depth = kind_depth / 65536i64;
-  let disk = sys_ptr_read_i64(rows, pos);
-  let size = sys_ptr_read_i64(rows, pos + 8i64);
-  let items = sys_ptr_read_i64(rows, pos + 16i64);
+  let disk = buf_read_i64(rows, pos);
+  let size = buf_read_i64(rows, pos + 8i64);
+  let items = buf_read_i64(rows, pos + 16i64);
   let bytes = if fmt.apparent { size } else { disk };
   let share = hdu_percent(bytes, total);
   if fmt.json {
@@ -536,13 +532,13 @@ fn hdu_row(out: ptr, rows: ptr, pos: i64, total: i64, fmt: HduFormat, comma: boo
   cli_append(out, concat(line, concat(path, concat(suffix, "\n"))))
 }
 
-fn hdu_group(out: ptr, rows: ptr, rank: HduRanking, total: i64, fmt: HduFormat, group: i32) -> i32 with fs, memory {
+fn hdu_group(out: ByteBuffer, rows: ByteBuffer, rank: HduRanking, total: i64, fmt: HduFormat, group: i32) -> i32 with fs, buffer {
   let mut i = rank.count;
   let mut used = 0;
   while i > rank.start && used < fmt.top {
     i -= 1;
     let pos = rank.indices[i];
-    let dir = sys_ptr_read_i64(rows, pos + 24i64) % 65536i64 == 16384i64;
+    let dir = buf_read_i64(rows, pos + 24i64) % 65536i64 == 16384i64;
     if (group == 1 && !dir) || (group == 2 && dir) { continue; }
     let err = hdu_row(out, rows, pos, total, fmt, used > 0);
     if err != 0 { return err; }
@@ -551,7 +547,7 @@ fn hdu_group(out: ptr, rows: ptr, rank: HduRanking, total: i64, fmt: HduFormat, 
   0
 }
 
-fn hdu_report(cfg: HduScan, fmt: HduFormat, totals: [i64], root: str, elapsed: i64, out: ptr) -> i32 with fs, memory {
+fn hdu_report(cfg: HduScan, fmt: HduFormat, totals: [i64], root: str, elapsed: i64, out: ByteBuffer) -> i32 with fs, buffer {
   let rank = hdu_rank(cfg, fmt);
   let total = if fmt.apparent { totals[1] } else { totals[0] };
   if fmt.json {
@@ -643,7 +639,7 @@ fn hdu_usage() -> i32 with fs {
   2
 }
 
-fn main() -> i32 with args, fs, memory, process, clock {
+fn main() -> i32 with args, fs, buffer, process, clock {
   let argc = arg_count();
   let mut roots = array(argc, ".");
   let mut paths = 0;
@@ -769,18 +765,18 @@ fn main() -> i32 with args, fs, memory, process, clock {
   let kernel: [i64] = hdu_kernel_devices(skipkernel);
   let globs: [str] = excludes;
   let shared_size = 33562624i64;
-  let shared = sys_mmap_shared(shared_size);
-  if sys_ptr_is_null(shared) {
+  let shared = buf_shared(shared_size);
+  if buf_closed(shared) {
     cli_report_error("hdu", "scan buffer", 12);
     return 2;
   }
   # Summary-only scans write directly without allocating the ranked output.
-  let rows = if rank { sys_mmap_shared(hdu_row_capacity()) } else { shared };
+  let rows = if rank { buf_shared(hdu_row_capacity()) } else { shared };
   let out = if rank { cli_buffer() } else { shared };
-  if rank && (sys_ptr_is_null(rows) || sys_ptr_is_null(out)) {
-    if !sys_ptr_is_null(rows) { sys_munmap(rows, hdu_row_capacity()); }
-    if !sys_ptr_is_null(out) { sys_munmap(out, 65544i64); }
-    sys_munmap(shared, shared_size);
+  if rank && (buf_closed(rows) || buf_closed(out)) {
+    if !buf_closed(rows) { buf_close(rows); }
+    if !buf_closed(out) { buf_close(out); }
+    buf_close(shared);
     cli_report_error("hdu", "report buffers", 12);
     return 2;
   }
@@ -796,18 +792,18 @@ fn main() -> i32 with args, fs, memory, process, clock {
     let cfg = { shared: shared, rows: rows, rank: rank, maxdepth: depth, links: links, follow: follow,
                 caches: caches, onefs: onefs, major: entry.major, minor: entry.minor, kernel: kernel,
                 patterns: globs, excludes: patterns, base: base };
-    sys_ptr_write_i64(shared, 0i64, 0i64);
-    sys_ptr_write_i64(shared, 8i64, 0i64);
-    sys_ptr_write_i64(shared, 16i64, 0i64);
-    let stats = array(11, 0i64);
+    buf_write_i64(shared, 0i64, 0i64);
+    buf_write_i64(shared, 8i64, 0i64);
+    buf_write_i64(shared, 16i64, 0i64);
+    let mut stats = array(11, 0i64);
     let start = if json { clock_monotonic_ns() } else { 0i64 };
-    let code = hdu_scan(root, entry, cfg, workers, stats);
+    let code = hdu_scan(root, entry, cfg, workers, &mut stats);
     if code != 0 { status = 2; }
     let amount = if apparent { stats[1] } else { stats[0] };
     sum += amount;
     if rank {
       let elapsed = if json { (clock_monotonic_ns() - start) / 1000000i64 } else { 0i64 };
-      if sys_ptr_read_i64(shared, 8i64) > hdu_row_capacity()
+      if buf_read_i64(shared, 8i64) > hdu_row_capacity()
           || hdu_report(cfg, format, stats, root, elapsed, out) != 0 {
         status = 2;
         break;
@@ -821,10 +817,10 @@ fn main() -> i32 with args, fs, memory, process, clock {
     }
   }
   if rank {
-    sys_munmap(out, 65544i64);
-    sys_munmap(rows, hdu_row_capacity());
+    buf_close(out);
+    buf_close(rows);
   }
-  sys_munmap(shared, shared_size);
+  buf_close(shared);
   if grand && hdu_summary("total", sum, format) != 0 { return 2; }
   status
 }

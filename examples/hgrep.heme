@@ -5,7 +5,7 @@ type HgrepOptions = {
   hidden: bool, ignore: bool, text: bool, vcs: bool, workers: i32,
   number: bool, invert: bool, exact: bool, zero: bool, filename: i32
 };
-type HgrepOutput = { data: ptr, turn: ptr };
+type HgrepOutput = { data: ByteBuffer, turn: ByteBuffer };
 
 # hgrep: a recursive fixed-string and regex grep written in Heme.
 # Modes: default printing, -l, -c, and --files. The search language is
@@ -13,22 +13,16 @@ type HgrepOutput = { data: ptr, turn: ptr };
 
 # Compile once, then inherit the immutable program and a private copy of
 # its scratch storage in each worker. An empty program denotes a literal.
-enum HgrepPattern {
-  Search({ key: str, program: [mut i32], work: [mut i32], fold: bool,
-           options: HgrepOptions, probe: HgrepProbe })
-}
+type HgrepPattern = { key: str, program: [i32], work: [mut i32], fold: bool,
+           options: HgrepOptions, probe: HgrepProbe };
 
 fn hgrep_prepare(text: str, regex: bool, fold: bool, options: HgrepOptions) -> HgrepPattern {
   let compile = regex && !regex_is_literal(text);
   let expression = if compile && options.exact { concat(concat("^(?:", text), ")$") } else { text };
-  let program = if compile { regex_compile_search(expression) } else { array(0, 0) };
+  let program: [i32] = if compile { regex_compile_search(expression) } else { array(0, 0) };
   let key = if compile { regex_line_prefix(program) } else { text };
-  HgrepPattern::Search({ key: key, program: program, work: regex_scratch(program),
-    fold: fold, options: options, probe: hgrep_probe(program, fold) })
-}
-
-fn hgrep_options(needle: HgrepPattern) -> HgrepOptions {
-  match needle { HgrepPattern::Search(q) => { q.options } }
+  { key: key, program: program, work: regex_scratch(program),
+    fold: fold, options: options, probe: hgrep_probe(program, fold) }
 }
 
 fn hgrep_path_sep(opts: HgrepOptions) -> i32 { if opts.zero { 0 } else { 58 } }
@@ -78,20 +72,50 @@ fn hgrep_result_count(result: i64) -> i32 {
   i32(result / 8192i64)
 }
 
-fn hgrep_write_line(buf: HgrepOutput, path: str, data: str, start: i32,
-                    end: i32, prefix: bool, sep: i32, number: i64) -> i32 with fs, memory, process {
-  let linelen = end - start;
-  let digits = if number > 0i64 { concat(cli_count_to_string(number), ":") } else { "" };
-  let needed = linelen + len(digits) + (if prefix { len(path) + 2 } else { 1 });
-  if needed > 0 && needed <= hgrep_obuf_capacity() {
-    let mut error = hgrep_obuf_reserve(buf, needed);
-    if prefix && error == 0 { error = hgrep_obuf_str(buf, path); }
-    if prefix && error == 0 { error = hgrep_obuf_byte(buf, sep); }
-    if number > 0i64 && error == 0 { error = hgrep_obuf_str(buf, digits); }
-    if error == 0 { error = hgrep_obuf_str_range(buf, data, start, linelen); }
-    if error == 0 { error = hgrep_obuf_byte(buf, 10); }
-    return error;
+# Positive line numbers need at most 19 digits and a colon. Fill the
+# reserved output in place to avoid allocating a string for every hit.
+fn hgrep_put_number(data: ByteBuffer, offset: i64, number: i64) -> i64 with buffer {
+  let mut colon = offset + 1i64;
+  let mut n = number;
+  while n >= 10i64 { n /= 10i64; colon += 1i64; }
+  if !buf_write_byte(data, colon, 58) { return -1i64; }
+  n = number;
+  let mut pos = colon;
+  while pos > offset {
+    pos -= 1i64;
+    if !buf_write_byte(data, pos, 48 + i32(n % 10i64)) { return -1i64; }
+    n /= 10i64;
   }
+  colon + 1i64
+}
+
+fn hgrep_write_line(buf: HgrepOutput, path: str, data: str, start: i32,
+                    end: i32, prefix: bool, sep: i32, number: i64) -> i32 with fs, buffer, process {
+  let linelen = end - start;
+  let needed = i64(linelen) + (if number > 0i64 { 20i64 } else { 0i64 }) +
+               (if prefix { i64(len(path)) + 2i64 } else { 1i64 });
+  if needed > 0i64 && needed <= i64(hgrep_obuf_capacity()) {
+    let error = hgrep_obuf_reserve(buf, i32(needed));
+    if error != 0 { return error; }
+    # Commit the record only after all its parts are present.
+    let mut pos = 16i64 + i64(hgrep_obuf_pos(buf));
+    if prefix {
+      if !buf_write_str(buf.data, pos, path) { return 22; }
+      pos += i64(len(path));
+      if !buf_write_byte(buf.data, pos, sep) { return 22; }
+      pos += 1i64;
+    }
+    if number > 0i64 {
+      pos = hgrep_put_number(buf.data, pos, number);
+      if pos < 0i64 { return 22; }
+    }
+    if !buf_write_str_range(buf.data, pos, data, start, linelen) { return 22; }
+    pos += i64(linelen);
+    if !buf_write_byte(buf.data, pos, 10) { return 22; }
+    if !buf_write_i64(buf.data, 0i64, pos + 1i64 - 16i64) { return 22; }
+    return 0;
+  }
+  let digits = if number > 0i64 { concat(cli_count_to_string(number), ":") } else { "" };
   # Never let an oversized record overtake earlier buffered lines.
   let mut error = hgrep_obuf_flush(buf);
   if error != 0 { return error; }
@@ -108,90 +132,88 @@ fn hgrep_write_line(buf: HgrepOutput, path: str, data: str, start: i32,
 # regions without a possible match. A hit only selects a candidate line.
 # Anchors and word boundaries still see the complete logical line.
 fn hgrep_scan_lines(buf: HgrepOutput, path: str, data: str,
-                    needle: HgrepPattern, prefix: bool, mode: i32,
-                    begin: i32, stop: i32, ordered: bool, linebase: i64) -> i64 with fs, memory, process {
-  match needle {
-    HgrepPattern::Search(q) => {
-      let fixed = len(q.program) == 0;
-      let opts = q.options;
-      if fixed && !q.fold && !ordered && !opts.invert && !opts.exact {
-        if mode == 1 { return hgrep_pack_result(0, hgrep_has_match(data, q.key), 0); }
-        if mode == 2 {
-          let count = hgrep_count_lines(data, q.key);
-          return hgrep_pack_result(0, count > 0, count);
-        }
-      }
-      let mut pos = begin;
-      let mut count = 0;
-      let mut marker = begin;
-      let mut lineno = linebase;
-      let mut hit = begin - 1;
-      let mut dense = 0;
-      let mut resume = begin;
-      while pos < stop {
-        # Inverted scans must visit skipped lines. Retain the next hit so a
-        # rare or missing key never rescans the same suffix for every line.
-        if hit < pos {
-          hit = if q.probe.on && pos >= resume && stop - pos > 24 {
-            # If every line is a candidate, spend the next 16 KiB matching
-            # directly before checking whether skipping pays off again.
-            let next = hgrep_probe_next(data, pos, stop, q.probe);
-            if next == pos {
-              dense += 1;
-              if dense == 8 {
-                resume = if stop - pos > 16384 { pos + 16384 } else { stop };
-                dense = 0;
-              }
-            } else { dense = 0; }
-            next
-          } else if len(q.key) == 0 { pos } else if q.fold {
-            hgrep_fold_next(data, q.key, pos, stop)
-          } else { str_find(data, q.key, pos) };
-          if hit < 0 { hit = stop; }
-        }
-        if hit >= stop && !opts.invert { break; }
-        let candidate = if opts.invert { pos } else { hit };
-        let mut start = candidate;
-        if (!fixed && !q.probe.on) || mode == 0 || opts.exact {
-          while start > pos && data[start - 1] != 10 { start -= 1; }
-        }
-        let nl = str_find_byte(data, 10, candidate);
-        let end = if nl < 0 || nl >= stop { stop } else { nl };
-        let in_line = hit <= end - len(q.key);
-        let matches = in_line && (if fixed {
-          !opts.exact || (hit == start && end - start == len(q.key))
-        } else {
-          # Only the unanchored alternative filter can discard a line prefix.
-          let from = if q.probe.on { hit } else { start };
-          regex_match_range(q.program, data, from, end, q.fold, q.work)
-        });
-        if matches != opts.invert {
-          if mode == 1 { return hgrep_pack_result(0, true, 1); }
-          if mode == 0 {
-            if ordered {
-              let packed = i64(start) + i64(end - start) * 4294967296i64;
-              sys_ptr_write_i64(buf.data, i64(count) * 8i64, packed);
-            } else {
-              if opts.number {
-                lineno += 1i64 + sys_ptr_count_byte(sys_str_ptr(data, 0), i64(marker), i64(start - marker), 10);
-                marker = end + 1;
-              }
-              let errno = hgrep_write_line(buf, path, data, start, end, prefix, hgrep_path_sep(opts), lineno);
-              if errno != 0 { return hgrep_pack_result(errno, true, count); }
-            }
-          }
-          count += 1;
-        }
-        if end == stop { break; }
-        pos = end + 1;
-      }
-      hgrep_pack_result(0, count > 0, count)
+                    needle: &mut HgrepPattern, prefix: bool, mode: i32,
+                    begin: i32, stop: i32, ordered: bool, linebase: i64) -> i64 with fs, buffer, process {
+  let fixed = len(needle.program) == 0;
+  let opts = needle.options;
+  if fixed && !needle.fold && !ordered && !opts.invert && !opts.exact {
+    if mode == 1 { return hgrep_pack_result(0, hgrep_has_match(data, needle.key), 0); }
+    if mode == 2 {
+      let count = hgrep_count_lines(data, needle.key);
+      return hgrep_pack_result(0, count > 0, count);
     }
   }
+  let mut pos = begin;
+  let mut count = 0;
+  let mut marker = begin;
+  let mut lineno = linebase;
+  let mut hit = begin - 1;
+  let mut dense = 0;
+  let mut resume = begin;
+  while pos < stop {
+    # Inverted scans must visit skipped lines. Retain the next hit so a
+    # rare or missing key never rescans the same suffix for every line.
+    if hit < pos {
+      hit = if needle.probe.on && pos >= resume && stop - pos > 24 {
+        # If every line is a candidate, spend the next 16 KiB matching
+        # directly before checking whether skipping pays off again.
+        let next = hgrep_probe_next(data, pos, stop, needle.probe);
+        if next == pos {
+          dense += 1;
+          if dense == 8 {
+            resume = if stop - pos > 16384 { pos + 16384 } else { stop };
+            dense = 0;
+          }
+        } else { dense = 0; }
+        next
+      } else if len(needle.key) == 0 { pos } else if needle.fold {
+        hgrep_fold_next(data, needle.key, pos, stop)
+      } else { str_find(data, needle.key, pos) };
+      if hit < 0 { hit = stop; }
+    }
+    if hit >= stop && !opts.invert { break; }
+    let candidate = if opts.invert { pos } else { hit };
+    let mut start = candidate;
+    if (!fixed && !needle.probe.on) || mode == 0 || opts.exact {
+      while start > pos && data[start - 1] != 10 { start -= 1; }
+    }
+    let nl = str_find_byte(data, 10, candidate);
+    let end = if nl < 0 || nl >= stop { stop } else { nl };
+    let in_line = hit <= end - len(needle.key);
+    let matches = in_line && (if fixed {
+      !opts.exact || (hit == start && end - start == len(needle.key))
+    } else {
+      # Only the unanchored alternative filter can discard a line prefix.
+      let from = if needle.probe.on { hit } else { start };
+      regex_match_range(needle.program, data, from, end, needle.fold, &mut needle.work)
+    });
+    if matches != opts.invert {
+      if mode == 1 { return hgrep_pack_result(0, true, 1); }
+      if mode == 0 {
+        if opts.number {
+          lineno += 1i64 + i64(str_count_byte(data, 10, marker, start));
+          marker = if end < stop { end + 1 } else { end };
+        }
+        let errno = if ordered {
+          hgrep_queue_line(buf.data, data, start, end, prefix || opts.number, lineno)
+        } else {
+          hgrep_write_line(buf, path, data, start, end, prefix, hgrep_path_sep(opts), lineno)
+        };
+        if errno != 0 { return hgrep_pack_result(errno, true, count); }
+      }
+      count += 1;
+    }
+    if end == stop { break; }
+    pos = end + 1;
+  }
+  if ordered && mode == 0 && opts.number {
+    buf_write_i64(buf.data, 8i64, lineno + i64(str_count_byte(data, 10, marker, stop)));
+  }
+  hgrep_pack_result(0, count > 0, count)
 }
 
 fn hgrep_scan_data(buf: HgrepOutput, path: str, data: str,
-                   needle: HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, memory, process {
+                   needle: &mut HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, buffer, process {
   hgrep_scan_lines(buf, path, data, needle, prefix, mode, 0, len(data), false, 0i64)
 }
 
@@ -199,9 +221,9 @@ fn hgrep_scan_data(buf: HgrepOutput, path: str, data: str,
 # survives the call, in a single 64 KiB mapping. A line spanning several
 # reads uses a balanced sequence of joins instead of copying its entire
 # prefix at every read. EOF with no remaining input is the -1 sentinel.
-fn hgrep_stdin_batch(buf: HgrepOutput, carry: ptr, needle: HgrepPattern,
-                     prefix: bool, mode: i32) -> i64 with fs, memory, process {
-  let previous = sys_memory_str(carry, 0i64);
+fn hgrep_stdin_batch(buf: HgrepOutput, carry: ByteBuffer, needle: &mut HgrepPattern,
+                     prefix: bool, mode: i32) -> i64 with fs, buffer, process {
+  let previous = buf_string(carry, 0i64);
   let mut fragments = array(32, "");
   let mut used = i64(len(previous));
   while true {
@@ -234,16 +256,15 @@ fn hgrep_stdin_batch(buf: HgrepOutput, carry: ptr, needle: HgrepPattern,
       }
     }
     if len(previous) > 0 { data = concat(previous, data); }
-    # concat(previous, "") may return the original string. Finish all
-    # reads of that view before replacing its length and contents.
-    let base = sys_ptr_read_i64(carry, 65544i64);
+    # The line base belongs to the consumed prefix, excluding the carry.
+    let base = buf_read_i64(carry, 65544i64);
     let result = hgrep_scan_lines(buf, "<stdin>", data, needle, prefix, mode, 0, len(data), false, base);
-    if mode == 0 && hgrep_options(needle).number {
-      sys_ptr_write_i64(carry, 65544i64, base + sys_ptr_count_byte(sys_str_ptr(data, 0), 0i64, i64(len(data)), 10));
+    if mode == 0 && needle.options.number {
+      buf_write_i64(carry, 65544i64, base + i64(str_count_byte(data, 10, 0, len(data))));
     }
     let tail = len(chunk) - end;
-    sys_ptr_write_i64(carry, 0i64, i64(tail));
-    if tail > 0 { sys_ptr_write_str_range(carry, 4i64, chunk, end, tail); }
+    buf_write_i64(carry, 0i64, i64(tail));
+    if tail > 0 { buf_write_str_range(carry, 4i64, chunk, end, tail); }
     if mode == 0 && hgrep_result_errno(result) == 0 {
       let error = hgrep_obuf_flush(buf);
       if error != 0 { return hgrep_pack_result(error, false, 0); }
@@ -253,22 +274,22 @@ fn hgrep_stdin_batch(buf: HgrepOutput, carry: ptr, needle: HgrepPattern,
   0i64
 }
 
-fn hgrep_local_buffer() -> HgrepOutput with memory {
-  let memory = sys_mmap_private(hgrep_obuf_map_size());
-  { data: memory, turn: sys_mmap_private(136i64) }
+fn hgrep_local_buffer() -> HgrepOutput with buffer {
+  let memory = buf_private(hgrep_obuf_map_size());
+  { data: memory, turn: buf_private(136i64) }
 }
 
-fn hgrep_release(buf: HgrepOutput) -> unit with memory {
-  if !sys_ptr_is_null(buf.data) { sys_munmap(buf.data, hgrep_obuf_map_size()); }
-  if !sys_ptr_is_null(buf.turn) { sys_munmap(buf.turn, 136i64); }
+fn hgrep_release(buf: HgrepOutput) -> unit with buffer {
+  if !buf_closed(buf.data) { buf_close(buf.data); }
+  if !buf_closed(buf.turn) { buf_close(buf.turn); }
 }
 
-fn hgrep_stdin(needle: HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, memory, process {
+fn hgrep_stdin(needle: &mut HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, buffer, process {
   let buf = hgrep_local_buffer();
-  let carry = sys_mmap_private(65552i64);
-  if sys_ptr_is_null(carry) || sys_ptr_is_null(buf.data) || sys_ptr_is_null(buf.turn) {
+  let carry = buf_private(65552i64);
+  if buf_closed(carry) || buf_closed(buf.data) || buf_closed(buf.turn) {
     hgrep_release(buf);
-    if !sys_ptr_is_null(carry) { sys_munmap(carry, 65552i64); }
+    if !buf_closed(carry) { buf_close(carry); }
     cli_report_error("hgrep", "-", 12);
     return hgrep_pack_result(12, false, 0);
   }
@@ -290,15 +311,15 @@ fn hgrep_stdin(needle: HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, me
     count += hgrep_result_count(result);
     if mode == 1 && matched { break; }
   }
-  sys_munmap(carry, 65552i64);
+  buf_close(carry);
   hgrep_release(buf);
   if error != 0 { cli_report_error("hgrep", "-", error); return hgrep_pack_result(error, false, 0); }
   hgrep_pack_result(0, matched, count)
 }
 
-fn hgrep_scan_owned_data(path: str, data: str, needle: HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, memory, process {
+fn hgrep_scan_owned_data(path: str, data: str, needle: &mut HgrepPattern, prefix: bool, mode: i32) -> i64 with fs, buffer, process {
   let buf = hgrep_local_buffer();
-  if sys_ptr_is_null(buf.data) || sys_ptr_is_null(buf.turn) {
+  if buf_closed(buf.data) || buf_closed(buf.turn) {
     hgrep_release(buf);
     cli_report_error("hgrep", path, 12);
     return hgrep_pack_result(12, false, 0);
@@ -319,7 +340,7 @@ fn hgrep_scan_owned_data(path: str, data: str, needle: HgrepPattern, prefix: boo
   }
 }
 
-fn hgrep_scan_file(path: str, needle: HgrepPattern, prefix: bool, mode: i32, checked: bool) -> i64 with fs, memory, process {
+fn hgrep_scan_file(path: str, needle: &mut HgrepPattern, prefix: bool, mode: i32, checked: bool) -> i64 with fs, buffer, process {
   if path == "-" {
     hgrep_stdin(needle, prefix, mode)
   } else {
@@ -348,7 +369,7 @@ fn hgrep_scan_file(path: str, needle: HgrepPattern, prefix: bool, mode: i32, che
   }
 }
 
-fn hgrep_scan_file_at(dirfd: i32, display_path: str, name: str, needle: HgrepPattern, mode: i32, buf: HgrepOutput) -> i64 with fs, memory, process {
+fn hgrep_scan_file_at(dirfd: i32, display_path: str, name: str, needle: &mut HgrepPattern, mode: i32, buf: HgrepOutput) -> i64 with fs, buffer, process {
   let input = cli_read_regular_at(dirfd, name);
   if input.errno != 0 {
     cli_report_error("hgrep", display_path, input.errno);
@@ -356,8 +377,9 @@ fn hgrep_scan_file_at(dirfd: i32, display_path: str, name: str, needle: HgrepPat
   }
   # Recursive searches default to text. Explicit operands, stdin and -a
   # retain byte-by-byte matching, including embedded zero bytes.
-  if !hgrep_options(needle).text && str_find_byte(input.data, 0, 0) >= 0 { return 0i64; }
-  hgrep_scan_data(buf, display_path, input.data, needle, hgrep_prefix(hgrep_options(needle), true), mode)
+  if !needle.options.text && str_find_byte(input.data, 0, 0) >= 0 { return 0i64; }
+  let prefix = hgrep_prefix(needle.options, true);
+  hgrep_scan_data(buf, display_path, input.data, needle, prefix, mode)
 }
 
 # Linux statx mode bits: type mask 0170000, directory 0040000,
@@ -378,24 +400,23 @@ fn hgrep_obuf_map_size() -> i64 {
   i64(hgrep_obuf_capacity()) + 16i64
 }
 
-fn hgrep_obuf_pos(buf: HgrepOutput) -> i32 with memory {
-  i32(sys_ptr_read_i64(buf.data, 0i64) / 1i64)
+fn hgrep_obuf_pos(buf: HgrepOutput) -> i32 with buffer {
+  i32(buf_read_i64(buf.data, 0i64))
 }
 
-fn hgrep_obuf_errno(buf: HgrepOutput) -> i32 with memory {
-  i32(sys_ptr_read_i64(buf.data, 8i64) / 1i64)
+fn hgrep_obuf_errno(buf: HgrepOutput) -> i32 with buffer {
+  i32(buf_read_i64(buf.data, 8i64))
 }
 
-fn hgrep_obuf_set_errno(buf: HgrepOutput, errno: i32) -> unit with memory {
-  sys_ptr_write_i64(buf.data, 8i64, i64(errno))
+fn hgrep_obuf_set_errno(buf: HgrepOutput, errno: i32) -> unit with buffer {
+  buf_write_i64(buf.data, 8i64, i64(errno));
 }
 
-fn hgrep_write_ptr_all(fd: i32, buf: ptr, count: i32) -> i32 with fs {
+fn hgrep_write_ptr_all(fd: i32, buf: ByteBuffer, total: i64) -> i32 with fs, buffer {
   let mut offset = 0i64;
   let mut errno = 0;
-  let total = i64(count);
   while errno == 0 && offset < total {
-    let written = sys_write_ptr(fd, buf, 16i64 + offset, total - offset);
+    let written = buf_write(fd, buf, 16i64 + offset, total - offset);
     if sys_is_err(written) {
       if sys_errno(written) == 4 { continue; }
       errno = sys_errno(written);
@@ -411,21 +432,21 @@ fn hgrep_write_ptr_all(fd: i32, buf: ptr, count: i32) -> i32 with fs {
   errno
 }
 
-fn hgrep_obuf_flush(buf: HgrepOutput) -> i32 with fs, memory, process {
-  let count64 = sys_ptr_read_i64(buf.data, 0i64);
+fn hgrep_obuf_flush(buf: HgrepOutput) -> i32 with fs, buffer, process {
+  let count64 = buf_read_i64(buf.data, 0i64);
   if count64 == 0i64 {
     hgrep_obuf_errno(buf)
   } else {
-    sys_ptr_write_i64(buf.data, 0i64, 0i64);
+    buf_write_i64(buf.data, 0i64, 0i64);
     cli_output_lock(buf.turn);
-    let errno = hgrep_write_ptr_all(1, buf.data, i32(count64));
+    let errno = hgrep_write_ptr_all(1, buf.data, count64);
     cli_output_unlock(buf.turn);
     if errno != 0 { hgrep_obuf_set_errno(buf, errno); } else {};
     hgrep_obuf_errno(buf)
   }
 }
 
-fn hgrep_obuf_reserve(buf: HgrepOutput, bytes: i32) -> i32 with fs, memory, process {
+fn hgrep_obuf_reserve(buf: HgrepOutput, bytes: i32) -> i32 with fs, buffer, process {
   let pos = hgrep_obuf_pos(buf);
   if hgrep_obuf_capacity() - pos < bytes {
     hgrep_obuf_flush(buf)
@@ -434,23 +455,23 @@ fn hgrep_obuf_reserve(buf: HgrepOutput, bytes: i32) -> i32 with fs, memory, proc
   }
 }
 
-fn hgrep_obuf_byte(buf: HgrepOutput, byte: i32) -> i32 with fs, memory, process {
+fn hgrep_obuf_byte(buf: HgrepOutput, byte: i32) -> i32 with fs, buffer, process {
   let errno = hgrep_obuf_reserve(buf, 1);
   if errno == 0 {
     let pos = hgrep_obuf_pos(buf);
-    sys_ptr_write_byte(buf.data, 16i64 + i64(pos), byte);
-    sys_ptr_write_i64(buf.data, 0i64, i64(pos + 1));
+    buf_write_byte(buf.data, 16i64 + i64(pos), byte);
+    buf_write_i64(buf.data, 0i64, i64(pos + 1));
   } else {};
   errno
 }
 
-fn hgrep_obuf_str(buf: HgrepOutput, text: str) -> i32 with fs, memory, process {
+fn hgrep_obuf_str(buf: HgrepOutput, text: str) -> i32 with fs, buffer, process {
   let errno = hgrep_obuf_reserve(buf, len(text));
   if errno == 0 {
     if len(text) <= hgrep_obuf_capacity() {
       let pos = hgrep_obuf_pos(buf);
-      sys_ptr_write_str(buf.data, 16i64 + i64(pos), text);
-      sys_ptr_write_i64(buf.data, 0i64, i64(pos + len(text)));
+      buf_write_str(buf.data, 16i64 + i64(pos), text);
+      buf_write_i64(buf.data, 0i64, i64(pos + len(text)));
     } else {
       hgrep_obuf_set_errno(buf, 90);
     };
@@ -458,17 +479,7 @@ fn hgrep_obuf_str(buf: HgrepOutput, text: str) -> i32 with fs, memory, process {
   errno
 }
 
-fn hgrep_obuf_str_range(buf: HgrepOutput, text: str, start: i32, count: i32) -> i32 with fs, memory, process {
-  let errno = hgrep_obuf_reserve(buf, count);
-  if errno == 0 {
-    let pos = hgrep_obuf_pos(buf);
-    sys_ptr_write_str_range(buf.data, 16i64 + i64(pos), text, start, count);
-    sys_ptr_write_i64(buf.data, 0i64, i64(pos + count));
-  } else {};
-  errno
-}
-
-fn hgrep_obuf_file_result(buf: HgrepOutput, child: str, result: i64, mode: i32, opts: HgrepOptions) -> i32 with fs, memory, process {
+fn hgrep_obuf_file_result(buf: HgrepOutput, child: str, result: i64, mode: i32, opts: HgrepOptions) -> i32 with fs, buffer, process {
   if mode == 1 {
     if hgrep_result_matched(result) {
       let errno = hgrep_obuf_reserve(buf, len(child) + 1);
@@ -519,8 +530,8 @@ fn hgrep_wait_status_code(status: i32) -> i32 {
   if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
 }
 
-fn hgrep_visit(parent: i32, name: str, path: str, directory: bool, needle: HgrepPattern,
-                mode: i32, buf: HgrepOutput, rules: IgnoreSet) -> i32 with fs, memory, process {
+fn hgrep_visit(parent: i32, name: str, path: str, directory: bool, needle: &mut HgrepPattern,
+                mode: i32, buf: HgrepOutput, rules: IgnoreSet) -> i32 with fs, buffer, process {
   if directory {
     let fd = sys_openat(parent, name, 720896, 0);
     if sys_is_err(fd) { cli_report_error("hgrep", path, sys_errno(fd)); return 2; }
@@ -529,24 +540,24 @@ fn hgrep_visit(parent: i32, name: str, path: str, directory: bool, needle: Hgrep
     return scan.code;
   }
   if mode == 3 {
-    let status = hgrep_obuf_file_result(buf, path, hgrep_pack_result(0, true, 0), 1, hgrep_options(needle));
+    let status = hgrep_obuf_file_result(buf, path, hgrep_pack_result(0, true, 0), 1, needle.options);
     return if status == 0 { 0 } else { 2 };
   }
   let result = hgrep_scan_file_at(parent, path, name, needle, mode, buf);
-  if hgrep_obuf_file_result(buf, path, result, mode, hgrep_options(needle)) != 0 { return 2; }
+  if hgrep_obuf_file_result(buf, path, result, mode, needle.options) != 0 { return 2; }
   hgrep_result_exit(result, false)
 }
 
-fn hgrep_scan_dir(fd: i32, path: str, needle: HgrepPattern, mode: i32,
+fn hgrep_scan_dir(fd: i32, path: str, needle: &mut HgrepPattern, mode: i32,
                   buf: HgrepOutput, defer: bool, pending: HgrepJobs,
                   inherited: IgnoreSet, root: bool)
-                  -> { jobs: HgrepJobs, count: i32, code: i32 } with fs, memory, process {
+                  -> { jobs: HgrepJobs, count: i32, code: i32 } with fs, buffer, process {
   let mut jobs = pending;
   let mut count = 0;
   let mut code = if mode == 3 { 0 } else { 1 };
   let first = ignore_scan_start(fd, path, inherited, root);
   let rules = first.rules;
-  let hidden = hgrep_options(needle).hidden;
+  let hidden = needle.options.hidden;
   if ignore_error(rules) != 0 { return { jobs: jobs, count: count, code: 2 }; }
   let mut entries = first.entries;
   let mut checked = first.checked;
@@ -585,11 +596,11 @@ fn hgrep_scan_dir(fd: i32, path: str, needle: HgrepPattern, mode: i32,
   { jobs: jobs, count: count, code: code }
 }
 
-fn hgrep_worker(jobs: [mut HgrepJobs], needle: HgrepPattern, mode: i32,
-                buf: HgrepOutput) -> i32 with fs, memory, process {
+fn hgrep_worker(jobs: [HgrepJobs], needle: &mut HgrepPattern, mode: i32,
+                buf: HgrepOutput) -> i32 with fs, buffer, process {
   let mut code = if mode == 3 { 0 } else { 1 };
   while true {
-    let index = sys_atomic_add(buf.turn, 1i64);
+    let index = buf_atomic_add_at(buf.turn, 0i64, 1i64);
     if index >= i64(len(jobs)) { break; }
     match jobs[i32(index)] {
       HgrepJobs::End => { return 2; }
@@ -602,12 +613,12 @@ fn hgrep_worker(jobs: [mut HgrepJobs], needle: HgrepPattern, mode: i32,
   if hgrep_obuf_flush(buf) != 0 { 2 } else { code }
 }
 
-fn hgrep_parallel_walk(path: str, needle: HgrepPattern, mode: i32) -> i32 with fs, memory, process {
+fn hgrep_parallel_walk(path: str, needle: &mut HgrepPattern, mode: i32) -> i32 with fs, buffer, process {
   if mode == 3 && hgrep_path_mode(path) == 32768 {
-    return if cli_write_stdout(concat(path, hgrep_terminator(hgrep_options(needle)))) == 0 { 0 } else { 2 };
+    return if cli_write_stdout(concat(path, hgrep_terminator(needle.options))) == 0 { 0 } else { 2 };
   }
-  let buf = { data: sys_mmap_private(hgrep_obuf_map_size()), turn: sys_mmap_shared(136i64) };
-  if sys_ptr_is_null(buf.data) || sys_ptr_is_null(buf.turn) {
+  let buf = { data: buf_private(hgrep_obuf_map_size()), turn: buf_shared(136i64) };
+  if buf_closed(buf.data) || buf_closed(buf.turn) {
     hgrep_release(buf);
     cli_report_error("hgrep", path, 12);
     return 2;
@@ -617,10 +628,10 @@ fn hgrep_parallel_walk(path: str, needle: HgrepPattern, mode: i32) -> i32 with f
   status
 }
 
-fn hgrep_walk(path: str, needle: HgrepPattern, mode: i32, buf: HgrepOutput) -> i32 with fs, memory, process {
+fn hgrep_walk(path: str, needle: &mut HgrepPattern, mode: i32, buf: HgrepOutput) -> i32 with fs, buffer, process {
   let fd = sys_openat(0 - 100, path, 720896, 0);
   if sys_is_err(fd) { cli_report_error("hgrep", path, sys_errno(fd)); return 2; }
-  let opts = hgrep_options(needle);
+  let opts = needle.options;
   let workers = opts.workers;
   let display = if path == "." { "" } else { path };
   let rules = ignore_root(ignore_empty(opts.ignore, opts.vcs, "hgrep", ".rgignore"), i32(fd), display);
@@ -670,14 +681,15 @@ fn hgrep_walk(path: str, needle: HgrepPattern, mode: i32, buf: HgrepOutput) -> i
     }
     pos += 1;
   }
+  let tasks: [HgrepJobs] = jobs;
   let mut running = 1;
   while running < workers && running < count {
     let pid = sys_fork();
     if sys_is_err(pid) { break; }
-    if pid == 0i64 { sys_exit(hgrep_worker(jobs, needle, mode, buf)); }
+    if pid == 0i64 { sys_exit(hgrep_worker(tasks, needle, mode, buf)); }
     running += 1;
   }
-  code = hgrep_merge_exit(code, hgrep_worker(jobs, needle, mode, buf));
+  code = hgrep_merge_exit(code, hgrep_worker(tasks, needle, mode, buf));
   while running > 1 {
     let w = sys_wait4(0 - 1, 0);
     if w.errno == 4 { continue; }
@@ -687,327 +699,255 @@ fn hgrep_walk(path: str, needle: HgrepPattern, mode: i32, buf: HgrepOutput) -> i
   code
 }
 
-# Read exactly the requested prefix of a regular file after seeking to start.
-# Regular-file reads are normally one syscall; the loop preserves correctness
-# if the kernel returns a short count.
+# Read a piece at a known offset. A short read can be interrupted or
+# reach EOF if the file has changed. Never scan bytes beyond that read.
 fn hgrep_read_range(fd: i32, start: i64, bytes: i32) -> { data: str, errno: i32 } with fs {
   let seek = sys_lseek(fd, start, 0);
-  if sys_is_err(seek) {
-    { data: "", errno: sys_errno(seek) }
-  } else {
-    let mut data = "";
-    let mut errno = 0;
-    let mut done = false;
-    while !done {
-      if len(data) >= bytes {
-        done = true;
-      } else {
-        let chunk = sys_read(fd, bytes - len(data));
-        if chunk.errno == 4 { continue; }
-        if chunk.errno != 0 {
-          errno = chunk.errno;
-          done = true;
-        } else {
-          if len(chunk.data) == 0 {
-            errno = 5;
-            done = true;
-          } else {
-            data = concat(data, chunk.data);
-          };
-        };
-      };
-    }
-    { data: data, errno: errno }
+  if sys_is_err(seek) { return { data: "", errno: sys_errno(seek) }; }
+  let mut data = "";
+  while len(data) < bytes {
+    let chunk = sys_read(fd, bytes - len(data));
+    if chunk.errno == 4 { continue; }
+    if chunk.errno != 0 { return { data: "", errno: chunk.errno }; }
+    if len(chunk.data) == 0 { return { data: "", errno: 5 }; }
+    data = if len(data) == 0 { chunk.data } else { concat(data, chunk.data) };
   }
+  { data: data, errno: 0 }
 }
 
-fn hgrep_write_data_range(fd: i32, data: str, start: i32, count: i32) -> i32 with fs, memory {
-  let address = sys_str_ptr(data, start);
-  let total = i64(count);
-  let mut offset = 0i64;
-  let mut errno = 0;
-  while errno == 0 && offset < total {
-    let written = sys_write_ptr(fd, address, offset, total - offset);
-    if sys_is_err(written) {
-      if sys_errno(written) == 4 { continue; }
-      errno = sys_errno(written);
-    } else {
-      if written <= 0i64 {
-        errno = 5;
-      } else {
-        offset = offset + written;
-      };
-    };
-  }
-  errno
+fn hgrep_write_data_range(fd: i32, data: str, start: i32, count: i32) -> i32 with fs {
+  if count < 0 || start < 0 || count > len(data) || start > len(data) - count { return 22; }
+  io_write_all(fd, if start == 0 && count == len(data) { data } else { substring(data, start, count) })
 }
 
-# A partition owns whole lines. Only its turn in the output queue can
-# advance the shared line number, including partitions with no matches.
-fn hgrep_ordered_lines(buf: ptr, entries: i64, shared: ptr, data: str,
-                      begin: i32, end: i32, path: str, prefix: bool,
-                      opts: HgrepOptions) -> i32 with fs, memory, process {
+# A worker keeps only matching lines. Plain output is ready to write in
+# one batch. Decorated lines carry their relative number and a byte length.
+fn hgrep_queue_line(buf: ByteBuffer, data: str, start: i32, end: i32,
+                    decorate: bool, number: i64) -> i32 with buffer {
+  let n = end - start;
+  let mut offset = 16i64 + buf_read_i64(buf, 0i64);
+  if decorate {
+    if !buf_write_i64(buf, offset, (i64(n) << 32i64) | number) { return 75; }
+    offset += 8i64;
+  }
+  if !buf_write_str_range(buf, offset, data, start, n) { return 75; }
+  offset += i64(n);
+  if !decorate {
+    if !buf_write_byte(buf, offset, 10) { return 75; }
+    offset += 1i64;
+  }
+  buf_write_i64(buf, 0i64, offset - 16i64);
+  0
+}
+
+# Keep each line snapshot local to one call, even on dense matches.
+fn hgrep_ordered_line(out: HgrepOutput, buf: ByteBuffer, offset: i64, base: i64, path: str,
+                      prefix: bool, opts: HgrepOptions) -> i64 with fs, buffer, process {
+  let record = buf_read_i64(buf, offset);
+  let line = buf_string(buf, offset + 4i64);
+  if len(line) != i32(record >>> 32i64) { return -5i64; }
+  let number = if opts.number { base + (record & 0xffffffffi64) } else { 0i64 };
+  let error = hgrep_write_line(out, path, line, 0, len(line), prefix, hgrep_path_sep(opts), number);
+  if error == 0 { 8i64 + i64(len(line)) } else { 0i64 - i64(error) }
+}
+
+fn hgrep_ordered_lines(buf: ByteBuffer, bytes: i64, shared: ByteBuffer,
+                       path: str, prefix: bool, opts: HgrepOptions) -> i32 with fs, buffer, process {
   let out = hgrep_local_buffer();
-  if sys_ptr_is_null(out.data) || sys_ptr_is_null(out.turn) {
+  if buf_closed(out.data) || buf_closed(out.turn) {
     hgrep_release(out);
     return 12;
   }
-  let mut number = sys_ptr_read_i64(shared, 24i64);
-  let mut marker = begin;
-  let mut offset = 0i64;
+  let base = buf_read_i64(shared, 24i64);
+  let mut offset = 16i64;
   let mut error = 0;
-  while error == 0 && offset < entries {
-    let pair = sys_ptr_read_i64(buf, offset * 8i64);
-    let start = i32(pair % 4294967296i64);
-    let stop = start + i32(pair / 4294967296i64);
-    if opts.number {
-      number += 1i64 + sys_ptr_count_byte(sys_str_ptr(data, 0), i64(marker), i64(start - marker), 10);
-      marker = if stop < end { stop + 1 } else { stop };
-    }
-    error = hgrep_write_line(out, path, data, start, stop, prefix, hgrep_path_sep(opts), number);
-    offset += 1i64;
+  while offset < 16i64 + bytes {
+    let n = hgrep_ordered_line(out, buf, offset, base, path, prefix, opts);
+    if n < 0i64 { error = 0 - i32(n); break; }
+    offset += n;
   }
-  if opts.number && marker < end {
-    number += sys_ptr_count_byte(sys_str_ptr(data, 0), i64(marker), i64(end - marker), 10);
-  }
-  sys_ptr_write_i64(shared, 24i64, number);
+  buf_write_i64(shared, 24i64, base + buf_read_i64(buf, 8i64));
   if error == 0 { error = hgrep_obuf_flush(out); }
   hgrep_release(out);
   error
 }
 
-fn hgrep_ordered_flush(fd: i32, buf: ptr, count: i64, worker: i32, shared: ptr, data: str,
-                      begin: i32, end: i32, path: str, prefix: bool,
-                      opts: HgrepOptions) -> i32 with fs, memory, process {
-  while sys_atomic_add_at(shared, 8i64, 0i64) != i64(worker) {
-    if sys_atomic_add_at(shared, 16i64, 0i64) != 0i64 { return 5; }
+fn hgrep_ordered_flush(buf: ByteBuffer, worker: i32, shared: ByteBuffer, path: str, prefix: bool,
+                       opts: HgrepOptions) -> i32 with fs, buffer, process {
+  while buf_atomic_add_at(shared, 8i64, 0i64) != i64(worker) {
+    if buf_atomic_add_at(shared, 16i64, 0i64) != 0i64 { return 5; }
     sys_sched_yield();
   }
-  let entries = count / 8i64;
-  if prefix || opts.number {
-    let error = hgrep_ordered_lines(buf, entries, shared, data, begin, end, path, prefix, opts);
-    let _ = sys_atomic_add_at(shared, 8i64, 1i64);
-    return error;
-  }
-  let mut index = 0i64;
-  let mut errno = 0;
-  let mut runactive = false;
-  let mut runstart = 0;
-  let mut runend = 0;
-  while errno == 0 && index < entries {
-    let packed = sys_ptr_read_i64(buf, index * 8i64);
-    let linestart = i32(packed % 4294967296i64);
-    let linelen = i32(packed / 4294967296i64);
-    let lineend = linestart + linelen;
-    let hasnewline = lineend < len(data) && data[lineend] == 10;
-    let writeend = if hasnewline { lineend + 1 } else { lineend };
-    if !runactive {
-      runactive = true;
-      runstart = linestart;
-      runend = writeend;
-    } else {
-      if linestart == runend {
-        runend = writeend;
-      } else {
-        errno = hgrep_write_data_range(fd, data, runstart, runend - runstart);
-        runstart = linestart;
-        runend = writeend;
-      };
-    };
-    if errno == 0 && !hasnewline {
-      errno = hgrep_write_data_range(fd, data, runstart, runend - runstart);
-      runactive = false;
-      if errno == 0 {
-        errno = cli_write_all(fd, "\n");
-      } else {};
-    } else {};
-    index = index + 1i64;
-  }
-  if errno == 0 && runactive {
-    errno = hgrep_write_data_range(fd, data, runstart, runend - runstart);
-  } else {};
-  let _ = sys_atomic_add_at(shared, 8i64, 1i64);
-  errno
+  let bytes = buf_read_i64(buf, 0i64);
+  let error = if prefix || opts.number {
+    hgrep_ordered_lines(buf, bytes, shared, path, prefix, opts)
+  } else { hgrep_write_ptr_all(1, buf, bytes) };
+  let _ = buf_atomic_add_at(shared, 8i64, 1i64);
+  error
 }
 
+# Spread the remainder over the first workers. This never multiplies
+# a complete file length by a worker index.
 fn hgrep_big_boundary(size: i64, worker: i32, workers: i32) -> i64 {
-  let units = i64(workers * 6 - 5);
-  if worker == 0 { 0i64 } else { size * i64(worker * 6 - 5) / units }
+  let extra = size % i64(workers);
+  let lane = i64(worker);
+  size / i64(workers) * lane + if lane < extra { lane } else { extra }
 }
 
-fn hgrep_bigfile_worker(path: str, needle: HgrepPattern, mode: i32, prefix: bool, size: i64, worker: i32, workers: i32, buf: ptr, shared: ptr) -> i64 with fs, memory, process {
-  let open_rc = sys_openat2(0 - 100, path, 524288, 0, 0i64);
-  if sys_is_err(open_rc) {
-    hgrep_pack_result(sys_errno(open_rc), false, 0)
-  } else {
-    let fd = i32(open_rc);
-    let start = hgrep_big_boundary(size, worker, workers);
-    let end = hgrep_big_boundary(size, worker + 1, workers);
-    let mut overlap = 65536i64;
-    let mut done_loading = false;
-    let mut data = "";
-    let mut startpos = 0;
-    let mut endpos = 0;
-    let mut errno = 0;
-    let mut prevbyte = 0;
-    let mut mapped = buf;
-    let mut mapped_bytes = 0i64;
-    while !done_loading {
-      if mapped_bytes != 0i64 {
-        sys_munmap(mapped, mapped_bytes);
-        mapped_bytes = 0i64;
-      }
-      let available = size - start;
-      let wanted64 = if end + overlap > size { available } else { end + overlap - start };
-      if wanted64 > 2147483647i64 { errno = 75; break; }
-      let wanted = i32(wanted64);
-      if start >= 4i64 {
-        let mapstart = ((start - 4i64) / 4096i64) * 4096i64;
-        let maplen = i64(wanted) + (start - mapstart);
-        let map = sys_mmap_file(fd, mapstart, maplen);
-        if sys_ptr_is_null(map) { errno = 12; break; }
-        mapped = map;
-        mapped_bytes = maplen;
-        let headerpos = start - 4i64 - mapstart;
-        prevbyte = sys_ptr_read_byte(map, headerpos + 3i64);
-        sys_ptr_write_byte(map, headerpos, wanted % 256);
-        sys_ptr_write_byte(map, headerpos + 1i64, (wanted / 256) % 256);
-        sys_ptr_write_byte(map, headerpos + 2i64, (wanted / 65536) % 256);
-        sys_ptr_write_byte(map, headerpos + 3i64, (wanted / 16777216) % 256);
-        data = sys_memory_str(map, headerpos);
-      } else {
-        let read = hgrep_read_range(fd, start, wanted);
-        if read.errno != 0 {
-          errno = read.errno;
-          done_loading = true;
-        } else {
-          data = read.data;
-        };
-      };
-      if errno == 0 {
-        if worker == 0 {
-          startpos = 0;
-        } else {
-          if prevbyte == 10 {
-            startpos = 0;
-          } else {
-            let first_nl = str_find_byte(data, 10, 0);
-            startpos = if first_nl < 0 { len(data) } else { first_nl + 1 };
-          };
-        };
-        let endrel = i32(end - start);
-        if end >= size {
-          endpos = len(data);
-          done_loading = true;
-        } else {
-          let end_nl = str_find_byte(data, 10, endrel - 1);
-          if end_nl >= 0 {
-            endpos = end_nl + 1;
-            done_loading = true;
-          } else {
-            if len(data) < wanted {
-              endpos = len(data);
-              done_loading = true;
-            } else {
-              if overlap >= size {
-                endpos = len(data);
-                done_loading = true;
-              } else {
-                overlap = overlap * 2i64;
-              };
-            };
-          };
-        };
-      } else {};
-    }
-    let _ = sys_close(fd);
-    if errno != 0 {
-      if mapped_bytes != 0i64 { sys_munmap(mapped, mapped_bytes); }
-      hgrep_pack_result(errno, false, 0)
-    } else {
-      # Each line consumes at least one byte in the owned range. The
-      # caller reserves eight bytes per possible line, including blanks.
-      let target = { data: buf, turn: shared };
-      let result = hgrep_scan_lines(target, path, data, needle, prefix, mode, startpos, endpos, true, 0i64);
-      let bytes = i64(hgrep_result_count(result)) * 8i64;
-      let flush_errno = if mode == 0 {
-        hgrep_ordered_flush(1, buf, bytes, worker, shared, data, startpos, endpos, path, prefix, hgrep_options(needle))
-      } else { 0 };
-      if mapped_bytes != 0i64 { sys_munmap(mapped, mapped_bytes); }
-      if hgrep_result_errno(result) != 0 {
-        result
-      } else {
-        if flush_errno == 0 {
-          result
-        } else {
-          hgrep_pack_result(flush_errno, hgrep_result_matched(result), hgrep_result_count(result))
-        }
-      }
+# Scan in separate calls so a line spanning many reads only retains
+# one boundary probe. Zero means the probe contained no LF.
+fn hgrep_boundary_probe(fd: i32, pos: i64, n: i32) -> i64 with fs {
+  let read = hgrep_read_range(fd, pos, n);
+  if read.errno != 0 { return 0i64 - i64(read.errno); }
+  let nl = str_find_byte(read.data, 10, 0);
+  if nl < 0 { 0i64 } else { pos + i64(nl) + 1i64 }
+}
+
+# The previous byte determines whether start already begins a line.
+# No earlier line may be counted again, even across empty partitions.
+fn hgrep_first_line(fd: i32, start: i64, limit: i64) -> i64 with fs {
+  if start == 0i64 || start >= limit { return start; }
+  let mut pos = start - 1i64;
+  while pos < limit {
+    let n = if limit - pos < 65536i64 { i32(limit - pos) } else { 65536 };
+    let next = hgrep_boundary_probe(fd, pos, n);
+    if next != 0i64 { return next; }
+    pos += i64(n);
+  }
+  limit
+}
+
+# The temporary input dies when this call returns. Only an individual
+# line longer than 256 KiB needs a larger read. The positive result packs
+# the matching line count above the number of whole bytes consumed.
+fn hgrep_piece(fd: i32, path: str, needle: &mut HgrepPattern, mode: i32, prefix: bool,
+               at: i64, limit: i64, out: HgrepOutput) -> i64 with fs, buffer, process {
+  let n = if limit - at < 262144i64 { i32(limit - at) } else { 262144 };
+  let read = hgrep_read_range(fd, at, n);
+  if read.errno != 0 { return 0i64 - i64(read.errno); }
+  let mut data = read.data;
+  let mut stop = len(data);
+  if at + i64(n) < limit {
+    while stop > 0 && data[stop - 1] != 10 { stop -= 1; }
+    if stop == 0 {
+      let next = hgrep_first_line(fd, at + i64(n) + 1i64, limit);
+      if next < 0i64 { return next; }
+      if next - at > 2147483642i64 { return -75i64; }
+      let full = hgrep_read_range(fd, at, i32(next - at));
+      if full.errno != 0 { return 0i64 - i64(full.errno); }
+      data = full.data;
+      stop = len(data);
     }
   }
+  let base = if mode == 0 && needle.options.number { buf_read_i64(out.data, 8i64) } else { 0i64 };
+  let scan = hgrep_scan_lines(out, path, data, needle, prefix, mode, 0, stop, true, base);
+  if hgrep_result_errno(scan) != 0 { return 0i64 - i64(hgrep_result_errno(scan)); }
+  (i64(hgrep_result_count(scan)) << 32i64) | i64(stop)
 }
 
+fn hgrep_owned_lines(fd: i32, path: str, needle: &mut HgrepPattern, mode: i32, prefix: bool,
+                     size: i64, worker: i32, workers: i32, shared: ByteBuffer) -> i64 with fs, buffer, process {
+  let start = hgrep_big_boundary(size, worker, workers);
+  let end = hgrep_big_boundary(size, worker + 1, workers);
+  let mut pos = hgrep_first_line(fd, start, end);
+  if pos < 0i64 { return pos; }
+  let limit = if pos == end { end } else { hgrep_first_line(fd, end, size) };
+  if limit < 0i64 { return limit; }
+  # Plain lines include one LF, even at EOF. A numbered or prefixed
+  # line replaces that LF with an eight-byte header. Every line starts
+  # in [pos,end), including the one which may extend beyond the range.
+  let headers = if prefix || needle.options.number { (end - pos) * 7i64 } else { 0i64 };
+  let data = if mode == 0 { buf_private(17i64 + (limit - pos) + headers) } else { shared };
+  if buf_closed(data) { return -12i64; }
+  let out = { data: data, turn: shared };
+  let mut count = 0i64;
+  while pos < limit {
+    let part = hgrep_piece(fd, path, needle, mode, prefix, pos, limit, out);
+    if part < 0i64 { count = part; break; }
+    count += part >>> 32i64;
+    if mode == 1 && count > 0i64 { break; }
+    pos += part & 0xffffffffi64;
+  }
+  if mode == 0 {
+    if count >= 0i64 {
+      let error = hgrep_ordered_flush(data, worker, shared, path, prefix, needle.options);
+      if error != 0 { count = 0i64 - i64(error); }
+    }
+    buf_close(data);
+  }
+  count
+}
 
-fn hgrep_file_partition(path: str, needle: HgrepPattern, mode: i32, prefix: bool, size: i64,
-                        worker: i32, workers: i32, buf: ptr, shared: ptr) -> i32 with fs, memory, process {
-  let result = hgrep_bigfile_worker(path, needle, mode, prefix, size, worker, workers, buf, shared);
-  if hgrep_result_errno(result) != 0 {
-    let _ = sys_atomic_add_at(shared, 16i64, 1i64);
+fn hgrep_file_partition(path: str, needle: &mut HgrepPattern, mode: i32, prefix: bool, size: i64,
+                        worker: i32, workers: i32, shared: ByteBuffer) -> i32 with fs, buffer, process {
+  let fd = sys_openat(0 - 100, path, 657408, 0);
+  let count = if sys_is_err(fd) { fd } else {
+    let result = hgrep_owned_lines(i32(fd), path, needle, mode, prefix, size, worker, workers, shared);
+    let _ = sys_close(i32(fd));
+    result
+  };
+  if count < 0i64 {
+    let _ = buf_atomic_add_at(shared, 16i64, 1i64);
+    cli_report_error("hgrep", path, 0 - i32(count));
     return 2;
   }
-  let count = hgrep_result_count(result);
-  if count > 0 { let _ = sys_atomic_add(shared, i64(count)); }
+  if count > 0i64 { let _ = buf_atomic_add_at(shared, 0i64, count); }
   0
 }
 
-# Parallel large-file scan. Each worker owns lines starting in a disjoint
-# byte range. Only worker zero needs a copying read. Other workers map the
-# file and keep source offsets for ordered output. At most one line starts
-# per owned byte, regardless of how far the final line extends.
-fn hgrep_parallel_file(path: str, needle: HgrepPattern, mode: i32, prefix: bool, size: i64) -> i32 with fs, memory, process {
-  let workers = hgrep_options(needle).workers;
-  let longest = if workers == 1 { size } else { size * 6i64 / i64(workers * 6 - 5) + 1i64 };
-  if longest > 2147483647i64 { cli_report_error("hgrep", path, 75); return 2; }
-  let capacity = if mode == 0 { longest * 8i64 } else { 4096i64 };
-  let buf = sys_mmap_private(capacity);
-  if sys_ptr_is_null(buf) { cli_report_error("hgrep", path, 12); return 2; }
-  let shared = sys_mmap_shared(4096i64);
-  if sys_ptr_is_null(shared) {
-    sys_munmap(buf, capacity);
-    cli_report_error("hgrep", path, 12);
-    return 2;
+# A fixed literal near the front of a file can settle -l before forking.
+fn hgrep_early_match(path: str, key: str) -> bool with fs {
+  if len(key) > 65536 || str_find_byte(key, 10, 0) >= 0 { return false; }
+  let fd = sys_openat(0 - 100, path, 657408, 0);
+  if sys_is_err(fd) { return false; }
+  let first = sys_read(i32(fd), 65536);
+  let _ = sys_close(i32(fd));
+  first.errno == 0 && hgrep_has_match(first.data, key)
+}
+
+# Each worker owns the lines beginning in its byte range. At most one
+# line starts per owned byte, however far the final line extends.
+fn hgrep_parallel_file(path: str, needle: &mut HgrepPattern, mode: i32, prefix: bool, size: i64) -> i32 with fs, buffer, process {
+  let workers = needle.options.workers;
+  # Bound the per-worker line numbers and the output reservation.
+  let longest = hgrep_big_boundary(size, 1, workers);
+  if mode == 0 && longest > 2147483647i64 { cli_report_error("hgrep", path, 75); return 2; }
+  if mode == 1 && len(needle.program) == 0 && !needle.fold &&
+      !needle.options.invert && !needle.options.exact && hgrep_early_match(path, needle.key) {
+    return if cli_write_stdout(concat(path, hgrep_terminator(needle.options))) == 0 { 0 } else { 2 };
   }
+  let shared = buf_shared(4096i64);
+  if buf_closed(shared) { cli_report_error("hgrep", path, 12); return 2; }
   let mut started = 1;
   while started < workers {
     let pid = sys_fork();
     if sys_is_err(pid) { break; }
     if pid == 0i64 {
-      sys_exit(hgrep_file_partition(path, needle, mode, prefix, size, started, workers, buf, shared));
+      sys_exit(hgrep_file_partition(path, needle, mode, prefix, size, started, workers, shared));
     }
     started += 1;
   }
-  let mut code = hgrep_file_partition(path, needle, mode, prefix, size, 0, workers, buf, shared);
+  let mut code = hgrep_file_partition(path, needle, mode, prefix, size, 0, workers, shared);
   let mut waits = 1;
   while waits < started {
     let w = sys_wait4(0 - 1, 0);
     if w.errno == 4 { continue; }
     if w.errno != 0 || w.status != 0 {
-      let _ = sys_atomic_add_at(shared, 16i64, 1i64);
+      let _ = buf_atomic_add_at(shared, 16i64, 1i64);
       code = 2;
     }
     waits += 1;
   }
   # A process limit must never silently drop the unassigned suffix.
   while code == 0 && started < workers {
-    code = hgrep_file_partition(path, needle, mode, prefix, size, started, workers, buf, shared);
+    code = hgrep_file_partition(path, needle, mode, prefix, size, started, workers, shared);
     started += 1;
   }
-  let total = sys_ptr_read_i64(shared, 0i64);
-  sys_munmap(buf, capacity);
-  sys_munmap(shared, 4096i64);
+  let total = buf_read_i64(shared, 0i64);
+  buf_close(shared);
   if code != 0 { return code; }
   if total == 0i64 { return 1; }
-  let opts = hgrep_options(needle);
+  let opts = needle.options;
   if mode == 1 {
     if cli_write_stdout(concat(path, hgrep_terminator(opts))) != 0 { return 2; }
   } else if mode == 2 {
@@ -1062,7 +1002,7 @@ fn hgrep_usage() -> i32 with fs {
   2
 }
 
-fn main() -> i32 with args, fs, memory, process {
+fn main() -> i32 with args, fs, buffer, process {
   let mut mode = 0;
   let mut regex = false;
   let mut fold = false;
@@ -1151,24 +1091,20 @@ fn main() -> i32 with args, fs, memory, process {
   let options = { hidden: hidden, ignore: ignore, vcs: vcs, workers: workers, text: text,
                   number: number, exact: exact, invert: invert, zero: zero, filename: filename };
   if mode == 3 {
-    let all = hgrep_prepare("", false, false, options);
-    if index == argc { return hgrep_parallel_walk(".", all, 3); }
+    let mut all = hgrep_prepare("", false, false, options);
+    if index == argc { return hgrep_parallel_walk(".", &mut all, 3); }
     let mut status = 0;
     while index < argc {
-      if hgrep_parallel_walk(arg(index), all, 3) != 0 { status = 2; }
+      if hgrep_parallel_walk(arg(index), &mut all, 3) != 0 { status = 2; }
       index += 1;
     }
     return status;
   }
   if index == argc { return hgrep_usage(); }
-  let needle = hgrep_prepare(arg(index), regex, fold, options);
-  match needle {
-    HgrepPattern::Search(q) => {
-      if len(q.program) == 1 {
-        let _ = cli_write_stderr("hgrep: invalid or unsupported regular expression\n");
-        return 2;
-      }
-    }
+  let mut needle = hgrep_prepare(arg(index), regex, fold, options);
+  if len(needle.program) == 1 {
+    let _ = cli_write_stderr("hgrep: invalid or unsupported regular expression\n");
+    return 2;
   }
   index += 1;
   let mut status = 0;
@@ -1179,18 +1115,18 @@ fn main() -> i32 with args, fs, memory, process {
     let path = if index == argc { "-" } else { arg(index) };
     let mut code = 1;
     if path == "." || (path != "-" && hgrep_path_mode(path) == 16384) {
-      code = hgrep_parallel_walk(path, needle, mode);
+      code = hgrep_parallel_walk(path, &mut needle, mode);
     } else {
       let mut large = false;
       if path != "-" && !multiple {
         let st = sys_statx(0 - 100, path, 256, 4095);
         if st.errno == 0 && (st.mode & 61440) == 32768 && st.size >= 8388608i64 {
           large = true;
-          code = hgrep_parallel_file(path, needle, mode, prefix, st.size);
+          code = hgrep_parallel_file(path, &mut needle, mode, prefix, st.size);
         }
       }
       if !large {
-        let result = hgrep_scan_file(path, needle, prefix, mode, false);
+        let result = hgrep_scan_file(path, &mut needle, prefix, mode, false);
         code = hgrep_result_exit(result, false);
         let label = if path == "-" { "<stdin>" } else { path };
         if hgrep_write_single_result(label, result, prefix, mode, options) != 0 { code = 2; }

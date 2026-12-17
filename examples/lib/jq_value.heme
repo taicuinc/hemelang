@@ -12,13 +12,12 @@ fn jq_context(plan: JPlan) -> JCtx {
   { nodes: plan.nodes, link: plan.link, vars: slots, error: array(1, ""), depth: array(1, 0) }
 }
 
-fn jq_error(c: JCtx, msg: str) -> Json {
-  let mut err = c.error;
-  if err[0] == "" { err[0] = if msg == "" { "error" } else { msg }; }
+fn jq_error(c: &mut JCtx, msg: str) -> Json {
+  if c.error[0] == "" { c.error[0] = if msg == "" { "error" } else { msg }; }
   Json::Null
 }
 
-fn jq_fail(c: JCtx, msg: str) -> [Json] {
+fn jq_fail(c: &mut JCtx, msg: str) -> [Json] {
   jq_error(c, msg);
   json_empty()
 }
@@ -33,7 +32,7 @@ fn jq_first(xs: [Json]) -> Json {
 
 fn jq_integer(i: i32) -> Json { json_num(f64(i)) }
 
-fn jq_get(c: JCtx, v: Json, key: Json) -> Json {
+fn jq_get(c: &mut JCtx, v: Json, key: Json) -> Json {
   let kind = json_kind(v);
   let index = json_kind(key);
   if kind == 0 && (index == 3 || index == 4) { return Json::Null; }
@@ -49,7 +48,7 @@ fn jq_get(c: JCtx, v: Json, key: Json) -> Json {
   jq_error(c, concat("cannot index ", concat(json_typename(kind), concat(" with ", json_typename(index)))))
 }
 
-fn jq_slice_index(c: JCtx, v: Json, size: i32, last: bool) -> i32 {
+fn jq_slice_index(c: &mut JCtx, v: Json, size: i32, last: bool) -> i32 {
   if json_kind(v) == 0 { return if last { size } else { 0 }; }
   if json_kind(v) != 3 { jq_error(c, "slice bounds must be numbers"); return 0; }
   let mut n = json_as_num(v);
@@ -59,7 +58,7 @@ fn jq_slice_index(c: JCtx, v: Json, size: i32, last: bool) -> i32 {
   if last { i32(-math_floor(-n)) } else { i32(n) }
 }
 
-fn jq_slice(c: JCtx, v: Json, from: Json, to: Json) -> Json {
+fn jq_slice(c: &mut JCtx, v: Json, from: Json, to: Json) -> Json {
   let k = json_kind(v);
   if k == 0 { return v; }
   if k != 4 && k != 5 { return jq_error(c, "only arrays and strings can be sliced"); }
@@ -73,7 +72,7 @@ fn jq_slice(c: JCtx, v: Json, from: Json, to: Json) -> Json {
   Json::Text(substring(s, a, json_char_offset(s, stop) - a))
 }
 
-fn jq_indices(c: JCtx, v: Json, sub: Json) -> [Json] {
+fn jq_indices(c: &mut JCtx, v: Json, sub: Json) -> [Json] {
   let k = json_kind(v);
   let mut found = json_list(4);
   if k == 4 && json_kind(sub) == 4 {
@@ -175,7 +174,7 @@ fn jq_compare_op(op: str, diff: i32) -> bool {
   diff >= 0
 }
 
-fn jq_binary(c: JCtx, op: str, a: Json, b: Json) -> Json {
+fn jq_binary(c: &mut JCtx, op: str, a: Json, b: Json) -> Json {
   if jq_prec(op) == 7 { return json_bool(jq_compare_op(op, json_compare(a, b))); }
   let x = json_kind(a);
   let y = json_kind(b);

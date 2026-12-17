@@ -10,6 +10,7 @@ The discovery commands read compiler data without executing a Heme program.
 heme capabilities --json
 heme std --json
 heme std --find matmul --json
+heme std --find text_count_byte --json
 heme std matrix --json
 heme std vector --source
 ```
@@ -179,6 +180,13 @@ the declared effects of the entire imported program.
 
 ## Byte streams
 
+For a pure count in `[start, end)`, use `str_count_byte(text, byte, start, end)`.
+For the full string, use `text_count_byte(text, byte)` from `std:text`.
+Look up `byte_count` and `buffers.signatures` in `heme capabilities --json`.
+The [checked byte operations](checked-bytes.md) need no raw pointers.
+Use the `buffer` effect for mutable mappings, close each one once and
+treat all its local copies as closed afterwards.
+
 `std:io` works with strict ownership. Use `io_read_some(fd, capacity)` for
 one chunk and `io_write_all(fd, data)` to finish a write, including short
 writes. `io_stdout` and `io_stderr` return zero on success or an errno.
@@ -188,6 +196,8 @@ uses only `args` and `fs`, including when copying binary data.
 ```sh
 heme std io --json
 heme check examples/hcat.heme --strict --allow args,fs --json
+heme check examples/hwc.heme --strict --allow args,fs --json
+heme check examples/hjq.heme --strict --allow args,fs,buffer,process --json
 ```
 
 ## Local packages

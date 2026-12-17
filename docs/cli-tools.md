@@ -8,6 +8,31 @@ PREFIX="$HOME/.local/bin" scripts/install_cli_tools.sh
 
 On macOS the installer builds LLVM Mach-O executables. On x86‑64 Linux, `HEME_BACKEND=best` selects LLVM except for direct ELF `hdu`. Choose `llvm` or `native` to force one backend on Linux. Use `HEME_BIN=heme` or an explicit compiler path to skip the Cargo build. The installer runs each staged program with `--version` before moving any executable into the prefix. All seven tools support `--help` and `--version`.
 
+## Strict builds
+
+The installer, browser build, preview packager and benchmark scripts use
+`--strict` and the same [effect lists](../scripts/cli-effects.txt).
+The compiler rejects raw pointers, foreign calls and undeclared effects.
+
+| Tools | Allowed effects |
+| --- | --- |
+| `hcat`, `hwc` | `args,fs` |
+| `hfd`, `hgrep`, `hjq` | `args,fs,buffer,process` |
+| `hdu` | `args,fs,buffer,process,clock` |
+| `hawk` | `args,env,fs,buffer,process` |
+
+```sh
+heme check examples/hwc.heme --strict --allow args,fs
+heme llvm examples/hgrep.heme --strict --allow args,fs,buffer,process -o hgrep
+```
+
+`hwc -l` counts bytes in 256 KiB chunks. `hgrep -n` counts intervening
+newlines and formats each line number into checked output storage.
+`hawk` can decode four ASCII digits at a time when the separators permit it.
+`hjq` caches short, validated keys per input piece. It checks the complete
+key, parent, closing quote and colon on a hit. See [checked byte
+operations](checked-bytes.md) for the contracts, proofs and timing command.
+
 ## Search files and contents
 
 ```sh
@@ -25,6 +50,8 @@ hgrep --files examples
 `hgrep` defaults to a fixed string. Use `-E` for a regex and `-i` for ASCII case folding. `-l` lists files with matches, `-c` counts matching lines, and `--files` lists searchable files without a pattern. Stdin and explicit files are byte streams. Recursive search skips files containing NUL unless `-a` is set. `-u` disables ignore files, `-uu` also includes hidden entries and `-uuu` also searches binary files. Use `-j N` to set the worker limit. Output from chunks of one regular file preserves line order. Parallel directory walks have no global path order. Exit status 0 means a match, 1 means no matches and 2 signals an error.
 
 Use `-n` for 1-based line numbers, `-x` for whole lines and `-v` to select nonmatching lines. `-H` always prints filenames and `-I` suppresses them. Use `-0` to put a NUL after each filename. Line numbers remain relative to the start of a file even when a worker processes a later chunk.
+
+When searching one regular file of at least 8 MiB, each worker owns the lines beginning in its byte range. It reads 256 KiB at a time and makes a larger read for a line that spans a whole chunk. Only matching lines wait in the output queue. Counts and filename searches skip that queue. A simple literal `-l` search can finish before starting workers if it finds a match in the first 64 KiB.
 
 Both search tools use `sys_parallelism()` to size their worker pools. With no override, `hfd` uses up to eight workers and `hgrep` uses up to twelve. Use `-j 1` for a serial walk. `hgrep -j 0` restores automatic sizing. `hfd` requires a positive count.
 
@@ -91,6 +118,7 @@ hjq -nc --arg name Heme '{"name": $name, "squares": [range(4) | . * .]}'
 - Use `-c` for compact output, `-r` or `-j` for raw output, `-R` for input lines, `-n` for null input, `-s` to slurp, `-S` for sorted keys, `-a` for ASCII escapes, `-e` to set status from the final output, and `-f` for a filter file.
 - Arguments include `--arg`, `--argjson`, `--args`, `--jsonargs` and `--rawfile`. `--raw-output0`, `--unbuffered`, `--tab` and `--indent` control output.
 - The ordinary stream reader has a 64 MiB input window per value. Most slurping filters materialize all values. Eligible length and filtered-count plans accumulate counts without retaining the complete input. Simple filters on large regular files can scan independent regions and emit in input order. Ambiguous input returns to the full parser.
+- For strings, `indices`, `index` and `rindex` use UTF-8 byte offsets as in jq 1.7.1. For instance, `"éx" | index("x")` returns `2`. The same query returns `1` in jq 1.8.2, which counts code points. String slices in `hjq` use code points.
 - The implementation covers a subset of jq. Check exact output for your filters, especially around high-precision numbers, Unicode, error recovery and extension functions.
 
 ## Count and copy

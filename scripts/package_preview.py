@@ -21,7 +21,9 @@ TRIPLES = {
     "macos-x86_64": "x86_64-apple-darwin",
     "linux-x86_64": "x86_64-unknown-linux-musl",
 }
-TOOLS = ("hcat", "hwc", "hfd", "hgrep", "hdu", "hawk", "hjq")
+POLICY = ROOT / "scripts/cli-effects.txt"
+EFFECTS = dict(row.split() for row in POLICY.read_text().splitlines())
+TOOLS = tuple(EFFECTS)
 VERSION = re.search(r'^version\s*=\s*"([0-9.]+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
 
 
@@ -80,8 +82,7 @@ def build_tools(bin_dir, builder, target, scratch, *, direct_hdu=True):
             command = [builder, "native", source]
         else:
             command = [builder, "llvm", source, "--target", target]
-        if tool == "hcat":
-            command += ["--strict", "--allow", "args,fs"]
+        command += ["--strict", "--allow", EFFECTS[tool]]
         subprocess.run(command + ["-o", result], cwd=ROOT, check=True)
         verify_format(result, target)
         shutil.copyfile(result, bin_dir/tool)
@@ -99,7 +100,12 @@ def collect(tree, builder, compiler, target, scratch):
                             "matrix", "tasks", "image", "gpu")]
     for folder in ("lib", "examples/lib", "tests/fixtures"):
         sources.extend((ROOT/folder).glob("*.heme"))
-    files = sources + [ROOT/"docs/cli-tools.md", ROOT/"docs/syscall-roadmap.md",
+    sources.extend(ROOT/"benchmarks/byte_count"/name for name in
+                   ("bench.heme", "bench.rs", "Cargo.toml", "Cargo.lock", "measure.py"))
+    files = sources + [POLICY, ROOT/"docs/cli-tools.md", ROOT/"docs/syscall-roadmap.md",
+                       ROOT/"docs/benchmarks/macos-arm64/byte-count.json",
+                       ROOT/"docs/checked-bytes.md", ROOT/"proofs/ByteCount.lean",
+                       ROOT/"proofs/ByteScan.lean", ROOT/"proofs/Crc32.lean", ROOT/"proofs/Adler32.lean",
                        ROOT/"docs/agents.md", ROOT/"docs/numerics.md",
                        ROOT/"tests/webgpu.mjs", ROOT/"proofs/Simd.lean", ROOT/"proofs/Affine.lean",
                        ROOT/"proofs/Regions.lean", ROOT/"proofs/Ownership.lean",
@@ -153,13 +159,13 @@ def copy_sources(tree, *, thorn_only=False):
         "website": {".toml", ".lock", ".rs", ".heme", ".txt", ".woff2", ".ttf",
                     ".py", ".html", ".css", ".js", ".cjs", ".md"},
     }
-    files = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "README.md",
+    files = [POLICY] + [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "README.md",
                                       "LANGUAGE_SPEC.md", "SELF_HOSTING.md",
                                       "BENCHMARKS.md", "BENCHMARKS_WASM.md",
                                       "proofs/lean-toolchain")]
     if thorn_only:
         allowed = {k: allowed[k] for k in ("src", "lib", "examples", "tools/thorn")}
-        files = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "scripts/package_preview.py")]
+        files = [POLICY] + [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "scripts/package_preview.py")]
     def abort_walk(error):
         raise error
 

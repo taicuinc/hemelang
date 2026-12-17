@@ -22,6 +22,7 @@ Use `heme run examples/matrix.heme --backend llvm --strict` for a native run.
 | `std:math` | Double-precision scalar operations including logarithms, exponentials and trigonometry |
 | `std:gpu` | Single-precision element kernels for scaled addition, transpose and multiplication |
 | `std:image` | Pure RGBA8 packing and PNG encoding |
+| `std:png_stream` | Stream an RGBA8 PNG to an open descriptor with `fs,buffer` |
 
 ```heme
 import "std:vector";
@@ -170,7 +171,12 @@ Encoding is pure and uses stored DEFLATE blocks. Writing the byte string
 with `write_file` requires the `fs` effect.
 
 The portable encoder uses four bytes of temporary array storage per output
-byte, in addition to its input and final byte string. The native streaming
-writer in `std:png` uses bounded temporary storage and raw pointers. It
-requires the legacy memory profile. See [image.heme](../examples/image.heme)
-for a pure example.
+byte, in addition to its input and final byte string. See
+[image.heme](../examples/image.heme) for a pure example.
+
+For strict streaming, import `std:png_stream` and call
+`png_stream(fd, width, height, pixels)` with effects `fs,buffer`.
+It writes a PNG with a 65,560-byte block buffer and returns zero or a
+positive errno. The caller owns and closes the descriptor. The encoder
+updates CRC-32 and Adler-32 as it writes each block. The earlier
+`std:png` interface remains available with the legacy memory profile.

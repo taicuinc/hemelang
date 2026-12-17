@@ -82,6 +82,52 @@ fn std_search_is_typed_and_includes_its_import_and_effects() {
             .unwrap()
             .contains(&serde_json::json!("memory"))
     );
+    let stream = listing.iter().find(|m| m["name"] == "png_stream").unwrap();
+    assert_eq!(stream["strict"], true);
+    assert!(
+        stream["effects"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("buffer"))
+    );
+}
+
+#[test]
+fn strict_byte_operations_are_discoverable_without_raw_handles() {
+    let api = request(&["capabilities", "--json"], "", 0);
+    assert_eq!(api["byte_count"]["effects"], serde_json::json!([]));
+    assert_eq!(api["buffers"]["opaque"], true);
+    let functions = api["buffers"]["signatures"].as_array().unwrap();
+    assert!(
+        functions
+            .iter()
+            .any(|s| s == "fn buf_private(bytes: i64) -> ByteBuffer with buffer")
+    );
+    assert!(functions.iter().any(|s| s
+        == "fn buf_read(fd: i32, b: ByteBuffer, offset: i64, size: i64) -> i64 with fs, buffer"));
+    for signature in functions {
+        let sig = signature.as_str().unwrap();
+        assert!(
+            sig.starts_with("fn buf_") && sig.contains("buffer"),
+            "{sig}"
+        );
+        assert!(!sig.contains("ptr") && !sig.contains("memory"), "{sig}");
+    }
+    let result = request(&["std", "--find", "text_count_byte", "--json"], "", 0);
+    assert_eq!(
+        result["modules"][0]["functions"][0]["name"],
+        "text_count_byte"
+    );
+    let guide = include_str!("../docs/checked-bytes.md");
+    let mut blocks = guide.split("```heme\n").skip(1);
+    let pure = blocks.next().unwrap().split_once("\n```").unwrap().0;
+    request(&["test", "-", "--json", "--allow", "pure"], pure, 0);
+    let mapped = blocks.next().unwrap().split_once("\n```").unwrap().0;
+    request(
+        &["check", "-", "--json", "--strict", "--allow", "buffer"],
+        mapped,
+        0,
+    );
 }
 
 #[test]

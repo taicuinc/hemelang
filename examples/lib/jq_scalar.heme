@@ -1,7 +1,7 @@
 import "jq_format";
 import "regex";
 
-fn jq_numeric(c: JCtx, name: str, v: Json) -> Json {
+fn jq_numeric(c: &mut JCtx, name: str, v: Json) -> Json {
   let n = json_as_num(v);
   let number = json_kind(v) == 3;
   if name == "nan" { return json_num(0.0 / 0.0); }
@@ -31,7 +31,7 @@ fn jq_numeric(c: JCtx, name: str, v: Json) -> Json {
   jq_error(c, concat("unknown filter ", name))
 }
 
-fn jq_convert(c: JCtx, name: str, v: Json) -> Json {
+fn jq_convert(c: &mut JCtx, name: str, v: Json) -> Json {
   let k = json_kind(v);
   if name == "length" {
     if k == 0 { return jq_integer(0); }
@@ -59,8 +59,8 @@ fn jq_convert(c: JCtx, name: str, v: Json) -> Json {
       if s == "true" || s == "false" { return json_bool(s == "true"); }
       return jq_error(c, "invalid boolean");
     }
-    let state = array(2, 0);
-    let parsed = json_document(s, state, len(s));
+    let mut state = array(2, 0);
+    let parsed = json_document(s, &mut state, len(s));
     if name == "tonumber" && (state[1] != 0 || json_kind(parsed) != 3) {
       let start = json_skip(s, 0, len(s));
       let stop = num_end(s, start);
@@ -73,7 +73,7 @@ fn jq_convert(c: JCtx, name: str, v: Json) -> Json {
   jq_numeric(c, name, v)
 }
 
-fn jq_has(c: JCtx, v: Json, key: Json) -> Json {
+fn jq_has(c: &mut JCtx, v: Json, key: Json) -> Json {
   let kind = json_kind(v);
   if kind == 0 { return Json::False; }
   if kind == 6 && json_kind(key) == 4 {
@@ -86,7 +86,7 @@ fn jq_has(c: JCtx, v: Json, key: Json) -> Json {
   jq_error(c, "invalid key type for has")
 }
 
-fn jq_test(c: JCtx, v: Json, pattern: Json, flags: Json) -> Json {
+fn jq_test(c: &mut JCtx, v: Json, pattern: Json, flags: Json) -> Json {
   if json_kind(v) != 4 || json_kind(pattern) != 4 || json_kind(flags) != 4 {
     return jq_error(c, "test expects strings");
   }
@@ -98,7 +98,7 @@ fn jq_test(c: JCtx, v: Json, pattern: Json, flags: Json) -> Json {
   json_bool(regex_match_compiled_mode(code, json_text(v), json_text(flags) == "i"))
 }
 
-fn jq_with_arg(c: JCtx, name: str, v: Json, arg: Json) -> Json {
+fn jq_with_arg(c: &mut JCtx, name: str, v: Json, arg: Json) -> Json {
   if name == "has" { return jq_has(c, v, arg); }
   if name == "in" { return jq_has(c, arg, v); }
   if name == "contains" || name == "inside" {

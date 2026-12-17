@@ -1,0 +1,16 @@
+[package]
+name = "count-reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "count-reference"
+path = "bench.rs"
+
+[dependencies]
+memchr = "=2.8.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

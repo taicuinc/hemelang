@@ -1,0 +1,69 @@
+# Binary data used by the Lean-generated cases as well as the scalar oracle.
+fn sample_bytes(n: i32) -> str {
+  let mut data = array(n, 0);
+  for i in 0..n {
+    data[i] = if i % 5 == 0 { 0 } else if i % 7 == 0 { 255 } else { (i * 17 + 13) & 255 };
+  }
+  bytepack(data)
+}
+
+fn reference(text: str, byte: i32, start: i32, end: i32) -> i32 {
+  let mut count = 0;
+  for i in start..end { if text[i] == byte { count += 1; } }
+  count
+}
+
+fn tick(a: &mut [mut i32], digit: i32, value: i32) -> i32 {
+  a[0] = a[0] * 10 + digit;
+  value
+}
+
+fn test_ranges() -> bool {
+  let data = bytepack([0, 1, 255, 0, 255, 128, 0]);
+  if str_count_byte("", 0, 0, 0) != 0 { return false; }
+  if str_count_byte(data, 0, 0, 7) != 3 { return false; }
+  if str_count_byte(data, 255, 2, 4) != 1 { return false; }
+  if str_count_byte(data, 128, 5, 6) != 1 { return false; }
+  if str_count_byte(data, 0, 3, 3) != 0 { return false; }
+  if str_count_byte(data, 0, 7, 3) != 0 { return false; }
+  if str_count_byte(data, 0, -1, 6) != 0 { return false; }
+  if str_count_byte(data, 0, 0, -1) != 0 { return false; }
+  if str_count_byte(data, 0, 0, 8) != 0 { return false; }
+  if str_count_byte(data, 0, 0, 2147483647) != 0 { return false; }
+  if str_count_byte(data, 0, 0x80000000, 0) != 0 { return false; }
+  if str_count_byte(data, -1, 0, 7) != 0 { return false; }
+  if str_count_byte(data, 256, 0, 7) != 0 { return false; }
+  let mut calls = array(1, 0);
+  let result = str_count_byte(data, tick(&mut calls, 1, 0), tick(&mut calls, 2, 1), tick(&mut calls, 3, 7));
+  result == 2 && calls[0] == 123
+}
+
+fn test_tails() -> bool {
+  let text = sample_bytes(256);
+  for pos in 0..16 {
+    for size in 0..130 {
+      let last = pos + size;
+      if str_count_byte(text, 255, pos, last) != reference(text, 255, pos, last) { return false; }
+    }
+  }
+  for byte in 0..256 {
+    if str_count_byte(text, byte, 0, 256) != reference(text, byte, 0, 256) { return false; }
+  }
+  true
+}
+
+fn test_dense() -> bool {
+  let all = bytepack(array(65537, 255));
+  for n in [15,16,17,63,64,65,16256,16319,16320,16321,16384,32640,65280,65537] {
+    if str_count_byte(all, 255, 65537-n, 65537) != n { return false; }
+    if str_count_byte(all, 0, 0, n) != 0 { return false; }
+  }
+  true
+}
+
+fn main() -> i32 {
+  if !test_ranges() { return 1; }
+  if !test_tails() { return 2; }
+  if !test_dense() { return 3; }
+  0
+}

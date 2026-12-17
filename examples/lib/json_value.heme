@@ -122,9 +122,10 @@ fn json_extend(builder: JsonList, values: [Json]) -> JsonList {
   let need = builder.size + len(values);
   if need > len(data) {
     let cap = len(data) * 2 + 4;
+    let old = data;
     data = array(if cap > need { cap } else { need }, Json::Null);
     let mut i = 0;
-    while i < builder.size { data[i] = builder.data[i]; i += 1; }
+    while i < builder.size { data[i] = old[i]; i += 1; }
   }
   let mut i = 0;
   while i < len(values) { data[builder.size + i] = values[i]; i += 1; }
@@ -157,7 +158,7 @@ fn json_hash(s: str) -> i32 {
   h ^ (h >>> 16)
 }
 
-fn json_slot(obj: JsonMap, key: str) -> i32 {
+fn json_slot(obj: &JsonMap, key: str) -> i32 {
   let mask = len(obj.slots) - 1;
   let mut pos = json_hash(key) & mask;
   while obj.slots[pos] != 0 && obj.keys[obj.slots[pos] - 1] != key { pos = (pos + 1) & mask; }
@@ -165,11 +166,11 @@ fn json_slot(obj: JsonMap, key: str) -> i32 {
 }
 
 fn json_put(obj: JsonMap, key: str, value: Json) -> JsonMap {
-  let slot = json_slot(obj, key);
+  let slot = json_slot(&obj, key);
   let mut vals = obj.values;
   if obj.slots[slot] != 0 {
     vals[obj.slots[slot] - 1] = value;
-    return obj;
+    return { keys: obj.keys, values: vals, slots: obj.slots, size: obj.size };
   }
   if obj.size == len(vals) {
     let mut bigger = json_map(obj.size * 2);
@@ -192,10 +193,20 @@ fn json_object(obj: JsonMap) -> Json {
   if len(obj.keys) == obj.size {
     return Json::Object({ keys: obj.keys, values: obj.values });
   }
+  json_snapshot(&obj)
+}
+
+# Freeze a copy when the builder must remain writable (e.g. $ARGS.named).
+fn json_snapshot(obj: &JsonMap) -> Json {
   let mut names = array(obj.size, "");
+  let mut values = array(obj.size, Json::Null);
   let mut i = 0;
-  while i < obj.size { names[i] = obj.keys[i]; i += 1; }
-  Json::Object({ keys: names, values: json_part(obj.values, 0, obj.size) })
+  while i < obj.size {
+    names[i] = obj.keys[i];
+    values[i] = obj.values[i];
+    i += 1;
+  }
+  Json::Object({ keys: names, values: values })
 }
 
 # Keep exact input digits until an arithmetic operation asks for a double.

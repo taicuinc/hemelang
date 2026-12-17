@@ -10,7 +10,7 @@ fn jq_path_add(path: Json, key: Json) -> Json {
   Json::List(json_finish(json_push(out, key)))
 }
 
-fn jq_getpath(c: JCtx, v: Json, path: Json) -> Json {
+fn jq_getpath(c: &mut JCtx, v: Json, path: Json) -> Json {
   if json_kind(path) != 5 { return jq_error(c, "expected a path array"); }
   let parts = json_items(path);
   let mut item = v;
@@ -24,7 +24,7 @@ fn jq_getpath(c: JCtx, v: Json, path: Json) -> Json {
 
 # Copy only the containers along the changed path. Other values and
 # variable bindings can keep their original slices.
-fn jq_replace(c: JCtx, v: Json, parts: [Json], pos: i32, value: Json, remove: bool) -> Json {
+fn jq_replace(c: &mut JCtx, v: Json, parts: [Json], pos: i32, value: Json, remove: bool) -> Json {
   if pos == len(parts) { return if remove { Json::Null } else { value }; }
   if pos >= 256 { return jq_error(c, "path nesting limit exceeded"); }
   let key = parts[pos];
@@ -74,7 +74,7 @@ fn jq_replace(c: JCtx, v: Json, parts: [Json], pos: i32, value: Json, remove: bo
   jq_error(c, "invalid update path")
 }
 
-fn jq_delpaths(c: JCtx, input: Json, paths: [Json]) -> Json {
+fn jq_delpaths(c: &mut JCtx, input: Json, paths: [Json]) -> Json {
   # Delete high indices first. Removing an array member must not move a
   # lower pending index. Identical paths remove a member only once.
   let order = json_order(array(0, ""), paths);
@@ -91,15 +91,15 @@ fn jq_delpaths(c: JCtx, input: Json, paths: [Json]) -> Json {
   out
 }
 
-fn jq_path_expr(c: JCtx, id: i32, v: Json, prefix: Json, depth: i32) -> [Json] {
+fn jq_path_expr(c: &mut JCtx, id: i32, v: Json, prefix: Json, depth: i32) -> [Json] {
   if depth >= 256 { return jq_fail(c, "path nesting limit exceeded"); }
   let node = c.nodes[id];
   let op = node.op;
   if op == "id" { return json_one(prefix); }
   if op == "try" || op == "optional" {
     let paths = jq_path_expr(c, node.x, v, prefix, depth + 1);
-    let mut error = c.error;
-    error[0] = "";
+
+    c.error[0] = "";
     return paths;
   }
   if op == "call" && node.text == "select" {
@@ -150,11 +150,11 @@ fn jq_path_expr(c: JCtx, id: i32, v: Json, prefix: Json, depth: i32) -> [Json] {
   json_finish(out)
 }
 
-fn jq_paths(c: JCtx, id: i32, v: Json) -> [Json] {
+fn jq_paths(c: &mut JCtx, id: i32, v: Json) -> [Json] {
   jq_path_expr(c, id, v, Json::List(json_empty()), 0)
 }
 
-fn jq_update(c: JCtx, n: JNode, v: Json) -> [Json] {
+fn jq_update(c: &mut JCtx, n: JNode, v: Json) -> [Json] {
   let paths = jq_paths(c, n.x, v);
   let modify = n.op == "|=";
   let choices = if modify { json_one(Json::Null) } else { jq_eval(c, n.y, v) };

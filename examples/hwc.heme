@@ -1,16 +1,14 @@
-import "lib/cli";
+import "lib/cli_base";
 
 # Count bytes, ASCII whitespace-delimited words and LF characters. Keep
 # the word-boundary state across chunks, but never across files.
-fn hwc_count_chunk(fd: i32, mode: i32, state: [mut i64]) -> i32 with fs, memory {
-  let chunk = sys_read(fd, 131072);
-  if chunk.errno == 4 { return -1; }
+fn hwc_count_chunk(fd: i32, mode: i32, state: &mut [mut i64]) -> i32 with fs {
+  let chunk = io_read_some(fd, 262144);
   let n = len(chunk.data);
   if chunk.errno != 0 || n == 0 { return chunk.errno; }
-  let mut counts = state;
-  counts[2] = counts[2] + i64(n);
+  state[2] = state[2] + i64(n);
   if (mode & 2) != 0 {
-    let mut inside = counts[3] != 0i64;
+    let mut inside = state[3] != 0i64;
     let mut lines = 0;
     let mut words = 0;
     let mut i = 0;
@@ -22,31 +20,24 @@ fn hwc_count_chunk(fd: i32, mode: i32, state: [mut i64]) -> i32 with fs, memory 
       inside = !space;
       i += 1;
     }
-    counts[0] = counts[0] + i64(lines);
-    counts[1] = counts[1] + i64(words);
-    counts[3] = if inside { 1i64 } else { 0i64 };
+    state[0] = state[0] + i64(lines);
+    state[1] = state[1] + i64(words);
+    state[3] = if inside { 1i64 } else { 0i64 };
   } else if (mode & 1) != 0 {
-    counts[0] = counts[0] + sys_ptr_count_byte(sys_str_ptr(chunk.data, 0), 0i64, i64(n), 10);
+    state[0] = state[0] + i64(str_count_byte(chunk.data, 10, 0, n));
   }
   return -1;
 }
 
-fn hwc_count(fd: i32, named: bool, mode: i32, state: [mut i64]) -> i32 with fs, memory {
+fn hwc_count(fd: i32, named: bool, mode: i32, state: &mut [mut i64]) -> i32 with fs {
   # For an opened regular file larger than one block, byte-only mode can
   # handle sparse files without reading holes. Pipes, stdin and zero-size
   # virtual files must be consumed to EOF.
-  if named && (mode & 2) == 0 {
+  if named && mode == 4 {
     let st = sys_statx(fd, "", 4096, 515);
     if st.errno == 0 && (st.mode & 61440) == 32768 && st.size > 4096i64 {
-      let mut counts = state;
-      if mode == 4 { counts[2] = st.size; return 0; }
-      let data = sys_mmap_file(fd, 0i64, st.size);
-      if !sys_ptr_is_null(data) {
-        counts[0] = sys_ptr_count_byte(data, 0i64, st.size, 10);
-        counts[2] = st.size;
-        sys_munmap(data, st.size);
-        return 0;
-      }
+      state[2] = st.size;
+      return 0;
     }
   }
   let mut result = -1;
@@ -71,17 +62,16 @@ fn hwc_print(mode: i32, counts: [i64], path: str) -> i32 with fs {
   1
 }
 
-fn hwc_file(path: str, named: bool, mode: i32, totals0: [mut i64]) -> i32 with fs, memory {
+fn hwc_file(path: str, named: bool, mode: i32, totals: &mut [mut i64]) -> i32 with fs {
   let input = cli_open_input(path);
   if sys_is_err(input) {
     cli_report_error("hwc", path, sys_errno(input));
     return 1;
   }
-  let counts = array(4, 0i64);
-  let error = hwc_count(i32(input), path != "-", mode, counts);
+  let mut counts = array(4, 0i64);
+  let error = hwc_count(i32(input), path != "-", mode, &mut counts);
   cli_close_input(i32(input));
   if error != 0 { cli_report_error("hwc", path, error); return 1; }
-  let mut totals = totals0;
   let mut i = 0;
   while i < 3 {
     totals[i] = totals[i] + counts[i];
@@ -90,7 +80,7 @@ fn hwc_file(path: str, named: bool, mode: i32, totals0: [mut i64]) -> i32 with f
   hwc_print(mode, counts, if named { path } else { "" })
 }
 
-fn main() -> i32 with args, fs, memory {
+fn main() -> i32 with args, fs {
   let usage = "usage: hwc [-lwc] [--] [FILE...]\n";
   let mut mode = 0;
   let mut index = 1;
@@ -114,12 +104,12 @@ fn main() -> i32 with args, fs, memory {
     }
   }
   if mode == 0 { mode = 7; }
-  let totals = array(3, 0i64);
+  let mut totals = array(3, 0i64);
   let files = arg_count() - index;
-  if files == 0 { return hwc_file("-", false, mode, totals); }
+  if files == 0 { return hwc_file("-", false, mode, &mut totals); }
   let mut status = 0;
   while index < arg_count() {
-    if hwc_file(arg(index), true, mode, totals) != 0 { status = 1; }
+    if hwc_file(arg(index), true, mode, &mut totals) != 0 { status = 1; }
     index += 1;
   }
   if files > 1 && hwc_print(mode, totals, "total") != 0 { status = 1; }

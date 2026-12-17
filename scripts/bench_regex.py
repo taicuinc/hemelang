@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from bench_cli_tools import ROOT, bench_case, digest
+from bench_cli_tools import EFFECTS, ROOT, bench_case, digest
 
 # Include shared suffixes, character classes and an anchored fallback control.
 PATTERNS = (
@@ -61,7 +61,8 @@ def compile_pair(compiler, tmp):
     for name, program in (("hgrep", original), ("control", control)):
         (tmp / source).write_text(program, encoding="utf-8")
         binaries[name] = tmp / name
-        subprocess.run([compiler, "llvm", source, "-o", binaries[name]],
+        subprocess.run([compiler, "llvm", source, "-o", binaries[name],
+                        "--strict", "--allow", EFFECTS["hgrep"]],
                        cwd=tmp, stdout=sys.stderr, check=True)
     return binaries
 

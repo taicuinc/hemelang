@@ -1813,7 +1813,7 @@ impl<'a> FunctionEmitter<'a> {
             },
             Expr::Call(name, args) => if name == "tuple" {
                 Type::Tuple(args.iter().map(|arg| self.infer_expr_type(arg)).collect())
-            } else if name == "len" || name == "i32" || name == "sys_errno" || name == "str_find" || name == "str_find_byte" {
+            } else if matches!(name.as_str(), "len" | "i32" | "sys_errno" | "str_find" | "str_find_byte" | "str_count_byte") {
                 Type::I32
             } else if name == "sys_is_err" || name == "sys_ptr_is_null" {
                 Type::Bool
@@ -4625,12 +4625,26 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(hit_done_patch, done);
     }
 
+    fn emit_str_count_byte(&mut self) {
+        // Zero-extend both i32 endpoints. Negative ends exceed the header
+        // length. Negative starts give a nonpositive i64 span, as do reversed
+        // bounds. The common scanner skips all nonpositive spans.
+        self.emit_mov_rr(Reg::Rdx, Reg::Rax, false); // end
+        self.emit_pop_reg(Reg::Rcx); // start
+        self.emit(b"\x89\xc9"); // mov ecx,ecx
+        self.emit_pop_reg(Reg::Rax); // byte
+        self.emit_pop_reg(Reg::R11); // string
+        self.emit(b"\x41\x3b\x13"); // cmp edx,[r11]
+        self.emit(b"\x0f\x47\xd1"); // cmova edx,ecx (empty if end > len)
+        self.emit_alu_rr(AluOp::Sub, Reg::Rdx, Reg::Rcx, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::R11, 4, true);
+        self.emit_byte_scan(true);
+    }
+
     fn emit_byte_scan(&mut self, count: bool) {
+        // r11 = payload, rcx = offset, rdx = size, eax = byte.
         // SSE2 is part of baseline x86-64. Compare full vectors followed
         // by a scalar tail, without reading beyond caller-owned storage.
-        self.emit_pop_reg(Reg::Rdx); // remaining bytes
-        self.emit_pop_reg(Reg::Rcx); // current offset
-        self.emit_pop_reg(Reg::R11); // address
         self.emit_push_reg(Reg::R10);
         self.emit(b"\x3d\xff\x00\x00\x00"); // cmp eax,255
         let bad_byte = self.emit_jcc32(0x87); // ja
@@ -6859,7 +6873,7 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_sys_atomic_add_at();
                     return Ok(());
                 }
-                if name == "sys_ptr_count_byte" || name == "sys_ptr_find_byte" {
+                if matches!(name.as_str(), "sys_ptr_count_byte" | "sys_ptr_find_byte" | "str_count_byte") {
                     if args.len() != 4 {
                         return err(format!("native {name} expects 4 arguments"));
                     }
@@ -6868,7 +6882,14 @@ impl<'a> FunctionEmitter<'a> {
                         self.emit_push_reg(Reg::Rax);
                     }
                     self.encode_expr(&args[3])?;
-                    self.emit_byte_scan(name == "sys_ptr_count_byte");
+                    if name == "str_count_byte" {
+                        self.emit_str_count_byte();
+                    } else {
+                        self.emit_pop_reg(Reg::Rdx); // remaining bytes
+                        self.emit_pop_reg(Reg::Rcx); // current offset
+                        self.emit_pop_reg(Reg::R11); // address
+                        self.emit_byte_scan(name == "sys_ptr_count_byte");
+                    }
                     return Ok(());
                 }
                 if name == "sys_ptr_read_byte" {
@@ -7295,7 +7316,8 @@ pub fn compile_native_elf_with_metadata(
     if !source_module.foreigns.is_empty() {
         return err("direct native backend does not yet support foreign function declarations; use the llvm backend");
     }
-    let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
+    let linked = crate::compiler::buffers::link(source_module);
+    let folded_module = remove_unreachable_functions(&fold_constant_calls(&linked));
     let module = &folded_module;
     let Some(main) = module.functions.iter().find(|f| f.name == "main") else {
         return err("native executable requires a main function");

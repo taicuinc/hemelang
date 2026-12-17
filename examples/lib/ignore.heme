@@ -6,7 +6,7 @@ import "cli";
 # are immutable once parsed. A child extends the chains for its own subtree.
 enum IgnoreFiles {
   Empty,
-  File({ older: IgnoreFiles, text: str, rules: [mut i32], used: i32, base: i32, prefix: str }),
+  File({ older: IgnoreFiles, text: str, rules: [i32], used: i32, base: i32, prefix: str }),
   Error(i32)
 }
 
@@ -133,12 +133,8 @@ fn ignore_line_end(text: str, start: i32, limit: i32) -> i32 {
 # Three integers per line: byte range [begin, end) and flags for negation,
 # directory-only, and relative-path matching. No fixed rule count.
 fn ignore_parse(older: IgnoreFiles, text: str, base: i32, location: IgnoreLocation) -> IgnoreFiles with fs {
-  let mut lines = 1;
-  let mut i = 0;
-  while i < len(text) {
-    if text[i] == 10 { lines = lines + 1; } else {};
-    i = i + 1;
-  }
+  let lines = 1 + text_count_byte(text, 10);
+  if lines <= 0 || lines > 178956969 { return IgnoreFiles::Error(75); }
   let mut rules = array(3 * lines, 0);
   let mut used = 0;
   let mut relative = false;

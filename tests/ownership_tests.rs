@@ -348,3 +348,34 @@ fn lean_projection_rules_match_branches_breaks_loans_and_loop_back_edges() {
     }
     assert_eq!(seen.len(), paths.len().pow(3));
 }
+
+#[test]
+fn named_loans_are_reborrowed_after_nested_calls_complete() {
+    let prelude = r#"
+        type State = { data: [mut i32] };
+        fn next(s: &mut State) -> i32 {
+            s.data[0] = s.data[0] + 1;
+            s.data[0]
+        }
+        fn put(s: &mut State, value: i32) -> i32 { s.data[0] = value; value }
+        fn read(s: &State, value: i32) -> i32 { s.data[0] + value }
+        fn two(s: &mut State, t: &mut State) -> i32 { next(s) + next(t) }
+        fn both(s: &mut State, t: &State) -> i32 { next(s) + t.data[0] }
+        fn part(s: &mut State, t: &[i32]) -> i32 { next(s) + t[0] }
+    "#;
+    check(
+        &format!("{prelude} fn f(s: &mut State) -> i32 {{ put(s, read(s, next(s)) + s.data[0]) }}"),
+        None,
+    );
+    for expr in ["two(s, s)", "both(s, s)", "part(s, &s.data)"] {
+        let code = format!("{prelude} fn f(s: &mut State) -> i32 {{ {expr} }}");
+        let error = check_source(Path::new("aliased.heme"), &code)
+            .err()
+            .unwrap();
+        assert!(error.message.contains("borrow"), "{error}");
+    }
+    let code = format!(
+        "{prelude} fn f() -> i32 {{ let mut s = {{data: array(1, 0)}}; put(&mut s, next(&mut s)) }}"
+    );
+    assert!(check_source(Path::new("explicit.heme"), &code).is_err());
+}

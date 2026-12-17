@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+EFFECTS = dict(row.split() for row in (ROOT / "scripts/cli-effects.txt").read_text().splitlines())
 FAMILIES = ("hgrep", "hfd", "hdu", "hawk", "hjq", "hwc", "hcat")
 
 
@@ -274,7 +275,8 @@ def build_tools(args, tmp, names):
             else:
                 exe = tmp / name
                 backend = "native" if name == "hdu" and platform.system() == "Linux" else "llvm"
-                subprocess.run([args.heme_bin, backend, f"examples/{name}.heme", "-o", exe],
+                subprocess.run([args.heme_bin, backend, f"examples/{name}.heme", "-o", exe,
+                                "--strict", "--allow", EFFECTS[name]],
                                cwd=ROOT, stdout=sys.stderr, check=True)
             details[name] = {"backend": backend}
         else:

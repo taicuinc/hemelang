@@ -6,12 +6,12 @@ fn hawk_usage() -> str {
   "usage: hawk [-j jobs] [-F separator] [-v name=value] [-f file | program] [file ...]\nFields and records use FS and RS. Input defaults to stdin. Use - for stdin.\nExample: hawk -F, '$2 > 0 { sum += $2 } END { print sum }' data.csv\n"
 }
 
-fn hawk_main() -> i32 with args, env, fs, memory, process {
+fn hawk_main() -> i32 with args, env, fs, buffer, process {
   let mut index = 1;
   let mut jobs = 8;
   let mut opts = array(arg_count(), "");
   let mut count = 0;
-  let programs = text_builder();
+  let mut programs = text_builder();
   let mut source_files = false;
   while index < arg_count() {
     let opt = arg(index);
@@ -38,8 +38,8 @@ fn hawk_main() -> i32 with args, env, fs, memory, process {
       let read = cli_read_fd(i32(f));
       cli_close_input(i32(f));
       if read.errno != 0 { aw_abort(concat("cannot read program ", value)); }
-      text_add(programs, read.data);
-      text_add(programs, "\n");
+      text_push(&mut programs, read.data);
+      text_push(&mut programs, "\n");
       source_files = true;
     } else {
       opts[count] = if flag == 70 { concat("FS=", value) } else { value };
@@ -48,24 +48,23 @@ fn hawk_main() -> i32 with args, env, fs, memory, process {
   }
   if !source_files {
     if index == arg_count() { cli_write_stderr(hawk_usage()); return 2; }
-    text_add(programs, arg(index));
+    text_push(&mut programs, arg(index));
     index += 1;
   }
-  let parser = aw_new(text_finish(programs));
-  let plan = aw_parse(parser);
-  if parser.tokens[2] != "" { aw_abort(parser.tokens[2]); }
-  let r = aw_run_new(plan);
-  aw_set_args(r, index);
+  let plan = aw_parse(text_finish(programs));
+  if plan.error != "" { aw_abort(plan.error); }
+  let mut r = aw_run_new(plan);
+  aw_set_args(&mut r, index);
   let mut i = 0;
   while i < count {
-    if !aw_assignment_arg(r, opts[i]) { aw_die(r, concat("invalid assignment ", opts[i])); }
+    if !aw_assignment_arg(&mut r, opts[i]) { aw_die(&mut r, concat("invalid assignment ", opts[i])); }
     i += 1;
   }
-  aw_apply(r, "BEGIN");
+  aw_apply(&mut r, "BEGIN");
   let mut rule = plan.head;
   while rule != 0 && plan.nodes[rule].op == "BEGIN" { rule = plan.link[rule]; }
-  if rule != 0 && r.state[0] == 0 { aw_process(r, jobs); }
-  aw_finish(r)
+  if rule != 0 && r.state[0] == 0 { aw_process(&mut r, jobs); }
+  aw_finish(&mut r)
 }
 
-fn main() -> i32 with args, env, fs, memory, process { hawk_main() }
+fn main() -> i32 with args, env, fs, buffer, process { hawk_main() }

@@ -84,6 +84,15 @@ pub(crate) fn capabilities() {
                   "positions": {"line_base":1,"column_base":1,"unit":"utf8-byte"},
                   "exit_codes": {"0":"ok","1":"failed","2":"usage"}},
         "effects": EFFECTS,
+        "byte_count": {
+            "signature":"fn str_count_byte(text: str, byte: i32, start: i32, end: i32) -> i32",
+            "effects":[], "range":"[start,end)", "unit":"byte", "invalid_result":0
+        },
+        "buffers": {
+            "type":"ByteBuffer", "opaque":true, "effect":"buffer",
+            "close":"invalidates all copies in this process", "automatic_close":false,
+            "signatures":heme::compiler::buffers::checked_buffer_signatures()
+        },
         "limits":{"stdin_bytes":super::evaluate::STDIN_BYTES,
                   "syntax_depth":heme::compiler::SYNTAX_DEPTH,
                   "expression_height":heme::compiler::EXPRESSION_HEIGHT},

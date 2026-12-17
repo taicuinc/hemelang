@@ -140,6 +140,13 @@ fn array_element_type(typ: &Type) -> Option<Type> {
     }
 }
 
+// The type checker only constructs a fixed array from exactly this many
+// elements. Slices, dynamic indices and invalid literals keep their trap.
+fn fixed_index_in_bounds(array: &Type, index: &Expr) -> bool {
+    matches!((peel_borrow(array), index),
+        (Type::Array(_, len), Expr::IntLit(i)) if *i >= 0 && (*i as usize) < *len)
+}
+
 fn element_stride(typ: &Type) -> Result<u64> {
     if let Some((_, bytes)) = float_product(typ) {
         return Ok(bytes);
@@ -417,6 +424,7 @@ impl<'m> FunctionCompiler<'m> {
                     || name == "sys_envp_count"
                     || name == "sys_parallelism"
                     || name == "str_find_byte"
+                    || name == "str_count_byte"
                     || name == "str_find"
                     || name == "sys_ptr_read_byte"
                 {
@@ -779,7 +787,7 @@ impl<'m> FunctionCompiler<'m> {
         let index_value = self.compile_conversion(index_value, &Type::I32)?;
         let value = self.compile_expr(expr)?;
         let value = self.compile_conversion(value, &element)?;
-        let wide = if proven {
+        let wide = if proven || fixed_index_in_bounds(&array_value.1, index) {
             self.compile_proven_index(&index_value.0)
         } else {
             self.compile_array_bounds_check(&array_value.0, &index_value.0)?
@@ -1492,6 +1500,21 @@ impl<'m> FunctionCompiler<'m> {
                         let start = self.compile_conversion(start, &Type::I32)?;
                         let temp = self.fresh_temp();
                         self.emit(format!("{temp} = call i32 @heme_rt_str_find(i8* {}, i8* {}, i32 {})", haystack.0, needle.0, start.0));
+                        return Ok((temp, Type::I32));
+                    }
+                    "str_count_byte" => {
+                        let [text, byte, start, end] = args.as_slice() else {
+                            return err("str_count_byte expects (text, byte, start, end)");
+                        };
+                        let text = self.compile_expr(text)?;
+                        let byte = self.compile_expr(byte)?;
+                        let start = self.compile_expr(start)?;
+                        let end = self.compile_expr(end)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i32 @heme_rt_str_count_byte(i8* {}, i32 {}, i32 {}, i32 {})",
+                            text.0, byte.0, start.0, end.0
+                        ));
                         return Ok((temp, Type::I32));
                     }
                     "str_find_byte" => {
@@ -2315,7 +2338,7 @@ impl<'m> FunctionCompiler<'m> {
                 let index_value = self.compile_expr(index)?;
                 let index_value = self.compile_conversion(index_value, &Type::I32)?;
                 if let Some(element) = array_element_type(&target_value.1) {
-                    let wide = if proven {
+                    let wide = if proven || fixed_index_in_bounds(&target_value.1, index) {
                         self.compile_proven_index(&index_value.0)
                     } else {
                         self.compile_array_bounds_check(&target_value.0, &index_value.0)?
@@ -3984,6 +4007,7 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "read_file"
             | "read_file_at"
             | "str_find_byte"
+            | "str_count_byte"
             | "str_find"
             | "write_file"
             | "len"
@@ -5185,11 +5209,12 @@ copyboth:
 define internal i8* @heme_rt_substring(i8* %text, i32 %start, i32 %len) {
 entry:
   %lenptr = bitcast i8* %text to i32*
-  %textlen = load i32, i32* %lenptr
+  %textlen = load i32, i32* %lenptr, align 1
   %startnegative = icmp slt i32 %start, 0
   %lennegative = icmp slt i32 %len, 0
   %end = add i32 %start, %len
-  %toolong = icmp sgt i32 %end, %textlen
+  ; A sum of two nonnegative i32 arguments can cross the signed limit.
+  %toolong = icmp ugt i32 %end, %textlen
   %badstart = or i1 %startnegative, %lennegative
   %invalid = or i1 %badstart, %toolong
   br i1 %invalid, label %invalidblock, label %valid
@@ -7721,6 +7746,8 @@ define internal void @heme_rt_async_join(i8* %task) {
 }
 
 fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String> {
+    let linked = crate::compiler::buffers::link(module);
+    let module = linked.as_ref();
     let Some(main_function) = module.functions.iter().find(|function| function.name == "main") else {
         return err("llvm backend requires a main function");
     };

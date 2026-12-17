@@ -1,0 +1,31 @@
+import "std:io";
+import "std:integer";
+
+# A weighted sum distinguishes missing or reordered targets. Process exactly
+# the same input chunks and needles in the scalar and intrinsic modes.
+fn scalar(text: str, target: i32) -> i32 {
+  let mut n = 0;
+  for i in 0..len(text) { if text[i] == target { n += 1; } }
+  n
+}
+
+fn scan(text: str, basic: bool) -> i64 {
+  let mut sum = 0i64;
+  for byte in [0, 10, 255, 32, 97, 13, 127, 128, 65, 8, 99, 90, 9, 1, 240, 44] {
+    let n = if basic { scalar(text, byte) } else { str_count_byte(text, byte, 0, len(text)) };
+    sum += i64(n) * i64(byte + 1);
+  }
+  sum
+}
+
+fn main() -> i32 with args, fs {
+  let basic = arg_count() > 1 && arg(1) == "scalar";
+  let mut sum = 0i64;
+  while true {
+    let chunk = io_read_some(0, 262144);
+    if chunk.errno != 0 { return 1; }
+    if len(chunk.data) == 0 { break; }
+    sum += scan(chunk.data, basic);
+  }
+  io_stdout(concat(num_integer(sum), "\n"))
+}

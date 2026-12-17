@@ -27,7 +27,7 @@ fn hjq_short(opt: str) -> str {
   opt
 }
 
-fn main() -> i32 with args, fs, memory, process {
+fn main() -> i32 with args, fs, buffer, process {
   let mut raw = false;
   let mut raw_output = false;
   let mut null_input = false;
@@ -68,15 +68,15 @@ fn main() -> i32 with args, fs, memory, process {
         i += 2;
         let mut value = Json::Text(input);
         if opt == "--argjson" {
-          let cursor = array(2, 0);
-          value = json_document(input, cursor, len(input));
+          let mut cursor = array(2, 0);
+          value = json_document(input, &mut cursor, len(input));
           if cursor[1] != 0 { return jq_report("invalid JSON passed to --argjson", 2); }
         } else if opt == "--rawfile" {
           let data = hjq_file(input);
           if data.errno != 0 { cli_report_error("hjq", input, data.errno); return 2; }
           value = Json::Text(data.data);
         }
-        if names.slots[json_slot(names, name)] == 0 { names = json_put(names, name, value); }
+        if names.slots[json_slot(&names, name)] == 0 { names = json_put(names, name, value); }
         continue;
       }
       if opt == "--indent" || opt == "--jobs" || opt == "-f" {
@@ -116,8 +116,8 @@ fn main() -> i32 with args, fs, memory, process {
     } else if !have_filter { source = text; have_filter = true; }
     else if args_mode == 1 { positional = json_push(positional, Json::Text(text)); }
     else if args_mode == 2 {
-      let cursor = array(2, 0);
-      let value = json_document(text, cursor, len(text));
+      let mut cursor = array(2, 0);
+      let value = json_document(text, &mut cursor, len(text));
       if cursor[1] != 0 { return jq_report("invalid JSON argument", 2); }
       positional = json_push(positional, value);
     } else { files[count] = text; count += 1; }
@@ -126,7 +126,7 @@ fn main() -> i32 with args, fs, memory, process {
   if len(source) > 262144 { return jq_report("filter is too large", 3); }
   let arguments = Json::Object({
     keys: ["positional", "named"],
-    values: [Json::List(json_finish(positional)), json_object(names)]
+    values: [Json::List(json_finish(positional)), json_snapshot(&names)]
   });
   names = json_put(names, "ARGS", arguments);
   let plan = jq_parse(source, names);
@@ -137,11 +137,11 @@ fn main() -> i32 with args, fs, memory, process {
     slurp: slurp, separator: sep, exit_status: exit_status, unbuffered: unbuffered, jobs: jobs
   };
   let output = cli_buffer();
-  if sys_ptr_is_null(output) { return jq_report("cannot allocate output buffer", 2); }
-  let run: JRun = { plan: plan, options: opts, output: output, status: array(1, 4) };
-  let code = jq_run(run, files, count);
+  if buf_closed(output) { return jq_report("cannot allocate output buffer", 2); }
+  let mut run: JRun = { plan: plan, options: opts, output: output, status: array(1, 4), total: array(1, 0i64) };
+  let code = jq_run(&mut run, files, count);
   let failed = cli_flush(output);
-  sys_munmap(output, 65544i64);
+  buf_close(output);
   if failed != 0 { return jq_report("write failed", 2); }
   if code == 0 && exit_status { run.status[0] } else { code }
 }

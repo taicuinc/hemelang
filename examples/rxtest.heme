@@ -8,14 +8,14 @@ fn same_ranges(pattern: str, text: str, packed: bool) -> bool {
   if len(plain) < 5 || len(fast) < 5 { return false; }
   if (fast[len(fast) - 1] == 3) != packed { return false; }
   plain[len(plain) - 1] = 0;
-  let a = regex_scratch(fast);
-  let b = regex_scratch(plain);
+  let mut a = regex_scratch(fast);
+  let mut b = regex_scratch(plain);
   let limit = len(text) + 1;
   for left in 0..limit {
     for right in left..limit {
       for mode in 0..2 {
-        if regex_match_range(fast, text, left, right, mode == 1, a)
-           != regex_match_range(plain, text, left, right, mode == 1, b) { return false; }
+        if regex_match_range(fast, text, left, right, mode == 1, &mut a)
+           != regex_match_range(plain, text, left, right, mode == 1, &mut b) { return false; }
       }
     }
   }
@@ -53,31 +53,31 @@ fn main() -> i32 {
   let mut work = regex_scratch(c);
   let mut i = 0;
   while i < 100 {
-    if !regex_match_range(c, "XababcY", 1, 6, false, work) { bad = 26; } else {};
-    if regex_match_range(c, "XababcY", 0, 6, false, work) { bad = 27; } else {};
-    if !regex_match_range(c, "YAABy", 1, 4, true, work) { bad = 28; } else {};
+    if !regex_match_range(c, "XababcY", 1, 6, false, &mut work) { bad = 26; } else {};
+    if regex_match_range(c, "XababcY", 0, 6, false, &mut work) { bad = 27; } else {};
+    if !regex_match_range(c, "YAABy", 1, 4, true, &mut work) { bad = 28; } else {};
     i = i + 1;
   }
   work[0] = 2147483646;
-  if !regex_match_range(c, "ababc", 0, 5, false, work) { bad = 29; } else {};
+  if !regex_match_range(c, "ababc", 0, 5, false, &mut work) { bad = 29; } else {};
   if !regex_match("core|lib", "clib") || regex_match("a$|^b", "acb") { bad = 30; } else {};
   if !regex_match("(?:(a*)+?(?:)?\\S*?b*){2,}0[0-9a-z_]??(?:|a)\\W{0}$", "aaaaaaaaaaaaa0") { bad = 31; } else {};
   if regex_match("(?:(a*)+?(?:)?\\S*?b*){2,}0[0-9a-z_]??(?:|a)\\W{0}$", "aaaaaaaaaaaaaaaaaaaa") { bad = 32; } else {};
   let spans = regex_compile("(a|ab+)|[[:digit:]]+");
   let mut scratch = regex_span_work(spans);
-  if regex_span(spans, "-abb1", 0, false, false, false, scratch) != ((1i64 << 32i64) | 4i64) { bad = 33; }
-  if regex_span(spans, "-abb123", 2, false, false, false, scratch) != ((4i64 << 32i64) | 7i64) { bad = 34; }
+  if regex_span(spans, "-abb1", 0, false, false, false, &mut scratch) != ((1i64 << 32i64) | 4i64) { bad = 33; }
+  if regex_span(spans, "-abb123", 2, false, false, false, &mut scratch) != ((4i64 << 32i64) | 7i64) { bad = 34; }
   scratch[0] = 2147483647;
-  if regex_span(spans, "ABB", 0, false, false, true, scratch) != 3i64 || scratch[1] == 0 { bad = 35; }
+  if regex_span(spans, "ABB", 0, false, false, true, &mut scratch) != 3i64 || scratch[1] == 0 { bad = 35; }
   let empty = regex_compile("^x|a*");
-  let reusable = regex_span_work(empty);
-  if regex_span(empty, "xxaaa", 1, false, false, false, reusable) != ((1i64 << 32i64) | 1i64) { bad = 36; }
-  if regex_span(empty, "xxaaa", 1, true, false, false, reusable) != ((2i64 << 32i64) | 5i64) { bad = 37; }
-  if regex_span(empty, "xx", 1, true, false, false, reusable) != -1i64 { bad = 38; }
+  let mut reusable = regex_span_work(empty);
+  if regex_span(empty, "xxaaa", 1, false, false, false, &mut reusable) != ((1i64 << 32i64) | 1i64) { bad = 36; }
+  if regex_span(empty, "xxaaa", 1, true, false, false, &mut reusable) != ((2i64 << 32i64) | 5i64) { bad = 37; }
+  if regex_span(empty, "xx", 1, true, false, false, &mut reusable) != -1i64 { bad = 38; }
   let dot = regex_compile("a.b");
-  let buffer = regex_span_work(dot);
-  if regex_span(dot, "a\nb", 0, false, false, false, buffer) != -1i64 { bad = 39; }
-  if regex_span(dot, "a\nb", 0, false, true, false, buffer) != 3i64 { bad = 40; }
+  let mut buffer = regex_span_work(dot);
+  if regex_span(dot, "a\nb", 0, false, false, false, &mut buffer) != -1i64 { bad = 39; }
+  if regex_span(dot, "a\nb", 0, false, true, false, &mut buffer) != 3i64 { bad = 40; }
   if !same_ranges("core|lib", "XLiBcoCore-lIbc\n", true) { bad = 41; }
   if !same_ranges("(ab|a|Z)c", "abcZaCzacABc", true) { bad = 42; }
   if !same_ranges("[^a]b|.C|z[012]", "xbAb\nC\nbz0z4AC", true) { bad = 43; }

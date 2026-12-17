@@ -418,3 +418,54 @@ fn strict_png_is_exact_across_scanline_and_deflate_boundaries() {
     assert!(Command::new(&out).status().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn checked_streaming_png_matches_independent_encoder_without_closing_fd() {
+    use heme::compiler::{diagnostics::check_source, ownership::Policy};
+    use std::{fs, path::Path};
+    let input = r#"
+        import "std:png_stream";
+        fn frame(w:i32, h:i32) -> i32 with fs, buffer {
+            let mut values = array(w*h, 0);
+            for i in 0..len(values) { values[i] = image_rgba(i, 3*i, i ^ -1, 5*i+127); }
+            png_stream(1,w,h,values)
+        }
+        fn main() -> i32 with fs, buffer {
+            if png_stream(1,0,1,[0]) != 22 || png_stream(1,999999,999999,[0]) != 22 { return 1; }
+            if png_stream(-1,1,1,[0]) == 0 { return 2; }
+            if frame(1,1) != 0 || frame(2,3) != 0 || frame(64,255) != 0 { return 3; }
+            if frame(16384,1) != 0 || frame(257,161) != 0 { return 4; }
+            0
+        }
+    "#;
+    let file = check_source(Path::new("stream.heme"), input).unwrap();
+    file.enforce(&Policy {
+        strict: true,
+        allow: Some(["fs".to_owned(), "buffer".to_owned()].into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let expected: Vec<u8> = [(1, 1), (2, 3), (64, 255), (16384, 1), (257, 161)]
+        .into_iter()
+        .flat_map(|(w, h)| reference_png(w, h))
+        .collect();
+    let dir = std::env::temp_dir().join(format!("heme-png-stream-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for native in [false, true] {
+        let exe = dir.join(if native { "direct" } else { "llvm" });
+        if native {
+            write_native_executable(&file.module, &exe).unwrap();
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                continue;
+            }
+        } else {
+            write_llvm_executable(&file.module, &exe).unwrap();
+        }
+        let out = Command::new(exe).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        assert_eq!(out.stdout.len(), expected.len());
+        let mismatch = out.stdout.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -1,0 +1,23 @@
+# A candidate is represented by the high bit of its little-endian lane.
+# Subtraction can also mark later lanes, but cannot change the first hit.
+fn scan_ones() -> i64 { 0x0101010101010101i64 }
+
+fn scan_zero_bytes(d: i64) -> i64 {
+  let high = scan_ones() << 7i64;
+  (d - scan_ones()) & (d ^ high) & high
+}
+
+# Decode four leading ASCII digits without carry between adjacent lanes.
+# The two products form pairs in base 10, then combine them in base 100.
+fn scan_four_digits(word: i64) -> i64 {
+  let digits = (word & 0xffffffffi64) ^ 0x30303030i64;
+  if ((digits | (digits + 0x06060606i64)) & 0xf0f0f0f0i64) != 0i64 { return -1i64; }
+  let pairs = (digits * 10i64 + (digits >>> 8i64)) & 0x00ff00ffi64;
+  (pairs * 100i64 + (pairs >>> 16i64)) & 65535i64
+}
+
+# The first marked high bit determines the matching byte offset.
+# Use only on a nonzero high-bit mask.
+fn scan_first(mask: i64) -> i64 {
+  (((mask - 1i64) & scan_ones()) * scan_ones() >>> 56i64) - 1i64
+}

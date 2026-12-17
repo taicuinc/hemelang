@@ -1,0 +1,16 @@
+# The test feeds a regular eight-byte file on stdin.
+fn main() -> i32 with fs, buffer {
+  if !buf_closed(buf_map_file(0, -1i64, 1i64)) { return 1; }
+  if !buf_closed(buf_map_file(0, 0i64, 9i64)) { return 2; }
+  if !buf_closed(buf_map_file(0, 0x7fffffffffffffffi64, 8i64)) { return 3; }
+  let copy = buf_map_file(0, 0i64, 8i64);
+  if buf_size(copy) != 8i64 || buf_read_byte(copy, 0i64) != 65 { return 4; }
+  if !buf_write_byte(copy, 0i64, 90) || buf_read_byte(copy, 0i64) != 90 { return 5; }
+  if buf_write(1, copy, 1i64, 8i64) != -22i64 || buf_read(0, copy, -1i64, 1i64) != -22i64 { return 6; }
+  if buf_close(copy) != 0i64 || buf_write(1, copy, 0i64, 1i64) != -22i64 { return 7; }
+  let data = buf_private(9i64);
+  if buf_read(0, data, 1i64, 8i64) != 8i64 { return 8; }
+  if buf_read_byte(data, 1i64) != 65 || buf_write(1, data, 1i64, 8i64) != 8i64 { return 9; }
+  if buf_close(data) != 0i64 || buf_read(0, data, 1i64, 8i64) != -22i64 { return 10; }
+  0
+}

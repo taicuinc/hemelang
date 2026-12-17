@@ -13,34 +13,31 @@ fn jq_id_start(ch: i32) -> bool {
   (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
 }
 
-fn jq_syntax(p: JParser, message: str) -> i32 {
-  let mut t = p.token;
-  if t[2] == "" {
-    t[2] = concat(concat("at byte ", num_integer(i64(p.state[1] + 1))), concat(", ", message));
+fn jq_syntax(p: &mut JParser, message: str) -> i32 {
+  if p.token[2] == "" {
+    p.token[2] = concat(concat("at byte ", num_integer(i64(p.state[1] + 1))), concat(", ", message));
   }
-  t[0] = "@end";
+  p.token[0] = "@end";
   0
 }
 
-fn jq_tag(p: JParser) -> str {
+fn jq_tag(p: &mut JParser) -> str {
   if p.token[0] == "@id" { p.token[1] } else { p.token[0] }
 }
 
 # State holds the source cursor, token start, last node, active symbols,
 # parser nesting and the maximum number of simultaneously bound names.
-fn jq_next(p: JParser) -> unit {
-  let mut state = p.state;
-  let mut tok = p.token;
-  if tok[2] != "" { return; }
+fn jq_next(p: &mut JParser) -> unit {
+  if p.token[2] != "" { return; }
   let s = p.source;
-  let mut i = json_skip(s, state[0], len(s));
+  let mut i = json_skip(s, p.state[0], len(s));
   while i < len(s) && s[i] == 35 {
     while i < len(s) && s[i] != 10 { i += 1; }
     i = json_skip(s, i, len(s));
   }
-  state[1] = i;
-  tok[1] = "";
-  if i == len(s) { tok[0] = "@end"; state[0] = i; return; }
+  p.state[1] = i;
+  p.token[1] = "";
+  if i == len(s) { p.token[0] = "@end"; p.state[0] = i; return; }
   let start = i;
   let ch = s[i];
   i += 1;
@@ -50,62 +47,60 @@ fn jq_next(p: JParser) -> unit {
       i += 1;
     }
     while i < len(s) && (jq_id_start(s[i]) || num_digit(s[i])) { i += 1; }
-    tok[0] = if ch == 36 { "@var" } else { "@id" };
-    tok[1] = if ch == 36 { substring(s, start + 1, i - start - 1) } else { substring(s, start, i - start) };
+    p.token[0] = if ch == 36 { "@var" } else { "@id" };
+    p.token[1] = if ch == 36 { substring(s, start + 1, i - start - 1) } else { substring(s, start, i - start) };
   } else if ch == 34 {
     let mut cursor = array(2, 0);
     cursor[0] = start;
-    tok[0] = "@str";
-    tok[1] = json_read_string(s, cursor, len(s));
+    p.token[0] = "@str";
+    p.token[1] = json_read_string(s, &mut cursor, len(s));
     if cursor[1] != 0 { jq_syntax(p, "invalid string"); return; }
     i = cursor[0];
   } else if num_digit(ch) || (ch == 46 && i < len(s) && num_digit(s[i])) {
     i = num_end(s, start);
     let raw = substring(s, start, i - start);
-    tok[0] = "@num";
-    tok[1] = if ch == 46 { concat("0", raw) } else { raw };
+    p.token[0] = "@num";
+    p.token[1] = if ch == 46 { concat("0", raw) } else { raw };
   } else {
     let pair = if i < len(s) { substring(s, start, 2) } else { "" };
-    if pair == "//" && i + 1 < len(s) && s[i + 1] == 61 { tok[0] = "//="; i += 2; }
+    if pair == "//" && i + 1 < len(s) && s[i + 1] == 61 { p.token[0] = "//="; i += 2; }
     else if pair == ".." || pair == "//" || pair == "==" || pair == "!=" || pair == "<=" ||
             pair == ">=" || pair == "|=" || pair == "+=" || pair == "-=" || pair == "*=" ||
             pair == "/=" || pair == "%=" {
-      tok[0] = pair;
+      p.token[0] = pair;
       i += 1;
     } else if str_find_byte(".|(){}[],:;?=<>+-*/%", ch, 0) >= 0 {
-      tok[0] = byte_string(ch);
+      p.token[0] = byte_string(ch);
     } else { jq_syntax(p, "unexpected character"); return; }
   }
-  state[0] = i;
+  p.state[0] = i;
 }
 
-fn jq_take(p: JParser, tag: str) -> bool {
+fn jq_take(p: &mut JParser, tag: str) -> bool {
   if jq_tag(p) != tag { return false; }
   jq_next(p);
   true
 }
 
-fn jq_need(p: JParser, tag: str) -> unit {
+fn jq_need(p: &mut JParser, tag: str) -> unit {
   if !jq_take(p, tag) { jq_syntax(p, concat("expected ", tag)); }
 }
 
-fn jq_push(p: JParser, op: str, x: i32, y: i32, z: i32, text: str, v: Json) -> i32 {
-  let mut nodes = p.nodes;
-  let mut state = p.state;
-  let id = state[2] + 1;
-  if id >= len(nodes) { return jq_syntax(p, "filter is too large"); }
-  nodes[id] = {op: op, x: x, y: y, z: z, text: text, value: v};
-  state[2] = id;
+fn jq_push(p: &mut JParser, op: str, x: i32, y: i32, z: i32, text: str, v: Json) -> i32 {
+  let id = p.state[2] + 1;
+  if id >= len(p.nodes) { return jq_syntax(p, "filter is too large"); }
+  p.nodes[id] = {op: op, x: x, y: y, z: z, text: text, value: v};
+  p.state[2] = id;
   id
 }
 
-fn jq_node(p: JParser, op: str, x: i32, y: i32, z: i32) -> i32 {
+fn jq_node(p: &mut JParser, op: str, x: i32, y: i32, z: i32) -> i32 {
   jq_push(p, op, x, y, z, "", Json::Null)
 }
 
-fn jq_lit(p: JParser, v: Json) -> i32 { jq_push(p, "lit", 0, 0, 0, "", v) }
+fn jq_lit(p: &mut JParser, v: Json) -> i32 { jq_push(p, "lit", 0, 0, 0, "", v) }
 
-fn jq_variable(p: JParser, name: str) -> i32 {
+fn jq_variable(p: &mut JParser, name: str) -> i32 {
   let mut i = p.state[3];
   while i > 0 {
     i -= 1;
@@ -114,15 +109,14 @@ fn jq_variable(p: JParser, name: str) -> i32 {
   jq_syntax(p, concat("undefined variable $", name))
 }
 
-fn jq_bind(p: JParser) -> i32 {
+fn jq_bind(p: &mut JParser) -> i32 {
   if p.token[0] != "@var" { return jq_syntax(p, "expected a variable name"); }
-  let mut names = p.names;
-  let mut state = p.state;
-  let id = state[3];
-  if id >= len(names) { return jq_syntax(p, "too many variables"); }
-  names[id] = p.token[1];
-  state[3] = id + 1;
-  if state[3] > state[5] { state[5] = state[3]; }
+
+  let id = p.state[3];
+  if id >= len(p.names) { return jq_syntax(p, "too many variables"); }
+  p.names[id] = p.token[1];
+  p.state[3] = id + 1;
+  if p.state[3] > p.state[5] { p.state[5] = p.state[3]; }
   jq_next(p);
   id
 }
@@ -156,7 +150,7 @@ fn jq_known(name: str, count: i32) -> bool {
   str_find(names, concat("|", concat(name, "|")), 0) >= 0
 }
 
-fn jq_call(p: JParser, name: str) -> i32 {
+fn jq_call(p: &mut JParser, name: str) -> i32 {
   let mut args = array(3, 0);
   let mut n = 0;
   if jq_take(p, "(") {
@@ -174,14 +168,14 @@ fn jq_call(p: JParser, name: str) -> i32 {
   jq_push(p, "call", args[0], args[1], args[2], name, Json::Null)
 }
 
-fn jq_field(p: JParser, base: i32, key: str) -> i32 {
+fn jq_field(p: &mut JParser, base: i32, key: str) -> i32 {
   jq_push(p, "field", base, 0, 0, key, Json::Null)
 }
 
-fn jq_object(p: JParser) -> i32 {
+fn jq_object(p: &mut JParser) -> i32 {
   let mut head = 0;
   let mut last = 0;
-  let mut links = p.link;
+
   while jq_tag(p) != "}" && p.token[2] == "" {
     let mut key = "";
     let mut dynamic = 0;
@@ -206,7 +200,7 @@ fn jq_object(p: JParser) -> i32 {
     else if value == 0 { value = jq_field(p, 1, key); }
     let item = jq_push(p, "pair", dynamic, value, 0, key, Json::Null);
     if head == 0 { head = item; }
-    else { links[last] = item; }
+    else { p.link[last] = item; }
     last = item;
     if !jq_take(p, ",") { break; }
   }
@@ -214,7 +208,7 @@ fn jq_object(p: JParser) -> i32 {
   jq_node(p, "object", head, 0, 0)
 }
 
-fn jq_if(p: JParser, nesting: i32) -> i32 {
+fn jq_if(p: &mut JParser, nesting: i32) -> i32 {
   if nesting > 128 { return jq_syntax(p, "too many branches"); }
   let condition = jq_expr(p, 1);
   jq_need(p, "then");
@@ -228,12 +222,12 @@ fn jq_if(p: JParser, nesting: i32) -> i32 {
   jq_node(p, "if", condition, yes, no)
 }
 
-fn jq_atom(p: JParser) -> i32 {
+fn jq_atom(p: &mut JParser) -> i32 {
   let kind = p.token[0];
   let text = p.token[1];
-  let mut state = p.state;
+
   if jq_take(p, ".") {
-    if p.token[0] == "@str" || (p.token[0] == "@id" && p.source[state[1] - 1] == 46) {
+    if p.token[0] == "@str" || (p.token[0] == "@id" && p.source[p.state[1] - 1] == 46) {
       let field = p.token[1];
       jq_next(p);
       return jq_field(p, 1, field);
@@ -263,14 +257,14 @@ fn jq_atom(p: JParser) -> i32 {
   if jq_take(p, "reduce") {
     let input = jq_expr(p, 11);
     jq_need(p, "as");
-    let existing = state[3];
+    let existing = p.state[3];
     let slot = jq_bind(p);
     jq_need(p, "(");
     let initial = jq_expr(p, 1);
     jq_need(p, ";");
     let step = jq_expr(p, 1);
     jq_need(p, ")");
-    state[3] = existing;
+    p.state[3] = existing;
     let update = jq_node(p, "step", initial, step, slot);
     return jq_node(p, "reduce", input, update, 0);
   }
@@ -293,10 +287,9 @@ fn jq_atom(p: JParser) -> i32 {
   jq_syntax(p, "expected a filter")
 }
 
-fn jq_expr(p: JParser, min_prec: i32) -> i32 {
-  let mut state = p.state;
-  if state[4] >= 160 { return jq_syntax(p, "filter nesting limit exceeded"); }
-  state[4] = state[4] + 1;
+fn jq_expr(p: &mut JParser, min_prec: i32) -> i32 {
+  if p.state[4] >= 160 { return jq_syntax(p, "filter nesting limit exceeded"); }
+  p.state[4] = p.state[4] + 1;
   let mut id = jq_atom(p);
   while p.token[2] == "" {
     if jq_take(p, ".") {
@@ -318,11 +311,11 @@ fn jq_expr(p: JParser, min_prec: i32) -> i32 {
       }
     } else if jq_take(p, "?") { id = jq_node(p, "optional", id, 0, 0); }
     else if min_prec <= 10 && jq_take(p, "as") {
-      let existing = state[3];
+      let existing = p.state[3];
       let slot = jq_bind(p);
       jq_need(p, "|");
       let body = jq_expr(p, 1);
-      state[3] = existing;
+      p.state[3] = existing;
       id = jq_node(p, "as", id, body, slot);
     } else {
       let op = jq_tag(p);
@@ -333,7 +326,7 @@ fn jq_expr(p: JParser, min_prec: i32) -> i32 {
       id = jq_node(p, op, id, right, 0);
     }
   }
-  state[4] = state[4] - 1;
+  p.state[4] = p.state[4] - 1;
   id
 }
 
@@ -346,15 +339,15 @@ fn jq_parse(source: str, args: JsonMap) -> JPlan {
   let mut state = array(6, 0);
   state[3] = args.size;
   state[5] = args.size;
-  let p: JParser = {
+  let mut p: JParser = {
     source: source, token: array(3, ""), state: state, names: names,
     nodes: array(cap, blank), link: array(cap, 0)
   };
-  jq_node(p, "id", 0, 0, 0);
-  jq_next(p);
-  let root = jq_expr(p, 1);
-  if jq_tag(p) != "@end" { jq_syntax(p, concat("unexpected token ", jq_tag(p))); }
-  let mut bindings = array(state[5], Json::Null);
+  jq_node(&mut p, "id", 0, 0, 0);
+  jq_next(&mut p);
+  let root = jq_expr(&mut p, 1);
+  if jq_tag(&mut p) != "@end" { let token = jq_tag(&mut p); jq_syntax(&mut p, concat("unexpected token ", token)); }
+  let mut bindings = array(p.state[5], Json::Null);
   i = 0;
   while i < args.size { bindings[i] = args.values[i]; i += 1; }
   { nodes: p.nodes, link: p.link, root: root, bindings: bindings, error: p.token[2] }

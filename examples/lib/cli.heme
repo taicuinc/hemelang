@@ -4,13 +4,13 @@ import "../../lib/text";
 # A shared ticket lock for whole output batches across forked workers.
 # The caller owns a shared mapping of at least 136 bytes. Leave offset
 # zero free for the job queue and keep the two counters on separate lines.
-fn cli_output_lock(queue: ptr) -> unit with memory, process {
-  let ticket = sys_atomic_add_at(queue, 64i64, 1i64);
-  while sys_atomic_add_at(queue, 128i64, 0i64) != ticket { sys_sched_yield(); }
+fn cli_output_lock(queue: ByteBuffer) -> unit with buffer, process {
+  let ticket = buf_atomic_add_at(queue, 64i64, 1i64);
+  while buf_atomic_add_at(queue, 128i64, 0i64) != ticket { sys_sched_yield(); }
 }
 
-fn cli_output_unlock(queue: ptr) -> unit with memory {
-  let _ = sys_atomic_add_at(queue, 128i64, 1i64);
+fn cli_output_unlock(queue: ByteBuffer) -> unit with buffer {
+  let _ = buf_atomic_add_at(queue, 128i64, 1i64);
 }
 
 fn cli_parse_int(text: str) -> i32 {
@@ -36,7 +36,7 @@ fn cli_read_fd(fd: i32) -> { data: str, errno: i32 } with fs {
 
   let size = if st.errno == 0 && (st.mode & 61440) == 32768 { st.size } else { 0i64 };
   if size > 2147483647i64 { return { data: "", errno: 75 }; }
-  let pending = text_builder();
+  let mut pending = text_builder();
   let mut total = 0;
   while size == 0i64 || total < i32(size) {
     let chunk = sys_read(fd, if size == 0i64 { 65536 } else { i32(size) - total });
@@ -45,7 +45,7 @@ fn cli_read_fd(fd: i32) -> { data: str, errno: i32 } with fs {
     if len(chunk.data) == 0 { break; }
     if len(chunk.data) > 2147483647 - total { return { data: "", errno: 75 }; }
     if total == 0 && len(chunk.data) == i32(size) { return { data: chunk.data, errno: 0 }; }
-    text_add(pending, chunk.data);
+    text_push(&mut pending, chunk.data);
     total += len(chunk.data);
   }
   { data: text_finish(pending), errno: 0 }
@@ -61,13 +61,13 @@ fn cli_read_regular_at(parent: i32, name: str) -> { data: str, errno: i32 } with
 
 # One writer per buffer. Use the memory API to batch records without
 # building an ever-growing chain of concatenated strings on the Heme heap.
-fn cli_buffer() -> ptr with memory { sys_mmap_private(65544i64) }
+fn cli_buffer() -> ByteBuffer with buffer { buf_private(65544i64) }
 
-fn cli_flush(out: ptr) -> i32 with fs, memory {
-  let count = sys_ptr_read_i64(out, 0i64);
+fn cli_flush(out: ByteBuffer) -> i32 with fs, buffer {
+  let count = buf_read_i64(out, 0i64);
   let mut pos = 0i64;
   while pos < count {
-    let written = sys_write_ptr(1, out, pos + 8i64, count - pos);
+    let written = buf_write(1, out, pos + 8i64, count - pos);
     if sys_is_err(written) {
       if sys_errno(written) == 4 { continue; }
       return sys_errno(written);
@@ -75,20 +75,20 @@ fn cli_flush(out: ptr) -> i32 with fs, memory {
     if written == 0i64 { return 5; }
     pos += written;
   }
-  sys_ptr_write_i64(out, 0i64, 0i64);
+  buf_write_i64(out, 0i64, 0i64);
   0
 }
 
-fn cli_append(out: ptr, data: str) -> i32 with fs, memory {
-  let mut pos = sys_ptr_read_i64(out, 0i64);
+fn cli_append(out: ByteBuffer, data: str) -> i32 with fs, buffer {
+  let mut pos = buf_read_i64(out, 0i64);
   if pos + i64(len(data)) > 65536i64 {
     let error = cli_flush(out);
     if error != 0 { return error; }
     if len(data) > 65536 { return cli_write_stdout(data); }
     pos = 0i64;
   }
-  sys_ptr_write_str(out, pos + 8i64, data);
-  sys_ptr_write_i64(out, 0i64, pos + i64(len(data)));
+  buf_write_str(out, pos + 8i64, data);
+  buf_write_i64(out, 0i64, pos + i64(len(data)));
   0
 }
 

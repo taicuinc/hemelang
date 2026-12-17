@@ -17,7 +17,7 @@ macro_rules! modules {
 
 modules!(
     "adler32", "crc32", "decimal", "float32", "gpu", "image", "integer", "io", "math", "matrix",
-    "number", "png", "text", "vector"
+    "number", "png", "png_stream", "text", "vector"
 );
 
 pub fn standard(name: &str) -> Option<&'static str> {

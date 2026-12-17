@@ -1,0 +1,7 @@
+hcat args,fs
+hwc args,fs
+hgrep args,fs,buffer,process
+hfd args,fs,buffer,process
+hdu args,fs,buffer,process,clock
+hawk args,env,fs,buffer,process
+hjq args,fs,buffer,process

@@ -85,11 +85,16 @@ async function checkTools() {
   for (let failure = 1; failure <= found.calls; failure++) await run("hfd",roots,"",failure);
   for (let failure = 1; failure <= report.calls; failure++) await run("hdu",ranked,"",failure);
 
+  // Exercise the 256 KiB boundary through the virtual filesystem. The
+  // interactive stdin limit stays at 32 KiB.
+  sandbox.HEME.files["examples/lines.bin"] = "\0\n".repeat(131073)+"tail";
   for (const [name,args,input,expected] of [
     ["hgrep",["-Eic","init|sys|[0123]xx"],"a\n".repeat(100)+"INIT\nSYs\n2XX\n4XX\n","3\n"],
+    ["hgrep",["-n","-Fi","needle"],"x\n".repeat(100)+"nEeDle\nlast","101:nEeDle\n"],
     ["hawk",["{n+=$2} END{print n}"],"north 17\nsouth 25\n","42\n"],
     ["hjq",["-c","map(.n) | add"],'[{"n":17},{"n":25}]',"42\n"],
     ["hwc",["-lwc"],"north 17\nsouth 25\n","2 4 18\n"],
+    ["hwc",["-l","examples/lines.bin"],"","131073 examples/lines.bin\n"],
     ["hcat",["-"],"\uFEFF🜂\0\n","\uFEFF🜂\0\n"]
   ]) {
     const result = await run(name,args,input);

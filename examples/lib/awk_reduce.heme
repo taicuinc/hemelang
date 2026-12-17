@@ -1,10 +1,11 @@
 import "awk_eval";
+import "byte_scan";
 
 # Only combine independent, unconditional additions. BEGIN and END still
 # run in the interpreter. A negative column means a constant per record.
 type AwSum = { variable: i32, column: i32, scale: i64 };
 type AwTotal = { rows: i64, sum: i64, magnitude: i64 };
-type AwScan = { data: ptr, fs: i32, rs: i32, column: i32, cuts: [i64], count: i32 };
+type AwScan = { data: ByteBuffer, fs: i32, rs: i32, column: i32, cuts: [i64], count: i32 };
 
 fn aw_sum_expr(plan: AwPlan, expr: AwNode) -> AwSum {
   let no = { variable: 0, column: 0, scale: 0i64 };
@@ -36,8 +37,7 @@ fn aw_sum_expr(plan: AwPlan, expr: AwNode) -> AwSum {
   no
 }
 
-fn aw_reductions(plan: AwPlan, sums: [mut AwSum]) -> i32 {
-  let mut ops = sums;
+fn aw_reductions(plan: AwPlan, ops: &mut [mut AwSum]) -> i32 {
   let mut count = 0;
   let mut id = plan.head;
   while id != 0 {
@@ -68,7 +68,13 @@ fn aw_reductions(plan: AwPlan, sums: [mut AwSum]) -> i32 {
 # Start and stop are record boundaries. Track the sum of absolute
 # contributions as well as the total. If any prefix could round, discard
 # the partial results and evaluate sequentially with ordinary AWK numbers.
-fn aw_column(data: ptr, start: i64, stop: i64, fs: i32, rs: i32, column: i32) -> AwTotal with memory {
+fn aw_column(data: ByteBuffer, start: i64, stop: i64, fs: i32, rs: i32, column: i32) -> AwTotal with buffer {
+  if start < 0i64 || stop < start || stop > buf_size(data) {
+    return { rows: 0i64, sum: 0i64, magnitude: -1i64 };
+  }
+  let packed = !(fs >= 48 && fs <= 57) && !(rs >= 48 && rs <= 57);
+  let field_bytes = i64(fs) * scan_ones();
+  let line_bytes = i64(rs) * scan_ones();
   let mut pos = start;
   let mut rows = 0i64;
   let mut sum = 0i64;
@@ -78,42 +84,64 @@ fn aw_column(data: ptr, start: i64, stop: i64, fs: i32, rs: i32, column: i32) ->
     let mut field = 1;
     if column > 0 && fs == 32 {
       while pos < stop {
-        let ch = sys_ptr_read_byte(data, pos);
+        let ch = buf_read_byte(data, pos);
         if ch == rs { break; }
         if aw_blank(ch) { pos += 1i64; continue; }
         if field == column { break; }
         field += 1;
         pos += 1i64;
         while pos < stop {
-          let c = sys_ptr_read_byte(data, pos);
+          let c = buf_read_byte(data, pos);
           if c == rs || aw_blank(c) { break; }
           pos += 1i64;
         }
       }
     } else {
       while field < column && pos < stop {
-        let ch = sys_ptr_read_byte(data, pos);
+        # Check both delimiters, including records with missing fields.
+        # A zero-byte mask can overmark a later lane. Only the first is exact.
+        if stop - pos >= 8i64 {
+          let word = buf_read_i64(data, pos);
+          let hit = scan_zero_bytes(word ^ field_bytes) | scan_zero_bytes(word ^ line_bytes);
+          if hit == 0i64 { pos += 8i64; continue; }
+          let lane = scan_first(hit);
+          pos += lane;
+          if (i32(word >>> (lane * 8i64)) & 255) == rs { break; }
+          field += 1;
+          pos += 1i64;
+          continue;
+        }
+        let ch = buf_read_byte(data, pos);
         if ch == rs { break; }
         if ch == fs { field += 1; }
         pos += 1i64;
       }
     }
-    let mut ch = if pos < stop { sys_ptr_read_byte(data, pos) } else { rs };
+    let mut ch = if pos < stop { buf_read_byte(data, pos) } else { rs };
     while ch != rs && ch != fs && num_space(ch) && !(fs == 32 && aw_blank(ch)) {
       pos += 1i64;
-      ch = if pos < stop { sys_ptr_read_byte(data, pos) } else { rs };
+      ch = if pos < stop { buf_read_byte(data, pos) } else { rs };
     }
     let minus = ch == 45;
     if (minus || ch == 43) && ch != rs && ch != fs {
       pos += 1i64;
-      ch = if pos < stop { sys_ptr_read_byte(data, pos) } else { rs };
+      ch = if pos < stop { buf_read_byte(data, pos) } else { rs };
     }
     let mut value = 0i64;
+    if packed && stop - pos >= 8i64 {
+      let word = buf_read_i64(data, pos);
+      let digits = scan_four_digits(word);
+      if digits >= 0i64 {
+        value = digits;
+        pos += 4i64;
+        ch = i32(word >>> 32i64) & 255;
+      }
+    }
     while ch >= 48 && ch <= 57 && ch != rs && ch != fs {
       value = value * 10i64 + i64(ch - 48);
       if value > 9007199254740991i64 { break; }
       pos += 1i64;
-      ch = if pos < stop { sys_ptr_read_byte(data, pos) } else { rs };
+      ch = if pos < stop { buf_read_byte(data, pos) } else { rs };
     }
     mass += value;
     if mass > 9007199254740991i64 || (ch != rs && ch != fs && (ch == 46 || ch == 69 || ch == 101)) {
@@ -123,7 +151,7 @@ fn aw_column(data: ptr, start: i64, stop: i64, fs: i32, rs: i32, column: i32) ->
     while ch != rs {
       pos += 1i64;
       if pos == stop { break; }
-      ch = sys_ptr_read_byte(data, pos);
+      ch = buf_read_byte(data, pos);
     }
     pos += 1i64;
   }
@@ -132,22 +160,22 @@ fn aw_column(data: ptr, start: i64, stop: i64, fs: i32, rs: i32, column: i32) ->
 
 # Each worker claims another range as it finishes. The parent takes part
 # and drains the queue even if no additional processes can be started.
-fn aw_worker(scan: AwScan, shared: ptr, worker: i32) -> unit with memory {
+fn aw_worker(scan: AwScan, shared: ByteBuffer, worker: i32) -> unit with buffer {
   let mut rows = 0i64;
   let mut sum = 0i64;
   let mut mass = 0i64;
   while true {
-    let index = i32(sys_atomic_add_at(shared, 0i64, 1i64));
+    let index = i32(buf_atomic_add_at(shared, 0i64, 1i64));
     if index >= scan.count { break; }
     let start = scan.cuts[index];
     let stop = scan.cuts[index + 1];
     if scan.column < 0 {
-      rows += sys_ptr_count_byte(scan.data, start, stop - start, scan.rs);
-      if sys_ptr_read_byte(scan.data, stop - 1i64) != scan.rs { rows += 1i64; }
+      rows += buf_count_byte(scan.data, start, stop - start, scan.rs);
+      if buf_read_byte(scan.data, stop - 1i64) != scan.rs { rows += 1i64; }
     } else {
       let t = aw_column(scan.data, start, stop, scan.fs, scan.rs, scan.column);
       if t.magnitude < 0i64 || mass + t.magnitude > 9007199254740991i64 {
-        sys_atomic_add_at(shared, 0i64, i64(scan.count));
+        buf_atomic_add_at(shared, 0i64, i64(scan.count));
         mass = -1i64;
         break;
       }
@@ -157,13 +185,13 @@ fn aw_worker(scan: AwScan, shared: ptr, worker: i32) -> unit with memory {
     }
   }
   let base = i64((worker + 1) * 64);
-  sys_ptr_write_i64(shared, base, rows);
-  sys_ptr_write_i64(shared, base + 8i64, sum);
-  sys_ptr_write_i64(shared, base + 16i64, mass);
+  buf_write_i64(shared, base, rows);
+  buf_write_i64(shared, base + 8i64, sum);
+  buf_write_i64(shared, base + 16i64, mass);
 }
 
-fn aw_scan(scan: AwScan, shared: ptr, jobs: i32) -> AwTotal with memory, process {
-  sys_ptr_write_i64(shared, 0i64, 0i64);
+fn aw_scan(scan: AwScan, shared: ByteBuffer, jobs: i32) -> AwTotal with buffer, process {
+  buf_write_i64(shared, 0i64, 0i64);
   let mut workers = 1;
   while workers < jobs && workers * 4 < scan.count {
     let pid = sys_fork();
@@ -186,11 +214,11 @@ fn aw_scan(scan: AwScan, shared: ptr, jobs: i32) -> AwTotal with memory, process
   let mut i = 0;
   while i < workers && ok {
     let base = i64((i + 1) * 64);
-    let part = sys_ptr_read_i64(shared, base + 16i64);
+    let part = buf_read_i64(shared, base + 16i64);
     mass += part;
     if part < 0i64 || mass > 9007199254740991i64 { ok = false; }
-    rows += sys_ptr_read_i64(shared, base);
-    sum += sys_ptr_read_i64(shared, base + 8i64);
+    rows += buf_read_i64(shared, base);
+    sum += buf_read_i64(shared, base + 8i64);
     i += 1;
   }
   { rows: rows, sum: sum, magnitude: if ok { mass } else { -1i64 } }
@@ -201,8 +229,8 @@ fn aw_exact(x: f64, mass: i64) -> bool {
   x >= -limit && x <= limit && f64(i64(x)) == x && f64_bits(x) != f64_bits(-0.0)
 }
 
-fn aw_reduce_map(r: AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ptr,
-                 data: ptr, size: i64, fs: i32, rs: i32) -> bool with fs, memory, process {
+fn aw_reduce_map(r: &mut AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ByteBuffer,
+                 data: ByteBuffer, size: i64, fs: i32, rs: i32) -> bool with fs, buffer, process {
   let step = 1048576i64 + size / 65536i64;
   let mut bounds = array(i32(size / step) + 2, 0i64);
   let mut chunks = 0;
@@ -210,7 +238,7 @@ fn aw_reduce_map(r: AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ptr,
   while pos < size {
     pos += step;
     if pos < size {
-      let end = sys_ptr_find_byte(data, pos - 1i64, size - pos + 1i64, rs);
+      let end = buf_find_byte(data, pos - 1i64, size - pos + 1i64, rs);
       pos = if end < 0i64 { size } else { end + 1i64 };
     } else { pos = size; }
     chunks += 1;
@@ -253,13 +281,13 @@ fn aw_reduce_map(r: AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ptr,
   }
   # Keep the exact last record and captured FS for arbitrary END actions.
   # The mapping is private, and aw_record copies all persistent strings.
-  let terminated = sys_ptr_read_byte(data, size - 1i64) == rs;
+  let terminated = buf_read_byte(data, size - 1i64) == rs;
   let end = if terminated { size - 1i64 } else { size };
   let mut begin = end;
-  while begin > 0i64 && sys_ptr_read_byte(data, begin - 1i64) != rs { begin -= 1i64; }
+  while begin > 0i64 && buf_read_byte(data, begin - 1i64) != rs { begin -= 1i64; }
   if begin < 4i64 || end - begin >= i64(r.io.input.capacity) { return false; }
   cli_header(data, begin - 4i64, i32(end - begin));
-  aw_record(r, aw_input(sys_memory_str(data, begin - 4i64)));
+  aw_record(r, aw_input(buf_string(data, begin - 4i64)));
   aw_set(r, 15, aw_str(if terminated { byte_string(rs) } else { "" }));
   aw_set(r, 5, aw_num(nr + f64(rows)));
   aw_set(r, 6, aw_num(f64(rows)));
@@ -271,7 +299,7 @@ fn aw_reduce_map(r: AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ptr,
   true
 }
 
-fn aw_reduce_file(r: AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ptr) -> bool with fs, memory, process {
+fn aw_reduce_file(r: &mut AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ByteBuffer) -> bool with fs, buffer, process {
   let fd = r.io.input.state[0];
   if fd <= 0 { return false; }
   let fs = aw_s(r, 1);
@@ -279,26 +307,27 @@ fn aw_reduce_file(r: AwRun, ops: [AwSum], count: i32, jobs: i32, shared: ptr) ->
   if len(rs) != 1 || len(fs) != 1 { return false; }
   let st = sys_statx(fd, "", 4096, 515);
   if st.errno != 0 || (st.mode & 61440) != 32768 || st.size <= 4096i64 || st.size > 9007199254740991i64 { return false; }
-  let data = sys_mmap_file(fd, 0i64, st.size);
-  if sys_ptr_is_null(data) { return false; }
+  let data = buf_map_file(fd, 0i64, st.size);
+  if buf_closed(data) { return false; }
   let ok = aw_reduce_map(r, ops, count, jobs, shared, data, st.size, fs[0], rs[0]);
-  sys_munmap(data, st.size);
+  buf_close(data);
   ok
 }
 
-fn aw_process(r: AwRun, jobs: i32) -> unit with fs, memory, process {
-  let sums = array(8, { variable: 0, column: 0, scale: 0i64 });
-  let count = aw_reductions(r.plan, sums);
+fn aw_process(r: &mut AwRun, jobs: i32) -> unit with fs, buffer, process {
+  let mut sums = array(8, { variable: 0, column: 0, scale: 0i64 });
+  let count = aw_reductions(r.plan, &mut sums);
+  let ops: [AwSum] = sums;
   if count < 0 || r.state[8] != 0 { aw_interpret(r); return; }
-  let shared = sys_mmap_shared(8192i64);
-  if sys_ptr_is_null(shared) { aw_interpret(r); return; }
+  let shared = buf_shared(8192i64);
+  if buf_closed(shared) { aw_interpret(r); return; }
   while aw_next_file(r) {
-    if !aw_reduce_file(r, sums, count, jobs, shared) {
+    if !aw_reduce_file(r, ops, count, jobs, shared) {
       # On every fallback the descriptor is still at byte zero and none
       # of this file's effects have been applied.
       aw_interpret(r);
       break;
     }
   }
-  sys_munmap(shared, 8192i64);
+  buf_close(shared);
 }

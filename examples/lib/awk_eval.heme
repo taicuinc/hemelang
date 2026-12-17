@@ -1,21 +1,21 @@
 import "awk_record";
 import "../../lib/math";
 
-fn aw_key(r: AwRun, first: i32) -> str with fs, memory, process {
+fn aw_key(r: &mut AwRun, first: i32) -> str with fs, buffer, process {
   let value = aw_text(r, aw_eval(r, first));
   let mut next = r.plan.link[first];
   if next == 0 { return value; }
-  let out = text_builder();
-  text_add(out, value);
+  let mut out = text_builder();
+  text_push(&mut out, value);
   while next != 0 {
-    text_add(out, aw_s(r, 9));
-    text_add(out, aw_text(r, aw_eval(r, next)));
+    text_push(&mut out, aw_s(r, 9));
+    text_push(&mut out, aw_text(r, aw_eval(r, next)));
     next = r.plan.link[next];
   }
   text_finish(out)
 }
 
-fn aw_slot(r: AwRun, id: i32) -> i32 with fs, memory, process {
+fn aw_slot(r: &mut AwRun, id: i32) -> i32 with fs, buffer, process {
   if id == 0 { return r.heap.fields; }
   let n = r.plan.nodes[id];
   if n.op == "@var" {
@@ -30,14 +30,15 @@ fn aw_slot(r: AwRun, id: i32) -> i32 with fs, memory, process {
   }
   if n.op == "@index" {
     let key = aw_key(r, n.y);
-    return aw_element(r.heap, r.heap.refs[n.x], key, true);
+    let owner = r.heap.refs[n.x];
+    return aw_element(&mut r.heap, owner, key, true);
   }
   aw_die(r, "expected an assignable value");
   0
 }
 
-fn aw_values(r: AwRun, first: i32) -> [mut AwVal] with fs, memory, process {
-  let mut result = array(aw_arity(r.plan, first), aw_empty());
+fn aw_values(r: &mut AwRun, first: i32) -> [mut AwVal] with fs, buffer, process {
+  let mut result = array(aw_arity(&r.plan.link, first), aw_empty());
   let mut id = first;
   let mut i = 0;
   while id != 0 && r.state[0] == 0 {
@@ -48,72 +49,76 @@ fn aw_values(r: AwRun, first: i32) -> [mut AwVal] with fs, memory, process {
   result
 }
 
-fn aw_regex_text(r: AwRun, id: i32) -> str with fs, memory, process {
+fn aw_regex_text(r: &mut AwRun, id: i32) -> str with fs, buffer, process {
   let n = r.plan.nodes[id];
   if n.op == "@regex" { n.text } else { aw_text(r, aw_eval(r, id)) }
 }
 
-fn aw_find(r: AwRun, id: i32, s: str) -> i64 with fs, memory, process {
+fn aw_find(r: &mut AwRun, id: i32, s: str) -> i64 with fs, buffer, process {
   let n = r.plan.nodes[id];
   let icase = aw_n(r, 14) != 0.0;
   if n.op == "@regex" {
-    return regex_span(r.plan.patterns[n.x], s, 0, false, true, icase, r.plan.work[n.x]);
+    let program = r.plan.patterns[n.x];
+    return regex_span(program, s, 0, false, true, icase, &mut r.work);
   }
   let text = aw_text(r, aw_eval(r, id));
   if text == "" { return 0i64; }
   let code = aw_matcher(r, text);
-  regex_span(code, s, 0, false, true, icase, regex_span_work(code))
+  let mut scratch = regex_span_work(code);
+  regex_span(code, s, 0, false, true, icase, &mut scratch)
 }
 
-fn aw_replace_text(out: TextBuilder, repl: str, match_text: str) -> unit {
+fn aw_replace_text(out: &mut TextBuilder, repl: str, match_text: str) -> unit {
   let mut i = 0;
   let mut left = 0;
   while i < len(repl) {
     if repl[i] == 38 {
-      if i > left { text_add(out, substring(repl, left, i - left)); }
-      text_add(out, match_text);
+      if i > left { text_push(out, substring(repl, left, i - left)); }
+      text_push(out, match_text);
       left = i + 1;
     } else if repl[i] == 92 && i + 1 < len(repl) && (repl[i+1] == 38 || repl[i+1] == 92) {
-      if i > left { text_add(out, substring(repl, left, i - left)); }
+      if i > left { text_push(out, substring(repl, left, i - left)); }
       i += 1;
-      text_add(out, byte_string(repl[i]));
+      text_push(out, byte_string(repl[i]));
       left = i + 1;
     }
     i += 1;
   }
-  if left < len(repl) { text_add(out, substring(repl, left, len(repl) - left)); }
+  if left < len(repl) { text_push(out, substring(repl, left, len(repl) - left)); }
 }
 
-fn aw_sub(r: AwRun, first: i32, all: bool) -> AwVal with fs, memory, process {
+fn aw_sub(r: &mut AwRun, first: i32, all: bool) -> AwVal with fs, buffer, process {
   let n = r.plan.nodes[first];
   let code = if n.op == "@regex" { r.plan.patterns[n.x] } else { aw_matcher(r, aw_regex_text(r, first)) };
-  let work = if n.op == "@regex" { r.plan.work[n.x] } else { regex_span_work(code) };
+  let mut scratch = if n.op == "@regex" { array(0, 0) } else { regex_span_work(code) };
   let second = r.plan.link[first];
   let repl = aw_text(r, aw_eval(r, second));
   let slot = aw_slot(r, r.plan.link[second]);
-  let s = aw_text(r, aw_load(r.heap, slot));
+  let s = aw_text(r, aw_load(&r.heap, slot));
   let icase = aw_n(r, 14) != 0.0;
-  let out = text_builder();
+  let mut out = text_builder();
   let mut pos = 0;
   let mut left = 0;
   let mut nsub = 0;
   let mut skip = -1;
   while pos <= len(s) {
-    let hit = regex_span(code, s, pos, false, true, icase, work);
+    let hit = if n.op == "@regex" {
+      regex_span(code, s, pos, false, true, icase, &mut r.work)
+    } else { regex_span(code, s, pos, false, true, icase, &mut scratch) };
     if hit < 0i64 { break; }
     let start = i32(hit >> 32i64);
     let end = i32(hit);
     pos = if end == start { end + 1 } else { end };
     if start == end && start == skip { continue; }
-    if start > left { text_add(out, substring(s, left, start - left)); }
-    aw_replace_text(out, repl, substring(s, start, end - start));
+    if start > left { text_push(&mut out, substring(s, left, start - left)); }
+    aw_replace_text(&mut out, repl, substring(s, start, end - start));
     left = end;
     skip = if start != end { end } else { -1 };
     nsub += 1;
     if !all { break; }
   }
   if nsub != 0 {
-    text_add(out, substring(s, left, len(s) - left));
+    text_push(&mut out, substring(s, left, len(s) - left));
     aw_store(r, slot, aw_str(text_finish(out)));
   }
   aw_num(f64(nsub))
@@ -121,13 +126,10 @@ fn aw_sub(r: AwRun, first: i32, all: bool) -> AwVal with fs, memory, process {
 
 # Arguments are evaluated in the caller's environment. Only arrays alias
 # the caller. Missing parameters have fresh empty slots on every call.
-fn aw_user_call(r: AwRun, func: i32, args: i32) -> AwVal with fs, memory, process {
-  let mut state = r.state;
-  if state[4] >= 96 { aw_die(r, "function nesting limit"); }
-  let h = r.heap;
-  let mut refs = h.refs;
+fn aw_user_call(r: &mut AwRun, func: i32, args: i32) -> AwVal with fs, buffer, process {
+  if r.state[4] >= 96 { aw_die(r, "function nesting limit"); }
   let def = r.plan.nodes[func];
-  let count = aw_arity(r.plan, def.x);
+  let count = aw_arity(&r.plan.link, def.x);
   let mut before = array(count, 0);
   let mut slots = array(count, 0);
   let mut local = array(count, false);
@@ -137,14 +139,17 @@ fn aw_user_call(r: AwRun, func: i32, args: i32) -> AwVal with fs, memory, proces
   while i < count {
     let key = r.plan.nodes[param].x;
     let n = r.plan.nodes[arg];
-    before[i] = refs[key];
+    before[i] = r.heap.refs[key];
     if n.op == "@var" && (r.plan.arrays[key] != 0 || r.plan.arrays[n.x] != 0) {
-      slots[i] = refs[n.x];
+      slots[i] = r.heap.refs[n.x];
     } else {
-      slots[i] = aw_alloc(h, 32);
+      slots[i] = aw_alloc(&mut r.heap, 32);
       local[i] = true;
-      aw_init_slot(h, slots[i]);
-      if arg != 0 { aw_put(h, slots[i], aw_eval(r, arg)); }
+      aw_init_slot(&r.heap, slots[i]);
+      if arg != 0 {
+        let value = aw_eval(r, arg);
+        aw_put(&mut r.heap, slots[i], value);
+      }
     }
     arg = r.plan.link[arg];
     param = r.plan.link[param];
@@ -153,26 +158,27 @@ fn aw_user_call(r: AwRun, func: i32, args: i32) -> AwVal with fs, memory, proces
   param = def.x;
   i = 0;
   while i < count {
-    refs[r.plan.nodes[param].x] = slots[i];
+    r.heap.refs[r.plan.nodes[param].x] = slots[i];
     param = r.plan.link[param];
     i += 1;
   }
-  state[4] = state[4] + 1;
+  r.state[4] = r.state[4] + 1;
   aw_exec(r, def.y);
-  state[4] = state[4] - 1;
+  r.state[4] = r.state[4] - 1;
   let mut result = aw_empty();
-  if state[0] == 6 {
+  if r.state[0] == 6 {
     result = aw_get(r, r.plan.symbols + 2);
-    state[0] = 0;
+    r.state[0] = 0;
   }
   param = def.x;
   i = 0;
   while i < count {
-    refs[r.plan.nodes[param].x] = before[i];
+    r.heap.refs[r.plan.nodes[param].x] = before[i];
     if local[i] {
-      aw_clear(h, slots[i]);
-      aw_free(h, aw_read(h, slots[i] + 16));
-      aw_free(h, slots[i]);
+      aw_clear(&mut r.heap, slots[i]);
+      let saved = aw_read(&r.heap, slots[i] + 16);
+      aw_free(&mut r.heap, saved);
+      aw_free(&mut r.heap, slots[i]);
     }
     param = r.plan.link[param];
     i += 1;
@@ -180,7 +186,7 @@ fn aw_user_call(r: AwRun, func: i32, args: i32) -> AwVal with fs, memory, proces
   result
 }
 
-fn aw_call(r: AwRun, n: AwNode) -> AwVal with fs, memory, process {
+fn aw_call(r: &mut AwRun, n: AwNode) -> AwVal with fs, buffer, process {
   let name = n.text;
   let arg = n.y;
   let next = r.plan.link[arg];
@@ -189,9 +195,9 @@ fn aw_call(r: AwRun, n: AwNode) -> AwVal with fs, memory, process {
   if name == "length" {
     let node = r.plan.nodes[arg];
     if node.op == "@var" && r.plan.arrays[node.x] != 0 {
-      return aw_num(f64(aw_count(r.heap, r.heap.refs[node.x])));
+      return aw_num(f64(aw_count(&r.heap, r.heap.refs[node.x])));
     }
-    let value = if arg == 0 { aw_load(r.heap, r.heap.fields) } else { aw_eval(r, arg) };
+    let value = if arg == 0 { aw_load(&r.heap, r.heap.fields) } else { aw_eval(r, arg) };
     return aw_num(f64(len(aw_text(r, value))));
   }
   if name == "sub" || name == "gsub" { return aw_sub(r, arg, name == "gsub"); }
@@ -200,15 +206,14 @@ fn aw_call(r: AwRun, n: AwNode) -> AwVal with fs, memory, process {
     return aw_str(aw_sprintf(r, aw_text(r, vals[0]), vals, 1));
   }
   if name == "rand" || name == "srand" {
-    let mut st = r.state;
     if name == "srand" {
-      let old = st[5];
-      st[5] = if arg == 0 { 1 } else { i32(aw_as_num(aw_eval(r, arg))) };
-      st[9] = st[5];
+      let old = r.state[5];
+      r.state[5] = if arg == 0 { 1 } else { i32(aw_as_num(aw_eval(r, arg))) };
+      r.state[9] = r.state[5];
       return aw_num(f64(old));
     }
-    st[9] = (st[9] * 1103515245 + 12345) & 2147483647;
-    return aw_num(f64(st[9]) / 2147483648.0);
+    r.state[9] = (r.state[9] * 1103515245 + 12345) & 2147483647;
+    return aw_num(f64(r.state[9]) / 2147483648.0);
   }
   let v = if arg == 0 { aw_empty() } else { aw_eval(r, arg) };
   if name == "fflush" { return aw_num(if cli_flush(r.io.out) == 0 { 0.0 } else { -1.0 }); }
@@ -252,7 +257,7 @@ fn aw_call(r: AwRun, n: AwNode) -> AwVal with fs, memory, process {
   aw_empty()
 }
 
-fn aw_arithmetic(r: AwRun, op: i32, a: f64, b: f64) -> f64 with fs, memory, process {
+fn aw_arithmetic(r: &mut AwRun, op: i32, a: f64, b: f64) -> f64 with fs, buffer, process {
   if op == 43 { return a + b; }
   if op == 45 { return a - b; }
   if op == 42 { return a * b; }
@@ -261,7 +266,7 @@ fn aw_arithmetic(r: AwRun, op: i32, a: f64, b: f64) -> f64 with fs, memory, proc
   if op == 47 { a / b } else { math_remainder(a, b) }
 }
 
-fn aw_compare(r: AwRun, op: str, a: AwVal, b: AwVal) -> bool with memory {
+fn aw_compare(r: &mut AwRun, op: str, a: AwVal, b: AwVal) -> bool with buffer {
   if a.kind == 2 || b.kind == 2 {
     let x = aw_text(r, a);
     let y = aw_text(r, b);
@@ -281,7 +286,7 @@ fn aw_compare(r: AwRun, op: str, a: AwVal, b: AwVal) -> bool with memory {
   a.num >= b.num
 }
 
-fn aw_eval_node(r: AwRun, id: i32) -> AwVal with fs, memory, process {
+fn aw_eval_node(r: &mut AwRun, id: i32) -> AwVal with fs, buffer, process {
   let n = r.plan.nodes[id];
   let op = n.op;
   if op == "@num" { return aw_num(n.value); }
@@ -290,17 +295,17 @@ fn aw_eval_node(r: AwRun, id: i32) -> AwVal with fs, memory, process {
     let slot = aw_slot(r, id);
     # A field beyond NF reads as a string without extending the record.
     if op == "$" && slot > r.heap.fields + 32 * r.state[10] { return aw_str(""); }
-    return aw_load(r.heap, slot);
+    return aw_load(&r.heap, slot);
   }
   if op == "@regex" {
-    return aw_bool(aw_find(r, id, aw_text(r, aw_load(r.heap, r.heap.fields))) >= 0i64);
+    return aw_bool(aw_find(r, id, aw_text(r, aw_load(&r.heap, r.heap.fields))) >= 0i64);
   }
   if op == "@call" { return aw_call(r, n); }
   if op == "@tuple" { return aw_str(aw_key(r, n.x)); }
   if op == "@unary" || op == "@post" {
     if n.text == "++" || n.text == "--" {
       let slot = aw_slot(r, n.x);
-      let old = aw_as_num(aw_load(r.heap, slot));
+      let old = aw_as_num(aw_load(&r.heap, slot));
       let new = if n.text == "++" { old + 1.0 } else { old - 1.0 };
       aw_store(r, slot, aw_num(new));
       return aw_num(if op == "@post" { old } else { new });
@@ -321,7 +326,7 @@ fn aw_eval_node(r: AwRun, id: i32) -> AwVal with fs, memory, process {
     let right = aw_eval(r, n.y);
     if r.state[0] != 0 { return aw_empty(); }
     let value = if op == "=" { right } else {
-      aw_num(aw_arithmetic(r, op[0], aw_as_num(aw_load(r.heap, slot)), aw_as_num(right)))
+      aw_num(aw_arithmetic(r, op[0], aw_as_num(aw_load(&r.heap, slot)), aw_as_num(right)))
     };
     aw_store(r, slot, value);
     return value;
@@ -330,7 +335,11 @@ fn aw_eval_node(r: AwRun, id: i32) -> AwVal with fs, memory, process {
   if op == "?" { return aw_eval(r, if aw_truth(left) { n.y } else { n.z }); }
   if op == "&&" { return aw_bool(aw_truth(left) && aw_truth(aw_eval(r, n.y))); }
   if op == "||" { return aw_bool(aw_truth(left) || aw_truth(aw_eval(r, n.y))); }
-  if op == "in" { return aw_bool(aw_element(r.heap, r.heap.refs[n.y], aw_text(r, left), false) != 0); }
+  if op == "in" {
+    let owner = r.heap.refs[n.y];
+    let key = aw_text(r, left);
+    return aw_bool(aw_element(&mut r.heap, owner, key, false) != 0);
+  }
   if op == "~" || op == "!~" {
     let matches = aw_find(r, n.y, aw_text(r, left)) >= 0i64;
     return aw_bool(matches == (op == "~"));
@@ -343,33 +352,32 @@ fn aw_eval_node(r: AwRun, id: i32) -> AwVal with fs, memory, process {
   aw_num(aw_arithmetic(r, op[0], aw_as_num(left), aw_as_num(right)))
 }
 
-fn aw_eval(r: AwRun, id: i32) -> AwVal with fs, memory, process {
-  let mut st = r.state;
-  if id == 0 || st[0] != 0 { return aw_empty(); }
-  if st[3] >= 256 { aw_die(r, "expression evaluation nesting limit"); }
-  st[3] = st[3] + 1;
+fn aw_eval(r: &mut AwRun, id: i32) -> AwVal with fs, buffer, process {
+  if id == 0 || r.state[0] != 0 { return aw_empty(); }
+  if r.state[3] >= 256 { aw_die(r, "expression evaluation nesting limit"); }
+  r.state[3] = r.state[3] + 1;
   let result = aw_eval_node(r, id);
-  st[3] = st[3] - 1;
+  r.state[3] = r.state[3] - 1;
   result
 }
 
-fn aw_print(r: AwRun, n: AwNode) -> unit with fs, memory, process {
+fn aw_print(r: &mut AwRun, n: AwNode) -> unit with fs, buffer, process {
   let vals = aw_values(r, n.x);
   if r.state[0] != 0 { return; }
   let mut result = "";
   if n.op == "printf" {
     result = aw_sprintf(r, aw_text(r, vals[0]), vals, 1);
   } else {
-    let out = text_builder();
-    if len(vals) == 0 { text_add(out, aw_print_text(r, aw_load(r.heap, r.heap.fields))); }
+    let mut out = text_builder();
+    if len(vals) == 0 { text_push(&mut out, aw_print_text(r, aw_load(&r.heap, r.heap.fields))); }
     let mut i = 0;
     let sep = aw_s(r, 2);
     while i < len(vals) {
-      if i != 0 { text_add(out, sep); }
-      text_add(out, aw_print_text(r, vals[i]));
+      if i != 0 { text_push(&mut out, sep); }
+      text_push(&mut out, aw_print_text(r, vals[i]));
       i += 1;
     }
-    text_add(out, aw_s(r, 4));
+    text_push(&mut out, aw_s(r, 4));
     result = text_finish(out);
   }
   let mut error = 0;
@@ -382,35 +390,34 @@ fn aw_print(r: AwRun, n: AwNode) -> unit with fs, memory, process {
   if error != 0 { aw_die(r, "write failed"); }
 }
 
-fn aw_condition_value(r: AwRun, expr: i32) -> bool with fs, memory, process {
+fn aw_condition_value(r: &mut AwRun, expr: i32) -> bool with fs, buffer, process {
   expr == 0 || aw_truth(aw_eval(r, expr))
 }
 
-fn aw_discard(r: AwRun, expr: i32) -> unit with fs, memory, process {
+fn aw_discard(r: &mut AwRun, expr: i32) -> unit with fs, buffer, process {
   if expr != 0 { aw_eval(r, expr); }
 }
 
-fn aw_loop_body(r: AwRun, body: i32) -> bool with fs, memory, process {
-  let mut st = r.state;
+fn aw_loop_body(r: &mut AwRun, body: i32) -> bool with fs, buffer, process {
   aw_exec(r, body);
-  if st[0] == 1 { st[0] = 0; return false; }
-  if st[0] == 2 { st[0] = 0; }
-  st[0] == 0
+  if r.state[0] == 1 { r.state[0] = 0; return false; }
+  if r.state[0] == 2 { r.state[0] = 0; }
+  r.state[0] == 0
 }
 
-fn aw_each(r: AwRun, n: AwNode) -> unit with fs, memory, process {
+fn aw_each(r: &mut AwRun, n: AwNode) -> unit with fs, buffer, process {
   let owner = r.heap.refs[n.y];
-  let mut keys = array(aw_count(r.heap, owner), "");
-  let mut pos = aw_read(r.heap, owner + 24);
+  let mut keys = array(aw_count(&r.heap, owner), "");
+  let mut pos = aw_read(&r.heap, owner + 24);
   let mut i = len(keys);
   # Freeze the key set before running a body that can delete elements.
   while pos != 0 {
     i -= 1;
-    keys[i] = aw_copy(r.heap, aw_read(r.heap, pos + 32));
-    pos = aw_read(r.heap, pos + 24);
+    keys[i] = aw_copy(&r.heap, aw_read(&r.heap, pos + 32));
+    pos = aw_read(&r.heap, pos + 24);
   }
   while i < len(keys) {
-    if aw_element(r.heap, owner, keys[i], false) != 0 {
+    if aw_element(&mut r.heap, owner, keys[i], false) != 0 {
       aw_set(r, n.x, aw_input(keys[i]));
       if !aw_loop_body(r, n.z) { break; }
     }
@@ -418,82 +425,84 @@ fn aw_each(r: AwRun, n: AwNode) -> unit with fs, memory, process {
   }
 }
 
-fn aw_exec(r: AwRun, id: i32) -> unit with fs, memory, process {
+fn aw_exec(r: &mut AwRun, id: i32) -> unit with fs, buffer, process {
   if id == 0 || r.state[0] != 0 { return; }
   let n = r.plan.nodes[id];
   let op = n.op;
-  let mut st = r.state;
+
   if op == "@block" {
     let mut cur = n.x;
-    while cur != 0 && st[0] == 0 { aw_exec(r, cur); cur = r.plan.link[cur]; }
+    while cur != 0 && r.state[0] == 0 { aw_exec(r, cur); cur = r.plan.link[cur]; }
   } else if op == "@expr" { aw_discard(r, n.x); }
   else if op == "print" || op == "printf" { aw_print(r, n); }
   else if op == "if" { aw_exec(r, if aw_condition_value(r, n.x) { n.y } else { n.z }); }
   else if op == "while" || op == "do" {
     let mut initial = op == "do";
-    while st[0] == 0 && (initial || aw_condition_value(r, n.x)) {
+    while r.state[0] == 0 && (initial || aw_condition_value(r, n.x)) {
       initial = false;
       if !aw_loop_body(r, n.y) { break; }
     }
   } else if op == "for" {
     let loop = r.plan.nodes[n.x];
     aw_discard(r, loop.x);
-    while st[0] == 0 && aw_condition_value(r, loop.y) {
+    while r.state[0] == 0 && aw_condition_value(r, loop.y) {
       if !aw_loop_body(r, n.y) { break; }
       aw_discard(r, loop.z);
     }
   } else if op == "@each" { aw_each(r, n); }
   else if op == "delete" {
     let owner = r.heap.refs[n.x];
-    if n.y == 0 { aw_clear(r.heap, owner); }
-    else { aw_delete(r.heap, aw_element(r.heap, owner, aw_key(r, n.y), false)); }
+    if n.y == 0 { aw_clear(&mut r.heap, owner); }
+    else {
+      let key = aw_key(r, n.y);
+      let pos = aw_element(&mut r.heap, owner, key, false);
+      aw_delete(&mut r.heap, pos);
+    }
   } else if op == "return" {
     let result = aw_eval(r, n.x);
-    if st[0] == 0 { aw_set(r, r.plan.symbols + 2, result); st[0] = 6; }
+    if r.state[0] == 0 { aw_set(r, r.plan.symbols + 2, result); r.state[0] = 6; }
   } else if op == "exit" {
-    if n.x != 0 { st[1] = i32(aw_as_num(aw_eval(r, n.x))) & 255; }
-    st[0] = 5;
-  } else if op == "next" { st[0] = 3; }
-  else if op == "nextfile" { st[0] = 4; }
-  else if op == "break" { st[0] = 1; }
-  else if op == "continue" { st[0] = 2; }
+    if n.x != 0 { r.state[1] = i32(aw_as_num(aw_eval(r, n.x))) & 255; }
+    r.state[0] = 5;
+  } else if op == "next" { r.state[0] = 3; }
+  else if op == "nextfile" { r.state[0] = 4; }
+  else if op == "break" { r.state[0] = 1; }
+  else if op == "continue" { r.state[0] = 2; }
   else { aw_die(r, concat("unknown statement ", op)); }
 }
 
-fn aw_apply(r: AwRun, phase: str) -> unit with fs, memory, process {
-  let mut active = r.ranges;
+fn aw_apply(r: &mut AwRun, phase: str) -> unit with fs, buffer, process {
   let mut id = r.plan.head;
   while id != 0 && r.state[0] == 0 {
     let n = r.plan.nodes[id];
-    if n.op == phase && (active[id] != 0 || aw_condition_value(r, n.x)) {
-      if n.y != 0 { active[id] = if aw_condition_value(r, n.y) { 0 } else { 1 }; }
+    if n.op == phase && (r.ranges[id] != 0 || aw_condition_value(r, n.x)) {
+      if n.y != 0 { r.ranges[id] = if aw_condition_value(r, n.y) { 0 } else { 1 }; }
       aw_exec(r, n.z);
     }
     id = r.plan.link[id];
   }
 }
 
-fn aw_interpret(r: AwRun) -> unit with fs, memory, process {
-  let mut st = r.state;
-  while st[0] == 0 {
+fn aw_interpret(r: &mut AwRun) -> unit with fs, buffer, process {
+  while r.state[0] == 0 {
     let got = aw_getline(r, r.heap.fields, false, "");
     if got < 0 { aw_die(r, concat("read failed for ", aw_s(r, 8))); }
     if got == 0 { break; }
     aw_apply(r, "@rule");
-    if st[0] == 3 || st[0] == 4 {
-      let skip = st[0] == 4;
-      st[0] = 0;
+    if r.state[0] == 3 || r.state[0] == 4 {
+      let skip = r.state[0] == 4;
+      r.state[0] = 0;
       if skip && !aw_next_file(r) { break; }
     }
   }
 }
 
-fn aw_run_new(plan: AwPlan) -> AwRun with fs, memory, process {
+fn aw_run_new(plan: AwPlan) -> AwRun with fs, buffer, process {
   let heap = aw_heap(plan.symbols);
-  let input = cli_stream(134217728);
+  let mut input = cli_stream(134217728);
   let out = cli_buffer();
-  if sys_ptr_is_null(input.data) || sys_ptr_is_null(out) { aw_abort("cannot reserve input/output buffers"); }
-  cli_reset(input, -1);
+  if buf_closed(input.data) || buf_closed(out) { aw_abort("cannot reserve input/output buffers"); }
+  cli_reset(&mut input, -1);
   let mut redirects = 0;
   let mut i = 1;
   while i < len(plan.nodes) && plan.nodes[i].op != "" {
@@ -501,48 +510,55 @@ fn aw_run_new(plan: AwPlan) -> AwRun with fs, memory, process {
     if n.y != 0 && (n.op == "getline" || n.op == "print" || n.op == "printf") { redirects = 16; break; }
     i += 1;
   }
-  let mut buffers = array(redirects, input);
+  let mut buffers = array(redirects, out);
   i = 0;
   while i < redirects {
-    buffers[i] = cli_stream(16777216);
-    if sys_ptr_is_null(buffers[i].data) { aw_abort("cannot reserve redirection buffers"); }
+    buffers[i] = buf_private(16777224i64);
+    if buf_closed(buffers[i]) { aw_abort("cannot reserve redirection buffers"); }
     i += 1;
   }
-  let other: [CliStream] = buffers;
+  # Each redirected stream owns its cursor, including unused streams.
+  let maps: [ByteBuffer] = buffers;
+  let other = par_map channel in 0..redirects {
+    { capacity: 16777216, data: maps[channel], state: array(5, 0) }
+  };
   let io = { files: array(redirects, 0), input: input, other: other, out: out };
   let mut st = array(12, 0);
   st[2] = 1;
   st[5] = 1;
   st[7] = 1;
   st[9] = 1;
-  let r = { heap: heap, io: io, plan: plan, ranges: array(len(plan.nodes), 0), state: st };
-  aw_put(heap, heap.fields, aw_str(""));
-  aw_set(r, 1, aw_str(" "));
-  aw_set(r, 2, aw_str(" "));
-  aw_set(r, 3, aw_str("\n"));
-  aw_set(r, 4, aw_str("\n"));
-  aw_set(r, 5, aw_num(0.0));
-  aw_set(r, 6, aw_num(0.0));
-  aw_set(r, 7, aw_num(0.0));
-  aw_set(r, 8, aw_str(""));
-  aw_set(r, 9, aw_str(byte_string(28)));
-  aw_set(r, 10, aw_num(0.0));
-  aw_set(r, 11, aw_num(0.0));
-  aw_set(r, 12, aw_str("%.6g"));
-  aw_set(r, 13, aw_str("%.6g"));
-  aw_set(r, 14, aw_num(0.0));
-  aw_set(r, 15, aw_str(""));
-  aw_set(r, 19, aw_num(0.0));
+  let mut r: AwRun = { heap: heap, io: io, plan: plan, ranges: array(len(plan.nodes), 0),
+                       state: st, work: array(plan.work_size, 0) };
+  let first = r.heap.fields;
+  aw_put(&mut r.heap, first, aw_str(""));
+  aw_set(&mut r, 1, aw_str(" "));
+  aw_set(&mut r, 2, aw_str(" "));
+  aw_set(&mut r, 3, aw_str("\n"));
+  aw_set(&mut r, 4, aw_str("\n"));
+  aw_set(&mut r, 5, aw_num(0.0));
+  aw_set(&mut r, 6, aw_num(0.0));
+  aw_set(&mut r, 7, aw_num(0.0));
+  aw_set(&mut r, 8, aw_str(""));
+  aw_set(&mut r, 9, aw_str(byte_string(28)));
+  aw_set(&mut r, 10, aw_num(0.0));
+  aw_set(&mut r, 11, aw_num(0.0));
+  aw_set(&mut r, 12, aw_str("%.6g"));
+  aw_set(&mut r, 13, aw_str("%.6g"));
+  aw_set(&mut r, 14, aw_num(0.0));
+  aw_set(&mut r, 15, aw_str(""));
+  aw_set(&mut r, 19, aw_num(0.0));
   r
 }
 
-fn aw_set_args(r: AwRun, first: i32) -> unit with args, env, fs, memory, process {
+fn aw_set_args(r: &mut AwRun, first: i32) -> unit with args, env, fs, buffer, process {
   let argc = arg_count() - first + 1;
   aw_set(r, 16, aw_num(f64(argc)));
   let mut i = 0;
   while i < argc {
-    let slot = aw_element(r.heap, r.heap.refs[17], num_integer(i64(i)), true);
-    aw_put(r.heap, slot, aw_input(if i == 0 { arg(0) } else { arg(first + i - 1) }));
+    let owner = r.heap.refs[17];
+    let slot = aw_element(&mut r.heap, owner, num_integer(i64(i)), true);
+    aw_put(&mut r.heap, slot, aw_input(if i == 0 { arg(0) } else { arg(first + i - 1) }));
     i += 1;
   }
   i = 0;
@@ -550,24 +566,24 @@ fn aw_set_args(r: AwRun, first: i32) -> unit with args, env, fs, memory, process
     let line = sys_envp(i);
     let eq = str_find_byte(line, 61, 0);
     if eq > 0 {
-      let slot = aw_element(r.heap, r.heap.refs[18], substring(line, 0, eq), true);
-      aw_put(r.heap, slot, aw_input(substring(line, eq + 1, len(line) - eq - 1)));
+      let owner = r.heap.refs[18];
+      let slot = aw_element(&mut r.heap, owner, substring(line, 0, eq), true);
+      aw_put(&mut r.heap, slot, aw_input(substring(line, eq + 1, len(line) - eq - 1)));
     }
     i += 1;
   }
 }
 
-fn aw_finish(r: AwRun) -> i32 with fs, memory, process {
-  let mut st = r.state;
-  st[0] = 0;
+fn aw_finish(r: &mut AwRun) -> i32 with fs, buffer, process {
+  r.state[0] = 0;
   aw_apply(r, "END");
   let error = cli_flush(r.io.out);
   aw_close(r, "", true);
   if r.io.input.state[0] > 0 { cli_close_input(r.io.input.state[0]); }
-  cli_release(r.io.input);
+  cli_release(&r.io.input);
   let mut i = 0;
-  while i < len(r.io.other) { cli_release(r.io.other[i]); i += 1; }
-  sys_munmap(r.io.out, 65544i64);
-  sys_munmap(r.heap.data, 536870912i64);
-  if error != 0 { 2 } else { st[1] }
+  while i < len(r.io.other) { cli_release(&r.io.other[i]); i += 1; }
+  buf_close(r.io.out);
+  buf_close(r.heap.data);
+  if error != 0 { 2 } else { r.state[1] }
 }

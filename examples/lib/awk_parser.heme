@@ -10,12 +10,12 @@ pub type AwParser = {
   src: str, tokens: [mut str], state: [mut i32],
   nodes: [mut AwNode], link: [mut i32],
   names: [mut str], defs: [mut i32], arrays: [mut i32],
-  patterns: [mut [mut i32]], work: [mut [mut i32]]
+  patterns: [mut [i32]]
 };
 pub type AwPlan = {
   head: i32, nodes: [AwNode], link: [i32], defs: [i32],
   names: [str], symbols: i32, arrays: [i32],
-  patterns: [[mut i32]], work: [[mut i32]]
+  patterns: [[i32]], work_size: i32, error: str
 };
 
 fn aw_name_start(ch: i32) -> bool { ch == 95 || (text_lower(ch) >= 97 && text_lower(ch) <= 122) }
@@ -28,26 +28,25 @@ fn aw_valid_name(s: str) -> bool {
   true
 }
 
-fn aw_error(p: AwParser, message: str) -> unit {
-  let mut tokens = p.tokens;
-  if tokens[2] == "" {
-    tokens[2] = concat(concat("at byte ", num_integer(i64(p.state[1] + 1))), concat(", ", message));
+fn aw_error(p: &mut AwParser, message: str) -> unit {
+  if p.tokens[2] == "" {
+    p.tokens[2] = concat(concat("at byte ", num_integer(i64(p.state[1] + 1))), concat(", ", message));
   }
-  tokens[0] = "@end";
+  p.tokens[0] = "@end";
 }
 
-fn aw_token(p: AwParser) -> str { p.tokens[0] }
+fn aw_token(p: &mut AwParser) -> str { p.tokens[0] }
 
 fn aw_escapes(s: str) -> str {
   if str_find_byte(s, 92, 0) < 0 { return s; }
-  let b = text_builder();
+  let mut b = text_builder();
   let mut i = 0;
   while i < len(s) {
     let next = str_find_byte(s, 92, i);
-    if next < 0 { text_add(b, substring(s, i, len(s) - i)); break; }
-    text_add(b, substring(s, i, next - i));
+    if next < 0 { text_push(&mut b, substring(s, i, len(s) - i)); break; }
+    text_push(&mut b, substring(s, i, next - i));
     i = next + 1;
-    if i == len(s) { text_add(b, "\\"); break; }
+    if i == len(s) { text_push(&mut b, "\\"); break; }
     let ch = s[i];
     i += 1;
     if ch == 10 { continue; }
@@ -65,7 +64,7 @@ fn aw_escapes(s: str) -> str {
       i += 1;
       if i < len(s) && rx_hex(s[i]) >= 0 { c = 16 * c + rx_hex(s[i]); i += 1; }
     }
-    text_add(b, byte_string(c & 255));
+    text_push(&mut b, byte_string(c & 255));
   }
   text_finish(b)
 }
@@ -73,12 +72,10 @@ fn aw_escapes(s: str) -> str {
 # state = source cursor, token start, node count, symbol count,
 # nesting depth, loop depth, action (0 normal, 1 BEGIN, 2 END, 3 function),
 # pattern count, print context, enclosing function.
-fn aw_next(p: AwParser) -> unit {
-  let mut state = p.state;
-  let mut token = p.tokens;
-  if token[2] != "" { token[0] = "@end"; return; }
+fn aw_next(p: &mut AwParser) -> unit {
+  if p.tokens[2] != "" { p.tokens[0] = "@end"; return; }
   let src = p.src;
-  let mut i = state[0];
+  let mut i = p.state[0];
   while i < len(src) {
     let ch = src[i];
     if ch == 32 || ch == 9 || ch == 13 || ch == 12 { i += 1; }
@@ -86,9 +83,9 @@ fn aw_next(p: AwParser) -> unit {
     else if ch == 35 { while i < len(src) && src[i] != 10 { i += 1; } }
     else { break; }
   }
-  state[1] = i;
-  token[1] = "";
-  if i == len(src) { state[0] = i; token[0] = "@end"; return; }
+  p.state[1] = i;
+  p.tokens[1] = "";
+  if i == len(src) { p.state[0] = i; p.tokens[0] = "@end"; return; }
   let start = i;
   let ch = src[i];
   i += 1;
@@ -100,20 +97,20 @@ fn aw_next(p: AwParser) -> unit {
        name == "print" || name == "printf" || name == "next" || name == "nextfile" ||
        name == "exit" || name == "break" || name == "continue" || name == "return" ||
        name == "delete" || name == "function" || name == "func" || name == "getline" {
-      token[0] = name;
-    } else { token[0] = "@id"; token[1] = name; }
+      p.tokens[0] = name;
+    } else { p.tokens[0] = "@id"; p.tokens[1] = name; }
   } else if num_digit(ch) || (ch == 46 && i < len(src) && num_digit(src[i])) {
     i = num_end(src, start);
-    token[0] = "@num";
-    token[1] = substring(src, start, i - start);
+    p.tokens[0] = "@num";
+    p.tokens[1] = substring(src, start, i - start);
   } else if ch == 34 {
     while i < len(src) && src[i] != 34 && src[i] != 10 {
       if src[i] == 92 { i += 1; }
       i += 1;
     }
     if i >= len(src) || src[i] != 34 { aw_error(p, "unterminated string"); return; }
-    token[0] = "@str";
-    token[1] = aw_escapes(substring(src, start + 1, i - start - 1));
+    p.tokens[0] = "@str";
+    p.tokens[1] = aw_escapes(substring(src, start + 1, i - start - 1));
     i += 1;
   } else {
     let pair = if i < len(src) { substring(src, start, 2) } else { "" };
@@ -122,49 +119,47 @@ fn aw_next(p: AwParser) -> unit {
        pair == "!~" || pair == "&&" || pair == "||" || pair == "++" || pair == "--" ||
        pair == ">>" || pair == "**" {
       i += 1;
-      token[0] = if pair == "**" { "^" } else { pair };
+      p.tokens[0] = if pair == "**" { "^" } else { pair };
     } else if str_find_byte("{}[](),;?:+-*/%^=$!~<>\n", ch, 0) >= 0 {
-      token[0] = byte_string(ch);
+      p.tokens[0] = byte_string(ch);
     } else {
       aw_error(p, "unexpected input character");
       return;
     }
   }
-  state[0] = i;
+  p.state[0] = i;
 }
 
-fn aw_take(p: AwParser, token: str) -> bool {
+fn aw_take(p: &mut AwParser, token: str) -> bool {
   if aw_token(p) != token { return false; }
   aw_next(p);
   true
 }
 
-fn aw_want(p: AwParser, token: str) -> unit {
+fn aw_want(p: &mut AwParser, token: str) -> unit {
   if !aw_take(p, token) { aw_error(p, concat("expected ", token)); }
 }
 
-fn aw_newlines(p: AwParser) -> unit { while aw_take(p, "\n") { } }
-fn aw_separators(p: AwParser) -> unit { while aw_take(p, "\n") || aw_take(p, ";") { } }
+fn aw_newlines(p: &mut AwParser) -> unit { while aw_take(p, "\n") { } }
+fn aw_separators(p: &mut AwParser) -> unit { while aw_take(p, "\n") || aw_take(p, ";") { } }
 
-fn aw_symbol(p: AwParser, name: str) -> i32 {
-  let mut names = p.names;
-  let mut state = p.state;
+fn aw_symbol(p: &mut AwParser, name: str) -> i32 {
   let mut i = 1;
-  while i <= state[3] {
-    if names[i] == name { return i; }
+  while i <= p.state[3] {
+    if p.names[i] == name { return i; }
     i += 1;
   }
-  if i >= len(names) { aw_error(p, "too many variables"); return 0; }
-  state[3] = i;
-  names[i] = name;
+  if i >= len(p.names) { aw_error(p, "too many variables"); return 0; }
+  p.state[3] = i;
+  p.names[i] = name;
   i
 }
 
-fn aw_local_name(p: AwParser, name: str) -> str {
+fn aw_local_name(p: &mut AwParser, name: str) -> str {
   concat(p.names[p.state[9]], concat(":", name))
 }
 
-fn aw_id(p: AwParser) -> i32 {
+fn aw_id(p: &mut AwParser) -> i32 {
   if aw_token(p) != "@id" { aw_error(p, "expected a variable name"); return 0; }
   if p.state[9] != 0 {
     let local = aw_local_name(p, p.tokens[1]);
@@ -179,26 +174,23 @@ fn aw_id(p: AwParser) -> i32 {
   id
 }
 
-fn aw_push(p: AwParser, op: str, x: i32, y: i32, z: i32, text: str, value: f64) -> i32 {
-  let mut nodes = p.nodes;
-  let mut state = p.state;
-  let id = state[2] + 1;
-  if id >= len(nodes) { aw_error(p, "program too large"); return 0; }
-  nodes[id] = { op: op, text: text, value: value, x: x, y: y, z: z };
-  state[2] = id;
+fn aw_push(p: &mut AwParser, op: str, x: i32, y: i32, z: i32, text: str, value: f64) -> i32 {
+  let id = p.state[2] + 1;
+  if id >= len(p.nodes) { aw_error(p, "program too large"); return 0; }
+  p.nodes[id] = { op: op, text: text, value: value, x: x, y: y, z: z };
+  p.state[2] = id;
   id
 }
 
-fn aw_node(p: AwParser, op: str, x: i32, y: i32, z: i32) -> i32 {
+fn aw_node(p: &mut AwParser, op: str, x: i32, y: i32, z: i32) -> i32 {
   aw_push(p, op, x, y, z, "", 0.0)
 }
 
-fn aw_join(p: AwParser, a: i32, b: i32) -> unit {
-  let mut links = p.link;
-  if a > 0 { links[a] = b; }
+fn aw_join(p: &mut AwParser, a: i32, b: i32) -> unit {
+  if a > 0 { p.link[a] = b; }
 }
 
-fn aw_regex(p: AwParser) -> i32 {
+fn aw_regex(p: &mut AwParser) -> i32 {
   let src = p.src;
   let start = p.state[1] + 1;
   let mut i = start;
@@ -213,17 +205,14 @@ fn aw_regex(p: AwParser) -> i32 {
   }
   if i >= len(src) || src[i] != 47 { aw_error(p, "unterminated regular expression"); return 0; }
   let text = substring(src, start, i - start);
-  let rx = regex_compile(text);
+  let rx: [i32] = regex_compile(text);
   if len(rx) < 3 { aw_error(p, "invalid regular expression"); return 0; }
-  let mut state = p.state;
-  let mut patterns = p.patterns;
-  let mut work = p.work;
-  let idx = state[7];
-  if idx >= len(patterns) { aw_error(p, "too many regular expressions"); return 0; }
-  state[7] = idx + 1;
-  patterns[idx] = rx;
-  work[idx] = regex_span_work(rx);
-  state[0] = i + 1;
+
+  let idx = p.state[7];
+  if idx >= len(p.patterns) { aw_error(p, "too many regular expressions"); return 0; }
+  p.state[7] = idx + 1;
+  p.patterns[idx] = rx;
+  p.state[0] = i + 1;
   aw_next(p);
   aw_push(p, "@regex", idx, 0, 0, text, 0.0)
 }
@@ -248,7 +237,7 @@ fn aw_precedence(op: str) -> i32 {
   0
 }
 
-fn aw_expression_list(p: AwParser) -> i32 {
+fn aw_expression_list(p: &mut AwParser) -> i32 {
   let head = aw_expression(p, 1);
   let mut tail = head;
   while aw_take(p, ",") {
@@ -260,15 +249,14 @@ fn aw_expression_list(p: AwParser) -> i32 {
   head
 }
 
-fn aw_paren(p: AwParser) -> i32 {
-  let mut state = p.state;
-  let old = state[8];
-  state[8] = 0;
+fn aw_paren(p: &mut AwParser) -> i32 {
+  let old = p.state[8];
+  p.state[8] = 0;
   aw_newlines(p);
   let expr = aw_expression_list(p);
   aw_newlines(p);
   aw_want(p, ")");
-  state[8] = old;
+  p.state[8] = old;
   if p.link[expr] != 0 { aw_node(p, "@tuple", expr, 0, 0) } else { expr }
 }
 
@@ -279,12 +267,11 @@ fn aw_builtin(name: str) -> bool {
   name == "sin" || name == "cos" || name == "exp" || name == "log" || name == "atan2"
 }
 
-fn aw_array(p: AwParser, id: i32) -> unit {
-  let mut a = p.arrays;
-  a[id] = 1;
+fn aw_array(p: &mut AwParser, id: i32) -> unit {
+  p.arrays[id] = 1;
 }
 
-fn aw_primary(p: AwParser) -> i32 {
+fn aw_primary(p: &mut AwParser) -> i32 {
   let tok = aw_token(p);
   let text = p.tokens[1];
   if tok == "/" || tok == "/=" { return aw_regex(p); }
@@ -297,14 +284,13 @@ fn aw_primary(p: AwParser) -> i32 {
     let call = p.state[0] < len(p.src) && p.src[p.state[0]] == 40;
     let id = aw_id(p);
     if (call || aw_builtin(text)) && aw_take(p, "(") {
-      let mut state = p.state;
-      let prev = state[8];
-      state[8] = 0;
+      let prev = p.state[8];
+      p.state[8] = 0;
       aw_newlines(p);
       let args = if aw_token(p) == ")" { 0 } else { aw_expression_list(p) };
       aw_newlines(p);
       aw_want(p, ")");
-      state[8] = prev;
+      p.state[8] = prev;
       if text == "split" && p.link[args] != 0 {
         let dest = p.nodes[p.link[args]];
         if dest.op != "@var" { aw_error(p, "split needs an array as its second argument"); return 0; }
@@ -341,15 +327,14 @@ fn aw_primary(p: AwParser) -> i32 {
   0
 }
 
-fn aw_expression(p: AwParser, minimum: i32) -> i32 {
-  let mut state = p.state;
-  if state[4] >= 128 { aw_error(p, "expression nesting limit"); return 0; }
-  state[4] = state[4] + 1;
+fn aw_expression(p: &mut AwParser, minimum: i32) -> i32 {
+  if p.state[4] >= 128 { aw_error(p, "expression nesting limit"); return 0; }
+  p.state[4] = p.state[4] + 1;
   let mut lhs = aw_primary(p);
   while aw_token(p) != "@end" {
     let op = aw_token(p);
     let prec = aw_precedence(op);
-    if prec < minimum || (state[8] != 0 && op == ">") { break; }
+    if prec < minimum || (p.state[8] != 0 && op == ">") { break; }
     if prec != 8 { aw_next(p); }
     if prec == 13 {
       if !aw_lvalue(p.nodes[lhs]) { aw_error(p, "postfix increment needs an assignable value"); break; }
@@ -375,28 +360,28 @@ fn aw_expression(p: AwParser, minimum: i32) -> i32 {
     let rhs = aw_expression(p, if prec == 1 || prec == 12 { prec } else { prec + 1 });
     lhs = aw_node(p, if prec == 8 { "@concat" } else { op }, lhs, rhs, 0);
   }
-  state[4] = state[4] - 1;
+  p.state[4] = p.state[4] - 1;
   lhs
 }
 
-fn aw_at_end(p: AwParser) -> bool {
+fn aw_at_end(p: &mut AwParser) -> bool {
   let t = aw_token(p);
   t == ";" || t == "\n" || t == "}" || t == "@end"
 }
 
-fn aw_end_statement(p: AwParser) -> unit {
+fn aw_end_statement(p: &mut AwParser) -> unit {
   if !aw_at_end(p) { aw_error(p, "expected a statement separator"); return; }
   aw_separators(p);
 }
 
-fn aw_condition(p: AwParser) -> i32 {
+fn aw_condition(p: &mut AwParser) -> i32 {
   aw_want(p, "(");
   let e = aw_paren(p);
   aw_newlines(p);
   e
 }
 
-fn aw_block(p: AwParser) -> i32 {
+fn aw_block(p: &mut AwParser) -> i32 {
   aw_want(p, "{");
   aw_separators(p);
   let mut head = 0;
@@ -411,12 +396,11 @@ fn aw_block(p: AwParser) -> i32 {
   aw_node(p, "@block", head, 0, 0)
 }
 
-fn aw_print_stmt(p: AwParser, op: str) -> i32 {
-  let mut st = p.state;
+fn aw_print_stmt(p: &mut AwParser, op: str) -> i32 {
   aw_next(p);
-  st[8] = 1;
+  p.state[8] = 1;
   let mut args = if aw_at_end(p) || aw_token(p) == ">" || aw_token(p) == ">>" { 0 } else { aw_expression_list(p) };
-  st[8] = 0;
+  p.state[8] = 0;
   if args != 0 && p.nodes[args].op == "@tuple" && p.link[args] == 0 { args = p.nodes[args].x; }
   if args == 0 && op == "printf" { aw_error(p, "printf needs a format"); }
   let append = aw_take(p, ">>");
@@ -425,10 +409,9 @@ fn aw_print_stmt(p: AwParser, op: str) -> i32 {
   aw_node(p, op, args, file, if append { 1 } else { 0 })
 }
 
-fn aw_loop(p: AwParser, op: str) -> i32 {
-  let mut st = p.state;
+fn aw_loop(p: &mut AwParser, op: str) -> i32 {
   aw_next(p);
-  st[5] = st[5] + 1;
+  p.state[5] = p.state[5] + 1;
   let mut id = 0;
   if op == "do" {
     aw_newlines(p);
@@ -459,11 +442,11 @@ fn aw_loop(p: AwParser, op: str) -> i32 {
       id = aw_node(p, "for", info, aw_statement(p), 0);
     }
   }
-  st[5] = st[5] - 1;
+  p.state[5] = p.state[5] - 1;
   id
 }
 
-fn aw_statement_inner(p: AwParser) -> i32 {
+fn aw_statement_inner(p: &mut AwParser) -> i32 {
   let tok = aw_token(p);
   if tok == "{" { return aw_block(p); }
   if aw_take(p, ";") { return aw_node(p, "@block", 0, 0, 0); }
@@ -509,24 +492,22 @@ fn aw_statement_inner(p: AwParser) -> i32 {
   aw_node(p, "@expr", expr, 0, 0)
 }
 
-fn aw_statement(p: AwParser) -> i32 {
-  let mut st = p.state;
-  if st[4] >= 128 { aw_error(p, "statement nesting limit"); return 0; }
-  st[4] = st[4] + 1;
+fn aw_statement(p: &mut AwParser) -> i32 {
+  if p.state[4] >= 128 { aw_error(p, "statement nesting limit"); return 0; }
+  p.state[4] = p.state[4] + 1;
   let node = aw_statement_inner(p);
-  st[4] = st[4] - 1;
+  p.state[4] = p.state[4] - 1;
   node
 }
 
-fn aw_function(p: AwParser) -> unit {
+fn aw_function(p: &mut AwParser) -> unit {
   aw_next(p);
-  let mut defs = p.defs;
-  let mut st = p.state;
+
   let name = aw_id(p);
-  if defs[name] != 0 || aw_builtin(p.names[name]) { aw_error(p, "duplicate function"); return; }
+  if p.defs[name] != 0 || aw_builtin(p.names[name]) { aw_error(p, "duplicate function"); return; }
   aw_want(p, "(");
   aw_newlines(p);
-  st[9] = name;
+  p.state[9] = name;
   let mut params = 0;
   let mut tail = 0;
   while aw_token(p) != ")" && aw_token(p) != "@end" {
@@ -547,22 +528,21 @@ fn aw_function(p: AwParser) -> unit {
   }
   aw_want(p, ")");
   aw_newlines(p);
-  st[6] = 3;
+  p.state[6] = 3;
   let body = aw_block(p);
-  st[6] = 0;
-  st[9] = 0;
-  defs[name] = aw_node(p, "@function", params, body, 0);
+  p.state[6] = 0;
+  p.state[9] = 0;
+  p.defs[name] = aw_node(p, "@function", params, body, 0);
 }
 
-fn aw_rule(p: AwParser) -> i32 {
-  let mut st = p.state;
+fn aw_rule(p: &mut AwParser) -> i32 {
   let tok = aw_token(p);
   let special = tok == "BEGIN" || tok == "END";
   let mut test = 0;
   let mut stop = 0;
   if special {
     aw_next(p);
-    st[6] = if tok == "BEGIN" { 1 } else { 2 };
+    p.state[6] = if tok == "BEGIN" { 1 } else { 2 };
     if aw_token(p) != "{" { aw_error(p, concat(tok, " needs an action block")); return 0; }
   } else if tok != "{" {
     test = aw_expression(p, 1);
@@ -574,7 +554,7 @@ fn aw_rule(p: AwParser) -> i32 {
     aw_end_statement(p);
     body = aw_node(p, "print", 0, 0, 0);
   }
-  st[6] = 0;
+  p.state[6] = 0;
   aw_node(p, if special { tok } else { "@rule" }, test, stop, body)
 }
 
@@ -582,41 +562,42 @@ fn aw_new(src: str) -> AwParser {
   let limit = if len(src) > 262144 { 262144 } else { len(src) * 2 + 64 };
   let cap = if limit > 8192 { 8192 } else { limit };
   let zero = { op: "", text: "", value: 0.0, x: 0, y: 0, z: 0 };
-  let p = { arrays: array(cap, 0), defs: array(cap, 0), link: array(limit, 0),
-    names: array(cap, ""), nodes: array(limit, zero), patterns: array(cap, array(0, 0)),
-    src: src, state: array(10, 0), tokens: array(3, ""), work: array(cap, array(0, 0)) };
+  let empty: [i32] = array(0, 0);
+  let mut p = { arrays: array(cap, 0), defs: array(cap, 0), link: array(limit, 0),
+    names: array(cap, ""), nodes: array(limit, zero), patterns: array(cap, empty),
+    src: src, state: array(10, 0), tokens: array(3, "") };
   let names = ["FS", "OFS", "RS", "ORS", "NR", "FNR", "NF", "FILENAME", "SUBSEP", "RSTART",
                "RLENGTH", "CONVFMT", "OFMT", "IGNORECASE", "RT", "ARGC", "ARGV", "ENVIRON", "ARGIND"];
   let mut i = 0;
-  while i < len(names) { aw_symbol(p, names[i]); i += 1; }
-  aw_array(p, 17);
-  aw_array(p, 18);
+  while i < len(names) { aw_symbol(&mut p, names[i]); i += 1; }
+  aw_array(&mut p, 17);
+  aw_array(&mut p, 18);
   p
 }
 
-fn aw_arity(plan: AwPlan, first: i32) -> i32 {
+fn aw_arity(link: &[i32], first: i32) -> i32 {
   let mut n = 0;
   let mut i = first;
-  while i != 0 { n += 1; i = plan.link[i]; }
+  while i != 0 { n += 1; i = link[i]; }
   n
 }
 
-fn aw_validate_call(p: AwParser, plan: AwPlan, n: AwNode) -> unit {
+fn aw_validate_call(p: &mut AwParser, n: AwNode) -> unit {
   let name = n.text;
-  let argc = aw_arity(plan, n.y);
+  let argc = aw_arity(&p.link, n.y);
   if !aw_builtin(name) {
-    let f = plan.defs[n.x];
+    let f = p.defs[n.x];
     if f == 0 { aw_error(p, concat("undefined function ", name)); return; }
-    if argc > aw_arity(plan, plan.nodes[f].x) { aw_error(p, concat("too many arguments for ", name)); }
-    let mut key = plan.nodes[f].x;
+    if argc > aw_arity(&p.link, p.nodes[f].x) { aw_error(p, concat("too many arguments for ", name)); }
+    let mut key = p.nodes[f].x;
     let mut arg = n.y;
     while key != 0 && arg != 0 {
-      if plan.arrays[plan.nodes[key].x] != 0 {
-        if plan.nodes[arg].op != "@var" { aw_error(p, concat(name, " needs an array argument")); }
-        else { aw_array(p, plan.nodes[arg].x); }
+      if p.arrays[p.nodes[key].x] != 0 {
+        if p.nodes[arg].op != "@var" { aw_error(p, concat(name, " needs an array argument")); }
+        else { aw_array(p, p.nodes[arg].x); }
       }
-      key = plan.link[key];
-      arg = plan.link[arg];
+      key = p.link[key];
+      arg = p.link[arg];
     }
     return;
   }
@@ -628,12 +609,12 @@ fn aw_validate_call(p: AwParser, plan: AwPlan, n: AwNode) -> unit {
     else if name == "substr" || name == "split" || name == "sub" || name == "gsub" { 3 }
     else if min == 0 { 1 } else { min };
   if argc < min || argc > max { aw_error(p, concat("wrong argument count for ", name)); }
-  if (name == "sub" || name == "gsub") && argc == 3 && !aw_lvalue(plan.nodes[plan.link[plan.link[n.y]]]) {
+  if (name == "sub" || name == "gsub") && argc == 3 && !aw_lvalue(p.nodes[p.link[p.link[n.y]]]) {
     aw_error(p, "substitution requires an assignable target");
   }
 }
 
-fn aw_parse(p: AwParser) -> AwPlan {
+fn aw_program(p: &mut AwParser) -> i32 {
   aw_next(p);
   aw_separators(p);
   let mut head = 0;
@@ -647,22 +628,28 @@ fn aw_parse(p: AwParser) -> AwPlan {
     }
     aw_separators(p);
   }
-  # Freeze the arenas. No mutable references to nodes or strings escape
-  # into the per-record evaluator, so all of its temporaries are reclaimable.
-  let nodes: [AwNode] = p.nodes;
-  let names: [str] = p.names;
-  let defs: [i32] = p.defs;
-  let link: [i32] = p.link;
-  let arrays: [i32] = p.arrays;
-  let patterns: [[mut i32]] = p.patterns;
-  let work: [[mut i32]] = p.work;
-  let plan: AwPlan = { arrays: arrays, defs: defs, head: head, link: link, names: names,
-                       nodes: nodes, patterns: patterns, symbols: p.state[3], work: work };
+  # A call can mark its argument as an array. Validate before freezing.
   let mut i = 1;
   while i <= p.state[2] && p.tokens[2] == "" {
     let n = p.nodes[i];
-    if n.op == "@call" { aw_validate_call(p, plan, n); }
+    if n.op == "@call" { aw_validate_call(p, n); }
     i += 1;
   }
-  plan
+  head
+}
+
+fn aw_parse(src: str) -> AwPlan {
+  let mut p = aw_new(src);
+  let head = aw_program(&mut p);
+  # No mutable references to the arenas escape into the evaluator.
+  # One workspace fits every literal pattern, including nested calls.
+  let mut work_size = 2;
+  let mut i = 0;
+  while i < p.state[7] {
+    let size = regex_span_size(p.patterns[i]);
+    if size > work_size { work_size = size; }
+    i += 1;
+  }
+  { arrays: p.arrays, defs: p.defs, head: head, link: p.link, names: p.names,
+    nodes: p.nodes, patterns: p.patterns, symbols: p.state[3], work_size: work_size, error: p.tokens[2] }
 }

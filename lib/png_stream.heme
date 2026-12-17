@@ -1,0 +1,98 @@
+import "image";
+import "adler32";
+import "io";
+
+# Write a checked buffer to an open descriptor, retrying short writes.
+# The caller retains ownership of both resources.
+fn png_stream_write(fd: i32, data: ByteBuffer, size: i32) -> i32 with fs, buffer {
+  if !buf_range(data, 0i64, i64(size)) { return 22; }
+  let mut pos = 0i64;
+  while pos < i64(size) {
+    let n = buf_write(fd, data, pos, i64(size) - pos);
+    if sys_is_err(n) {
+      if sys_errno(n) == 4 { continue; }
+      return sys_errno(n);
+    }
+    if n == 0i64 || n > i64(size) - pos { return 5; }
+    pos += n;
+  }
+  0
+}
+
+fn png_stream_be(data: ByteBuffer, offset: i64, value: i32) -> unit with buffer {
+  for i in 0..4 { buf_write_byte(data, offset + i64(i), value >>> (24 - 8 * i)); }
+}
+
+# Write a complete RGBA8 PNG to an open descriptor with 65,560 bytes of
+# block storage. The caller closes fd. Return zero or a positive errno.
+fn png_stream(fd: i32, width: i32, height: i32, pixels: [i32]) -> i32 with fs, buffer {
+  if width < 1 || height < 1 || i64(width) * i64(height) != i64(len(pixels)) { return 22; }
+  let raw = i64(len(pixels)) * 4i64 + i64(height);
+  let compressed = 6i64 + raw + 5i64 * ((raw + 65534i64) / 65535i64);
+  if compressed > 2147483647i64 { return 27; }
+  let data = buf_private(65560i64);
+  if buf_closed(data) { return 12; }
+  let table = crc32_table();
+  let header = image_png_header(width, height, i32(compressed), table);
+  let mut error = io_write_all(fd, bytepack(header));
+  let mut crc = -1;
+  for i in 37..43 { crc = crc32_byte(table, crc, header[i]); }
+  let mut a = 1i64;
+  let mut b = 0i64;
+  let mut left = i32(raw);
+  let mut row = 0;
+  let mut pixel = 0;
+  while left > 0 && error == 0 {
+    let n = if left > 65535 { 65535 } else { left };
+    left -= n;
+    buf_write_byte(data, 0i64, if left == 0 { 1 } else { 0 });
+    buf_write_byte(data, 1i64, n);
+    buf_write_byte(data, 2i64, n >>> 8);
+    buf_write_byte(data, 3i64, n ^ 255);
+    buf_write_byte(data, 4i64, (n >>> 8) ^ 255);
+    for j in 0..5 { crc = crc32_byte(table, crc, buf_read_byte(data, i64(j))); }
+
+    # A stored block can end inside a pixel. Update both checksums while
+    # packing whole pairs, with a byte path for filters, split pixels and tails.
+    let mut i = 0;
+    while i < n {
+      if (row & 3) == 1 && width * 4 - row >= 7 && n - i >= 8 {
+        let word = (i64(pixels[pixel]) & 0xffffffffi64) | (i64(pixels[pixel+1]) << 32i64);
+        buf_write_i64(data, i64(5 + i), word);
+        crc = crc32_word(table, crc, word);
+        let sums = adler32_word(word);
+        b += 8i64 * a + i64(sums >>> 16);
+        a += i64(sums & 65535);
+        pixel += 2;
+        row += 8;
+        i += 8;
+      } else {
+        let mut byte = 0;
+        if row > 0 {
+          byte = (pixels[pixel] >>> (((row - 1) & 3) * 8)) & 255;
+          if (row & 3) == 0 { pixel += 1; }
+        }
+        buf_write_byte(data, i64(5 + i), byte);
+        crc = crc32_byte(table, crc, byte);
+        a += i64(byte);
+        b += a;
+        row += 1;
+        i += 1;
+      }
+      if row == width * 4 + 1 { row = 0; }
+    }
+    a %= 65521i64;
+    b %= 65521i64;
+    if left == 0 {
+      png_stream_be(data, i64(n + 5), (i32(b) << 16) | i32(a));
+      for j in n + 5..n + 9 { crc = crc32_byte(table, crc, buf_read_byte(data, i64(j))); }
+      png_stream_be(data, i64(n + 9), crc ^ -1);
+      png_stream_be(data, i64(n + 13), 0);
+      buf_write_str(data, i64(n + 17), "IEND");
+      png_stream_be(data, i64(n + 21), 0xae426082);
+    }
+    error = png_stream_write(fd, data, n + if left == 0 { 25 } else { 5 });
+  }
+  let closed = buf_close(data);
+  if error == 0 && sys_is_err(closed) { sys_errno(closed) } else { error }
+}

@@ -20,7 +20,7 @@ fi
 backend=${HEME_BACKEND:-best}
 prefix=${PREFIX:-$HOME/.local/bin}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-tools="hcat hwc hgrep hfd hdu hawk hjq"
+policy="$root/scripts/cli-effects.txt"
 
 case "$backend" in
   best|llvm|native) ;;
@@ -39,12 +39,12 @@ mkdir -p -- "$prefix"
 # Resolve paths before switching to the source tree, including a relative
 # prefix supplied from another working directory.
 prefix=$(CDPATH= cd -- "$prefix" && pwd -P)
-for name in $tools; do
+while read -r name effects; do
   if [ -d "$prefix/$name" ]; then
     echo "cannot install over directory $prefix/$name" >&2
     exit 1
   fi
-done
+done < "$policy"
 if [ -n "${HEME_BIN:-}" ]; then
   compiler=$(command -v "$HEME_BIN") || { echo "cannot find compiler $HEME_BIN" >&2; exit 1; }
   case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
@@ -56,8 +56,7 @@ if [ -z "${HEME_BIN:-}" ]; then cargo build --release --locked --quiet; fi
 stage=$(mktemp -d "$prefix/.heme-install.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
-for name in $tools
-do
+while read -r name effects; do
   source="examples/$name.heme"
   compile_backend=$backend
   if [ "$backend" = best ]; then
@@ -65,16 +64,15 @@ do
   fi
   tmp="$stage/$name"
   set -- "$compile_backend" "$source" -o "$tmp"
-  if [ "$name" = hcat ]; then set -- "$@" --strict --allow args,fs; fi
-  "$compiler" "$@"
+  set -- "$@" --strict --allow "$effects"
+  "$compiler" "$@" </dev/null
   chmod 755 "$tmp"
-  "$tmp" --version
+  "$tmp" --version </dev/null
   echo "built $name ($compile_backend)"
-done
+done < "$policy"
 
 # Do not replace any installed tools if compilation fails midway.
-for name in $tools
-do
+while read -r name effects; do
   mv "$stage/$name" "$prefix/$name"
   echo "installed $prefix/$name"
-done
+done < "$policy"
