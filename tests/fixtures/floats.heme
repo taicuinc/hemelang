@@ -1,0 +1,55 @@
+type Vec = { x: f64, y: f64 };
+enum Data { None, Point(Vec) }
+
+fn length(a: Data) -> f64 {
+  match a {
+    Data::None => { 0.0 }
+    Data::Point(p) => { f64_sqrt(p.x * p.x + p.y * p.y) }
+  }
+}
+
+fn calc(x: f64) -> f64 { x * 1.5e+1 / (3f64 + 2.0) - 0.5 }
+fn not_ordered(x: f64) -> bool {
+  x != x && !(x == x || x >= 0.0 || x > 0.0 || x <= 0.0 || x < 0.0)
+}
+fn store(values: [mut f64], index: i32, value: f64) -> unit {
+  if index < 0 { return; }
+  let mut a = values;
+  a[index] = value;
+}
+fn branches(value: f64, nan: f64) -> i32 {
+  if nan == nan { return 10; }
+  if nan < 1.0 { return 11; }
+  if nan >= 1.0 { return 12; }
+  if nan <= -1.0 { return 13; }
+  if -0.0 != 0.0 { return 14; }
+  if value > -1.0 { return 15; }
+  let mut v = value;
+  let mut count = 0;
+  while v < -1.0 {
+    v = v + 1.0;
+    count = count + 1;
+    if count > 10 { return 16; }
+  }
+  if count != 5 { return 17; }
+  if nan != nan { return 42; }
+  18
+}
+fn main() -> i32 {
+  let d = Data::Point({ y: 4f64, x: 3.0 });
+  let z = tuple(tuple(1.0, length(d)), 12.0);
+  if z.0.1 != 5.0 { return 1; }
+  let mut a = array(8, -0.0);
+  store(a, -1, 7.0);
+  store(a, 2, calc(f64(10)));
+  if a[2] != 29.5 || f64_bits(a[3]) != (1i64 << 63i64) { return 2; }
+  if f64_from_bits(f64_bits(2.5e-3)) != 0.0025 { return 3; }
+  let nan = 0.0 / 0.0;
+  if !not_ordered(nan) || i32(nan) != 0 || i64(nan) != 0i64 { return 4; }
+  if i32(1e40) != 2147483647 || i64(-1e40) != -9223372036854775807i64 - 1i64 { return 5; }
+  if i64(a[2]) != 29i64 || i32(f64(-42i64) - 0.9) != -42 { return 6; }
+  if i64(f64(4294967297i64)) != 4294967297i64 { return 7; }
+  if i64(1e40) != 9223372036854775807i64 || i32(-1e40) != -2147483647 - 1 { return 8; }
+  if !(f64(-2) < -1.5 && -2.0 <= -2.0 && 0.25 > 0.1 && 4e1 >= 40.0) { return 9; }
+  branches(-6.0, nan)
+}

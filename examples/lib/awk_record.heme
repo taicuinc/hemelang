@@ -1,0 +1,295 @@
+import "awk_format";
+
+# Interpreter state slots are control flow, exit status, fields split,
+# expression depth, call depth, random seed, input exhausted, argument
+# cursor, opened any file, random state, field count and paragraph mode.
+# Extra scalar slots retain FS as it stood when the record was read,
+# a function return value, and open redirection names.
+fn aw_field(r: AwRun, n: i32) -> i32 with fs, memory, process {
+  if n < 0 || n > 1048575 { aw_die(r, "field index outside 0..1048575"); }
+  r.heap.fields + n * 32
+}
+
+fn aw_matcher(r: AwRun, pattern: str) -> [mut i32] with fs, memory, process {
+  let code = regex_compile(pattern);
+  if len(code) < 3 { aw_die(r, concat("invalid regular expression ", pattern)); }
+  code
+}
+
+fn aw_save_field(r: AwRun, owner: i32, index: i32, text: str) -> unit with fs, memory, process {
+  let slot = if owner == 0 { aw_field(r, index) }
+             else { aw_element(r.heap, owner, num_integer(i64(index)), true) };
+  aw_put(r.heap, slot, aw_input(text));
+}
+
+fn aw_blank(ch: i32) -> bool { ch == 32 || ch == 9 || ch == 10 }
+
+# The same splitter handles split() and automatic field separation.
+# A blank FS collapses runs, a single byte is literal, and longer
+# separators use leftmost-longest nonempty ERE matches.
+fn aw_split(r: AwRun, s: str, owner: i32, fs: str, regex: bool, paragraph: bool) -> i32 with fs, memory, process {
+  if owner != 0 { aw_clear(r.heap, owner); }
+  if len(s) == 0 { return 0; }
+  let mut n = 0;
+  let mut pos = 0;
+  if fs == " " && !regex {
+    while pos < len(s) {
+      while pos < len(s) && aw_blank(s[pos]) { pos += 1; }
+      if pos == len(s) { break; }
+      let start = pos;
+      while pos < len(s) && !aw_blank(s[pos]) { pos += 1; }
+      n += 1;
+      aw_save_field(r, owner, n, substring(s, start, pos - start));
+    }
+    return n;
+  }
+  if fs == "" {
+    while pos < len(s) {
+      if !paragraph || s[pos] != 10 {
+        n += 1;
+        aw_save_field(r, owner, n, byte_string(s[pos]));
+      }
+      pos += 1;
+    }
+    return n;
+  }
+  let literal = !regex && len(fs) == 1;
+  let code = if literal { array(0, 0) } else { aw_matcher(r, fs) };
+  let scratch = regex_span_work(code);
+  let icase = aw_n(r, 14) != 0.0;
+  while pos <= len(s) {
+    let mut end = -1;
+    let mut next = -1;
+    if literal {
+      end = str_find_byte(s, fs[0], pos);
+      next = end + 1;
+    } else {
+      let span = regex_span(code, s, pos, true, true, icase, scratch);
+      end = i32(span >> 32i64);
+      next = i32(span);
+    }
+    if paragraph {
+      let nl = str_find_byte(s, 10, pos);
+      if nl >= 0 && (end < 0 || nl < end) { end = nl; next = nl + 1; }
+    }
+    n += 1;
+    if end < 0 {
+      aw_save_field(r, owner, n, substring(s, pos, len(s) - pos));
+      break;
+    }
+    aw_save_field(r, owner, n, substring(s, pos, end - pos));
+    pos = next;
+  }
+  n
+}
+
+fn aw_record(r: AwRun, v: AwVal) -> unit with fs, memory, process {
+  let mut st = r.state;
+  aw_put(r.heap, r.heap.fields, v);
+  aw_set(r, r.plan.symbols + 1, aw_get(r, 1));
+  st[2] = 0;
+  st[11] = if len(aw_s(r, 3)) == 0 { 1 } else { 0 };
+}
+
+fn aw_fields(r: AwRun) -> unit with fs, memory, process {
+  let mut st = r.state;
+  if st[2] != 0 { return; }
+  let s = aw_text(r, aw_load(r.heap, r.heap.fields));
+  let fs = aw_s(r, r.plan.symbols + 1);
+  let count = aw_split(r, s, 0, fs, false, st[11] != 0);
+  let mut i = count + 1;
+  while i <= st[10] { aw_put(r.heap, aw_field(r, i), aw_empty()); i += 1; }
+  st[10] = count;
+  st[2] = 1;
+  aw_set(r, 7, aw_num(f64(count)));
+}
+
+fn aw_rebuild(r: AwRun, count: i32, assigned: i32) -> unit with fs, memory, process {
+  let mut st = r.state;
+  if count < 0 || count > 1048575 { aw_die(r, "invalid field count"); }
+  let sep = aw_s(r, 2);
+  let out = text_builder();
+  let mut i = 1;
+  while i <= count {
+    if i != 1 { text_add(out, sep); }
+    let slot = aw_field(r, i);
+    # Newly created gaps are strings. An explicitly assigned variable
+    # retains its type, even if the variable was uninitialized.
+    if i > st[10] && i != assigned { aw_put(r.heap, slot, aw_str("")); }
+    text_add(out, aw_text(r, aw_load(r.heap, slot)));
+    i += 1;
+  }
+  while i <= st[10] { aw_put(r.heap, aw_field(r, i), aw_empty()); i += 1; }
+  st[10] = count;
+  aw_set(r, 7, aw_num(f64(count)));
+  aw_put(r.heap, r.heap.fields, aw_str(text_finish(out)));
+}
+
+fn aw_store(r: AwRun, slot: i32, v: AwVal) -> unit with fs, memory, process {
+  if slot == r.heap.fields { aw_record(r, v); return; }
+  if slot == r.heap.refs[7] {
+    aw_fields(r);
+    aw_rebuild(r, i32(aw_as_num(v)), 0);
+    return;
+  }
+  aw_put(r.heap, slot, v);
+  if slot > r.heap.fields && slot < r.heap.fields + 33554432 {
+    let index = (slot - r.heap.fields) / 32;
+    let n = r.state[10];
+    aw_rebuild(r, if index > n { index } else { n }, index);
+  }
+}
+
+fn aw_assignment_arg(r: AwRun, text: str) -> bool with fs, memory, process {
+  let index = str_find_byte(text, 61, 0);
+  if index <= 0 { return false; }
+  let name = substring(text, 0, index);
+  if !aw_valid_name(name) { return false; }
+  let mut i = 1;
+  while i <= r.plan.symbols {
+    if r.plan.names[i] == name {
+      let value = aw_escapes(substring(text, index + 1, len(text) - index - 1));
+      aw_store(r, r.heap.refs[i], aw_input(value));
+      break;
+    }
+    i += 1;
+  }
+  true
+}
+
+fn aw_next_file(r: AwRun) -> bool with fs, memory, process {
+  let mut st = r.state;
+  if st[6] != 0 { return false; }
+  let input = r.io.input;
+  if input.state[0] > 0 { cli_close_input(input.state[0]); }
+  cli_reset(input, -1);
+  let mut path = "";
+  let mut index = 0;
+  while st[7] < i32(aw_n(r, 16)) {
+    index = st[7];
+    st[7] = index + 1;
+    let slot = aw_element(r.heap, r.heap.refs[17], num_integer(i64(index)), false);
+    if slot != 0 {
+      let v = aw_text(r, aw_load(r.heap, slot));
+      if len(v) != 0 && !aw_assignment_arg(r, v) { path = v; break; }
+    }
+  }
+  if len(path) == 0 {
+    if st[8] != 0 { st[6] = 1; return false; }
+    path = "-";
+    index = 0;
+  }
+  let fd = cli_open_input(path);
+  if sys_is_err(fd) { aw_die(r, concat("cannot open ", path)); }
+  cli_reset(input, i32(fd));
+  st[8] = 1;
+  aw_set(r, 8, aw_str(path));
+  aw_set(r, 6, aw_num(0.0));
+  aw_set(r, 19, aw_num(f64(index)));
+  true
+}
+
+# Input redirections and output redirections with the same name are
+# independent. Each remains open until close(name) or program shutdown.
+fn aw_redirect(r: AwRun, path: str, mode: i32) -> i32 with fs, memory, process {
+  let mut files = r.io.files;
+  let mut free = -1;
+  let mut i = 0;
+  while i < len(files) {
+    if files[i] == 0 {
+      if free < 0 { free = i; }
+    } else if (files[i] == 1) == (mode == 1) && aw_s(r, r.plan.symbols + 3 + i) == path { return i; }
+    i += 1;
+  }
+  if free < 0 { aw_die(r, "too many open redirections"); }
+  let flags = if mode == 1 { 0 } else if mode == 2 { 577 } else { 1089 };
+  let fd = sys_openat(-100, path, flags, 438);
+  if sys_is_err(fd) {
+    if mode == 1 { return -1; }
+    aw_die(r, concat("cannot write ", path));
+  }
+  cli_reset(r.io.other[free], i32(fd));
+  files[free] = mode;
+  aw_set(r, r.plan.symbols + 3 + free, aw_str(path));
+  free
+}
+
+fn aw_close(r: AwRun, path: str, all: bool) -> i32 with fs, memory {
+  let mut files = r.io.files;
+  let mut i = 0;
+  let mut result = -1;
+  while i < len(files) {
+    if files[i] != 0 && (all || aw_s(r, r.plan.symbols + 3 + i) == path) {
+      result = i32(sys_close(r.io.other[i].state[0]));
+      files[i] = 0;
+    }
+    i += 1;
+  }
+  result
+}
+
+# Keep a possible match ending at the refill boundary until its longest
+# extension is known. Paragraph mode discards leading blank lines.
+fn aw_read_record(r: AwRun, input: CliStream, dest: i32, main: bool) -> i32 with fs, memory, process {
+  let rs = aw_s(r, 3);
+  let para = len(rs) == 0;
+  let mut size = -1;
+  let mut next = 0;
+  if len(rs) == 1 {
+    size = cli_record(input, rs[0]);
+    next = if size >= 0 && size < input.state[2] - input.state[1] { size + 1 } else { size };
+  } else {
+    let compiled = aw_matcher(r, if para { "\n\n+" } else { rs });
+    let scratch = regex_span_work(compiled);
+    let icase = aw_n(r, 14) != 0.0;
+    while input.state[4] == 0 {
+      let window = cli_window(input);
+      if para && len(window) != 0 && window[0] == 10 {
+        let mut n = 1;
+        while n < len(window) && window[n] == 10 { n += 1; }
+        cli_consume(input, n);
+        continue;
+      }
+      let hit = regex_span(compiled, window, 0, true, true, icase, scratch);
+      if hit >= 0i64 && (input.state[3] != 0 || (i32(hit) < len(window) && scratch[1] == 0)) {
+        size = i32(hit >> 32i64);
+        next = i32(hit);
+        break;
+      }
+      if input.state[3] != 0 {
+        next = len(window);
+        if next == 0 { break; }
+        size = if para && window[next - 1] == 10 { next - 1 } else { next };
+        break;
+      }
+      cli_fill(input);
+    }
+  }
+  if input.state[4] != 0 { return -1; }
+  if size < 0 { return 0; }
+  let data = cli_window(input);
+  let record = aw_input(substring(data, 0, size));
+  aw_set(r, 15, aw_str(substring(data, size, next - size)));
+  cli_consume(input, next);
+  if main {
+    aw_set(r, 5, aw_num(aw_n(r, 5) + 1.0));
+    aw_set(r, 6, aw_num(aw_n(r, 6) + 1.0));
+  }
+  aw_store(r, dest, record);
+  1
+}
+
+fn aw_getline(r: AwRun, dest: i32, redirected: bool, path: str) -> i32 with fs, memory, process {
+  if redirected {
+    let id = aw_redirect(r, path, 1);
+    if id < 0 { return -1; }
+    return aw_read_record(r, r.io.other[id], dest, false);
+  }
+  while r.state[6] == 0 {
+    if r.io.input.state[0] < 0 && !aw_next_file(r) { return 0; }
+    let read = aw_read_record(r, r.io.input, dest, true);
+    if read != 0 { return read; }
+    if !aw_next_file(r) { return 0; }
+  }
+  0
+}

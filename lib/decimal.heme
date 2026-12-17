@@ -1,0 +1,196 @@
+# Decimal to IEEE 754 binary32 or binary64, including subnormals and ties to even.
+# Integer-only so the Heme compiler can parse its own numeric literals.
+# Limbs are little endian in base 2^30, with limb count at index zero.
+
+fn decimal_mul(a: [mut i64], factor: i64, addend: i64) -> [mut i64] {
+  let mut v = a;
+  let n = i32(v[0]);
+  let mut carry = addend;
+  let mut i = 1;
+  while i <= n {
+    let x = v[i] * factor + carry;
+    v[i] = x & 1073741823i64;
+    carry = x >> 30i64;
+    i += 1;
+  }
+  if carry != 0i64 {
+    v[n + 1] = carry;
+    v[0] = i64(n + 1);
+  }
+  v
+}
+
+fn decimal_pow5(input: [mut i64], exp: i32) -> [mut i64] {
+  let mut a = input;
+  let mut left = exp;
+  while left >= 12 {
+    a = decimal_mul(a, 244140625i64, 0i64);
+    left -= 12;
+  }
+  let mut factor = 1i64;
+  while left > 0 { factor *= 5i64; left -= 1; }
+  if factor != 1i64 { a = decimal_mul(a, factor, 0i64); }
+  a
+}
+
+fn decimal_shift(a: [mut i64], shift: i32) -> [mut i64] {
+  let mut v = a;
+  let limbs = shift / 30;
+  if limbs > 0 {
+    let mut i = i32(v[0]);
+    while i > 0 { v[i + limbs] = v[i]; i -= 1; }
+    while i < limbs { i += 1; v[i] = 0i64; }
+    v[0] = v[0] + i64(limbs);
+  }
+  if shift % 30 != 0 { v = decimal_mul(v, 1i64 << i64(shift % 30), 0i64); }
+  v
+}
+
+fn decimal_width(a: [i64]) -> i32 {
+  let n = i32(a[0]);
+  let mut out = (n - 1) * 30;
+  let mut top = a[n];
+  while top != 0i64 { out += 1; top = top >> 1i64; }
+  out
+}
+
+fn decimal_cmp(a: [i64], b: [i64]) -> i32 {
+  if a[0] != b[0] { return i32(a[0] - b[0]); }
+  let mut i = i32(a[0]);
+  while i > 0 {
+    if a[i] != b[i] { return i32(a[i] - b[i]); }
+    i -= 1;
+  }
+  0
+}
+
+fn decimal_sub(a: [mut i64], b: [i64]) -> [mut i64] {
+  let mut v = a;
+  let mut n = i32(v[0]);
+  let mut carry = 0i64;
+  let mut i = 1;
+  while i <= n {
+    let x = v[i] + carry - (if i <= i32(b[0]) { b[i] } else { 0i64 });
+    v[i] = x & 1073741823i64;
+    carry = x >> 30i64;
+    i += 1;
+  }
+  while n > 0 && v[n] == 0i64 { n -= 1; }
+  v[0] = i64(n);
+  v
+}
+
+fn decimal_rounded_bits(input: [mut i64], exp10: i32, sticky: bool, bias: i32, fraction_bits: i32) -> i64 {
+  let mut num = input;
+  let mut den = array(96, 0i64);
+  den[0] = 1i64;
+  den[1] = 1i64;
+  if exp10 < 0 { den = decimal_pow5(den, 0 - exp10); }
+  else { num = decimal_pow5(num, exp10); }
+
+  # Align the ratio to [1,2), tracking the exact exponent separately.
+  let offset = decimal_width(num) - decimal_width(den);
+  if offset < 0 { num = decimal_shift(num, 0 - offset); }
+  else { den = decimal_shift(den, offset); }
+  let mut power = exp10 + offset;
+  if decimal_cmp(num, den) < 0 {
+    num = decimal_mul(num, 2i64, 0i64);
+    power -= 1;
+  }
+  if power > bias { return i64(2 * bias + 1) << i64(fraction_bits); }
+  if power < -bias - fraction_bits { return 0i64; }
+  let mut left = if power >= 1 - bias { fraction_bits + 1 } else { power + bias + fraction_bits };
+  let mut mantissa = 0i64;
+  while left > 0 {
+    mantissa *= 2i64;
+    if decimal_cmp(num, den) >= 0 {
+      num = decimal_sub(num, den);
+      mantissa += 1i64;
+    }
+    num = decimal_mul(num, 2i64, 0i64);
+    left -= 1;
+  }
+  let half = decimal_cmp(num, den);
+  if half > 0 || (half == 0 && (sticky || (mantissa & 1i64) != 0i64)) {
+    mantissa += 1i64;
+  }
+  if power < 1 - bias { return mantissa; }
+  # The implicit leading bit supplies the last exponent unit. A rounded
+  # carry naturally increments the exponent, including overflow to infinity.
+  (i64(power + bias - 1) << i64(fraction_bits)) + mantissa
+}
+
+# The caller has validated the decimal grammar of text[start..end].
+# Accept an optional sign and either exponent case. Positive infinity
+# signals overflow to a compiler that only accepts finite literals.
+fn decimal_format_bits(text: str, start: i32, end: i32, single: bool) -> i64 {
+  let mut pos = start;
+  let mut sign = 0i64;
+  if pos < end && (text[pos] == 45 || text[pos] == 43) {
+    if text[pos] == 45 { sign = if single { 1i64 << 31i64 } else { 1i64 << 63i64 }; }
+    pos += 1;
+  }
+  # Every halfway boundary between two binary64 values has fewer than
+  # 800 significant decimal digits. Later digits only affect exact ties.
+  let mut num = array(96, 0i64);
+  let mut fraction = false;
+  let mut count = 0;
+  let mut adjust = 0i64;
+  let mut sticky = false;
+  let mut part = 0i64;
+  let mut scale = 1i64;
+  while pos < end {
+    let c = text[pos];
+    if c == 46 { fraction = true; pos += 1; continue; }
+    if c < 48 || c > 57 { break; }
+    if fraction { adjust -= 1i64; }
+    if count > 0 || c != 48 {
+      if count < 800 {
+        part = part * 10i64 + i64(c - 48);
+        scale *= 10i64;
+        count += 1;
+        if scale == 1000000000i64 {
+          num = decimal_mul(num, scale, part);
+          part = 0i64;
+          scale = 1i64;
+        }
+      } else {
+        if c != 48 { sticky = true; }
+        adjust += 1i64;
+      }
+    }
+    pos += 1;
+  }
+  if count == 0 { return sign; }
+  if scale > 1i64 { num = decimal_mul(num, scale, part); }
+  if pos < end && (text[pos] == 101 || text[pos] == 69) {
+    pos += 1;
+    let negative = pos < end && text[pos] == 45;
+    if negative || (pos < end && text[pos] == 43) { pos += 1; }
+    let mut e = 0i64;
+    while pos < end && e < 10000000000i64 {
+      e = e * 10i64 + i64(text[pos] - 48);
+      pos += 1;
+    }
+    adjust += if negative { 0i64 - e } else { e };
+  }
+  let order = adjust + i64(count) - 1i64;
+  if single {
+    if order < -46i64 { return sign; }
+    if order > 38i64 { return sign | 2139095040i64; }
+    return sign | decimal_rounded_bits(num, i32(adjust), sticky, 127, 23);
+  }
+  if order < -324i64 { return sign; }
+  if order > 308i64 { return sign | 9218868437227405312i64; }
+  sign | decimal_rounded_bits(num, i32(adjust), sticky, 1023, 52)
+}
+
+fn decimal_bits(text: str, start: i32, end: i32) -> i64 {
+  decimal_format_bits(text, start, end, false)
+}
+
+# Round to 24 significant bits directly. Going through binary64 first can
+# erase the distinction between an exact halfway value and its neighbors.
+fn decimal_bits32(text: str, start: i32, end: i32) -> i32 {
+  i32(decimal_format_bits(text, start, end, true))
+}

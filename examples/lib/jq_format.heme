@@ -1,0 +1,135 @@
+import "jq_value";
+
+fn jq_escaped(s: str, chars: str, replacements: [str]) -> str {
+  let b = text_builder();
+  let mut i = 0;
+  let mut start = 0;
+  while i < len(s) {
+    let pos = str_find_byte(chars, s[i], 0);
+    if pos >= 0 || s[i] == 0 {
+      if i > start { text_add(b, substring(s, start, i - start)); }
+      text_add(b, if s[i] == 0 { "\\0" } else { replacements[pos] });
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if start == 0 { return s; }
+  if start < len(s) { text_add(b, substring(s, start, len(s) - start)); }
+  text_finish(b)
+}
+
+fn jq_uri(s: str) -> str {
+  let hex = "0123456789ABCDEF";
+  let b = text_builder();
+  let mut i = 0;
+  let mut start = 0;
+  while i < len(s) {
+    let ch = s[i];
+    if !jq_id_start(ch) && !num_digit(ch) && ch != 45 && ch != 46 && ch != 126 {
+      if i > start { text_add(b, substring(s, start, i - start)); }
+      text_add(b, bytepack([37, hex[ch >>> 4], hex[ch & 15]]));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if start == 0 { return s; }
+  if start < len(s) { text_add(b, substring(s, start, len(s) - start)); }
+  text_finish(b)
+}
+
+fn jq_base64(c: JCtx, s: str, decode: bool) -> str {
+  let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let b = text_builder();
+  let mut i = 0;
+  if decode {
+    let mut bits = 0;
+    let mut n = 0;
+    while i < len(s) && s[i] != 61 {
+      let code = str_find_byte(abc, s[i], 0);
+      if code < 0 { jq_error(c, "invalid base64"); return ""; }
+      bits = (bits << 6) | code;
+      n += 6;
+      if n >= 8 {
+        n -= 8;
+        text_add(b, byte_string((bits >>> n) & 255));
+      }
+      i += 1;
+    }
+    if n == 6 { jq_error(c, "incomplete base64"); }
+  } else {
+    while i < len(s) {
+      let x = s[i];
+      let y = if i + 1 < len(s) { s[i + 1] } else { 0 };
+      let z = if i + 2 < len(s) { s[i + 2] } else { 0 };
+      let u = abc[x >>> 2];
+      let v = abc[((x & 3) << 4) | (y >>> 4)];
+      let w = if i + 1 < len(s) { abc[((y & 15) << 2) | (z >>> 6)] } else { 61 };
+      let t = if i + 2 < len(s) { abc[z & 63] } else { 61 };
+      text_add(b, bytepack([u, v, w, t]));
+      i += 3;
+    }
+  }
+  text_finish(b)
+}
+
+fn jq_row(c: JCtx, v: Json, separator: str, name: str) -> Json {
+  if json_kind(v) != 5 { return jq_error(c, "expected an array"); }
+  let xs = json_items(v);
+  let b = text_builder();
+  let mut i = 0;
+  while i < len(xs) {
+    if i > 0 { text_add(b, separator); }
+    let k = json_kind(xs[i]);
+    if k >= 5 { return jq_error(c, "row elements must be scalars"); }
+    if k == 4 {
+      let s = json_text(xs[i]);
+      if name == "@csv" {
+        text_add(b, "\"");
+        text_add(b, jq_escaped(s, "\"", ["\"\""]));
+        text_add(b, "\"");
+      } else if name == "@tsv" {
+        text_add(b, jq_escaped(s, "\n\r\t\\", ["\\n", "\\r", "\\t", "\\\\"]));
+      } else { text_add(b, s); }
+    } else if k != 0 { text_add(b, jq_string(xs[i])); }
+    i += 1;
+  }
+  Json::Text(text_finish(b))
+}
+
+fn jq_format(c: JCtx, name: str, v: Json) -> Json {
+  if name == "@csv" || name == "@tsv" {
+    return jq_row(c, v, if name == "@csv" { "," } else { "\t" }, name);
+  }
+  if name == "@json" { return Json::Text(json_render(v, json_compact(), 0)); }
+  let s = jq_string(v);
+  if name == "@text" { return Json::Text(s); }
+  if name == "@uri" { return Json::Text(jq_uri(s)); }
+  if name == "@html" {
+    return Json::Text(jq_escaped(s, "&<>\"'", ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"]));
+  }
+  Json::Text(jq_base64(c, s, name == "@base64d"))
+}
+
+fn jq_explode(s: str) -> Json {
+  let mut out = json_list(json_char_count(s));
+  let mut i = 0;
+  while i < len(s) {
+    let w = json_utf8_width(s, i);
+    out = json_push(out, jq_integer(json_codepoint(s, i, w)));
+    i += if w == 0 { 1 } else { w };
+  }
+  Json::List(json_finish(out))
+}
+
+fn jq_implode(c: JCtx, v: Json) -> Json {
+  if json_kind(v) != 5 { return jq_error(c, "implode expects an array"); }
+  let xs = json_items(v);
+  let b = text_builder();
+  let mut i = 0;
+  while i < len(xs) {
+    if json_kind(xs[i]) != 3 { return jq_error(c, "expected Unicode code points"); }
+    text_add(b, json_utf8(i32(json_as_num(xs[i]))));
+    i += 1;
+  }
+  Json::Text(text_finish(b))
+}

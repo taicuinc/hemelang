@@ -214,9 +214,11 @@ fn main() -> i32 with console {
     );
 
     // Confirm binary still executes identically with embedded non-loaded metadata
-    let out = Command::new(&path).output().unwrap();
-    assert_eq!(out.status.code(), Some(42));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
+    if cfg!(target_os = "linux") {
+        let out = Command::new(&path).output().unwrap();
+        assert_eq!(out.status.code(), Some(42));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
+    }
 
     // Confirm readelf sees non-loaded .heme.artifact section if available
     if let Ok(re) = Command::new("readelf").arg("-SW").arg(&path).output() {
@@ -756,4 +758,166 @@ fn reject_noncanonical_location_metadata() {
     let obs = observe_elf_bytes_with_sidecar(&elf, Some(&json), None);
     assert!(!obs.ok);
     assert!(obs.diagnostics.iter().any(|d| d.code == "noncanonical-location-metadata"));
+}
+
+fn edit_fixture() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let dir = temp_path("edit");
+    fs::create_dir(&dir).unwrap();
+    let base = dir.join("before.heme");
+    let next = dir.join("after.heme");
+    let program = dir.join("original");
+    let old = "fn add(n: i32) -> i32 { n + 40 }\nfn main() -> i32 with args { add(arg_count()) }\n";
+    fs::write(&base, old).unwrap();
+    fs::write(&next, old.replace("40", "41")).unwrap();
+    let module = parse(old).unwrap();
+    typecheck(&module).unwrap();
+    write_native_executable_with_manifest(&module, &program, base.to_str()).unwrap();
+    (dir, base, next, program)
+}
+
+#[test]
+fn source_verified_artifact_edits_are_atomic_reversible_and_digest_bound() {
+    use heme::artifact::edit::{apply, rollback, verify};
+    let (dir, base, next, original) = edit_fixture();
+    let old = fs::read(&original).unwrap();
+    let meta = fs::read(sidecar_manifest_path(&original)).unwrap();
+    let bundle = dir.join("change");
+    assert_eq!(verify(&original, &base).unwrap(), sha256_prefixed(&old));
+    assert!(verify(&original, &next).is_err());
+    let digest = apply(&original, &base, &next, "fn:add", &bundle).unwrap();
+    let result = bundle.join("program");
+    let receipt = fs::read(bundle.join("receipt.json")).unwrap();
+    assert_eq!(sha256_prefixed(&receipt), digest);
+    assert_eq!(fs::read(&original).unwrap(), old);
+    assert_eq!(fs::read(sidecar_manifest_path(&original)).unwrap(), meta);
+    assert_eq!(fs::read(&result).unwrap().len(), old.len());
+    assert_eq!(
+        verify(&result, &next).unwrap(),
+        sha256_prefixed(&fs::read(&result).unwrap())
+    );
+    assert!(verify(&result, &base).is_err());
+    let undo = dir.join("undo");
+    assert!(rollback(&bundle, &sha256_prefixed(b"wrong"), &undo).is_err());
+    assert!(!undo.exists());
+
+    // Changed receipts and stale or swapped snapshots cannot be rolled back.
+    for name in [
+        "program",
+        "previous",
+        "program.heme-artifact.json",
+        "previous.heme-artifact.json",
+        "receipt.json",
+    ] {
+        let path = bundle.join(name);
+        let bytes = fs::read(&path).unwrap();
+        let mut corrupt = bytes.clone();
+        corrupt[1] ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        assert!(rollback(&bundle, &digest, &undo).is_err(), "{name}");
+        assert!(!undo.exists());
+        fs::write(&path, bytes).unwrap();
+    }
+    let inverse = rollback(&bundle, &digest, &undo).unwrap();
+    assert_eq!(fs::read(undo.join("program")).unwrap(), old);
+    assert_eq!(
+        fs::read(sidecar_manifest_path(&undo.join("program"))).unwrap(),
+        meta
+    );
+    let redo = dir.join("redo");
+    rollback(&undo, &inverse, &redo).unwrap();
+    assert_eq!(
+        fs::read(redo.join("program")).unwrap(),
+        fs::read(&result).unwrap()
+    );
+    if cfg!(target_os = "linux") {
+        for (exe, expected) in [(&original, 41), (&result, 42), (&undo.join("program"), 41)] {
+            assert_eq!(Command::new(exe).status().unwrap().code(), Some(expected));
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn edit_rejects_foreign_changes_stale_sources_and_noncanonical_manifests() {
+    use heme::artifact::edit::{apply, verify};
+    let (dir, base, next, original) = edit_fixture();
+    let out = dir.join("result");
+    for (old, replacement, range) in [
+        (&base, &base, "fn:add"),
+        (&next, &base, "fn:add"),
+        (&base, &next, "fn:main"),
+        (&base, &next, "fn:missing"),
+    ] {
+        assert!(apply(&original, old, replacement, range, &out).is_err());
+    }
+    let source = fs::read_to_string(&next).unwrap();
+    for bad in [
+        source.replace("n + 41", "n * n + 123456"),
+        source.replace("add(arg_count())", "add(arg_count()) + 1"),
+        source.replace("i32 { n +", "i32 with args { n +"),
+        source.replace("n: i32", "x: i32").replace("n +", "x +"),
+        source.clone() + "fn hidden() -> i32 { 3 }",
+        source.clone() + "this is malformed",
+    ] {
+        fs::write(&next, &bad).unwrap();
+        assert!(
+            apply(&original, &base, &next, "fn:add", &out).is_err(),
+            "{bad}"
+        );
+        assert!(!out.exists());
+    }
+    fs::write(&next, source).unwrap();
+    let manifest = sidecar_manifest_path(&original);
+    let valid = fs::read_to_string(&manifest).unwrap();
+    for bad in [
+        valid.replacen('{', "{\"schema\":\"ignored\",", 1),
+        valid.replacen("module_digest", "old_metadata", 1),
+        valid.replacen("\"profile_hint\":\"", "\"profile_hint\":\"modified-", 1),
+        valid.replacen("\"base_vaddr\":", "\"base_vaddr\":0", 1),
+    ] {
+        fs::write(&manifest, bad).unwrap();
+        assert!(verify(&original, &base).is_err());
+        assert!(apply(&original, &base, &next, "fn:add", &out).is_err());
+        assert!(!out.exists());
+    }
+    // A matching file digest alone does not establish compiler provenance.
+    fs::write(&manifest, &valid).unwrap();
+    let obs = observe_elf_file(&original, Some("fn:add")).unwrap();
+    let mut changed = fs::read(&original).unwrap();
+    let hash = sha256_prefixed(&changed);
+    changed[obs.range_candidates[0].file_offset as usize] ^= 1;
+    fs::write(&manifest, valid.replace(&hash, &sha256_prefixed(&changed))).unwrap();
+    fs::write(&original, changed).unwrap();
+    assert!(observe_elf_file(&original, None).unwrap().ok);
+    assert!(verify(&original, &base).is_err());
+    assert!(!out.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn edit_directory_publication_never_replaces_an_existing_destination() {
+    use heme::artifact::edit::{apply, verify};
+    let (dir, base, next, original) = edit_fixture();
+    let out = dir.join("result");
+    fs::create_dir(&out).unwrap();
+    let publish = || apply(&original, &base, &next, "fn:add", &out);
+    assert!(publish().is_err());
+    fs::remove_dir(&out).unwrap();
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(publish)).collect();
+        let successful = threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(successful, 1);
+    });
+    verify(&out.join("program"), &next).unwrap();
+    assert!(fs::read_dir(&dir).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".heme-edit-")
+    }));
+    fs::remove_dir_all(&dir).unwrap();
 }

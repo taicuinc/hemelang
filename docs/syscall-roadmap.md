@@ -1,4 +1,21 @@
-# Heme Syscall & OS Capability Layer Roadmap
+# Heme syscall and OS capabilities
+
+## Supported host paths
+
+The direct machine-code backend emits Linux x86-64 syscalls. LLVM defaults to a freestanding runtime on Linux and uses the Darwin runtime on Mac arm64 and x86-64. The compiler embeds [macos.ll](../src/runtime/macos.ll) and [macos.c](../src/runtime/macos.c) and links the latter through Clang. The resulting Mac executable uses libSystem. The adapter translates supported Linux flag bits, directory-relative descriptors and errno values. Unknown syscalls return `-ENOSYS`. Unsupported options can return `-ENOTSUP`.
+
+Use `heme llvm app.heme --target linux-x86_64-libc` on Linux when a C library requires ordinary startup, thread-local state or exit handlers. The [hosted entry point](../src/runtime/linux_libc.ll) receives `argc` and `argv` from the C runtime and leaves its thread pointer intact. It shares [POSIX workers](../src/runtime/posix_threads.c) with macOS. When linking output from `llvm-ir` manually, compile that worker source alongside the IR and link with `-pthread`. The explicit `linux-x86_64` target retains freestanding startup and raw system calls.
+
+- Darwin maps directory entries to the Linux record layout used by Heme. The high-level walk can request bulk attributes with a plain-directory fallback. File identity includes both device fields and the inode. Ignore-file rules apply to directory-relative paths.
+- `sys_openat2` on Darwin supports the no-symlink constraint when `O_NOFOLLOW_ANY` is available. Beneath-only resolution needs `O_RESOLVE_BENEATH` and macOS 26 or newer. The adapter rejects unavailable constraints before opening a file.
+- Atomic close-on-exec `pipe2` and `dup3` need the macOS 27 SDK and runtime. Older configurations support the ordinary operations and reject an unavailable atomic close-on-exec request. Plain `dup3` uses `dup2` after rejecting equal descriptors.
+- Darwin uses platform clocks, random bytes, conventional process arguments and environment pointers, pthread workers, and thread-local slab metadata. Its auxiliary vector is limited to the values the adapter can supply. Linux-specific interfaces such as `/proc` and vDSO introspection stay Linux-only.
+- `sys_parallelism() -> i32` requires `process`. It returns the native worker pool's sizing hint in the range 1–32. Linux counts CPUs in the calling thread's affinity mask. Darwin asks for the number of online CPUs. A failed query returns 1. Linux CPU time quotas and workloads on other processes can reduce throughput further. On Wasm, the host supplies the import.
+- `sys_read_ptr(fd: i32, address: ptr, offset: i64, count: i64) -> i64` requires `fs` and `memory`. It writes directly into a caller-provided writable range. Keep the mapping alive and check the result for short reads, zero at EOF and negative errno. An opaque pointer carries no bounds information. For checked byte streams, see [io](../lib/io.heme) and [hcat](../examples/hcat.heme).
+
+Tests in [syscall_tests](../tests/syscall_tests.rs) and [host_tests](../tests/host_tests.rs) cover target-specific behavior. The original Linux roadmap and its historical measurements follow.
+
+## Linux roadmap
 
 This document tracks the incremental PR sequence for Heme's no-libc Linux syscall and OS capability layer, preserving minimal static-ELF startup (`283 B` direct-native `exit42`, `~0.24 ms` wall time) while advancing toward zero-cost typed capabilities, `io_uring`, `aarch64`, and compiler-synthesized sandboxes.
 
@@ -22,7 +39,7 @@ This document tracks the incremental PR sequence for Heme's no-libc Linux syscal
 
 ### PR 2 (This PR): Modern Filesystem, Environment & Entropy (`statx`, `openat2`, `auxv`/`envp`, `getrandom`)
 - **Modern typed filesystem primitives** across the typechecker, direct-native backend, LLVM backend, WASM import surface, and self-hosted typechecker/comptime effect exclusions:
-  - `sys_statx(dirfd, path, flags, mask) -> { blocks, errno, gid, ino, mode, mtime_ns, nlink, size, uid }` using Linux `statx(332)` with the positive errno magnitude decoded from Linux `-errno` results in `errno` and zeroed metadata on failure.
+  - `sys_statx(dirfd, path, flags, mask) -> { blocks, dev_major, dev_minor, errno, gid, ino, mode, mtime_ns, nlink, size, uid }` using Linux `statx(332)` with the positive errno magnitude decoded from Linux `-errno` results in `errno` and zeroed metadata on failure.
   - `sys_openat2(dirfd, path, flags, mode, resolve) -> i64` using Linux `openat2(437)` and supporting `RESOLVE_BENEATH`/`RESOLVE_IN_ROOT` resolution policies, with `EINTR` retry.
   - `sys_mkdirat`, `sys_unlinkat`, `sys_renameat2`, `sys_ftruncate`, and `sys_fsync` returning exact raw syscall results without lossy trapping.
   - `sys_getdents64(fd, max_bytes) -> { data, errno }` using the same length-prefixed byte-string result contract as `sys_read`.
@@ -57,6 +74,6 @@ This document tracks the incremental PR sequence for Heme's no-libc Linux syscal
 
 PR #40 (`0206230`) introduced a no-libc LLVM worker pool (`clone`/`futex`/`arch_prctl`), TLS-per-thread heap slabs (`%fs:0` → `@heme_tls_slabs`), and thread-safe write-once atomic memoization. PR #45 integrates with it explicitly:
 1. **Isolated Runtime IR Block:** All syscall and vDSO LLVM helpers live in `LLVM_SYSCALL_RUNTIME_IR` appended after `LLVM_RUNTIME_IR`, leaving `MAIN_WRAPPER_IR`, `@heme_tls_slabs`, `@heme_rt_par_*`, and `@heme_rt_malloc` untouched.
-2. **TLS-Per-Thread Allocation & Scoped Heap Reset:** `heme_rt_sys_read` and `heme_rt_read_file` allocate exclusively through `@heme_rt_malloc` (per-thread `%fs:0` slab) in LLVM and return the allocated string/record to the caller so escape analysis preserves them across scoped heap reset. `heme_rt_sys_clock_gettime_ns` performs zero heap allocations. Until ownership/freeing or a reusable mutable byte-buffer syscall exists, repeated `sys_read` allocations are retained outside scoped calls. The `hcat` example avoids extra write copies and is bounded-memory on both LLVM and direct-native because its scalar `hcat_pump(fd)` helper is heap-scoped; see `docs/direct-native-runtime-heap.md` for the direct-native fixed-arena design and residual limitations.
+2. **Per-thread allocation and scoped reset.** The LLVM runtime allocates read results in the calling thread's heap. The result stays alive after a read. When the surrounding helper returns a scalar and no reference can escape, the compiler resets the heap to its entry mark. In [hcat](../examples/hcat.heme), each call to `hcat_stream(fd)` handles one chunk so the space can be reused even during a long transfer. Repeated reads outside scoped calls retain their storage. See the direct-native runtime notes in the source distribution for the fixed arena and bounds checks.
 3. **Worker Pool & `_start` Compatibility:** `heme_start` preserves `@heme_argc` and `@heme_argv` after `arch_prctl(ARCH_SET_FS)`. Lazy vDSO resolution walks `@heme_argv + @heme_argc + 1` and works identically before and after `par_map` initializes worker threads.
 4. **Thread-Safe Write-Once vDSO Memoization (Both Backends):** Both LLVM (`@heme_vdso_probed` + `@heme_vdso_clock_gettime` via `cmpxchg acq_rel acquire` + `store atomic ... release`) and direct-native (`[0x500018]` + `[0x500010]` via `lock cmpxchg` + x86-64 TSO acquire/release) implement the same 3-state protocol (`0 = unprobed`, `1 = probing`, `2 = ready`), matching PR #40's memoization protocol with zero lock overhead after resolution.

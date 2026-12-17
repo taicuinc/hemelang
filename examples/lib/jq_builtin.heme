@@ -1,0 +1,208 @@
+import "jq_array";
+import "jq_scalar";
+
+fn jq_walk(c: JCtx, v: Json, filter: i32, depth: i32) -> Json {
+  if depth > 256 { return jq_error(c, "walk nesting limit exceeded"); }
+  let xs = json_items(v);
+  let mut value = v;
+  if len(xs) > 0 {
+    let mut items = array(len(xs), Json::Null);
+    let mut i = 0;
+    while i < len(xs) && c.error[0] == "" {
+      items[i] = jq_walk(c, xs[i], filter, depth + 1);
+      i += 1;
+    }
+    value = if json_kind(v) == 6 { Json::Object({keys: json_keys(v), values: items}) }
+            else { Json::List(items) };
+  }
+  jq_first(jq_eval(c, filter, value))
+}
+
+fn jq_recurse(c: JCtx, v: Json, filter: i32, path: Json, list: JsonList, depth: i32) -> JsonList {
+  if depth > 256 { jq_error(c, "recursion limit exceeded"); return list; }
+  let mut out = list;
+  let paths = json_kind(path) == 5;
+  if !paths { out = json_push(out, v); }
+  else if depth > 0 {
+    if filter == 0 { out = json_push(out, path); }
+    else {
+      let keep = jq_eval(c, filter, v);
+      let mut j = 0;
+      while j < len(keep) {
+        if json_truth(keep[j]) { out = json_push(out, path); }
+        j += 1;
+      }
+    }
+  }
+  let xs = if !paths && filter != 0 { jq_eval(c, filter, v) } else { json_items(v) };
+  let mut i = 0;
+  while i < len(xs) && c.error[0] == "" {
+    let next = if paths { jq_path_add(path, jq_key_at(v, i)) } else { Json::Null };
+    if paths || filter == 0 || json_kind(xs[i]) != 0 {
+      out = jq_recurse(c, xs[i], filter, next, out, depth + 1);
+    }
+    i += 1;
+  }
+  out
+}
+
+fn jq_quantify(c: JCtx, node: JNode, v: Json, all: bool) -> Json {
+  if node.y == 0 && json_kind(v) < 5 { return jq_error(c, "expected an array or object"); }
+  let xs = if node.y == 0 { json_items(v) } else { jq_eval(c, node.x, v) };
+  let filter = if node.y == 0 { node.x } else { node.y };
+  let mut i = 0;
+  while i < len(xs) && c.error[0] == "" {
+    let ys = if filter == 0 { json_one(xs[i]) } else { jq_eval(c, filter, xs[i]) };
+    let mut j = 0;
+    while j < len(ys) {
+      if json_truth(ys[j]) != all { return json_bool(!all); }
+      j += 1;
+    }
+    i += 1;
+  }
+  json_bool(all)
+}
+
+fn jq_range_call(c: JCtx, n: JNode, v: Json, limit: i32) -> [Json] {
+  let from = if n.y == 0 { json_one(jq_integer(0)) } else { jq_eval(c, n.x, v) };
+  let to = jq_eval(c, if n.y == 0 { n.x } else { n.y }, v);
+  let steps = if n.z == 0 { json_one(jq_integer(1)) } else { jq_eval(c, n.z, v) };
+  let mut out = json_list(0);
+  let mut i = 0;
+  while i < len(from) && out.size < limit {
+    let mut j = 0;
+    while j < len(to) && out.size < limit {
+      let mut k = 0;
+      while k < len(steps) && out.size < limit {
+        out = json_extend(out, jq_range(c, from[i], to[j], steps[k], limit - out.size));
+        k += 1;
+      }
+      j += 1;
+    }
+    i += 1;
+  }
+  json_finish(out)
+}
+
+fn jq_take_n(c: JCtx, id: i32, v: Json, count: i32) -> [Json] {
+  if count <= 0 { return json_empty(); }
+  let node = c.nodes[id];
+  if node.op == "call" && node.text == "range" { return jq_range_call(c, node, v, count); }
+  if node.op == "," {
+    let left = jq_take_n(c, node.x, v, count);
+    if len(left) == count { return left; }
+    let right = jq_take_n(c, node.y, v, count - len(left));
+    return json_finish(json_extend(json_extend(json_list(len(left) + len(right)), left), right));
+  }
+  let xs = jq_eval(c, id, v);
+  if count >= len(xs) { xs } else { json_part(xs, 0, count) }
+}
+
+fn jq_builtin(c: JCtx, n: JNode, v: Json) -> [Json] {
+  let name = n.text;
+  let k = json_kind(v);
+  if name == "empty" { return json_empty(); }
+  if name == "select" {
+    let keep = jq_eval(c, n.x, v);
+    let mut out = json_list(len(keep));
+    let mut i = 0;
+    while i < len(keep) {
+      if json_truth(keep[i]) { out = json_push(out, v); }
+      i += 1;
+    }
+    return json_finish(out);
+  }
+  if name == "values" || name == "nulls" || name == "booleans" || name == "numbers" ||
+     name == "strings" || name == "arrays" || name == "objects" || name == "iterables" || name == "scalars" {
+    let keep = (name == "values" && k != 0) || (name == "nulls" && k == 0) ||
+               (name == "booleans" && (k == 1 || k == 2)) || (name == "numbers" && k == 3) ||
+               (name == "strings" && k == 4) || (name == "arrays" && k == 5) ||
+               (name == "objects" && k == 6) || (name == "iterables" && k >= 5) ||
+               (name == "scalars" && k < 5);
+    return if keep { json_one(v) } else { json_empty() };
+  }
+  if name == "keys" || name == "keys_unsorted" { return json_one(jq_keys(c, v, name == "keys")); }
+  if name == "map" || name == "map_values" { return json_one(jq_map(c, v, n.x, name == "map_values")); }
+  if name == "walk" { return json_one(jq_walk(c, v, n.x, 0)); }
+  if name == "recurse" || name == "paths" {
+    let path = if name == "paths" { Json::List(json_empty()) } else { Json::Null };
+    return json_finish(jq_recurse(c, v, n.x, path, json_list(4), 0));
+  }
+  if name == "path" || name == "del" {
+    let paths = jq_paths(c, n.x, v);
+    if name == "path" { return paths; }
+    return json_one(jq_delpaths(c, v, paths));
+  }
+  if name == "to_entries" { return json_one(jq_entries(c, v)); }
+  if name == "from_entries" { return json_one(jq_from_entries(c, v)); }
+  if name == "with_entries" {
+    return json_one(jq_from_entries(c, jq_map(c, jq_entries(c, v), n.x, false)));
+  }
+  if name == "sort_by" || name == "group_by" || name == "unique_by" || name == "min_by" ||
+     name == "max_by" || name == "sort" || name == "unique" || name == "min" || name == "max" {
+    return json_one(jq_ordered(c, v, name, n.x));
+  }
+  if name == "add" { return json_one(jq_add(c, v)); }
+  if name == "transpose" { return json_one(jq_transpose(c, v)); }
+  if name == "reverse" {
+    if k != 5 { return jq_fail(c, "reverse expects an array"); }
+    let xs = json_items(v);
+    let mut out = array(len(xs), Json::Null);
+    let mut i = 0;
+    while i < len(xs) { out[i] = xs[len(xs) - 1 - i]; i += 1; }
+    return json_one(Json::List(out));
+  }
+  if name == "any" || name == "all" { return json_one(jq_quantify(c, n, v, name == "all")); }
+  if name == "range" { return jq_range_call(c, n, v, 2147483647); }
+  if name == "first" || name == "last" {
+    if n.x == 0 { return json_one(jq_get(c, v, jq_integer(if name == "first" { 0 } else { -1 }))); }
+    if name == "first" { return jq_take_n(c, n.x, v, 1); }
+    let items = jq_eval(c, n.x, v);
+    if len(items) == 0 { return json_empty(); }
+    return json_one(items[len(items) - 1]);
+  }
+  if name == "flatten" && n.x == 0 {
+    if k != 5 { return jq_fail(c, "flatten expects an array"); }
+    return json_one(Json::List(json_finish(jq_flatten(json_items(v), 256, json_list(4)))));
+  }
+  if name == "error" && n.x == 0 { return jq_fail(c, jq_string(v)); }
+  if n.x == 0 { return json_one(jq_convert(c, name, v)); }
+  let args = jq_eval(c, n.x, v);
+  let mut results = json_list(len(args));
+  let mut i = 0;
+  while i < len(args) && c.error[0] == "" {
+    let arg = args[i];
+    if name == "limit" || name == "nth" {
+      let count = i32(json_as_num(arg));
+      if json_kind(arg) != 3 || count < 0 || count == 2147483647 { return jq_fail(c, "invalid stream index"); }
+      let items = jq_take_n(c, n.y, v, if name == "limit" { count } else { count + 1 });
+      if name == "limit" { results = json_extend(results, items); }
+      else if count < len(items) { results = json_push(results, items[count]); }
+    } else if name == "flatten" {
+      let levels = i32(json_as_num(arg));
+      if k != 5 || json_kind(arg) != 3 || levels < 0 { return jq_fail(c, "invalid flatten depth or input"); }
+      results = json_push(results, Json::List(json_finish(jq_flatten(json_items(v), levels, json_list(4)))));
+    } else if name == "getpath" { results = json_push(results, jq_getpath(c, v, arg)); }
+    else if name == "delpaths" {
+      if json_kind(arg) != 5 { return jq_fail(c, "delpaths expects an array"); }
+      results = json_push(results, jq_delpaths(c, v, json_items(arg)));
+    } else if name == "setpath" || name == "test" || name == "pow" {
+      let values = if n.y == 0 { json_one(Json::Text("")) } else { jq_eval(c, n.y, v) };
+      let mut j = 0;
+      while j < len(values) && c.error[0] == "" {
+        let value = values[j];
+        if name == "test" { results = json_push(results, jq_test(c, v, arg, value)); }
+        else if name == "pow" {
+          if json_kind(arg) != 3 || json_kind(value) != 3 { return jq_fail(c, "pow expects numbers"); }
+          results = json_push(results, json_num(math_pow(json_as_num(arg), json_as_num(value))));
+        } else {
+          if json_kind(arg) != 5 { return jq_fail(c, "setpath expects a path array"); }
+          results = json_push(results, jq_replace(c, v, json_items(arg), 0, value, false));
+        }
+        j += 1;
+      }
+    } else { results = json_push(results, jq_with_arg(c, name, v, arg)); }
+    i += 1;
+  }
+  json_finish(results)
+}

@@ -145,6 +145,8 @@ fn expr_as_int(expr: ExprNode) -> IntExprResult {
   match expr {
     ExprNode::EInt(x) => { IntExprResult::IntExpr(x) }
     ExprNode::EI64(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EF64(x) => { IntExprResult::NotIntExpr }
+    ExprNode::EF32(x) => { IntExprResult::NotIntExpr }
     ExprNode::EBool(x) => { IntExprResult::NotIntExpr }
     ExprNode::EString(x) => { IntExprResult::NotIntExpr }
     ExprNode::EVar(x) => { IntExprResult::NotIntExpr }
@@ -268,7 +270,7 @@ enum FunctionSlotResult {
 }
 
 fn function_env_push(env: BackendEnv, name: str, position: i32, arity: i32, typ: TypeNode) -> BackendEnv {
-  BackendEnv::BCons({ name: name, slot: position, aux: arity + type_code(typ) * 16, typ: typ, parent: env })
+  BackendEnv::BCons({ name: name, slot: position, aux: arity, typ: typ, parent: env })
 }
 
 fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
@@ -276,7 +278,7 @@ fn function_env_lookup(env: BackendEnv, name: str) -> FunctionSlotResult {
     BackendEnv::BEmpty => { FunctionSlotResult::FunctionSlotMissing }
     BackendEnv::BCons(x) => {
       if x.name == name {
-        FunctionSlotResult::FunctionSlotFound({ position: x.slot, arity: x.aux % 16, typ: x.aux / 16 })
+        FunctionSlotResult::FunctionSlotFound({ position: x.slot, arity: x.aux, typ: type_code(x.typ) })
       } else {
         function_env_lookup(x.parent, name)
       }
@@ -393,18 +395,14 @@ fn emit_binary_op(buf: { data: [mut i32], len: i32 }, op: str) -> EmitResult {
   } else {
   };
   if op == "/" || op == "%" {
-    let moved = emit2(buf, 72, 137);
-    let count_done = buf_push(moved, 193);
-    let value_done = emit2(count_done, 137, 216);
-    let sign_done = buf_push(value_done, 153);
-    let divided = emit2(sign_done, 247, 249);
+    # Move divisor into rcx, dividend into rax. For -1, use zero
+    # remainder or wrapping negation. IDIV still traps on zero.
+    let ready = emit_bytes(buf, [72, 137, 193, 137, 216, 131, 249, 255]);
     if op == "%" {
-      return EmitResult::EmitOk(emit2(divided, 137, 208));
-    } else {
-      return EmitResult::EmitOk(divided);
-    };
-  } else {
-  };
+      return EmitResult::EmitOk(emit_bytes(ready, [117, 4, 49, 192, 235, 5, 153, 247, 249, 137, 208]));
+    }
+    return EmitResult::EmitOk(emit_bytes(ready, [117, 4, 247, 216, 235, 3, 153, 247, 249]));
+  }
   let mut cc = -1;
   if op == "==" { cc = 148; } else {
   };
@@ -455,14 +453,14 @@ fn emit_binary_op64(buf: { data: [mut i32], len: i32 }, op: str) -> EmitResult {
   } else {
   };
   if op == "/" || op == "%" {
-    let prepared = emit_bytes(buf, [72, 137, 193, 72, 137, 216, 72, 153, 72, 247, 249]);
+    # Move divisor into rcx, dividend into rax. For -1, use zero
+    # remainder or wrapping negation. IDIV still traps on zero.
+    let ready = emit_bytes(buf, [72, 137, 193, 72, 137, 216, 72, 131, 249, 255]);
     if op == "%" {
-      return EmitResult::EmitOk(emit3(prepared, 72, 137, 208));
-    } else {
-      return EmitResult::EmitOk(prepared);
-    };
-  } else {
-  };
+      return EmitResult::EmitOk(emit_bytes(ready, [117, 4, 49, 192, 235, 8, 72, 153, 72, 247, 249, 72, 137, 208]));
+    }
+    return EmitResult::EmitOk(emit_bytes(ready, [117, 5, 72, 247, 216, 235, 5, 72, 153, 72, 247, 249]));
+  }
   let mut cc = -1;
   if op == "==" { cc = 148; } else {
   };
@@ -539,6 +537,11 @@ fn emit_push_args(buf: { data: [mut i32], len: i32 }, args: [mut ExprNode], inde
   }
 }
 
+# The internal calling convention uses six registers for short calls.
+# Longer calls leave all arguments on the stack in evaluation order.
+# The callee copies them into its normal frame slots before running.
+fn backend_uses_stack(count: i32) -> bool { count > 6 }
+
 fn emit_pop_arg(buf: { data: [mut i32], len: i32 }, index: i32) -> { data: [mut i32], len: i32 } {
   if index == 0 {
     buf_push(buf, 95)
@@ -571,10 +574,38 @@ fn emit_pop_args(buf: { data: [mut i32], len: i32 }, index: i32) -> { data: [mut
   }
 }
 
+fn backend_declared(fns: BackendEnv, name: str) -> bool {
+  match function_env_lookup(fns, name) {
+    FunctionSlotResult::FunctionSlotMissing => { false }
+    FunctionSlotResult::FunctionSlotFound(target) => { true }
+  }
+}
+
+fn backend_is_unit(typ: TypeNode) -> bool {
+  match typ {
+    TypeNode::TI32 => { false }
+    TypeNode::TI64 => { false }
+    TypeNode::TF64 => { false }
+    TypeNode::TF32 => { false }
+    TypeNode::TBool => { false }
+    TypeNode::TStr => { false }
+    TypeNode::TUnit => { true }
+    TypeNode::TNever => { false }
+    TypeNode::TArray(x) => { false }
+    TypeNode::TSlice(x) => { false }
+    TypeNode::TMutSlice(x) => { false }
+    TypeNode::TTuple(x) => { false }
+    TypeNode::TRecord(x) => { false }
+    TypeNode::TEnum(x) => { false }
+  }
+}
+
 fn type_code(typ: TypeNode) -> i32 {
   match typ {
     TypeNode::TI32 => { 0 }
     TypeNode::TI64 => { 5 }
+    TypeNode::TF64 => { 7 }
+    TypeNode::TF32 => { 8 }
     TypeNode::TBool => { 6 }
     TypeNode::TStr => { 1 }
     TypeNode::TUnit => { 0 }
@@ -613,6 +644,8 @@ fn type_is_never(typ: TypeNode) -> bool {
   match typ {
     TypeNode::TI32 => { false }
     TypeNode::TI64 => { false }
+    TypeNode::TF64 => { false }
+    TypeNode::TF32 => { false }
     TypeNode::TBool => { false }
     TypeNode::TStr => { false }
     TypeNode::TUnit => { false }
@@ -645,6 +678,8 @@ fn type_elem_exact(typ: TypeNode) -> ExactTypeResult {
   match typ {
     TypeNode::TI32 => { ExactTypeResult::TypeUnknown }
     TypeNode::TI64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TF64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TF32 => { ExactTypeResult::TypeUnknown }
     TypeNode::TBool => { ExactTypeResult::TypeUnknown }
     TypeNode::TStr => { ExactTypeResult::TypeKnown(TypeNode::TI32) }
     TypeNode::TUnit => { ExactTypeResult::TypeUnknown }
@@ -674,6 +709,8 @@ fn record_type_exact(typ: TypeNode, name: str) -> ExactTypeResult {
   match typ {
     TypeNode::TI32 => { ExactTypeResult::TypeUnknown }
     TypeNode::TI64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TF64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TF32 => { ExactTypeResult::TypeUnknown }
     TypeNode::TBool => { ExactTypeResult::TypeUnknown }
     TypeNode::TStr => { ExactTypeResult::TypeUnknown }
     TypeNode::TUnit => { ExactTypeResult::TypeUnknown }
@@ -744,6 +781,8 @@ fn tuple_type_index(typ: TypeNode, index: i32) -> ExactTypeResult {
   match typ {
     TypeNode::TI32 => { ExactTypeResult::TypeUnknown }
     TypeNode::TI64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TF64 => { ExactTypeResult::TypeUnknown }
+    TypeNode::TF32 => { ExactTypeResult::TypeUnknown }
     TypeNode::TBool => { ExactTypeResult::TypeUnknown }
     TypeNode::TStr => { ExactTypeResult::TypeUnknown }
     TypeNode::TUnit => { ExactTypeResult::TypeUnknown }
@@ -761,6 +800,8 @@ fn expr_exact_type(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> ExactTyp
   match expr {
     ExprNode::EInt(x) => { ExactTypeResult::TypeKnown(TypeNode::TI32) }
     ExprNode::EI64(x) => { ExactTypeResult::TypeKnown(TypeNode::TI64) }
+    ExprNode::EF64(x) => { ExactTypeResult::TypeKnown(TypeNode::TF64) }
+    ExprNode::EF32(x) => { ExactTypeResult::TypeKnown(TypeNode::TF32) }
     ExprNode::EBool(x) => { ExactTypeResult::TypeKnown(TypeNode::TBool) }
     ExprNode::EString(x) => { ExactTypeResult::TypeKnown(TypeNode::TStr) }
     ExprNode::EVar(x) => { backend_env_exact_type(env, x) }
@@ -773,6 +814,17 @@ fn expr_exact_type(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> ExactTyp
       }
     }
     ExprNode::ECall(x) => {
+      if float_builtin(x.name) && backend_declared(fns, x.name) { return backend_env_exact_type(fns, x.name); }
+      if x.name == "f32" || x.name == "f32_from_bits" || x.name == "f32_sqrt" {
+        return ExactTypeResult::TypeKnown(TypeNode::TF32);
+      }
+      if x.name == "f32_bits" { return ExactTypeResult::TypeKnown(TypeNode::TI32); }
+      if x.name == "f64" || x.name == "f64_from_bits" || x.name == "f64_sqrt" {
+        return ExactTypeResult::TypeKnown(TypeNode::TF64);
+      }
+      if x.name == "i64" || x.name == "f64_bits" { return ExactTypeResult::TypeKnown(TypeNode::TI64); }
+      if x.name == "i32" { return ExactTypeResult::TypeKnown(TypeNode::TI32); }
+
       if x.name == "len" || x.name == "write_file" || x.name == "print" || x.name == "arg_count" {
         ExactTypeResult::TypeKnown(TypeNode::TI32)
       } else {
@@ -854,6 +906,8 @@ fn expr_type_code(expr: ExprNode, env: BackendEnv, fns: BackendEnv) -> i32 {
   match expr {
     ExprNode::EInt(x) => { 0 }
     ExprNode::EI64(x) => { 5 }
+    ExprNode::EF64(x) => { 7 }
+    ExprNode::EF32(x) => { 8 }
     ExprNode::EBool(x) => { 6 }
     ExprNode::EString(x) => { 1 }
     ExprNode::EVar(x) => {
@@ -1238,10 +1292,81 @@ fn emit_bytepack_runtime(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32
   emit_bytes(buf, [139, 23, 76, 141, 71, 4, 76, 141, 74, 5, 76, 137, 248, 77, 1, 207, 137, 16, 73, 137, 196, 72, 141, 120, 4, 49, 201, 57, 209, 125, 14, 69, 138, 20, 200, 68, 136, 23, 72, 255, 199, 255, 193, 235, 238, 198, 7, 0, 76, 137, 224])
 }
 
+# Internal slots keep floating-point bits in general registers. Move into XMM
+# registers only around the SSE2 operation. Right operand in rax, left on stack.
+fn emit_float_binary(buf: { data: [mut i32], len: i32 }, op: str, single: bool) -> EmitResult {
+  let mut out = if single { emit_bytes(buf, [102,15,110,200, 88, 102,15,110,192]) }
+    else { emit_bytes(buf, [102,72,15,110,200, 88, 102,72,15,110,192]) };
+  let insn = if op == "+" { 88 } else if op == "-" { 92 } else if op == "*" { 89 } else if op == "/" { 94 } else { 0 };
+  if insn != 0 {
+    if single { return EmitResult::EmitOk(emit_bytes(out, [243,15,insn,193, 102,15,126,192])); }
+    return EmitResult::EmitOk(emit_bytes(out, [242,15,insn,193, 102,72,15,126,192]));
+  }
+  let swap = op == "<" || op == "<=";
+  if !single { out = buf_push(out, 102); }
+  out = emit3(out, 15,46, if swap { 200 } else { 193 });
+  # An unordered comparison must be false for all operations except !=.
+  if op == "==" { out = emit_bytes(out, [15,148,192, 15,155,193, 32,200]); }
+  else if op == "!=" { out = emit_bytes(out, [15,149,192, 15,154,193, 8,200]); }
+  else if op == "<" || op == ">" { out = emit3(out, 15,151,192); }
+  else if op == "<=" || op == ">=" { out = emit3(out, 15,147,192); }
+  else { return emit_error("invalid floating-point operator"); }
+  EmitResult::EmitOk(emit3(out, 15,182,192))
+}
+
+fn emit_float_cast(buf: { data: [mut i32], len: i32 }, name: str, from: i32) -> { data: [mut i32], len: i32 } {
+  if name == "f32_bits" { return emit3(buf, 72,99,192); }
+  if name == "f32_from_bits" { return buf; }
+  if name == "f32_sqrt" {
+    return emit_bytes(buf, [102,15,110,192, 243,15,81,192, 102,15,126,192]);
+  }
+  if name == "f32" {
+    if from == 7 { return emit_bytes(buf, [102,72,15,110,192, 242,15,90,192, 102,15,126,192]); }
+    let first = if from == 5 { emit2(buf, 243,72) } else { buf_push(buf, 243) };
+    return emit_bytes(first, [15,42,192, 102,15,126,192]);
+  }
+  if from == 8 {
+    # Widening binary32 to binary64 is exact and shares the saturation logic below.
+    let wide_bits = emit_bytes(buf, [102,15,110,192, 243,15,90,192, 102,72,15,126,192]);
+    if name == "f64" { return wide_bits; }
+    return emit_float_cast(wide_bits, name, 7);
+  }
+  if name == "f64_bits" || name == "f64_from_bits" { return buf; }
+  if name == "f64_sqrt" {
+    return emit_bytes(buf, [102,72,15,110,192, 242,15,81,192, 102,72,15,126,192]);
+  }
+  if name == "f64" {
+    let first = if from == 5 { emit2(buf, 242,72) } else { buf_push(buf, 242) };
+    return emit_bytes(first, [15,42,192, 102,72,15,126,192]);
+  }
+  if from != 7 { return if name == "i64" && from == 5 { buf } else { emit3(buf, 72,99,192) }; }
+  # Cast toward zero, saturating overflow and mapping NaN to zero.
+  let wide = name == "i64";
+  let limit = if wide { 4890909195324358656i64 } else { 4746794007248502784i64 };
+  let mut out = push_le64(emit_bytes(buf, [102,72,15,110,192, 72,185]), limit);
+  out = emit_bytes(out, [102,72,15,110,201, 102,15,46,193, 15,138]);
+  let nan = buf_len(out);
+  out = emit2(push_le32(out, 0), 15,131);
+  let high = buf_len(out);
+  out = emit_bytes(push_le32(out, 0), [72,15,186,249,63, 102,72,15,110,201, 242,15,95,193]);
+  out = if wide { emit_bytes(out, [242,72,15,44,192]) } else { emit_bytes(out, [242,15,44,192, 72,99,192]) };
+  out = buf_push(out, 233);
+  let converted = buf_len(out);
+  out = push_le32(out, 0);
+  out = buf_patch32(out, high, buf_len(out) - high - 4);
+  out = emit_mov_i64(out, if wide { 9223372036854775807i64 } else { 2147483647i64 });
+  out = emit2(out, 235,2);
+  out = buf_patch32(out, nan, buf_len(out) - nan - 4);
+  out = emit2(out, 49,192);
+  buf_patch32(out, converted, buf_len(out) - converted - 4)
+}
+
 fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv, next_slot: i32, fns: BackendEnv) -> EmitResult {
   match expr {
     ExprNode::EInt(x) => { EmitResult::EmitOk(emit_mov_i32(buf, x)) }
     ExprNode::EI64(x) => { EmitResult::EmitOk(emit_mov_i64(buf, x)) }
+    ExprNode::EF64(x) => { EmitResult::EmitOk(emit_mov_i64(buf, x)) }
+    ExprNode::EF32(x) => { EmitResult::EmitOk(emit_mov_i32(buf, x)) }
     ExprNode::EBool(x) => {
       if x {
         EmitResult::EmitOk(emit_mov_i32(buf, 1))
@@ -1263,6 +1388,12 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
       match emit_expr(buf, x.expr, env, next_slot, fns) {
         EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
         EmitResult::EmitOk(done) => {
+          if expr_type_code(x.expr, env, fns) == 8 && x.op == "-" {
+            return EmitResult::EmitOk(emit_bytes(done, [15,186,248,31]));
+          }
+          if expr_type_code(x.expr, env, fns) == 7 && x.op == "-" {
+            return EmitResult::EmitOk(emit_bytes(done, [72,15,186,248,63]));
+          }
           if expr_type_code(x.expr, env, fns) == 5 && x.op == "-" {
             EmitResult::EmitOk(emit3(done, 72, 247, 216))
           } else {
@@ -1324,7 +1455,9 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
             match emit_expr(pushed, x.right, env, next_slot, fns) {
               EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
               EmitResult::EmitOk(right_done) => {
-                if expr_type_code(x.left, env, fns) == 5 {
+                let kind = expr_type_code(x.left, env, fns);
+                if kind == 7 || kind == 8 { return emit_float_binary(right_done, x.op, kind == 8); }
+                if kind == 5 {
                   emit_binary_op64(buf_push(right_done, 91), x.op)
                 } else {
                   emit_binary_op(buf_push(right_done, 91), x.op)
@@ -1384,19 +1517,14 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
         }
       } else {
       };
-      if (x.name == "i32" || x.name == "i64") && len(x.args) == 1 {
+      if x.name == "i32" || x.name == "i64" || (float_builtin(x.name) && !backend_declared(fns, x.name)) {
         match emit_expr(buf, x.args[0], env, next_slot, fns) {
           EmitResult::EmitError(message) => { return EmitResult::EmitError(message); }
           EmitResult::EmitOk(done) => {
-            if x.name == "i64" {
-              return EmitResult::EmitOk(emit3(done, 72, 99, 192));
-            } else {
-              return EmitResult::EmitOk(done);
-            }
+            return EmitResult::EmitOk(emit_float_cast(done, x.name, expr_type_code(x.args[0], env, fns)));
           }
         }
-      } else {
-      };
+      }
       if x.name == "tuple" && len(x.args) <= 6 {
         let sized = push_le32(buf_push(buf, 191), len(x.args));
         let initial = emit2(sized, 49, 246);
@@ -1435,17 +1563,21 @@ fn emit_expr(buf: { data: [mut i32], len: i32 }, expr: ExprNode, env: BackendEnv
       match function_env_lookup(fns, x.name) {
         FunctionSlotResult::FunctionSlotMissing => { emit_error("backend only supports direct calls to compiled functions") }
         FunctionSlotResult::FunctionSlotFound(target) => {
-          if target.arity != len(x.args) || len(x.args) > 6 {
-            emit_error("backend call arity mismatch or too many arguments")
+          if target.arity != len(x.args) {
+            emit_error("backend call arity mismatch")
           } else {
             match emit_push_args(buf, x.args, 0, env, next_slot, fns) {
               EmitResult::EmitError(message) => { EmitResult::EmitError(message) }
               EmitResult::EmitOk(args_done) => {
-                let prepared = emit_pop_args(args_done, len(x.args) - 1);
+                let on_stack = backend_uses_stack(len(x.args));
+                let prepared = if on_stack { args_done } else { emit_pop_args(args_done, len(x.args) - 1) };
                 let called = buf_push(prepared, 232);
                 let patch = buf_len(called);
                 let relative = target.position - (patch + 4);
-                EmitResult::EmitOk(push_le32(called, relative))
+                let code = push_le32(called, relative);
+                if on_stack {
+                  EmitResult::EmitOk(push_le32(emit3(code, 72, 129, 196), 8 * len(x.args)))
+                } else { EmitResult::EmitOk(code) }
               }
             }
           }
@@ -1631,6 +1763,8 @@ fn collect_rodata_expr(state: { rodata: { data: [mut i32], len: i32 }, buckets: 
   match expr {
     ExprNode::EInt(x) => { state }
     ExprNode::EI64(x) => { state }
+    ExprNode::EF64(x) => { state }
+    ExprNode::EF32(x) => { state }
     ExprNode::EBool(x) => { state }
     ExprNode::EString(x) => { add_rodata_string(state, x) }
     ExprNode::EVar(x) => { state }
@@ -1956,13 +2090,13 @@ fn emit_prologue(buf: { data: [mut i32], len: i32 }) -> { data: [mut i32], len: 
   push_le32(sub, 0)
 }
 
-fn emit_exit_main_body(buf: { data: [mut i32], len: i32 }, body: [mut StmtNode], fns: BackendEnv) -> StmtEmitResult {
+fn emit_exit_main_body(buf: { data: [mut i32], len: i32 }, body: [mut StmtNode], fns: BackendEnv, unit_result: bool) -> StmtEmitResult {
   let frame_pos = buf_len(buf) + 7;
   match emit_stmt_list(emit_prologue(buf), body, 0, BackendEnv::BEmpty, 1, fns) {
     StmtEmitResult::StmtEmitError(message) => { StmtEmitResult::StmtEmitError(message) }
     StmtEmitResult::StmtEmitOk(done) => {
-      if done.has_final {
-        let mut out = emit2(done.buf, 137, 199);
+      if done.has_final || unit_result {
+        let mut out = if unit_result { emit2(done.buf, 49, 255) } else { emit2(done.buf, 137, 199) };
         out = emit_mov_i32(out, 60);
         out = emit2(out, 15, 5);
         let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
@@ -2042,7 +2176,11 @@ fn emit_param_moves(buf: { data: [mut i32], len: i32 }, count: i32) -> { data: [
   let mut out = buf;
   let mut i = 0;
   while i < count {
-    out = emit_param_move(out, i, i + 1);
+    if backend_uses_stack(count) {
+      # [rbp + 8] is the return address. The last argument is at +16.
+      out = push_le32(emit3(out, 72, 139, 133), 16 + (count - i - 1) * 8);
+      out = emit_store_slot(out, i + 1);
+    } else { out = emit_param_move(out, i, i + 1); }
     i = i + 1;
   }
   out
@@ -2142,6 +2280,8 @@ fn expr_has_return(expr: ExprNode) -> bool {
   match expr {
     ExprNode::EInt(x) => { false }
     ExprNode::EI64(x) => { false }
+    ExprNode::EF64(x) => { false }
+    ExprNode::EF32(x) => { false }
     ExprNode::EBool(x) => { false }
     ExprNode::EString(x) => { false }
     ExprNode::EVar(x) => { false }
@@ -2232,6 +2372,8 @@ fn param_is_i32(param: ParamNode) -> bool {
       match p.typ {
         TypeNode::TI32 => { true }
         TypeNode::TI64 => { false }
+        TypeNode::TF64 => { false }
+        TypeNode::TF32 => { false }
         TypeNode::TBool => { false }
         TypeNode::TStr => { false }
         TypeNode::TUnit => { false }
@@ -2265,30 +2407,26 @@ fn memoizable_function(f: { name: str, params: [mut ParamNode], return_type: Typ
 fn emit_function(buf: { data: [mut i32], len: i32 }, node: FunctionNode, fns: BackendEnv) -> FunctionEmitResult {
   match node {
     FunctionNode::Function(f) => {
-      if len(f.params) > 6 {
-        function_emit_error("backend supports at most six function arguments")
-      } else {
-        match function_env_lookup(fns, f.name) {
-          FunctionSlotResult::FunctionSlotMissing => { function_emit_error("backend missing jump-table entry") }
-          FunctionSlotResult::FunctionSlotFound(target) => {
-            let start = buf_len(buf);
-            let frame_pos = buf_len(buf) + 7;
-            let framed = emit_param_moves(emit_prologue(buf), len(f.params));
-            let memoized = memoizable_function(f);
-            let prepared = if memoized { emit_memo_probe(framed, target.position) } else { framed };
-            match emit_stmt_list(prepared, f.body, 0, params_env(f.params), len(f.params) + 1, fns) {
-              StmtEmitResult::StmtEmitError(message) => { function_emit_error(message) }
-              StmtEmitResult::StmtEmitOk(done) => {
-                if done.has_final {
-                  let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
-                  let frame_done = buf_patch32(done.buf, frame_pos, frame_size);
-                  let memo_done = if memoized { emit_memo_epilogue(frame_done, target.position) } else { frame_done };
-                  let body_done = emit2(memo_done, 201, 195);
-                  let patch_pos = target.position + 1;
-                  function_emit_ok(buf_patch32(body_done, patch_pos, start - (patch_pos + 4)), fns)
-                } else {
-                  function_emit_error("backend function body has no final value")
-                }
+      match function_env_lookup(fns, f.name) {
+        FunctionSlotResult::FunctionSlotMissing => { function_emit_error("backend missing jump-table entry") }
+        FunctionSlotResult::FunctionSlotFound(target) => {
+          let start = buf_len(buf);
+          let frame_pos = buf_len(buf) + 7;
+          let framed = emit_param_moves(emit_prologue(buf), len(f.params));
+          let memoized = memoizable_function(f);
+          let prepared = if memoized { emit_memo_probe(framed, target.position) } else { framed };
+          match emit_stmt_list(prepared, f.body, 0, params_env(f.params), len(f.params) + 1, fns) {
+            StmtEmitResult::StmtEmitError(message) => { function_emit_error(message) }
+            StmtEmitResult::StmtEmitOk(done) => {
+              if done.has_final || backend_is_unit(f.return_type) {
+                let frame_size = (done.next_slot * 8 + 512 + 15) / 16 * 16;
+                let frame_done = buf_patch32(done.buf, frame_pos, frame_size);
+                let memo_done = if memoized { emit_memo_epilogue(frame_done, target.position) } else { frame_done };
+                let body_done = emit2(memo_done, 201, 195);
+                let patch_pos = target.position + 1;
+                function_emit_ok(buf_patch32(body_done, patch_pos, start - (patch_pos + 4)), fns)
+              } else {
+                function_emit_error("backend function body has no final value")
               }
             }
           }
@@ -2341,7 +2479,7 @@ fn compile_integer_main(module: ModuleNode) -> BackendResult {
                   let main_start = buf_len(compiled.buf);
                   let entry_relative = main_start - table_start;
                   let entry_patched = buf_patch32(compiled.buf, table_start - 4, entry_relative);
-                  match emit_exit_main_body(entry_patched, f.body, compiled.fns) {
+                  match emit_exit_main_body(entry_patched, f.body, compiled.fns, backend_is_unit(f.return_type)) {
                     StmtEmitResult::StmtEmitError(message) => { result = BackendResult::BackendError(message); }
                     StmtEmitResult::StmtEmitOk(done) => {
                       let text_filesz = buf_len(done.buf);

@@ -5,43 +5,13 @@ use std::process::ExitCode;
 
 use heme::artifact;
 use heme::codebase;
-use heme::compiler::{self, compile_wasm_with_target, load_module, typecheck, WasmTarget};
-use heme::component::{compile_component_with_target, generate_wit};
-use heme::llvm::{compile_llvm_ir, write_llvm_executable_with_objects};
-use heme::native::write_native_executable_with_manifest;
 
-fn usage() {
-    eprintln!("heme bootstrap compiler");
-    eprintln!("usage:");
-    eprintln!("  heme check <input.heme>");
-    eprintln!("  heme compile <input.heme> [-o output.wasm] [--target wasm32|wasm64]");
-    eprintln!("  heme component <input.heme> [-o output.component.wasm] [--target wasm32|wasm64]");
-    eprintln!("  heme wit <input.heme> [-o output.wit]");
-    eprintln!("  heme native <input.heme> [-o output]");
-    eprintln!("  heme llvm <input.heme> [-o output] [--link object-or-archive]...");
-    eprintln!("  heme llvm-ir <input.heme> [-o output.ll]");
-    eprintln!("  heme artifact observe <elf-path> [--range <range-id>] [--pretty]");
-    eprintln!("  heme ingest <input.heme> [--db .heme/codebase.db]");
-    eprintln!("  heme worktree create <name> [--parent main] [--db .heme/codebase.db]");
-    eprintln!("  heme worktree list [--db .heme/codebase.db]");
-    eprintln!("  heme merge <base> <ours> <theirs> -o <output> [--db .heme/codebase.db]");
-}
+mod driver;
+
+const USAGE: &str = include_str!("usage.txt");
 
 fn read_input(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))
-}
-
-fn parse_checked(path: &str) -> Result<compiler::ModuleAst, String> {
-    let module = load_module(std::path::Path::new(path)).map_err(|e| e.to_string())?;
-    typecheck(&module).map_err(|e| e.to_string())?;
-    Ok(module)
-}
-
-fn output_arg(args: &[String], default: PathBuf) -> PathBuf {
-    args.iter().position(|a| a == "-o")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from)
-        .unwrap_or(default)
 }
 
 fn flag_value(args: &[String], flag: &str, default: &str) -> String {
@@ -51,100 +21,99 @@ fn flag_value(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn wasm_target_arg(args: &[String]) -> Result<WasmTarget, (u8, String)> {
-    match flag_value(args, "--target", "wasm32").as_str() {
-        "wasm32" => Ok(WasmTarget::Wasm32),
-        "wasm64" => Ok(WasmTarget::Wasm64),
-        other => Err((1, format!("unknown wasm target \"{other}\" (expected wasm32 or wasm64)"))),
-    }
-}
-
-fn repeated_path_values(args: &[String], flag: &str) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    for (index, arg) in args.iter().enumerate() {
-        if arg != flag {
-            continue;
-        }
-        let Some(value) = args.get(index + 1) else {
-            return Err(format!("{flag} requires an object or archive path"));
-        };
-        if value.starts_with('-') {
-            return Err(format!("{flag} requires an object or archive path, got {value:?}"));
-        }
-        out.push(PathBuf::from(value));
-    }
-    Ok(out)
-}
-
-
 fn run() -> Result<u8, (u8, String)> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut raw: Vec<_> = env::args_os().skip(1).collect();
+    let mut program_args = vec![];
+    if raw.first().is_some_and(|arg| arg == "run")
+        && let Some(pos) = raw.iter().position(|a| a == "--")
+    {
+        program_args = raw.split_off(pos + 1);
+        raw.pop();
+    }
+    let args: Vec<String> = raw
+        .into_iter()
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| (2, "compiler argument must be UTF-8".to_owned()))
+        })
+        .collect::<Result<_, _>>()?;
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) || (args.len() == 2 && args[1] == "--help")
+    {
+        print!("{USAGE}");
+        return Ok(0);
+    }
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!(
+            "heme {} ({}-{})",
+            env!("CARGO_PKG_VERSION"),
+            env::consts::OS,
+            env::consts::ARCH
+        );
+        return Ok(0);
+    }
+    if args.first().is_some_and(|command| command == "std") {
+        return driver::standard::command(&args[1..]);
+    }
     if args.len() < 2 {
-        usage();
+        eprint!("{USAGE}");
         return Err((1, "missing command or input".into()));
     }
+    let (args, policy) = driver::policy::parse(args).map_err(|e| (2, e))?;
     let command = args[0].as_str();
     if command == "artifact" {
-        return run_artifact_command(&args);
+        return run_artifact_command(&args, &policy);
     }
-    if command == "worktree" || command == "merge" {
-        return run_codebase_command(&args).map(|()| 0).map_err(|e| (1, e));
+    if command == "merge" {
+        return driver::merge::run(&args[1..]);
+    }
+    if command == "worktree" {
+        return run_worktree_command(&args).map(|()| 0).map_err(|e| (1, e));
     }
     let input = args[1].as_str();
     match command {
+        "capabilities" if args.len() == 2 && input == "--json" => driver::policy::capabilities(),
+        "capabilities" => return Err((2, "expected heme capabilities --json".into())),
+        "pkg" => return driver::project::command(&args[1..]),
+        "gpu" => return driver::gpu::command(&args, policy),
+        "test" | "eval" => return driver::evaluate::command(&args, policy),
+        "new" => {
+            let flags = &args[2..];
+            let lib = flags.iter().any(|s| s == "--lib");
+            let json = flags.iter().any(|s| s == "--json");
+            if flags.len() != usize::from(lib) + usize::from(json)
+                || input.is_empty() || input.starts_with('-')
+            {
+                return Err((2, "expected heme new <directory> [--lib] [--json]".into()));
+            }
+            driver::project::create(std::path::Path::new(input), lib, json).map_err(|e| (1, e))?;
+        }
+        "build" | "run" => return driver::host_command(&args, &program_args, &policy),
         "check" => {
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            println!("ok: {} function(s)", module.functions.len());
+            let (mut symbols, mut json) = (false, false);
+            for flag in &args[2..] {
+                match flag.as_str() {
+                    "--symbols" if !symbols => symbols = true,
+                    "--json" if !json => json = true,
+                    _ => return Err((2, format!("unknown or duplicate check option {flag:?}"))),
+                }
+            }
+            let json = json || symbols;
+            let result = driver::evaluate::checked_input(input, &policy);
+            match result {
+                Ok(result) if json => println!("{}", result.to_json(symbols)),
+                Ok(result) => println!("ok: {} function(s)", result.module.functions.len()),
+                Err(error) if json => {
+                    println!(r#"{{"ok":false,"diagnostics":[{}]}}"#, error.to_json());
+                    return Ok(1);
+                }
+                Err(error) => return Err((1, error.to_string())),
+            }
         }
-        "compile" => {
-            let target = wasm_target_arg(&args)?;
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            let wasm = compile_wasm_with_target(&module, target).map_err(|e| (1, e.to_string()))?;
-            let out = output_arg(&args, PathBuf::from(input).with_extension("wasm"));
-            fs::write(&out, &wasm)
-                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
-            println!("wrote {} ({} bytes)", out.display(), wasm.len());
-        }
-        "component" => {
-            let target = wasm_target_arg(&args)?;
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            let component = compile_component_with_target(&module, target).map_err(|e| (1, e.to_string()))?;
-            let out = output_arg(&args, PathBuf::from(input).with_extension("component.wasm"));
-            fs::write(&out, &component)
-                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
-            println!("wrote {} ({} bytes)", out.display(), component.len());
-        }
-        "wit" => {
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            let wit = generate_wit(&module).map_err(|e| (1, e.to_string()))?;
-            let out = output_arg(&args, PathBuf::from(input).with_extension("wit"));
-            fs::write(&out, &wit)
-                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
-            println!("wrote {} ({} bytes)", out.display(), wit.len());
-        }
-        "native" => {
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            let out = output_arg(&args, PathBuf::from(input).with_extension(""));
-            write_native_executable_with_manifest(&module, &out, Some(input))
-                .map_err(|e| (1, e.to_string()))?;
-            let size = fs::metadata(&out).map_err(|e| (1, e.to_string()))?.len();
-            println!("wrote {} ({size} bytes)", out.display());
-        }
-        "llvm" => {
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            let out = output_arg(&args, PathBuf::from(input).with_extension(""));
-            let objects = repeated_path_values(&args, "--link").map_err(|e| (1, e))?;
-            write_llvm_executable_with_objects(&module, &out, &objects).map_err(|e| (1, e.to_string()))?;
-            let size = fs::metadata(&out).map_err(|e| (1, e.to_string()))?.len();
-            println!("wrote {} ({size} bytes)", out.display());
-        }
-        "llvm-ir" => {
-            let module = parse_checked(input).map_err(|e| (1, e))?;
-            let ir = compile_llvm_ir(&module).map_err(|e| (1, e.to_string()))?;
-            let out = output_arg(&args, PathBuf::from(input).with_extension("ll"));
-            fs::write(&out, &ir)
-                .map_err(|e| (1, format!("failed to write {}: {e}", out.display())))?;
-            println!("wrote {} ({} bytes)", out.display(), ir.len());
+        "compile" | "component" | "wit" | "native" | "llvm" | "llvm-ir" => {
+            return driver::emit::command(&args, &policy);
         }
         "ingest" => {
             let db = PathBuf::from(flag_value(&args, "--db", ".heme/codebase.db"));
@@ -155,20 +124,73 @@ fn run() -> Result<u8, (u8, String)> {
             for hash in hashes { println!("{hash}"); }
         }
         _ => {
-            usage();
+            eprint!("{USAGE}");
             return Err((1, format!("unknown command {command:?}")));
         }
     }
     Ok(0)
 }
 
-fn run_artifact_command(args: &[String]) -> Result<u8, (u8, String)> {
+fn run_artifact_command(
+    args: &[String],
+    policy: &heme::compiler::ownership::Policy,
+) -> Result<u8, (u8, String)> {
     let sub = args.get(1).map(String::as_str).unwrap_or("");
     if sub != "observe" {
-        return Err((
-            2,
-            format!("unsupported artifact subcommand {sub:?} (only \"observe\" is implemented)"),
-        ));
+        use std::path::Path;
+        let required: &[&str] = match sub {
+            "verify" => &["--source"],
+            "apply" => &["--source", "--base", "--range", "-o"],
+            "rollback" => &["--expect", "-o"],
+            _ => return Err((2, format!("unknown artifact subcommand {sub:?}"))),
+        };
+        let input = args
+            .get(2)
+            .filter(|v| !v.starts_with('-'))
+            .ok_or_else(|| (2, format!("artifact {sub} requires an input path")))?;
+        let mut options = std::collections::HashMap::new();
+        for pair in args[3..].chunks(2) {
+            let key = pair[0].as_str();
+            if !required.contains(&key) {
+                return Err((2, format!("unexpected artifact {sub} argument {key:?}")));
+            }
+            let value = pair
+                .get(1)
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .ok_or_else(|| (2, format!("missing value for {key}")))?;
+            if options.insert(key, value.as_str()).is_some() {
+                return Err((2, format!("duplicate {key}")));
+            }
+        }
+        for &key in required {
+            if !options.contains_key(key) {
+                return Err((2, format!("artifact {sub} requires {key}")));
+            }
+        }
+        let path = Path::new(input);
+        let load = |source: &Path| {
+            driver::project::checked(source, policy)
+                .map(|file| file.module)
+                .map_err(|diagnostic| diagnostic.to_string())
+        };
+        let digest = match sub {
+            "verify" => artifact::edit::verify_with_loader(path, Path::new(options["--source"]), load),
+            "apply" => artifact::edit::apply_with_loader(
+                path,
+                Path::new(options["--base"]),
+                Path::new(options["--source"]),
+                options["--range"],
+                Path::new(options["-o"]),
+                load,
+            ),
+            "rollback" => {
+                artifact::edit::rollback(path, options["--expect"], Path::new(options["-o"]))
+            }
+            _ => unreachable!(),
+        }
+        .map_err(|e| (1, e))?;
+        println!("{digest}");
+        return Ok(0);
     }
     let mut target_path: Option<PathBuf> = None;
     let mut range_filter: Option<String> = None;
@@ -215,43 +237,34 @@ fn run_artifact_command(args: &[String]) -> Result<u8, (u8, String)> {
     Ok(if obs.ok { 0 } else { 1 })
 }
 
-fn run_codebase_command(args: &[String]) -> Result<(), String> {
+fn run_worktree_command(args: &[String]) -> Result<(), String> {
     let db = PathBuf::from(flag_value(args, "--db", ".heme/codebase.db"));
     let conn = codebase::connect(&db).map_err(|e| e.to_string())?;
-    match args[0].as_str() {
-        "worktree" => {
-            if args.len() < 2 { return Err("worktree requires create|list".into()); }
-            match args[1].as_str() {
-                "create" => {
-                    let name = args.get(2).ok_or("worktree create requires a name")?;
-                    let parent = args.iter().position(|a| a == "--parent").and_then(|i| args.get(i + 1)).map(String::as_str);
-                    codebase::create_worktree(&conn, name, parent).map_err(|e| e.to_string())?;
-                    println!("created zero-copy worktree {name}");
-                }
-                "list" => {
-                    for (name, parent, created) in codebase::list_worktrees(&conn).map_err(|e| e.to_string())? {
-                        println!("{name}\tparent={}\tcreated={created:.0}", parent.unwrap_or_else(|| "-".into()));
-                    }
-                }
-                other => return Err(format!("unknown worktree action {other:?}")),
+    if args.len() < 2 {
+        return Err("worktree requires create|list".into());
+    }
+    match args[1].as_str() {
+        "create" => {
+            let name = args.get(2).ok_or("worktree create requires a name")?;
+            let parent = args
+                .iter()
+                .position(|a| a == "--parent")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str);
+            codebase::create_worktree(&conn, name, parent).map_err(|e| e.to_string())?;
+            println!("created zero-copy worktree {name}");
+        }
+        "list" => {
+            for (name, parent, created) in
+                codebase::list_worktrees(&conn).map_err(|e| e.to_string())?
+            {
+                println!(
+                    "{name}\tparent={}\tcreated={created:.0}",
+                    parent.unwrap_or_else(|| "-".into())
+                );
             }
         }
-        "merge" => {
-            if args.len() < 4 { return Err("merge requires base ours theirs".into()); }
-            let base = read_input(&args[1])?;
-            let ours = read_input(&args[2])?;
-            let theirs = read_input(&args[3])?;
-            let (merged, conflicts) = codebase::merge_sources(&base, &ours, &theirs).map_err(|e| e.to_string())?;
-            codebase::record_merge(&conn, &base, &ours, &theirs, &merged, &conflicts).map_err(|e| e.to_string())?;
-            if !conflicts.is_empty() {
-                for conflict in conflicts { eprintln!("semantic conflict: {conflict}"); }
-                return Err("semantic merge failed".into());
-            }
-            let out = output_arg(args, PathBuf::from("merged.heme"));
-            fs::write(&out, merged).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
-            println!("wrote {}", out.display());
-        }
-        _ => unreachable!(),
+        other => return Err(format!("unknown worktree action {other:?}")),
     }
     Ok(())
 }
@@ -260,7 +273,25 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err((code, e)) => {
-            eprintln!("heme: error: {e}");
+            let mut args = env::args_os().skip(1);
+            let command = args.next();
+            let command = command.as_deref().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(command, "new" | "std" | "check" | "eval" | "test" | "gpu" | "pkg" | "capabilities")
+                && args.any(|s| s == "--json" || (command == "check" && s == "--symbols"))
+            {
+                let (phase, kind, help) = match (code, command) {
+                    (2, _) => ("usage", "H0000", format!("Run heme {command} --help for usage.")),
+                    (_, "std") => ("load", "H0003", "Run heme std to list available modules.".into()),
+                    (_, "new") => ("package", "H0300", "Choose a new project directory with a valid package name.".into()),
+                    _ => ("package", "H0300", "Inspect the manifest and dependency changes before refreshing the lock.".into()),
+                };
+                println!("{}", serde_json::json!({"ok":false,"diagnostics":[{
+                    "severity":"error","phase":phase,"code":kind,"message":e,
+                    "help":help
+                }]}));
+            } else {
+                eprintln!("heme: error: {e}");
+            }
             ExitCode::from(code)
         }
     }

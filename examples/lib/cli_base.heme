@@ -1,0 +1,41 @@
+import "../../lib/integer";
+import "../../lib/io";
+
+# Shared helpers for the small CLI application examples.
+# They intentionally use only the currently implemented primitive syscall surface.
+
+fn cli_int_to_string(n: i32) -> str { num_integer(i64(n)) }
+fn cli_count_to_string(n: i64) -> str { num_integer(n) }
+
+fn cli_write_all(fd: i32, data: str) -> i32 with fs { io_write_all(fd, data) }
+
+fn cli_write_stdout(data: str) -> i32 with fs {
+  io_stdout(data)
+}
+
+fn cli_version(tool: str) -> i32 with fs {
+  cli_write_stdout(concat(tool, " 0.2 (Heme)\n"))
+}
+
+fn cli_write_stderr(data: str) -> i32 with fs {
+  io_stderr(data)
+}
+
+fn cli_report_error(prefix: str, path: str, errno: i32) -> unit with fs {
+  let message = concat(concat(concat(concat(prefix, ": "), path), ": errno "), concat(cli_int_to_string(errno), "\n"));
+  let _ = cli_write_stderr(message);
+}
+
+fn cli_open_input(path: str) -> i64 with fs {
+  if path == "-" {
+    0i64
+  } else {
+    sys_openat(0 - 100, path, 0, 0)
+  }
+}
+
+fn cli_close_input(fd: i32) -> unit with fs {
+  if fd != 0 {
+    let _ = sys_close(fd);
+  } else {}
+}

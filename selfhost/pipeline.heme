@@ -54,6 +54,8 @@ fn stamp_expr_origin(expr: ExprNode, origin_id: i32) -> ExprNode {
   match expr {
     ExprNode::EInt(x) => { ExprNode::EInt(x) }
     ExprNode::EI64(x) => { ExprNode::EI64(x) }
+    ExprNode::EF64(x) => { ExprNode::EF64(x) }
+    ExprNode::EF32(x) => { ExprNode::EF32(x) }
     ExprNode::EBool(x) => { ExprNode::EBool(x) }
     ExprNode::EString(x) => { ExprNode::EString(x) }
     ExprNode::EVar(x) => { ExprNode::EVar(x) }
@@ -163,6 +165,7 @@ fn stamp_module_functions_origin(module: ModuleNode, origin_id: i32) -> ModuleNo
         i = i + 1;
       }
       ModuleNode::Module({
+        exports: m.exports,
         consts: m.consts,
         enums: m.enums,
         functions: out,

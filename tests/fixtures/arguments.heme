@@ -1,0 +1,18 @@
+fn f64(v: i64) -> i64 { v + 1i64 }
+fn inc(xs: [mut i32]) -> i32 {
+  let mut a = xs;
+  a[0] = a[0] + 1;
+  a[0]
+}
+fn many(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32,
+        h: i32, i: i32, j: i32, k: i32, l: i32, m: i32, n: i32,
+        p: str, q: i64, r: f64) -> i32 {
+  if a != 1 || b != 2 || g != 7 || len(p) != 3 { return 1; }
+  if f64(q) != 4294967297i64 || r != 1.5 { return 2; }
+  h + i + j + k + l + m + n + c + d + e + f - 53
+}
+fn main() -> i32 {
+  let a = array(1, 0);
+  many(inc(a), inc(a), inc(a), inc(a), inc(a), inc(a), inc(a),
+       inc(a), inc(a), inc(a), inc(a), inc(a), inc(a), inc(a), "abc", 4294967296i64, 1.5)
+}

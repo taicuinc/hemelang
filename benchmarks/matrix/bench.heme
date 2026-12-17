@@ -1,0 +1,43 @@
+import "../../lib/matrix";
+import "../../lib/integer";
+
+fn dimension(text: str) -> i32 {
+  let mut n = 0;
+  for c in text {
+    if c < 48 || c > 57 || n > 4096 { return 0; }
+    n = n * 10 + c - 48;
+  }
+  if n <= 4096 { n } else { 0 }
+}
+
+fn input(rows: i32, cols: i32, seed: i32) -> Matrix32 {
+  let mut values = array(rows * cols, 0f32);
+  let mut x = seed;
+  for i in 0..len(values) {
+    x = x * 1664525 + 1013904223;
+    values[i] = f32(x >> 16) / 32767f32;
+  }
+  { rows: rows, cols: cols, data: values }
+}
+
+fn main() -> i32 with args, clock, console {
+  if arg_count() != 4 { return 2; }
+  let m = dimension(arg(1));
+  let k = dimension(arg(2));
+  let n = dimension(arg(3));
+  if m == 0 || k == 0 || n == 0 { return 2; }
+  let a = input(m, k, 29);
+  let b = input(k, n, 71);
+  let start = clock_monotonic_ns();
+  let product = matmul32(a, b);
+  let ns = clock_monotonic_ns() - start;
+  match product {
+    Matrix32Result::Err(e) => { 1 }
+    Matrix32Result::Ok(c) => {
+      let mut hash = 0i64;
+      for v in c.data { hash = hash * 31i64 + i64(f32_bits(v)); }
+      print(concat(concat(num_integer(ns), " "), concat(num_integer(hash), "\n")));
+      0
+    }
+  }
+}

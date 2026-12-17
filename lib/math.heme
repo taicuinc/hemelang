@@ -1,0 +1,245 @@
+# Small portable binary64 math library. The bit-level helpers handle
+# subnormals without requiring a platform C library.
+
+fn math_abs(x: f64) -> f64 { f64_from_bits(f64_bits(x) & 9223372036854775807i64) }
+fn math_inf() -> f64 { f64_from_bits(9218868437227405312i64) }
+
+fn math_trunc(x: f64) -> f64 {
+  let bits = f64_bits(x);
+  let e = (bits >>> 52i64) & 2047i64;
+  if e >= 1075i64 { return x; }
+  if e < 1023i64 { return f64_from_bits(bits & (1i64 << 63i64)); }
+  f64_from_bits(bits & (-1i64 << (1075i64 - e)))
+}
+
+fn math_floor(x: f64) -> f64 {
+  let t = math_trunc(x);
+  if x < t { t - 1.0 } else { t }
+}
+
+fn math_remainder(x: f64, y: f64) -> f64 {
+  let a = math_abs(x);
+  let b = math_abs(y);
+  if a >= math_inf() || b == 0.0 || x != x || y != y { return 0.0 / 0.0; }
+  if a < b { return x; }
+  if a < 9007199254740992.0 && b >= 1.0 && a == math_trunc(a) && b == math_trunc(b) {
+    let r = f64(i64(a) % i64(b));
+    return if x < 0.0 { -r } else { r };
+  }
+  # Exact binary long division also works when x / y overflows.
+  let mut scale = b;
+  while scale <= a * 0.5 && scale + scale <= a { scale += scale; }
+  let mut rest = a;
+  while scale >= b {
+    if rest >= scale { rest -= scale; }
+    scale *= 0.5;
+  }
+  if x < 0.0 { -rest } else { rest }
+}
+
+fn math_exp(x: f64) -> f64 { math_exp_parts(x, 0.0) }
+
+fn math_exp_parts(x: f64, tail: f64) -> f64 {
+  if x != x { return x; }
+  if x > 710.0 { return math_inf(); }
+  if x < -746.0 { return 0.0; }
+  let k = i64(x * 1.4426950408889634 + (if x < 0.0 { -0.5 } else { 0.5 }));
+  let r = (x - f64(k) * 0.6931471803691238) + (tail - f64(k) * 1.9082149292705877e-10);
+  let mut i = 16;
+  let mut y = 1.0;
+  while i > 0 { y = 1.0 + r * y / f64(i); i -= 1; }
+  if k < -1022i64 { return (y * f64_from_bits((k + 2045i64) << 52i64)) * 2.2250738585072014e-308; }
+  if k > 1023i64 { return (y * 2.0) * f64_from_bits(2046i64 << 52i64); }
+  y * f64_from_bits((k + 1023i64) << 52i64)
+}
+
+fn math_log(x: f64) -> f64 {
+  if x < 0.0 { return 0.0 / 0.0; }
+  if x == 0.0 { return -math_inf(); }
+  if x != x || x == math_inf() { return x; }
+  let sub = x < 2.2250738585072014e-308;
+  let bits = f64_bits(if sub { x * 18014398509481984.0 } else { x });
+  let mut exp = i32(bits >> 52i64) - (if sub { 1077 } else { 1023 });
+  let mut m = f64_from_bits((bits & 4503599627370495i64) | (1023i64 << 52i64));
+  if m > 1.4142135623730951 { m *= 0.5; exp += 1; }
+  let t = (m - 1.0) / (m + 1.0);
+  let sq = t * t;
+  let mut i = 23;
+  let mut series = 0.0;
+  while i > 0 { series = 1.0 / f64(i) + sq * series; i -= 2; }
+  f64(exp) * 0.6931471803691238 + (2.0 * t * series + f64(exp) * 1.9082149292705877e-10)
+}
+
+# Residual of a rounded product. Each high part has 26 significant bits,
+# so their product is exact without a fused multiply-add instruction.
+fn math_product_error(a: f64, b: f64, rounded: f64) -> f64 {
+  let ah = f64_from_bits(f64_bits(a) & -134217728i64);
+  let bh = f64_from_bits(f64_bits(b) & -134217728i64);
+  let al = a - ah;
+  let bl = b - bh;
+  ((ah * bh - rounded + ah * bl) + al * bh) + al * bl
+}
+
+# In pow, rounding log(x) to a single double before multiplying by y
+# loses significant bits near overflow and when x is near one. Retain
+# the low part until the exponential's range reduction is complete.
+fn math_log_parts(x: f64) -> { hi: f64, lo: f64 } {
+  let sub = x < 2.2250738585072014e-308;
+  let bits = f64_bits(if sub { x * 18014398509481984.0 } else { x });
+  let mut exp = i32(bits >> 52i64) - (if sub { 1077 } else { 1023 });
+  let mut m = f64_from_bits((bits & 4503599627370495i64) | (1023i64 << 52i64));
+  if m > 1.4142135623730951 { m *= 0.5; exp += 1; }
+  let delta = m - 1.0;
+  let denom = m + 1.0;
+  let t = delta / denom;
+  let prod = t * denom;
+  let tl = (delta - prod - math_product_error(t, denom, prod) - t * (delta - (denom - 2.0))) / denom;
+  let sq = t * t;
+  let sql = math_product_error(t, t, sq) + 2.0 * t * tl;
+  let mut h = 0.0;
+  let mut l = 0.0;
+  let mut i = 29;
+  while i > 0 {
+    let d = f64(i);
+    let c = 1.0 / d;
+    let cl = (1.0 - c * d - math_product_error(c, d, c * d)) / d;
+    let p = h * sq;
+    let pl = math_product_error(h, sq, p) + (l * sq + h * sql);
+    let s = c + p;
+    let sl = ((c - s) + p) + (pl + cl);
+    h = s + sl;
+    l = (s - h) + sl;
+    i -= 2;
+  }
+  let mid = t * h;
+  let tail = 2.0 * (math_product_error(t, h, mid) + t * l + tl * h);
+  let e = f64(exp) * 0.6931471803691238;
+  let a = e + 2.0 * mid;
+  let b = ((e - a) + 2.0 * mid) + (f64(exp) * 1.9082149292705877e-10 + tail);
+  let high = a + b;
+  { hi: high, lo: (a - high) + b }
+}
+
+fn math_pow(x: f64, y: f64) -> f64 {
+  if y == 0.0 || x == 1.0 { return 1.0; }
+  if x != x || y != y { return x + y; }
+  if math_abs(y) == math_inf() {
+    if math_abs(x) == 1.0 { return 1.0; }
+    return if (math_abs(x) > 1.0) == (y > 0.0) { math_inf() } else { 0.0 };
+  }
+  if x == 0.0 || math_abs(x) == math_inf() {
+    let result = if (x == 0.0) == (y > 0.0) { 0.0 } else { math_inf() };
+    let odd = math_abs(y) < 9007199254740992.0 && y == math_trunc(y) && (i64(y) & 1i64) != 0i64;
+    return if f64_bits(x) < 0i64 && odd { -result } else { result };
+  }
+  if y == 0.5 { return f64_sqrt(x); }
+  if y == 1.0 { return x; }
+  if y == 2.0 { return x * x; }
+  if y == -1.0 { return 1.0 / x; }
+  let integer = y == math_trunc(y);
+  if x < 0.0 && !integer { return 0.0 / 0.0; }
+  let base = math_abs(x);
+  let negative = x < 0.0 && math_abs(y) < 9007199254740992.0 && (i64(y) & 1i64) != 0i64;
+  if base == 1.0 { return if negative { -1.0 } else { 1.0 }; }
+  if integer && math_abs(y) <= 53.0 && base == math_trunc(base) {
+    let mut n = i32(math_abs(y));
+    let mut power = x;
+    let mut value = 1.0;
+    while n != 0 {
+      if (n & 1) != 0 { value *= power; }
+      power *= power;
+      n = n >> 1;
+    }
+    if math_abs(value) <= 9007199254740992.0 { return if y < 0.0 { 1.0 / value } else { value }; }
+  }
+  let log = math_log_parts(base);
+  let high = y * log.hi;
+  if high > 710.0 { return if negative { -math_inf() } else { math_inf() }; }
+  if high < -746.0 { return if negative { -0.0 } else { 0.0 }; }
+  let low = math_product_error(y, log.hi, high) + y * log.lo;
+  let v = math_exp_parts(high, low);
+  if negative { -v } else { v }
+}
+
+fn math_atan2(y: f64, x: f64) -> f64 {
+  if x != x || y != y { return x + y; }
+  let a = math_abs(y);
+  let b = math_abs(x);
+  let mut r = if a == b { if a == 0.0 { 0.0 } else { 1.0 } }
+              else if a > b { b / a } else { a / b };
+  let near = r > 0.41421356237309503;
+  if near { r = (r - 1.0) / (r + 1.0); }
+  let mut series = 0.0;
+  let mut i = 45;
+  while i > 0 { series = 1.0 / f64(i) - r * r * series; i -= 2; }
+  let mut angle = r * series;
+  if near { angle += 0.7853981633974483; }
+  if a > b { angle = 1.5707963267948966 - angle; }
+  if f64_bits(x) < 0i64 { angle = 3.141592653589793 - angle; }
+  if f64_bits(y) < 0i64 { -angle } else { angle }
+}
+
+fn math_bit(a: [i64], i: i32) -> i32 { i32((a[i / 24] >> i64(i % 24)) & 1i64) }
+
+# Multiply the input significand by the first 1152 bits of 2/pi to
+# determine a quadrant even when the input is near the binary64 limit.
+fn math_quadrant(x: f64, octant: &mut [mut i32]) -> f64 {
+  if x <= 0.7853981633974483 { octant[0] = 0; return x; }
+  if x < 524288.0 {
+    let n = i32(x * 0.6366197723675814 + 0.5);
+    octant[0] = n & 3;
+    let r = x - f64(n) * 1.5707963267341256;
+    return (r - f64(n) * 6.077100506303966e-11) - f64(n) * 2.0222662487959506e-21;
+  }
+  let c = [9264392, 6271263, 15363067, 9065106, 473591, 15825725, 13102053, 7677882,
+           6285869, 4155038, 12013382, 2607881, 3571407, 7151469, 9132554, 15675153,
+           366607, 9961438, 3874808, 12450088, 8675211, 3798172, 3769171, 3772886,
+           6258241, 7349940, 8710556, 3062596, 8533493, 10960616, 1880361, 16653803,
+           13734428, 3074569, 14681673, 4345298, 2387514, 12935607, 11263675, 16666979,
+           4427841, 9804092, 12639074, 16069853, 2578385, 1387004, 7228996, 10680707];
+  let bits = f64_bits(x);
+  let pos = 1152 + 1075 - i32(bits >> 52i64);
+  let mut mantissa = (bits & 4503599627370495i64) | 4503599627370496i64;
+  let mut product = array(52, 0i64);
+  let mut i = 0;
+  while i < 3 {
+    let limb = mantissa & 16777215i64;
+    mantissa = mantissa >> 24i64;
+    let mut carry = 0i64;
+    let mut j = 0;
+    while j < len(c) {
+      let part = i64(c[j]) * limb + product[i+j] + carry;
+      product[i+j] = part & 16777215i64;
+      carry = part >> 24i64;
+      j += 1;
+    }
+    product[i+j] = carry;
+    i += 1;
+  }
+  let up = math_bit(product, pos - 1);
+  octant[0] = (math_bit(product, pos) + 2 * math_bit(product, pos + 1) + up) & 3;
+  let mut j = 128;
+  let mut f = 0.0;
+  while j > 0 {
+    f = (f + f64(math_bit(product, pos - j) - up)) * 0.5;
+    j -= 1;
+  }
+  f * 1.5707963267948966
+}
+
+fn math_trig(value: f64, cosine: bool) -> f64 {
+  if value != value { return value; }
+  if math_abs(value) >= math_inf() { return 0.0 / 0.0; }
+  let mut quadrant = array(1, 0);
+  let x = math_quadrant(math_abs(value), &mut quadrant);
+  let q = (quadrant[0] + (if cosine { 1 } else { 0 })) & 3;
+  let even = (q & 1) == 0;
+  let mut i = if even { 19 } else { 18 };
+  let mut result = 1.0;
+  while i >= 2 {
+    result = 1.0 - x * x * result / f64(i * (i - 1));
+    i -= 2;
+  }
+  if even { result *= x; }
+  if (q >= 2) != (!cosine && f64_bits(value) < 0i64) { -result } else { result }
+}

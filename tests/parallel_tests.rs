@@ -59,17 +59,68 @@ fn assert_all_backends(source: &str, expected_exit: i32, tag: &str) {
 
     let native_bin = temp_path(&format!("{tag}-native"));
     write_native_executable(&module, &native_bin).unwrap_or_else(|e| panic!("native {tag}: {e}"));
-    let native_code = run_status(&native_bin, &[]);
+    if cfg!(target_os = "linux") {
+        let native_code = run_status(&native_bin, &[]);
+        assert_eq!(native_code, expected_exit, "native exit mismatch for {tag}");
+    } else {
+        assert_eq!(&fs::read(&native_bin).unwrap()[..4], b"\x7fELF");
+    }
     let _ = fs::remove_file(&native_bin);
-    assert_eq!(native_code, expected_exit, "native exit mismatch for {tag}");
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let llvm_bin = temp_path(&format!("{tag}-llvm"));
         write_llvm_executable(&module, &llvm_bin).unwrap_or_else(|e| panic!("llvm {tag}: {e}"));
         let llvm_code = run_status(&llvm_bin, &[]);
         let _ = fs::remove_file(&llvm_bin);
         let _ = fs::remove_file(llvm_bin.with_extension("ll"));
         assert_eq!(llvm_code, expected_exit, "llvm exit mismatch for {tag}");
+    }
+}
+
+#[test]
+fn par_map_bounds_are_evaluated_before_shadowing_and_check_length() {
+    assert_all_backends(
+        r#"
+fn main() -> i32 {
+  let i = 17;
+  let a = par_map i in i..i+2 { i + 6 };
+  let b = par_map i in i..i-1 { i };
+  a[0] + a[1] + len(b)
+}"#,
+        47,
+        "shadowed-index",
+    );
+
+    let source = "fn main() -> i32 { let a = par_map i in -2..2147483647 { i }; len(a) }";
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    for llvm in [false, true] {
+        let bin = temp_path("par-overflow");
+        if llvm {
+            if heme::llvm::toolchain_command("clang")
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                continue;
+            }
+            write_llvm_executable(&module, &bin).unwrap();
+            fs::remove_file(bin.with_extension("ll")).unwrap();
+        } else if cfg!(target_os = "linux") {
+            write_native_executable(&module, &bin).unwrap();
+        } else {
+            continue;
+        }
+        let result = Command::new(&bin).status().unwrap().code();
+        assert!(
+            result.is_none() || result == Some(134),
+            "unrepresentable length: {result:?}"
+        );
+        fs::remove_file(bin).unwrap();
     }
 }
 
@@ -466,7 +517,11 @@ fn levenshtein_par_benchmark_fixture_matches_expected_sum() {
     let seq_module = load_module(&seq_path).unwrap();
     typecheck(&seq_module).unwrap();
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let par_bin = temp_path("lev-par-llvm");
         write_llvm_executable(&par_module, &par_bin).unwrap();
         let par_out = run_stdout(&par_bin, &["1", words_path.to_str().unwrap()]);
@@ -654,9 +709,25 @@ fn main() -> i32 {
 "#;
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let bin = temp_path("memo-seq-reg");
         write_llvm_executable(&module, &bin).unwrap();
+        // On Apple Silicon, translating a newly linked Intel executable
+        // can itself exceed 500 ms, even for an empty program. Warm just
+        // the translation. A fresh process gets a new, empty memo table.
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        if Command::new("/usr/bin/arch")
+            .args(["-arm64", "/usr/bin/true"])
+            .output()
+            .is_ok_and(|probe| probe.status.success())
+        {
+            let cold = Command::new(&bin).status().unwrap();
+            assert_eq!(cold.code(), Some(7), "incorrect result on first launch");
+        }
         let t0 = std::time::Instant::now();
         let status = Command::new(&bin).status().unwrap();
         let elapsed = t0.elapsed();
@@ -710,9 +781,14 @@ fn main() -> i32 {
 "#;
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
-    let ir = compile_llvm_ir(&module).unwrap();
+    let ir = heme::llvm::compile_llvm_ir_for_target(&module, heme::llvm::LlvmTarget::LinuxX86_64)
+        .unwrap();
     assert!(ir.contains("i64 8392704"));
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let bin = temp_path("par-deep-stack");
         write_llvm_executable(&module, &bin).unwrap();
         let code = run_status(&bin, &[]);
@@ -847,7 +923,11 @@ fn main() -> i32 {
     for escaping in ["rec_store", "tup_store", "enum_store", "borrow_store", "nested_store", "str_store"] {
         assert!(!ir.contains(&format!("@heme.scoped.{escaping}(")), "{escaping} must not be heap-scoped");
     }
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let bin = temp_path("par-scoped-escape-audit-llvm");
@@ -856,4 +936,28 @@ fn main() -> i32 {
     let _ = fs::remove_file(&bin);
     let _ = fs::remove_file(bin.with_extension("ll"));
     assert_eq!(code, 42, "llvm exit mismatch for par-scoped-escape-audit");
+}
+
+#[test]
+fn scoped_allocations_distinguish_read_only_views_from_writable_elements() {
+    let source = r#"
+fn length(words: [str]) -> i32 { len(concat(words[0], words[1])) }
+fn assign(buckets: [[mut str]], word: str) -> i32 {
+  let mut first = buckets[0];
+  first[0] = concat(word, "!");
+  0
+}
+fn main() -> i32 {
+  let words = ["ab", "cd"];
+  let buckets = [array(1, "")];
+  assign(buckets, words[0]);
+  if length(words) == 4 && buckets[0][0] == "ab!" { 42 } else { 1 }
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let ir = compile_llvm_ir(&module).unwrap();
+    assert!(ir.contains("@heme.scoped.length("));
+    assert!(!ir.contains("@heme.scoped.assign("));
+    assert_all_backends(source, 42, "readonly-slice-lifetime");
 }

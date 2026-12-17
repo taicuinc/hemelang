@@ -193,6 +193,8 @@ fn canonical_type_name(typ: TypeNode) -> str {
   match typ {
     TypeNode::TI32 => { "i32" }
     TypeNode::TI64 => { "i64" }
+    TypeNode::TF64 => { "f64" }
+    TypeNode::TF32 => { "f32" }
     TypeNode::TBool => { "bool" }
     TypeNode::TStr => { "str" }
     TypeNode::TUnit => { "unit" }
@@ -287,6 +289,8 @@ fn canonical_expr(expr: ExprNode) -> str {
   match expr {
     ExprNode::EInt(v) => { canon_node1("int", canon_i32_text(v)) }
     ExprNode::EI64(v) => { canon_node1("int64", canon_i64_text(v)) }
+    ExprNode::EF64(v) => { canon_node1("float64", canon_i64_text(v)) }
+    ExprNode::EF32(v) => { canon_node1("float32", canon_i32_text(v)) }
     ExprNode::EBool(v) => { canon_node1("bool", canon_bool_text(v)) }
     ExprNode::EString(v) => { canon_node1("string", json_quote(v)) }
     ExprNode::EVar(name) => { canon_node1("var", json_quote(name)) }
@@ -374,6 +378,34 @@ fn canonical_enum(decl: EnumNode) -> str {
   }
 }
 
+fn canon_exports(aliases: TypeAliases) -> str {
+  let mut current = aliases;
+  let mut count = 0;
+  while true {
+    match current {
+      TypeAliases::Empty => { break; }
+      TypeAliases::Bind(a) => { count += 1; current = a.previous; }
+    }
+  }
+  if count == 0 { return ""; }
+  let mut names = array(count, "");
+  let mut values = array(count, "");
+  current = aliases;
+  let mut i = 0;
+  while i < count {
+    match current {
+      TypeAliases::Empty => { break; }
+      TypeAliases::Bind(a) => {
+        names[i] = a.name;
+        values[i] = canon_list([json_quote(a.name), json_quote(canonical_type_name(a.typ))]);
+        i += 1;
+        current = a.previous;
+      }
+    }
+  }
+  concat(",\"types\":", canon_list(canon_sort_by_names(names, values)))
+}
+
 fn canonical_module(module: ModuleNode) -> str {
   match module {
     ModuleNode::Module(m) => {
@@ -389,7 +421,7 @@ fn canonical_module(module: ModuleNode) -> str {
         funcs[i] = canonical_function(m.functions[i]);
         i = i + 1;
       }
-      concat("{\"enums\":", concat(canon_list(enums), concat(",\"functions\":", concat(canon_list(funcs), "}"))))
+      concat("{\"enums\":", concat(canon_list(enums), concat(",\"functions\":", concat(canon_list(funcs), concat(canon_exports(m.exports), "}")))))
     }
   }
 }

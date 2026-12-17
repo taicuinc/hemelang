@@ -1,0 +1,104 @@
+# The self-hosted compiler uses a small runtime surface. Map its file,
+# allocation and exit operations to libSystem. Darwin open is variadic,
+# including on Apple Silicon, and its creation flags differ from Linux.
+fn llvm_darwin_runtime() -> str {
+  """declare i64 @read(i32, i8*, i64)
+declare i64 @write(i32, i8*, i64)
+declare i32 @open(i8*, i32, ...)
+declare i32 @close(i32)
+declare i64 @lseek(i32, i64, i32)
+declare i8* @calloc(i64, i64)
+declare void @_exit(i32) noreturn
+declare i8* @memcpy(i8*, i8*, i64)
+declare i32 @memcmp(i8*, i8*, i64)
+declare i64 @strlen(i8*)
+
+define i32 @main(i32 %argc, i8** %argv) {
+  %n = zext i32 %argc to i64
+  call void @heme_start(i64 %n, i8** %argv)
+  unreachable
+}
+
+define internal void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len) {
+  %copied = call i8* @memcpy(i8* %dst, i8* %src, i64 %len)
+  ret void
+}
+
+define internal i32 @heme_rt_memcmp(i8* %left, i8* %right, i64 %len) {
+  %cmp = call i32 @memcmp(i8* %left, i8* %right, i64 %len)
+  ret i32 %cmp
+}
+
+define internal i64 @heme_rt_strlen(i8* %text) {
+  %len = call i64 @strlen(i8* %text)
+  ret i64 %len
+}
+
+define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) alwaysinline {
+entry:
+  %fd = trunc i64 %a1 to i32
+  %ptr = inttoptr i64 %a2 to i8*
+  switch i64 %num, label %invalid [
+    i64 0, label %read_file
+    i64 1, label %write_file
+    i64 3, label %close_file
+    i64 8, label %seek_file
+    i64 9, label %grow
+    i64 231, label %exit
+    i64 257, label %open_file
+  ]
+read_file:
+  %r = call i64 @read(i32 %fd, i8* %ptr, i64 %a3)
+  ret i64 %r
+write_file:
+  %w = call i64 @write(i32 %fd, i8* %ptr, i64 %a3)
+  ret i64 %w
+close_file:
+  %c = call i32 @close(i32 %fd)
+  %rc = sext i32 %c to i64
+  ret i64 %rc
+seek_file:
+  %whence = trunc i64 %a3 to i32
+  %offset = call i64 @lseek(i32 %fd, i64 %a2, i32 %whence)
+  ret i64 %offset
+open_file:
+  %cwd = icmp eq i64 %a1, -100
+  %reading = icmp eq i64 %a3, 0
+  %creating = icmp eq i64 %a3, 577
+  %known = or i1 %reading, %creating
+  %supported = and i1 %cwd, %known
+  br i1 %supported, label %open_path, label %invalid
+open_path:
+  %flags = select i1 %creating, i32 1537, i32 0
+  %mode = trunc i64 %a4 to i32
+  %opened = call i32 (i8*, i32, ...) @open(i8* %ptr, i32 %flags, i32 %mode)
+  %handle = sext i32 %opened to i64
+  ret i64 %handle
+grow:
+  %block = call i8* @calloc(i64 1, i64 %a2)
+  %address = ptrtoint i8* %block to i64
+  ret i64 %address
+exit:
+  call void @_exit(i32 %fd)
+  unreachable
+invalid:
+  call void @_exit(i32 134)
+  unreachable
+}
+
+"""
+}
+
+fn llvm_darwin_parallelism() -> str {
+  """declare i64 @sysconf(i32)
+
+; _SC_NPROCESSORS_ONLN is 58 on both Darwin targets.
+define internal i32 @heme_rt_detect_cpus() {
+entry:
+  %online = call i64 @sysconf(i32 58)
+  %result = call i32 @heme_clamp_parallelism(i64 %online)
+  ret i32 %result
+}
+
+"""
+}

@@ -31,6 +31,7 @@ fn benchmark_fixtures_validate_and_match_expected_outputs() {
     // Small fast inputs for CI/test speed; full benchmark sizes live in scripts/bench_suite.py.
     let cases: &[(&str, Option<&str>, i32)] = &[
         ("exit42", None, 42),
+        ("affine", Some("100"), 86),       // range_sum(100) = 4950
         ("fib_static", None, 40),          // fib(30) = 832040; 832040 & 127 = 40
         ("fib_argv", Some("10"), 55),      // fib(10) = 55
         ("tak_argv", Some("18"), 3),       // tak(18, 10, 2) = 3
@@ -42,7 +43,10 @@ fn benchmark_fixtures_validate_and_match_expected_outputs() {
         ("str_concat_argv", Some("10"), 43),// verified against C ground truth
     ];
 
-    let has_clang = Command::new("clang").arg("--version").output().is_ok();
+    let has_clang = heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok();
 
     for &(name, arg, expected) in cases {
         let path = PathBuf::from("benchmarks").join(name).join("bench.heme");
@@ -61,9 +65,14 @@ fn benchmark_fixtures_validate_and_match_expected_outputs() {
         let native_bin = temp_path(&format!("{name}-native"));
         write_native_executable(&module, &native_bin).unwrap_or_else(|e| panic!("native {name}: {e}"));
         let args: Vec<&str> = arg.into_iter().collect();
-        let native_code = run_with_args(&native_bin, &args);
+        if cfg!(target_os = "macos") {
+            assert!(has_clang, "macOS execution tests require clang");
+            assert_eq!(&fs::read(&native_bin).unwrap()[..4], b"\x7fELF");
+        } else {
+            let native_code = run_with_args(&native_bin, &args);
+            assert_eq!(native_code, expected, "native exit mismatch for {name}");
+        }
         let _ = fs::remove_file(&native_bin);
-        assert_eq!(native_code, expected, "native exit mismatch for {name}");
 
         // Validate LLVM executable matches native when clang is installed
         if has_clang {

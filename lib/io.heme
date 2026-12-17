@@ -1,0 +1,30 @@
+# Read at most capacity bytes. EOF gives an empty string and errno zero.
+# An interrupted read is retried. Bytes may include embedded zeros.
+fn io_read_some(fd: i32, capacity: i32) -> { data: str, errno: i32 } with fs {
+  let mut chunk = sys_read(fd, capacity);
+  while chunk.errno == 4 { chunk = sys_read(fd, capacity); }
+  chunk
+}
+
+# Write all bytes, retrying interrupts and continuing from the first unsent
+# byte after a short write. Return zero for success or a positive errno.
+fn io_write_all(fd: i32, data: str) -> i32 with fs {
+  let mut offset = 0;
+  while offset < len(data) {
+    let written = if offset == 0 { sys_write(fd, data) }
+                  else { sys_write(fd, substring(data, offset, len(data) - offset)) };
+    if sys_is_err(written) {
+      if sys_errno(written) == 4 { continue; }
+      return sys_errno(written);
+    }
+    if written <= 0i64 || written > i64(len(data) - offset) { return 5; }
+    offset += i32(written);
+  }
+  0
+}
+
+# Write bytes to standard output. Return zero for success or a positive errno.
+fn io_stdout(data: str) -> i32 with fs { io_write_all(1, data) }
+
+# Write bytes to standard error. Return zero for success or a positive errno.
+fn io_stderr(data: str) -> i32 with fs { io_write_all(2, data) }

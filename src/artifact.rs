@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+pub mod edit;
+
 pub const OBSERVE_SCHEMA: &str = "heme-artifact-observe-v1";
 pub const EMBEDDED_META_SCHEMA: &str = "heme-artifact-meta-v1";
 pub const METADATA_SECTION_NAME: &str = ".heme.artifact";
@@ -79,6 +81,7 @@ pub struct EmbeddedArtifactMetadata {
     pub provenance: String,
     pub profile_hint: String,
     pub source_path: Option<String>,
+    pub module_digest: Option<String>,
     pub base_vaddr: u64,
     pub envelope: EmbeddedEnvelopeMeta,
     pub slotted: bool,
@@ -181,6 +184,7 @@ pub struct SourceBackendMetadata {
     pub backend: Option<String>,
     pub abi: Option<String>,
     pub source_path: Option<String>,
+    pub module_digest: Option<String>,
     pub function_count: Option<usize>,
 }
 
@@ -252,6 +256,9 @@ pub fn serialize_embedded_metadata(meta: &EmbeddedArtifactMetadata) -> Vec<u8> {
     s.push_str(&format!("\"abi\":{},", json_quote(&meta.abi)));
     s.push_str(&format!("\"provenance\":{},", json_quote(&meta.provenance)));
     s.push_str(&format!("\"profile_hint\":{},", json_quote(&meta.profile_hint)));
+    if let Some(digest) = &meta.module_digest {
+        s.push_str(&format!("\"module_digest\":{},", json_quote(digest)));
+    }
     match &meta.source_path {
         Some(p) => s.push_str(&format!("\"source_path\":{},", json_quote(p))),
         None => s.push_str("\"source_path\":null,"),
@@ -425,7 +432,7 @@ pub fn observe_elf_bytes_with_sidecar(
     let file_size = bytes.len() as u64;
     let mut diagnostics = Vec::new();
     let mut limitations = vec![
-        "observer-only slice: no instruction decoding, dual-decoder oracle cross-check, editing, or sealed receipts yet".to_string(),
+        "structural observation only, without instruction decoding or proof that source produced the executable".to_string(),
     ];
 
     let empty_meta = SourceBackendMetadata {
@@ -438,6 +445,7 @@ pub fn observe_elf_bytes_with_sidecar(
         backend: None,
         abi: None,
         source_path: None,
+        module_digest: None,
         function_count: None,
     };
 
@@ -902,6 +910,7 @@ pub fn observe_elf_bytes_with_sidecar(
                                                     metadata.backend = Some(m.backend.clone());
                                                     metadata.abi = Some(m.abi.clone());
                                                     metadata.source_path = m.source_path.clone();
+                                                    metadata.module_digest = m.module_digest.clone();
                                                     metadata.function_count = Some(m.functions.len());
                                                     parsed_embedded = Some(m);
                                                 }
@@ -959,6 +968,7 @@ pub fn observe_elf_bytes_with_sidecar(
                             metadata.backend = Some(m.backend.clone());
                             metadata.abi = Some(m.abi.clone());
                             metadata.source_path = m.source_path.clone();
+                            metadata.module_digest = m.module_digest.clone();
                             metadata.function_count = Some(m.functions.len());
                             parsed_embedded = Some(m);
                         }
@@ -1542,6 +1552,9 @@ impl<'a> JsonParser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid utf8 in number".to_string())?;
+        if s.len() > 1 && s.starts_with('0') {
+            return Err("leading zero in metadata integer".into());
+        }
         let n = s.parse::<u64>().map_err(|e| format!("invalid integer {s:?}: {e}"))?;
         Ok(JsonVal::Num(n))
     }
@@ -1585,6 +1598,8 @@ impl<'a> JsonParser<'a> {
                     }
                     _ => return Err(format!("unsupported escape \\x{esc:02x}")),
                 }
+            } else if b < 0x20 {
+                return Err("unescaped control byte in JSON string".into());
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
@@ -1652,7 +1667,9 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value()?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return Err("duplicate JSON field".into());
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -1706,18 +1723,21 @@ fn get_bool(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<bool, String> 
     }
 }
 
-fn parse_embedded_metadata(bytes: &[u8]) -> Result<EmbeddedArtifactMetadata, String> {
+fn parse_json_object(bytes: &[u8]) -> Result<BTreeMap<String, JsonVal>, String> {
     let mut parser = JsonParser::new(bytes);
     let val = parser.parse_value()?;
     parser.skip_ws();
     if parser.pos != bytes.len() {
         return Err(format!("trailing bytes after JSON at offset {}", parser.pos));
     }
-    let root = match val {
-        JsonVal::Obj(m) => m,
-        _ => return Err("root metadata value must be a JSON object".into()),
-    };
+    match val {
+        JsonVal::Obj(m) => Ok(m),
+        _ => Err("root metadata value must be a JSON object".into()),
+    }
+}
 
+fn parse_embedded_metadata(bytes: &[u8]) -> Result<EmbeddedArtifactMetadata, String> {
+    let root = parse_json_object(bytes)?;
     let env_map = match root.get("envelope") {
         Some(JsonVal::Obj(m)) => m,
         _ => return Err("missing or non-object field \"envelope\"".into()),
@@ -1778,6 +1798,7 @@ fn parse_embedded_metadata(bytes: &[u8]) -> Result<EmbeddedArtifactMetadata, Str
         provenance: get_str(&root, "provenance")?,
         profile_hint: get_str(&root, "profile_hint")?,
         source_path: get_opt_str(&root, "source_path")?,
+        module_digest: get_opt_str(&root, "module_digest")?,
         base_vaddr: get_u64(&root, "base_vaddr")?,
         envelope,
         slotted: get_bool(&root, "slotted")?,
@@ -2119,6 +2140,8 @@ impl ArtifactObservation {
         w.opt_str(&self.metadata.backend);
         w.key("abi", false);
         w.opt_str(&self.metadata.abi);
+        w.key("module_digest", false);
+        w.opt_str(&self.metadata.module_digest);
         w.key("source_path", false);
         w.opt_str(&self.metadata.source_path);
         w.key("function_count", false);

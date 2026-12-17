@@ -1,0 +1,108 @@
+import "regex";
+
+# One bit per byte lane. A zero byte in d means both inspected positions
+# agree. Subtraction can mark extra lanes through a borrow, so this is
+# only a rejection test. The ordinary matcher verifies every candidate.
+pub type HgrepProbe = { on: bool, fold: i64, left: i32, right: i32, arms: i32,
+                        a0: i64, a1: i64, b0: i64, b1: i64, c0: i64, c1: i64, d0: i64, d1: i64,
+                        e0: i64, e1: i64, f0: i64, f1: i64 };
+
+fn hgrep_ones() -> i64 { 72340172838076673i64 }  # 0x0101010101010101
+
+fn hgrep_zero_bytes(d: i64) -> i64 {
+  let ones = hgrep_ones();
+  let high = ones << 7i64;
+  (d - ones) & (d ^ high) & high
+}
+
+# Try offset 0 with 2 first, then 1 with 2 (a leading class) or 0 with 1.
+# Every branch must have literal bytes at the same two offsets. The bytes
+# themselves can differ. Larger sets keep the ordinary Shift-And matcher.
+fn hgrep_probe(program: [mut i32], fold: bool) -> HgrepProbe {
+  let mut pairs = array(6, 0);
+  let mut left = 0;
+  let mut right = 2;
+  let mut n = rx_arm_pairs(program, left, right, pairs);
+  if n == 0 {
+    left = 1;
+    n = rx_arm_pairs(program, left, right, pairs);
+  }
+  if n == 0 {
+    left = 0;
+    right = 1;
+    n = rx_arm_pairs(program, left, right, pairs);
+  }
+  let ones = hgrep_ones();
+  let mask = if fold { 32i64 * ones } else { 0i64 };
+  { on: n >= 2, fold: mask, left: left, right: right, arms: n,
+    a0: i64(pairs[0] & 255) * ones | mask, a1: i64(pairs[0] >> 8) * ones | mask,
+    b0: i64(pairs[1] & 255) * ones | mask, b1: i64(pairs[1] >> 8) * ones | mask,
+    c0: i64(pairs[2] & 255) * ones | mask, c1: i64(pairs[2] >> 8) * ones | mask,
+    d0: i64(pairs[3] & 255) * ones | mask, d1: i64(pairs[3] >> 8) * ones | mask,
+    e0: i64(pairs[4] & 255) * ones | mask, e1: i64(pairs[4] >> 8) * ones | mask,
+    f0: i64(pairs[5] & 255) * ones | mask, f1: i64(pairs[5] >> 8) * ones | mask }
+}
+
+# Every arm consumes both of the inspected bytes. Discard eight starts
+# only when none of the alternatives can match at any of these offsets.
+fn hgrep_probe_next(data: str, begin: i32, end: i32, probe: HgrepProbe) -> i32 with memory {
+  let base = sys_str_ptr(data, 0);
+  let mut p = begin;
+  let limit = end - 8 - probe.right;
+  while p <= limit {
+    let x = sys_ptr_read_i64(base, i64(p + probe.left)) | probe.fold;
+    let y = sys_ptr_read_i64(base, i64(p + probe.right)) | probe.fold;
+    let a = (x ^ probe.a0) | (y ^ probe.a1);
+    let b = (x ^ probe.b0) | (y ^ probe.b1);
+    let mut hit = hgrep_zero_bytes(a) | hgrep_zero_bytes(b);
+    if probe.arms >= 3 {
+      hit = hit | hgrep_zero_bytes((x ^ probe.c0) | (y ^ probe.c1));
+      if probe.arms >= 4 {
+        hit = hit | hgrep_zero_bytes((x ^ probe.d0) | (y ^ probe.d1));
+      }
+      if probe.arms >= 5 {
+        hit = hit | hgrep_zero_bytes((x ^ probe.e0) | (y ^ probe.e1));
+        if probe.arms == 6 {
+          hit = hit | hgrep_zero_bytes((x ^ probe.f0) | (y ^ probe.f1));
+        }
+      }
+    }
+    if hit != 0i64 { return p; }
+    p += 8;
+  }
+  p
+}
+
+# Search a folded literal or a mandatory prefix. OR with 32 admits some
+# extra punctuation, so all surviving offsets still use exact ASCII folding.
+fn hgrep_fold_next(data: str, key: str, begin: i32, end: i32) -> i32 with memory {
+  let n = len(key);
+  if n == 0 { return begin; }
+  let limit = end - n;
+  if begin > limit { return 0 - 1; }
+  let base = sys_str_ptr(data, 0);
+  let mask = 32i64 * hgrep_ones();
+  let a = i64(key[0] | 32) * hgrep_ones();
+  let b = i64(key[n - 1] | 32) * hgrep_ones();
+  let mut p = begin;
+  # The final lane's last byte must still lie inside the owned range.
+  while p <= limit - 7 {
+    let x = sys_ptr_read_i64(base, i64(p));
+    let y = sys_ptr_read_i64(base, i64(p + n - 1));
+    let mut d = ((x | mask) ^ a) | ((y | mask) ^ b);
+    # Repetitive input can pass the first and last byte test in every
+    # word. Check the two inner bytes before comparing whole strings.
+    if n >= 4 && hgrep_zero_bytes(d) != 0i64 {
+      let second = sys_ptr_read_i64(base, i64(p + 1));
+      let penultimate = sys_ptr_read_i64(base, i64(p + n - 2));
+      d = d | ((second | mask) ^ (i64(key[1] | 32) * hgrep_ones()));
+      d = d | ((penultimate | mask) ^ (i64(key[n - 2] | 32) * hgrep_ones()));
+    }
+    if hgrep_zero_bytes(d) != 0i64 {
+      let hit = rx_find_icase_range(data, key, p, p + n + 7);
+      if hit >= 0 { return hit; }
+    }
+    p += 8;
+  }
+  rx_find_icase_range(data, key, p, end)
+}

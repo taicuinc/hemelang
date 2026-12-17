@@ -1,0 +1,123 @@
+# Byte globs shared by filename filters and ignore rules. All bounds are
+# exclusive, so a rule in a file can be matched without copying either string.
+
+fn glob_fold(ch: i32) -> i32 {
+  if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn glob_eq(a: i32, b: i32, fold: bool) -> bool {
+  a == b || (fold && glob_fold(a) == glob_fold(b))
+}
+
+fn glob_in_range(lo: i32, hi: i32, ch: i32, fold: bool) -> bool {
+  if lo <= ch && ch <= hi { return true; } else {};
+  let lower = glob_fold(ch);
+  fold && lower >= 97 && lower <= 122 &&
+    ((lo <= lower && lower <= hi) || (lo <= lower - 32 && lower - 32 <= hi))
+}
+
+fn glob_class(pattern: str, pos: i32, end: i32, ch: i32, fold: bool) -> i32 {
+  let mut p = pos;
+  let negated = p < end && (pattern[p] == 33 || pattern[p] == 94);
+  if negated { p = p + 1; } else {};
+  let mut first = true;
+  let mut found = false;
+  while p < end {
+    if pattern[p] == 93 && !first {
+      if found != negated { return p + 1; } else { return 0; };
+    } else {};
+    first = false;
+    if pattern[p] == 92 && p + 1 < end { p = p + 1; } else {};
+    let lo = pattern[p];
+    p = p + 1;
+    if p + 1 < end && pattern[p] == 45 && pattern[p + 1] != 93 {
+      p = p + 1;
+      if pattern[p] == 92 && p + 1 < end { p = p + 1; } else {};
+      if glob_in_range(lo, pattern[p], ch, fold) { found = true; } else {};
+      p = p + 1;
+    } else {
+      if ch == lo { found = true; } else {};
+    };
+  }
+  # An unclosed '[' stands for itself.
+  if ch == 91 { pos } else { 0 }
+}
+
+fn glob_atom(pattern: str, p: i32, end: i32, ch: i32, fold: bool) -> i32 {
+  let pc = pattern[p];
+  if pc == 91 { return glob_class(pattern, p + 1, end, ch, fold); } else {};
+  if pc == 92 && p + 1 < end {
+    return if glob_eq(pattern[p + 1], ch, fold) { p + 2 } else { 0 };
+  } else {};
+  if pc == 63 || glob_eq(pc, ch, fold) { p + 1 } else { 0 }
+}
+
+# Only the latest '*' needs a retry position. Recursive expansion of every
+# possible split is exponential on patterns such as '*a*a*a*a*b'.
+fn glob_segment(pattern: str, start: i32, end: i32, text: str, from: i32, stop: i32, fold: bool) -> bool {
+  let mut p = start;
+  let mut t = from;
+  let mut star = 0 - 1;
+  let mut retry = from;
+  while t < stop {
+    if p < end && pattern[p] == 42 {
+      p = p + 1;
+      star = p;
+      retry = t;
+    } else {
+      let next = if p < end { glob_atom(pattern, p, end, text[t], fold) } else { 0 };
+      if next > 0 {
+        p = next;
+        t = t + 1;
+      } else {
+        if star < 0 { return false; } else {};
+        retry = retry + 1;
+        t = retry;
+        p = star;
+      };
+    };
+  }
+  while p < end && pattern[p] == 42 { p = p + 1; }
+  p == end
+}
+
+fn glob_match(pattern: str, text: str, fold: bool) -> bool {
+  glob_segment(pattern, 0, len(pattern), text, 0, len(text), fold)
+}
+
+fn glob_slash(text: str, pos: i32, end: i32) -> i32 {
+  let mut p = pos;
+  while p < end && text[p] != 47 { p = p + 1; }
+  p
+}
+
+# In slash patterns an ordinary wildcard consumes part of one component.
+# A standalone **/ can skip zero or more complete directory components.
+fn glob_path(pattern: str, start: i32, end: i32, text: str, from: i32, fold: bool) -> bool {
+  let mut p = start;
+  let mut t = from;
+  let mut star = 0 - 1;
+  let mut retry = from;
+  while t < len(text) {
+    let pend = glob_slash(pattern, p, end);
+    if pend == p + 2 && pattern[p] == 42 && pattern[p + 1] == 42 {
+      if pend == end { return true; } else {};
+      p = pend + 1;
+      star = p;
+      retry = t;
+    } else {
+      let tend = glob_slash(text, t, len(text));
+      if (pend == end) == (tend == len(text)) && glob_segment(pattern, p, pend, text, t, tend, fold) {
+        if tend == len(text) { return true; } else {};
+        p = pend + 1;
+        t = tend + 1;
+      } else {
+        if star < 0 { return false; } else {};
+        retry = glob_slash(text, retry, len(text)) + 1;
+        t = retry;
+        p = star;
+      };
+    };
+  }
+  false
+}

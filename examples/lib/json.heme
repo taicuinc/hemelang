@@ -1,0 +1,258 @@
+import "json_value";
+
+pub type JsonFormat = { indent: str, sort: bool, ascii: bool };
+
+# cursor[0] holds the next byte, cursor[1] the first error. All routines
+# take an exclusive limit so a stream can be parsed one value at a time.
+fn json_space(ch: i32) -> bool {
+  ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn json_skip(s: str, start: i32, end: i32) -> i32 {
+  let mut i = start;
+  while i < end && json_space(s[i]) { i += 1; }
+  i
+}
+
+fn json_number_end(s: str, start: i32, end: i32) -> i32 {
+  let mut i = start;
+  if i < end && s[i] == 45 { i += 1; }
+  if i >= end || !num_digit(s[i]) { return -1; }
+  if s[i] == 48 {
+    i += 1;
+    if i < end && num_digit(s[i]) { return -1; }
+  } else {
+    while i < end && num_digit(s[i]) { i += 1; }
+  }
+  if i < end && s[i] == 46 {
+    i += 1;
+    let point = i;
+    while i < end && num_digit(s[i]) { i += 1; }
+    if point == i { return -1; }
+  }
+  if i < end && (s[i] == 101 || s[i] == 69) {
+    i += 1;
+    if i < end && (s[i] == 43 || s[i] == 45) { i += 1; }
+    let first = i;
+    while i < end && num_digit(s[i]) { i += 1; }
+    if first == i { return -1; }
+  }
+  i
+}
+
+fn json_keyword(s: str, start: i32, end: i32, word: str) -> bool {
+  if end - start < len(word) { return false; }
+  let mut k = 0;
+  while k < len(word) && s[start + k] == word[k] { k += 1; }
+  k == len(word)
+}
+
+fn json_error(cursor: [mut i32], code: i32) -> Json {
+  let mut c = cursor;
+  if c[1] == 0 { c[1] = code; }
+  Json::Null
+}
+
+fn json_parse(s: str, cursor: [mut i32], end: i32, depth: i32) -> Json {
+  let mut c = cursor;
+  let i = json_skip(s, c[0], end);
+  c[0] = i;
+  if i == end { return json_error(c, 2); }
+  let ch = s[i];
+  if ch == 34 { return Json::Text(json_read_string(s, c, end)); }
+  if ch == 123 || ch == 91 {
+    if depth >= 256 { return json_error(c, 3); }
+    let object = ch == 123;
+    let close = if object { 125 } else { 93 };
+    c[0] = json_skip(s, i + 1, end);
+    if c[0] < end && s[c[0]] == close {
+      c[0] = c[0] + 1;
+      if object { return Json::Object({ keys: array(0, ""), values: json_empty() }); }
+      return Json::List(json_empty());
+    }
+    if object {
+      let mut dict = json_map(4);
+      while c[0] < end {
+        if s[c[0]] != 34 { return json_error(c, 4); }
+        let key = json_read_string(s, c, end);
+        if c[1] != 0 { return Json::Null; }
+        c[0] = json_skip(s, c[0], end);
+        if c[0] >= end || s[c[0]] != 58 { return json_error(c, 5); }
+        c[0] = c[0] + 1;
+        let value = json_parse(s, c, end, depth + 1);
+        if c[1] != 0 { return Json::Null; }
+        dict = json_put(dict, key, value);
+        let next = json_skip(s, c[0], end);
+        c[0] = next;
+        if next == end { break; }
+        if s[next] == 125 { c[0] = next + 1; return json_object(dict); }
+        if s[next] != 44 { return json_error(c, 6); }
+        c[0] = json_skip(s, next + 1, end);
+      }
+    } else {
+      let mut list = json_list(4);
+      while c[0] < end {
+        let value = json_parse(s, c, end, depth + 1);
+        if c[1] != 0 { return Json::Null; }
+        list = json_push(list, value);
+        let next = json_skip(s, c[0], end);
+        c[0] = next;
+        if next == end { break; }
+        if s[next] == 93 { c[0] = next + 1; return Json::List(json_finish(list)); }
+        if s[next] != 44 { return json_error(c, 6); }
+        c[0] = next + 1;
+      }
+    }
+    return json_error(c, 2);
+  }
+  if ch == 110 && json_keyword(s, i, end, "null") { c[0] = i + 4; return Json::Null; }
+  if ch == 116 && json_keyword(s, i, end, "true") { c[0] = i + 4; return Json::True; }
+  if ch == 102 && json_keyword(s, i, end, "false") { c[0] = i + 5; return Json::False; }
+  let next = json_number_end(s, i, end);
+  if next < 0 { return json_error(c, 7); }
+  c[0] = next;
+  Json::Number({ n: num_read(s, i, next), source: substring(s, i, next - i) })
+}
+
+fn json_document(s: str, cursor: [mut i32], end: i32) -> Json {
+  let mut c = cursor;
+  let value = json_parse(s, c, end, 0);
+  if c[1] != 0 { return Json::Null; }
+  c[0] = json_skip(s, c[0], end);
+  if c[0] != end { return json_error(c, 8); }
+  value
+}
+
+fn json_message(code: i32) -> str {
+  if code == 1 { return "invalid string or Unicode escape"; }
+  if code == 2 { return "incomplete JSON value"; }
+  if code == 3 { return "nesting limit exceeded"; }
+  if code == 4 { return "expected an object key"; }
+  if code == 5 { return "expected a colon after the key"; }
+  if code == 6 { return "expected a comma or closing delimiter"; }
+  if code == 7 { return "invalid literal"; }
+  "trailing data after JSON value"
+}
+
+# Stable bottom-up merge over indices. Object key comparisons and the
+# sort/group filters share this routine. Equal keys preserve input order.
+fn json_order(keys: [str], values: [Json]) -> [i32] {
+  let n = if len(keys) > 0 { len(keys) } else { len(values) };
+  let mut order = array(n, 0);
+  let mut tmp = array(n, 0);
+  let mut i = 0;
+  while i < n { order[i] = i; i += 1; }
+  let mut gap = 1;
+  while gap < n {
+    let mut start = 0;
+    while start < n {
+      let mid = if start + gap < n { start + gap } else { n };
+      let stop = if mid + gap < n { mid + gap } else { n };
+      let mut a = start;
+      let mut b = mid;
+      let mut k = start;
+      while k < stop {
+        let mut left = b == stop;
+        if a < mid && b < stop {
+          let x = order[a];
+          let y = order[b];
+          left = if len(keys) == 0 { json_compare(values[x], values[y]) <= 0 }
+                 else { cli_compare(keys[x], keys[y]) <= 0 };
+        }
+        if left { tmp[k] = order[a]; a += 1; }
+        else { tmp[k] = order[b]; b += 1; }
+        k += 1;
+      }
+      start = stop;
+    }
+    let swap = order;
+    order = tmp;
+    tmp = swap;
+    gap *= 2;
+  }
+  order
+}
+
+fn json_compare(a: Json, b: Json) -> i32 {
+  let kind = json_kind(a);
+  let other = json_kind(b);
+  if kind != other { return kind - other; }
+  if kind < 3 { return 0; }
+  if kind == 3 {
+    let x = json_as_num(a);
+    let y = json_as_num(b);
+    if x < y { return -1; }
+    if x > y { return 1; }
+    let p = json_text(a);
+    let q = json_text(b);
+    if p != "" && q != "" && p != q {
+      return json_decimal_compare(json_decimal(p), json_decimal(q));
+    }
+    return 0;
+  }
+  if kind == 4 { return cli_compare(json_text(a), json_text(b)); }
+  let xs = json_items(a);
+  let ys = json_items(b);
+  let mut i = 0;
+  if kind == 6 {
+    let x = json_keys(a);
+    let y = json_keys(b);
+    let u = json_order(x, json_empty());
+    let v = json_order(y, json_empty());
+    while i < len(x) && i < len(y) {
+      let diff = cli_compare(x[u[i]], y[v[i]]);
+      if diff != 0 { return diff; }
+      i += 1;
+    }
+    if len(x) != len(y) { return len(x) - len(y); }
+    i = 0;
+    while i < len(x) {
+      let diff = json_compare(xs[u[i]], ys[v[i]]);
+      if diff != 0 { return diff; }
+      i += 1;
+    }
+    return 0;
+  }
+  while i < len(xs) && i < len(ys) {
+    let diff = json_compare(xs[i], ys[i]);
+    if diff != 0 { return diff; }
+    i += 1;
+  }
+  len(xs) - len(ys)
+}
+
+fn json_compact() -> JsonFormat { { indent: "", sort: false, ascii: false } }
+
+fn json_render(v: Json, format: JsonFormat, depth: i32) -> str {
+  let k = json_kind(v);
+  if k == 0 { return "null"; }
+  if k == 1 { return "false"; }
+  if k == 2 { return "true"; }
+  if k == 3 { return json_num_text(json_as_num(v), json_text(v)); }
+  if k == 4 { return json_quote_mode(json_text(v), format.ascii); }
+  let object = k == 6;
+  let items = json_items(v);
+  if len(items) == 0 { return if object { "{}" } else { "[]" }; }
+  let keys = json_keys(v);
+  let unused: [i32] = array(0, 0);
+  let order = if object && format.sort { json_order(keys, json_empty()) } else { unused };
+  let pretty = format.indent != "";
+  let line = if pretty { concat("\n", text_repeat(format.indent, depth + 1)) } else { "" };
+  let out = text_builder();
+  text_add(out, if object { "{" } else { "[" });
+  let mut i = 0;
+  while i < len(items) {
+    let j = if len(order) == 0 { i } else { order[i] };
+    if i > 0 { text_add(out, ","); }
+    text_add(out, line);
+    if object {
+      text_add(out, json_quote_mode(keys[j], format.ascii));
+      text_add(out, if pretty { ": " } else { ":" });
+    }
+    text_add(out, json_render(items[j], format, depth + 1));
+    i += 1;
+  }
+  if pretty { text_add(out, concat("\n", text_repeat(format.indent, depth))); }
+  text_add(out, if object { "}" } else { "]" });
+  text_finish(out)
+}

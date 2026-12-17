@@ -1,0 +1,184 @@
+import "../../lib/text";
+
+# Length of one well-formed UTF-8 scalar, or zero for invalid input.
+fn json_utf8_width(text: str, index: i32) -> i32 {
+  let first = text[index];
+  if first < 128 { return 1; }
+  if first < 194 || first > 244 { return 0; }
+  let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 };
+  if len(text) - index < width { return 0; }
+  let second = text[index + 1];
+  if (first == 224 && second < 160) || (first == 237 && second >= 160) ||
+     (first == 240 && second < 144) || (first == 244 && second >= 144) { return 0; }
+  let mut i = 1;
+  while i < width {
+    if (text[index + i] & 192) != 128 { return 0; }
+    i += 1;
+  }
+  width
+}
+
+fn json_escape_byte(ch: i32) -> str {
+  if ch == 34 { return "\\\""; }
+  if ch == 92 { return "\\\\"; }
+  if ch == 10 { return "\\n"; }
+  if ch == 13 { return "\\r"; }
+  if ch == 9 { return "\\t"; }
+  if ch == 8 { return "\\b"; }
+  if ch == 12 { return "\\f"; }
+  let digits = "0123456789abcdef";
+  concat("\\u00", concat(byte_string(digits[ch / 16]), byte_string(digits[ch % 16])))
+}
+
+fn json_codepoint(text: str, index: i32, width: i32) -> i32 {
+  if width == 1 { return text[index]; }
+  if width == 0 { return 65533; }
+  let mut n = text[index] & (127 >>> width);
+  let mut i = 1;
+  while i < width {
+    n = (n << 6) | (text[index + i] & 63);
+    i += 1;
+  }
+  n
+}
+
+fn json_utf8(n: i32) -> str {
+  if n < 0 || n > 1114111 || (n >= 55296 && n <= 57343) { return "�"; }
+  if n < 128 { return byte_string(n); }
+  let a = 128 | (n & 63);
+  if n < 2048 { return bytepack([192 | (n >>> 6), a]); }
+  let b = 128 | ((n >>> 6) & 63);
+  if n < 65536 { return bytepack([224 | (n >>> 12), b, a]); }
+  bytepack([240 | (n >>> 18), 128 | ((n >>> 12) & 63), b, a])
+}
+
+fn json_hex_escape(code: i32) -> str {
+  let d = "0123456789abcdef";
+  bytepack([92, 117, d[(code >>> 12) & 15], d[(code >>> 8) & 15], d[(code >>> 4) & 15], d[code & 15]])
+}
+
+fn json_ascii_escape(code: i32) -> str {
+  if code < 65536 { return json_hex_escape(code); }
+  let n = code - 65536;
+  concat(json_hex_escape(55296 + (n >>> 10)), json_hex_escape(56320 + (n & 1023)))
+}
+
+# Keep UTF-8 intact. Invalid filesystem bytes become replacement characters
+# in JSON. NUL-delimited paths remain available for lossless byte output.
+fn json_quote_mode(text: str, ascii: bool) -> str {
+  let mut pos = 0;
+  while pos < len(text) {
+    let ch = text[pos];
+    if ch < 32 || ch == 34 || ch == 92 || ch >= 127 { break; }
+    pos += 1;
+  }
+  if pos == len(text) { return concat("\"", concat(text, "\"")); }
+  let out = text_builder();
+  text_add(out, "\"");
+  let mut start = 0;
+  while pos < len(text) {
+    let ch = text[pos];
+    let width = if ch < 128 { 1 } else { json_utf8_width(text, pos) };
+    if width == 0 || ch < 32 || ch == 34 || ch == 92 || ch == 127 || (ascii && ch >= 128) {
+      if pos > start { text_add(out, substring(text, start, pos - start)); }
+      if width == 0 { text_add(out, "\\ufffd"); }
+      else if ch >= 128 { text_add(out, json_ascii_escape(json_codepoint(text, pos, width))); }
+      else { text_add(out, json_escape_byte(ch)); }
+      pos += if width > 0 { width } else { 1 };
+      start = pos;
+    } else { pos += width; }
+  }
+  if pos > start { text_add(out, substring(text, start, pos - start)); }
+  text_add(out, "\"");
+  text_finish(out)
+}
+
+fn json_quote(text: str) -> str { json_quote_mode(text, false) }
+
+fn json_read_hex(text: str, index: i32, end: i32) -> i32 {
+  if end - index < 4 { return -1; }
+  let mut code = 0;
+  let mut i = index;
+  while i < index + 4 {
+    let ch = text_lower(text[i]);
+    if ch >= 48 && ch <= 57 { code = code * 16 + ch - 48; }
+    else if ch >= 97 && ch <= 102 { code = code * 16 + ch - 87; }
+    else { return -1; }
+    i += 1;
+  }
+  code
+}
+
+# Decode a quoted token. On success, state[0] is just after the closing
+# quote. Report the first malformed escape or truncated UTF-8 sequence.
+fn json_read_string(text: str, cursor: [mut i32], end: i32) -> str {
+  let mut state = cursor;
+  let start = state[0] + 1;
+  let mut i = start;
+  while i < end {
+    let ch = text[i];
+    if ch == 34 { state[0] = i + 1; return substring(text, start, i - start); }
+    if ch < 32 || ch == 92 || ch >= 128 { break; }
+    i += 1;
+  }
+  let output = text_builder();
+  let mut left = start;
+  while i < end {
+    let ch = text[i];
+    if ch < 32 { break; }
+    if ch == 34 || ch == 92 {
+      if i > left { text_add(output, substring(text, left, i - left)); }
+      if ch == 34 { state[0] = i + 1; return text_finish(output); }
+      if end - i < 2 { break; }
+      let esc = text[i + 1];
+      i += 2;
+      if esc == 117 {
+        let mut n = json_read_hex(text, i, end);
+        if n < 0 { break; }
+        i += 4;
+        if n >= 55296 && n <= 56319 {
+          if end - i < 6 || text[i] != 92 || text[i + 1] != 117 { break; }
+          let low = json_read_hex(text, i + 2, end);
+          if low < 56320 || low > 57343 { break; }
+          i += 6;
+          n = 65536 + ((n - 55296) << 10) + low - 56320;
+        }
+        text_add(output, json_utf8(n));
+      } else {
+        let k = str_find_byte("\"\\/bfnrt", esc, 0);
+        if k < 0 { i -= 1; break; }
+        let escapes = [34, 92, 47, 8, 12, 10, 13, 9];
+        text_add(output, byte_string(escapes[k]));
+      }
+      left = i;
+    } else if ch >= 128 {
+      let width = json_utf8_width(text, i);
+      if width == 0 || width > end - i { break; }
+      i += width;
+    } else { i += 1; }
+  }
+  state[0] = i;
+  state[1] = 1;
+  ""
+}
+
+fn json_char_count(s: str) -> i32 {
+  let mut n = 0;
+  let mut i = 0;
+  while i < len(s) {
+    if (s[i] & 192) != 128 { n += 1; }
+    i += 1;
+  }
+  n
+}
+
+fn json_char_offset(s: str, count: i32) -> i32 {
+  let mut i = 0;
+  let mut n = 0;
+  while i < len(s) && n < count {
+    i += 1;
+    while i < len(s) && (s[i] & 192) == 128 { i += 1; }
+    n += 1;
+  }
+  i
+}

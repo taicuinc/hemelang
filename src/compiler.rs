@@ -3,6 +3,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::fmt;
 
+// The browser compiler also includes this module from its own crate root.
+#[path = "compiler/affine.rs"]
+pub(crate) mod affine;
+#[path = "compiler/diagnostics.rs"]
+pub mod diagnostics;
+#[path = "compiler/ownership.rs"]
+pub mod ownership;
+#[path = "compiler/sources.rs"]
+pub mod sources;
+#[path = "compiler/tasks.rs"]
+pub(crate) mod tasks;
+
+pub const EFFECTS: &[&str] = &[
+    "args", "clock", "console", "env", "entropy", "ffi", "fs", "memory", "pipe", "process",
+];
+
 #[derive(Debug, Clone)]
 pub struct CompileError(pub String);
 
@@ -34,10 +50,17 @@ const KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match", "par_map", "foreign",
 ];
 const THREE_CHAR: &[&str] = &[">>>"];
-const TWO_CHAR: &[&str] = &["==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>", ".."];
+const TWO_CHAR: &[&str] = &[
+    "==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>", "..", "+=", "-=", "*=", "/=",
+    "%=", "&=", "|=", "^=",
+];
 const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.";
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
+    lex_prefix(source, false)
+}
+
+fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -63,6 +86,12 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             }
             continue;
         }
+        // Import declarations form a contiguous header, each consisting
+        // of the keyword, a string token and a semicolon. Cache probes use
+        // the same lexer and resolver without tokenizing a function body.
+        if imports_only && tokens.len() % 3 == 0 && !bytes[i..].starts_with(b"import") {
+            break;
+        }
         let start = i;
         let start_line = line;
         let start_col = col;
@@ -76,21 +105,59 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             tokens.push(Token { kind, value, pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
+        // Triple quotes delimit verbatim UTF-8. Keep indentation, newlines,
+        // CRLF and backslashes exactly as the author wrote them.
+        if bytes[i..].starts_with(b"\"\"\"") {
+            i += 3;
+            col += 3;
+            let content = i;
+            while !bytes[i..].starts_with(b"\"\"\"") {
+                if i == bytes.len() {
+                    return err(format!(
+                        "lex error at {start_line}:{start_col}: unterminated raw string literal"
+                    ));
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            let value = source[content..i].to_string();
+            i += 3;
+            col += 3;
+            tokens.push(Token {
+                kind: "string".to_string(),
+                value,
+                pos: start,
+                end: i,
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
         if c == '"' {
             i += 1;
             col += 1;
+            // Preserve the original UTF-8 bytes between escapes. Casting
+            // individual bytes to char re-encodes non-ASCII literals.
             let mut value = String::new();
+            let mut chunk = i;
             loop {
                 if i >= bytes.len() {
                     return err(format!("lex error at {start_line}:{start_col}: unterminated string literal"));
                 }
                 let ch = bytes[i] as char;
                 if ch == '"' {
+                    value.push_str(&source[chunk..i]);
                     i += 1;
                     col += 1;
                     break;
                 }
                 if ch == '\\' {
+                    value.push_str(&source[chunk..i]);
                     i += 1;
                     col += 1;
                     if i >= bytes.len() {
@@ -107,34 +174,94 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                     };
                     value.push(escaped);
                     i += 1;
+                    chunk = i;
                     col += 1;
                     continue;
                 }
                 if bytes[i] == b'\n' {
                     return err(format!("lex error at {line}:{col}: newline in string literal"));
                 }
-                value.push(ch);
                 i += 1;
                 col += 1;
             }
             tokens.push(Token { kind: "string".to_string(), value, pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
-        if c.is_ascii_digit() {
-            while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
+        // A hex literal denotes a bit pattern of the selected width. Keep
+        // the ordinary integer tokens so downstream hashing is radix agnostic.
+        if bytes[i..].starts_with(b"0x") {
+            i += 2;
+            let first = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_hexdigit) {
                 i += 1;
-                col += 1;
             }
-            let digits_end = i;
+            let digits = &source[first..i];
+            let wide = source[i..].starts_with("i64");
+            if wide { i += 3; }
+            if digits.is_empty() || bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                return err(format!("lex error at {start_line}:{start_col}: invalid hexadecimal literal"));
+            }
+            let value = if wide {
+                u64::from_str_radix(digits, 16).map(|x| (x as i64).to_string())
+            } else {
+                u32::from_str_radix(digits, 16).map(|x| (x as i32).to_string())
+            }.map_err(|_| CompileError(format!(
+                "lex error at {start_line}:{start_col}: hexadecimal literal exceeds {} bits",
+                if wide { 64 } else { 32 }
+            )))?;
+            col = start_col + i - start;
+            tokens.push(Token {
+                kind: if wide { "int64" } else { "int" }.to_string(),
+                value, pos: start, end: i, line: start_line, col: start_col,
+            });
+            continue;
+        }
+        if c.is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
             let mut kind = "int";
-            if source[i..].starts_with("i64") {
-                let after = i + 3;
-                if after == bytes.len() || !(bytes[after] as char).is_ascii_alphanumeric() && bytes[after] != b'_' {
-                    i = after;
-                    col += 3;
-                    kind = "int64";
+            // Do not absorb the second projection in e.g. tuple.0.1.
+            let projection = tokens.last().is_some_and(|t| t.kind == ".");
+            if !projection
+                && bytes.get(i) == Some(&b'.')
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            {
+                kind = "float64";
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
                 }
             }
+            if !projection && matches!(bytes.get(i), Some(b'e' | b'E')) {
+                kind = "float64";
+                i += 1;
+                if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                    i += 1;
+                }
+                if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    return err(format!(
+                        "lex error at {start_line}:{start_col}: missing exponent digits"
+                    ));
+                }
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            let digits_end = i;
+            for (suffix, suffix_kind) in [("i64", "int64"), ("f32", "float32"), ("f64", "float64")] {
+                if (kind == "int" || suffix_kind != "int64") && source[i..].starts_with(suffix) {
+                    let after = i + suffix.len();
+                    if after == bytes.len()
+                        || !bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_'
+                    {
+                        kind = suffix_kind;
+                        i = after;
+                        break;
+                    }
+                }
+            }
+            col = start_col + i - start;
             tokens.push(Token {
                 kind: kind.to_string(),
                 value: source[start..digits_end].to_string(),
@@ -151,8 +278,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             tokens.push(Token { kind: triple.to_string(), value: triple.to_string(), pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
-        if i + 2 <= bytes.len() {
-            let pair = &source[i..usize::min(i + 2, bytes.len())];
+        if let Some(pair) = source.get(i..i + 2) {
             if TWO_CHAR.contains(&pair) {
                 i += 2;
                 col += 2;
@@ -166,9 +292,19 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             tokens.push(Token { kind: c.to_string(), value: c.to_string(), pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
-        return err(format!("lex error at {start_line}:{start_col}: unexpected character {c:?}"));
+        let unexpected = source[i..].chars().next().unwrap();
+        return err(format!(
+            "lex error at {start_line}:{start_col}: unexpected character {unexpected:?}"
+        ));
     }
-    tokens.push(Token { kind: "eof".to_string(), value: String::new(), pos: source.len(), end: source.len(), line, col });
+    tokens.push(Token {
+        kind: "eof".to_string(),
+        value: String::new(),
+        pos: i,
+        end: i,
+        line,
+        col,
+    });
     Ok(tokens)
 }
 
@@ -176,6 +312,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
 pub enum Type {
     I32,
     I64,
+    F32,
+    F64,
     Bool,
     Str,
     Ptr,
@@ -202,6 +340,8 @@ impl Type {
         match text {
             "i32" => Ok(Type::I32),
             "i64" => Ok(Type::I64),
+            "f32" => Ok(Type::F32),
+            "f64" => Ok(Type::F64),
             "bool" => Ok(Type::Bool),
             "str" => Ok(Type::Str),
             "ptr" => Ok(Type::Ptr),
@@ -233,6 +373,8 @@ impl Type {
         match self {
             Type::I32 => "i32",
             Type::I64 => "i64",
+            Type::F32 => "f32",
+            Type::F64 => "f64",
             Type::Bool => "bool",
             Type::Str => "str",
             Type::Ptr => "ptr",
@@ -299,7 +441,7 @@ pub fn type_is_pointer(typ: &Type) -> bool {
 
 pub fn type_width_for(typ: &Type, ptr_bytes: u32) -> u32 {
     match peel_borrow(typ) {
-        Type::I64 => 8,
+        Type::I64 | Type::F64 => 8,
         t if type_is_pointer(t) => ptr_bytes,
         _ => 4,
     }
@@ -346,6 +488,9 @@ pub struct Param {
 pub enum Expr {
     IntLit(i32),
     I64Lit(i64),
+    /// IEEE 754 bits preserve signed zero and avoid host float equality.
+    F32Lit(u32),
+    F64Lit(u64),
     BoolLit(bool),
     StringLit(String),
     Var(String),
@@ -378,6 +523,69 @@ pub enum Stmt {
 }
 
 pub type Block = Vec<Stmt>;
+
+// Keep iteration semantics shared by the type checker, canonicalizer and all
+// targets. Dotted names cannot be written as identifiers. Each expansion has
+// a fresh lexical scope, including when the user nests loops with the same name.
+pub(crate) const FOR_INDEX: &str = ".for.index";
+pub(crate) const FOR_LIMIT: &str = ".for.limit";
+pub(crate) const FOR_ITEMS: &str = ".for.items";
+
+fn lower_for(name: String, first: Expr, end: Option<Expr>, body: Block) -> Stmt {
+    let index = || Expr::Var(FOR_INDEX.into());
+    let items = || Expr::Var(FOR_ITEMS.into());
+    let mut scope = Vec::with_capacity(4);
+    let (start, limit, value) = if let Some(end) = end {
+        (first, end, index())
+    } else {
+        scope.push(Stmt::Let {
+            name: FOR_ITEMS.into(),
+            typ: None,
+            expr: first,
+            mutable: false,
+        });
+        (
+            Expr::IntLit(0),
+            Expr::Call("len".into(), vec![items()]),
+            Expr::Index(Box::new(items()), Box::new(index())),
+        )
+    };
+    scope.push(Stmt::Let {
+        name: FOR_INDEX.into(),
+        typ: Some(Type::I32),
+        expr: start,
+        mutable: true,
+    });
+    scope.push(Stmt::Let {
+        name: FOR_LIMIT.into(),
+        typ: Some(Type::I32),
+        expr: limit,
+        mutable: false,
+    });
+    let mut iteration = Vec::with_capacity(body.len() + 2);
+    iteration.push(Stmt::Let {
+        name,
+        typ: None,
+        expr: value,
+        mutable: false,
+    });
+    // Advance before the user's body so even a nested continue makes progress.
+    // The exclusive i32 bound guarantees that this increment cannot overflow.
+    iteration.push(Stmt::Assign {
+        name: FOR_INDEX.into(),
+        expr: Expr::Binary("+".into(), Box::new(index()), Box::new(Expr::IntLit(1))),
+    });
+    iteration.extend(body);
+    scope.push(Stmt::While {
+        cond: Expr::Binary(
+            "<".into(),
+            Box::new(index()),
+            Box::new(Expr::Var(FOR_LIMIT.into())),
+        ),
+        body: iteration,
+    });
+    Stmt::ExprStmt(Expr::If(Box::new(Expr::BoolLit(true)), scope, vec![]))
+}
 
 #[derive(Clone, Debug)]
 pub struct Function {
@@ -422,22 +630,64 @@ pub struct MatchArm {
 }
 
 #[derive(Clone, Debug)]
+pub struct TypeAlias {
+    pub name: String,
+    pub typ: Type,
+    pub public: bool,
+    pub start: usize,
+    pub end: usize,
+    nodes: usize,
+    height: usize,
+}
+
+type AliasMap = HashMap<String, TypeAlias>;
+
+#[derive(Clone, Default)]
+struct TypeExports {
+    aliases: AliasMap,
+    enums: HashSet<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ModuleAst {
+    pub aliases: Vec<TypeAlias>,
     pub functions: Vec<Function>,
     pub enums: Vec<EnumDecl>,
     pub foreigns: Vec<ForeignFunction>,
     pub imports: Vec<String>,
 }
 
+pub const SYNTAX_DEPTH: usize = 128;
+pub const EXPRESSION_HEIGHT: usize = 256;
+
 pub struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     index: usize,
+    // Public aliases from imports and aliases declared earlier in this file.
+    aliases: AliasMap,
+    alias_size: Option<(usize, usize)>,
+    locations: Option<diagnostics::FileLocations>,
+    depth: usize,
+    height: usize,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Result<Self> {
-        Ok(Self { source, tokens: lex(source)?, index: 0 })
+        Self::new_prefix(source, false)
+    }
+
+    fn new_prefix(source: &'a str, imports_only: bool) -> Result<Self> {
+        Ok(Self {
+            source,
+            tokens: lex_prefix(source, imports_only)?,
+            index: 0,
+            aliases: HashMap::new(),
+            alias_size: None,
+            locations: None,
+            depth: 0,
+            height: 0,
+        })
     }
 
     fn peek(&self, offset: usize) -> &Token {
@@ -469,12 +719,72 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn parse_module(&mut self) -> Result<ModuleAst> {
+    fn parse_imports(&mut self) -> Result<Vec<String>> {
         let mut imports = Vec::new();
         while self.accept("import") {
             let path = self.take(Some("string"))?.value;
             self.take(Some(";"))?;
             imports.push(path);
+        }
+        Ok(imports)
+    }
+
+    pub fn parse_module(&mut self) -> Result<ModuleAst> {
+        let imports = self.parse_imports()?;
+        self.parse_declarations(imports, &HashSet::new())
+    }
+
+    fn parse_declarations(
+        &mut self,
+        imports: Vec<String>,
+        imported_enums: &HashSet<String>,
+    ) -> Result<ModuleAst> {
+        let mut aliases = Vec::new();
+        // Contextual keyword: identifiers named "type" inside existing
+        // programs remain valid. Aliases may refer to earlier aliases.
+        while self.at("ident") && matches!(self.peek(0).value.as_str(), "type" | "pub") {
+            let start = self.peek(0).pos;
+            let public = self.peek(0).value == "pub";
+            if public {
+                self.take(None)?;
+            }
+            if !self.at("ident") || self.peek(0).value != "type" {
+                return err(format!(
+                    "parse error at {}:{}: expected type after pub",
+                    self.peek(0).line,
+                    self.peek(0).col
+                ));
+            }
+            self.take(None)?;
+            let name = self.take(Some("ident"))?;
+            if self.aliases.contains_key(&name.value)
+                || imported_enums.contains(&name.value)
+                || !matches!(
+                    Type::parse(&name.value, name.line, name.col)?,
+                    Type::Enum(_)
+                )
+            {
+                return err(format!(
+                    "parse error at {}:{}: duplicate or reserved type alias {}",
+                    name.line, name.col, name.value
+                ));
+            }
+            self.take(Some("="))?;
+            self.alias_size = Some((0, 0));
+            let typ = self.parse_type()?;
+            let (nodes, height) = self.alias_size.take().unwrap();
+            let end = self.take(Some(";"))?.end;
+            let alias = TypeAlias {
+                name: name.value,
+                typ,
+                nodes,
+                height,
+                start,
+                end,
+                public,
+            };
+            self.aliases.insert(alias.name.clone(), alias.clone());
+            aliases.push(alias);
         }
         let mut functions = Vec::new();
         let mut enums = Vec::new();
@@ -488,12 +798,34 @@ impl<'a> Parser<'a> {
                 functions.push(self.parse_function()?);
             }
         }
-        Ok(ModuleAst { functions, enums, foreigns, imports })
+        // Unlike an alias, a named enum is an indirection. A structural
+        // alias may therefore mention an enum declared later in the file.
+        // Resolve these names after parsing, without following payloads.
+        for alias in &aliases {
+            validate_type_names(
+                &alias.typ,
+                &|name| imported_enums.contains(name) || enums.iter().any(|decl| decl.name == name),
+                true,
+            )?;
+        }
+        Ok(ModuleAst {
+            aliases,
+            functions,
+            enums,
+            foreigns,
+            imports,
+        })
     }
 
     fn parse_enum(&mut self) -> Result<EnumDecl> {
         let start_tok = self.take(Some("enum"))?;
         let name = self.take(Some("ident"))?.value;
+        if self.aliases.contains_key(&name) {
+            return err(format!(
+                "parse error at {}:{}: enum {name} conflicts with type alias",
+                start_tok.line, start_tok.col
+            ));
+        }
         self.take(Some("{"))?;
         let mut variants = Vec::new();
         while !self.at("}") {
@@ -544,6 +876,10 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self) -> Result<Function> {
         let start_tok = self.take(Some("fn"))?;
         let name = self.take(Some("ident"))?.value;
+        if let Some(map) = &mut self.locations {
+            map.functions
+                .insert(name.clone(), (start_tok.line, start_tok.col));
+        }
         self.take(Some("("))?;
         let mut params = Vec::new();
         if !self.at(")") {
@@ -574,9 +910,42 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<Type> {
+        self.parse_nested_type(0)
+    }
+
+    fn parse_nested_type(&mut self, depth: usize) -> Result<Type> {
+        // Charge the already expanded size before cloning, so a short
+        // sequence of type T = (Previous, Previous) cannot grow unbounded.
+        let token = self.peek(0);
+        let alias = if self.at("ident") {
+            self.aliases.get(&token.value)
+        } else {
+            None
+        };
+        let height = depth + alias.map_or(1, |item| item.height);
+        if height > 128 {
+            return err(format!(
+                "parse error at {}:{}: type nesting exceeds 128 levels",
+                token.line, token.col
+            ));
+        }
+        if let Some((count, deepest)) = self.alias_size {
+            let nodes = count + alias.map_or(1, |item| item.nodes);
+            if nodes > 4096 {
+                return err(format!(
+                    "parse error at {}:{}: type alias exceeds 4096 nodes",
+                    token.line, token.col
+                ));
+            }
+            self.alias_size = Some((nodes, deepest.max(height)));
+        }
+        if let Some(item) = alias {
+            self.index += 1;
+            return Ok(item.typ.clone());
+        }
         if self.accept("&") {
             let mutable = self.accept("mut");
-            let elem = self.parse_type()?;
+            let elem = self.parse_nested_type(depth + 1)?;
             return Ok(Type::Borrow { elem: Box::new(elem), mutable });
         }
         if self.accept("{") {
@@ -585,7 +954,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let name = self.take(Some("ident"))?.value;
                     self.take(Some(":"))?;
-                    let typ = self.parse_type()?;
+                    let typ = self.parse_nested_type(depth + 1)?;
                     fields.push((name, typ));
                     if !self.accept(",") { break; }
                 }
@@ -595,9 +964,9 @@ impl<'a> Parser<'a> {
             return Ok(Type::Record(fields));
         }
         if self.accept("(") {
-            let mut items = vec![self.parse_type()?];
+            let mut items = vec![self.parse_nested_type(depth + 1)?];
             while self.accept(",") {
-                items.push(self.parse_type()?);
+                items.push(self.parse_nested_type(depth + 1)?);
             }
             self.take(Some(")"))?;
             if items.len() < 2 {
@@ -608,7 +977,7 @@ impl<'a> Parser<'a> {
         }
         if self.accept("[") {
             let mutable_slice = self.accept("mut");
-            let elem = self.parse_type()?;
+            let elem = self.parse_nested_type(depth + 1)?;
             if self.accept("]") {
                 return Ok(if mutable_slice { Type::MutSlice(Box::new(elem)) } else { Type::Slice(Box::new(elem)) });
             }
@@ -627,15 +996,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self) -> Result<Block> {
+        self.nested(Self::parse_block_inner)
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block> {
         self.take(Some("{"))?;
         let mut statements = Vec::new();
+        let mut starts = Vec::new();
         while !self.at("}") {
             if self.at("eof") {
-                return err("parse error: unterminated block");
+                let tok = self.peek(0);
+                return err(format!(
+                    "parse error at {}:{}: unterminated block",
+                    tok.line, tok.col
+                ));
+            }
+            if self.locations.is_some() {
+                let tok = self.peek(0);
+                starts.push((tok.line, tok.col));
             }
             statements.push(self.parse_statement()?);
         }
         self.take(Some("}"))?;
+        if let Some(map) = &mut self.locations {
+            map.record(&statements, starts);
+        }
         Ok(statements)
     }
 
@@ -643,9 +1028,43 @@ impl<'a> Parser<'a> {
         if self.at("let") {
             return self.parse_let();
         }
+        // Contextual, so existing functions and locals named 'for' still work.
+        if self.at("ident") && self.peek(0).value == "for" && self.peek(1).kind == "ident" {
+            self.take(None)?;
+            let name = self.take(Some("ident"))?.value;
+            let token = self.take(None)?;
+            if token.kind != "ident" || token.value != "in" {
+                return err(format!(
+                    "parse error at {}:{}: expected 'in' after for binding {name}",
+                    token.line, token.col
+                ));
+            }
+            let first = self.parse_expr()?;
+            let end = if self.accept("..") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            self.accept(";");
+            let body_starts = self.locations.as_mut().map(|map| map.take_starts(&body));
+            let lowered = lower_for(name, first, end, body);
+            if let (Some(map), Some(starts)) = (&mut self.locations, body_starts) {
+                map.record_for_body(&lowered, starts);
+            }
+            return Ok(lowered);
+        }
         if self.at("return") {
             self.take(None)?;
-            let expr = self.parse_expr()?;
+            // Empty branches already represent the unit value in every
+            // backend. Keep the ordinary return type and effect checks.
+            let expr = if self.at(";") {
+                Expr::If(Box::new(Expr::BoolLit(true)), Vec::new(), Vec::new())
+            } else if self.starts_await() {
+                self.await_value()?
+            } else {
+                self.parse_expr()?
+            };
             self.take(Some(";"))?;
             return Ok(Stmt::Return(expr));
         }
@@ -666,14 +1085,28 @@ impl<'a> Parser<'a> {
             self.take(Some(";"))?;
             return Ok(Stmt::Continue);
         }
-        if self.at("ident") && self.peek(1).kind == "=" {
+        // Desugar only named locals. Rewriting an indexed target would
+        // evaluate its base and index twice, including any effects.
+        if self.at("ident")
+            && matches!(
+                self.peek(1).kind.as_str(),
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+            )
+        {
             let name = self.take(Some("ident"))?.value;
-            self.take(Some("="))?;
-            let expr = self.parse_expr()?;
+            let op = self.take(None)?.kind;
+            let mut expr = self.parse_expr()?;
+            if op != "=" {
+                expr = Expr::Binary(
+                    op[..1].into(),
+                    Box::new(Expr::Var(name.clone())),
+                    Box::new(expr),
+                );
+            }
             self.take(Some(";"))?;
             return Ok(Stmt::Assign { name, expr });
         }
-        let expr = self.parse_expr()?;
+        let expr = if self.starts_await() { self.await_value()? } else { self.parse_expr()? };
         if self.accept("=") {
             let value = self.parse_expr()?;
             self.take(Some(";"))?;
@@ -682,7 +1115,7 @@ impl<'a> Parser<'a> {
             }
             return err("parse error: assignment target must be a variable or array index");
         }
-        if self.accept(";") {
+        if self.accept(";") || (!self.at("}") && matches!(expr, Expr::If(..) | Expr::Match(..))) {
             return Ok(Stmt::ExprStmt(expr));
         }
         if !self.at("}") {
@@ -698,94 +1131,74 @@ impl<'a> Parser<'a> {
         let name = self.take(Some("ident"))?.value;
         let typ = if self.accept(":") { Some(self.parse_type()?) } else { None };
         self.take(Some("="))?;
-        let expr = self.parse_expr()?;
+        if self.at("ident") && self.peek(0).value == "async" && self.peek(1).kind == "{" {
+            return self.task_binding(name, mutable, typ);
+        }
+        let expr = if self.starts_await() { self.await_value()? } else { self.parse_expr()? };
         self.take(Some(";"))?;
         Ok(Stmt::Let { name, typ, expr, mutable })
     }
 
-    fn parse_expr(&mut self) -> Result<Expr> { self.parse_or() }
-
-    fn parse_or(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_and()?;
-        while self.accept("||") {
-            expr = Expr::Binary("||".into(), Box::new(expr), Box::new(self.parse_and()?));
+    // Bound both recursive syntax (e.g. parentheses, unary prefixes and
+    // nested blocks) and the trees built iteratively by left-associative
+    // operators and postfixes. Sibling arguments and statements contribute
+    // their maximum depth, never their count.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= SYNTAX_DEPTH {
+            let tok = self.peek(0);
+            return err(format!("parse error at {}:{}: syntax nesting exceeds {SYNTAX_DEPTH} levels",
+                tok.line, tok.col));
         }
-        Ok(expr)
+        self.depth += 1;
+        let outer = std::mem::replace(&mut self.height, 0);
+        let value = parse(self);
+        self.depth -= 1;
+        let height = self.height + 1;
+        self.height = outer.max(height);
+        let result = value?;
+        self.check_height()?;
+        Ok(result)
     }
 
-    fn parse_and(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_bit_or()?;
-        while self.accept("&&") {
-            expr = Expr::Binary("&&".into(), Box::new(expr), Box::new(self.parse_bit_or()?));
+    fn check_height(&self) -> Result<()> {
+        if self.height > EXPRESSION_HEIGHT {
+            let tok = self.peek(0);
+            return err(format!(
+                "parse error at {}:{}: expression nesting exceeds {EXPRESSION_HEIGHT} levels. Split the expression into local bindings",
+                tok.line, tok.col));
         }
-        Ok(expr)
+        Ok(())
     }
 
-    fn parse_bit_or(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_bit_xor()?;
-        while self.accept("|") {
-            expr = Expr::Binary("|".into(), Box::new(expr), Box::new(self.parse_bit_xor()?));
-        }
-        Ok(expr)
+    fn parse_expr(&mut self) -> Result<Expr> {
+        self.nested(|p| p.parse_binary(1))
     }
 
-    fn parse_bit_xor(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_bit_and()?;
-        while self.accept("^") {
-            expr = Expr::Binary("^".into(), Box::new(expr), Box::new(self.parse_bit_and()?));
-        }
-        Ok(expr)
-    }
-
-    fn parse_bit_and(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_equality()?;
-        while self.accept("&") {
-            expr = Expr::Binary("&".into(), Box::new(expr), Box::new(self.parse_equality()?));
-        }
-        Ok(expr)
-    }
-
-    fn parse_equality(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_comparison()?;
-        while self.at("==") || self.at("!=") {
-            let op = self.take(None)?.kind;
-            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_comparison()?));
-        }
-        Ok(expr)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_shift()?;
-        while self.at("<") || self.at("<=") || self.at(">") || self.at(">=") {
-            let op = self.take(None)?.kind;
-            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_shift()?));
-        }
-        Ok(expr)
-    }
-
-    fn parse_shift(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_additive()?;
-        while self.at("<<") || self.at(">>") || self.at(">>>") {
-            let op = self.take(None)?.kind;
-            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_additive()?));
-        }
-        Ok(expr)
-    }
-
-    fn parse_additive(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_multiplicative()?;
-        while self.at("+") || self.at("-") {
-            let op = self.take(None)?.kind;
-            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_multiplicative()?));
-        }
-        Ok(expr)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expr> {
+    fn parse_binary(&mut self, minimum: u8) -> Result<Expr> {
         let mut expr = self.parse_unary()?;
-        while self.at("*") || self.at("/") || self.at("%") {
+        loop {
+            let precedence = match self.peek(0).kind.as_str() {
+                "||" => 1,
+                "&&" => 2,
+                "|" => 3,
+                "^" => 4,
+                "&" => 5,
+                "==" | "!=" => 6,
+                "<" | "<=" | ">" | ">=" => 7,
+                "<<" | ">>" | ">>>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
+                _ => break,
+            };
+            if precedence < minimum { break; }
             let op = self.take(None)?.kind;
-            expr = Expr::Binary(op, Box::new(expr), Box::new(self.parse_unary()?));
+            // Equal precedence continues on the left. Only a strictly
+            // higher precedence operator can recurse on the right.
+            let left = std::mem::take(&mut self.height);
+            let rhs = self.parse_binary(precedence + 1)?;
+            self.height = left.max(self.height) + 1;
+            self.check_height()?;
+            expr = Expr::Binary(op, Box::new(expr), Box::new(rhs));
         }
         Ok(expr)
     }
@@ -793,11 +1206,11 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.accept("&") {
             let mutable = self.accept("mut");
-            return Ok(Expr::Borrow { target: Box::new(self.parse_unary()?), mutable });
+            return Ok(Expr::Borrow { target: Box::new(self.nested(Self::parse_unary)?), mutable });
         }
         if self.at("-") || self.at("!") {
             let op = self.take(None)?.kind;
-            return Ok(Expr::Unary(op, Box::new(self.parse_unary()?)));
+            return Ok(Expr::Unary(op, Box::new(self.nested(Self::parse_unary)?)));
         }
         self.parse_call()
     }
@@ -808,6 +1221,8 @@ impl<'a> Parser<'a> {
             if self.at("(") {
                 let name = match expr {
                     Expr::Var(name) => name,
+                    // A parenthesized statement can follow a standalone block.
+                    Expr::If(..) | Expr::Match(..) if self.tokens[self.index - 1].kind == "}" => break,
                     _ => return err("parse error: only direct function calls are supported in the bootstrap compiler"),
                 };
                 self.take(Some("("))?;
@@ -836,12 +1251,18 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+            self.height += 1;
+            self.check_height()?;
         }
         Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
         let tok = self.peek(0).clone();
+        if self.at("ident") && tok.value == "await" && self.peek(1).kind == "["
+            && (self.peek(2).kind == "]" || (self.peek(2).value == "async" && self.peek(3).kind == "{")) {
+            return self.group();
+        }
         if self.accept("int") {
             let value = tok.value.parse::<i32>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i32 literal", tok.line, tok.col)))?;
             return Ok(Expr::IntLit(value));
@@ -849,6 +1270,28 @@ impl<'a> Parser<'a> {
         if self.accept("int64") {
             let value = tok.value.parse::<i64>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i64 literal", tok.line, tok.col)))?;
             return Ok(Expr::I64Lit(value));
+        }
+        if self.accept("float32") {
+            // Parse directly to binary32 to avoid double rounding.
+            let value = tok.value.parse::<f32>().ok().filter(|n| n.is_finite())
+                .ok_or_else(|| CompileError(format!(
+                    "parse error at {}:{}: invalid or overflowing f32 literal", tok.line, tok.col
+                )))?;
+            return Ok(Expr::F32Lit(value.to_bits()));
+        }
+        if self.accept("float64") {
+            let value = tok
+                .value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    CompileError(format!(
+                        "parse error at {}:{}: invalid or overflowing f64 literal",
+                        tok.line, tok.col
+                    ))
+                })?;
+            return Ok(Expr::F64Lit(value.to_bits()));
         }
         if self.accept("string") { return Ok(Expr::StringLit(tok.value)); }
         if self.accept("{") {
@@ -956,8 +1399,15 @@ impl<'a> Parser<'a> {
         if self.accept("if") {
             let cond = self.parse_expr()?;
             let then_block = self.parse_block()?;
-            self.take(Some("else"))?;
-            let else_block = self.parse_block()?;
+            // An omitted arm is unit. The existing branch type check
+            // still rejects a value-producing if without an else.
+            let else_block = if !self.accept("else") {
+                Vec::new()
+            } else if self.at("if") {
+                vec![Stmt::FinalExpr(self.nested(Self::parse_primary)?)]
+            } else {
+                self.parse_block()?
+            };
             return Ok(Expr::If(Box::new(cond), then_block, else_block));
         }
         err(format!("parse error at {}:{}: expected expression, got {:?}", tok.line, tok.col, tok.value))
@@ -969,47 +1419,147 @@ pub fn parse(source: &str) -> Result<ModuleAst> {
 }
 
 pub fn load_module(path: &Path) -> Result<ModuleAst> {
-    let mut visiting = HashSet::new();
-    let mut loaded = HashSet::new();
-    let mut functions = Vec::new();
-    let mut enums = Vec::new();
-    let mut foreigns = Vec::new();
-    load_module_into(path, &mut visiting, &mut loaded, &mut functions, &mut enums, &mut foreigns)?;
-    Ok(ModuleAst { functions, enums, foreigns, imports: Vec::new() })
+    load_module_mapped(path, None)
 }
 
+fn load_module_mapped(
+    path: &Path,
+    trace: Option<&mut diagnostics::SourceMap>,
+) -> Result<ModuleAst> {
+    load_module_from(path, trace, None)
+}
+
+fn load_module_from(
+    path: &Path,
+    trace: Option<&mut diagnostics::SourceMap>,
+    sources: Option<&sources::Snapshot>,
+) -> Result<ModuleAst> {
+    let mut module = ModuleAst {
+        functions: Vec::new(),
+        enums: Vec::new(),
+        foreigns: Vec::new(),
+        aliases: Vec::new(),
+        imports: Vec::new(),
+    };
+    let exports = load_module_into(
+        path,
+        &mut HashSet::new(),
+        &mut HashMap::new(),
+        &mut module,
+        trace,
+        sources,
+    )?;
+    module.aliases = exports.aliases.into_values().collect();
+    module.aliases.sort_by(|a, b| a.name.cmp(&b.name));
+    for decl in &module.enums {
+        if module.aliases.iter().any(|a| a.name == decl.name) {
+            return err(format!(
+                "enum {} conflicts with public type alias",
+                decl.name
+            ));
+        }
+    }
+    Ok(module)
+}
+
+// Parse dependency headers first. Sharing only the exports of each loaded
+// file keeps private names out of siblings and handles diamond imports.
 fn load_module_into(
     path: &Path,
     visiting: &mut HashSet<PathBuf>,
-    loaded: &mut HashSet<PathBuf>,
-    functions: &mut Vec<Function>,
-    enums: &mut Vec<EnumDecl>,
-    foreigns: &mut Vec<ForeignFunction>,
-) -> Result<()> {
-    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if loaded.contains(&key) {
-        return Ok(());
+    loaded: &mut HashMap<PathBuf, TypeExports>,
+    result: &mut ModuleAst,
+    mut trace: Option<&mut diagnostics::SourceMap>,
+    sources: Option<&sources::Snapshot>,
+) -> Result<TypeExports> {
+    let builtin = sources::builtin(path);
+    let key = if builtin.is_some() || sources.is_some() {
+        path.to_path_buf()
+    } else {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Some(map) = trace.as_deref_mut() {
+        map.current = path.to_path_buf();
+        if map.imports_only && builtin.is_none() && !key.is_file() {
+            return err("only regular sources can be probed for caching");
+        }
+        map.fingerprint(0, key.as_os_str().as_encoded_bytes());
+    }
+    if let Some(exports) = loaded.get(&key) {
+        return Ok(exports.clone());
+    }
+    if visiting.len() >= 128 {
+        return err("import nesting exceeds 128 files");
     }
     if !visiting.insert(key.clone()) {
         return err(format!("circular import involving {}", key.display()));
     }
-    let source = fs::read_to_string(path)
-        .map_err(|e| CompileError(format!("failed to read {}: {e}", path.display())))?;
-    let module = parse(&source)?;
-    let base = key.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    for import in &module.imports {
-        let mut import_path = base.join(import);
-        if import_path.extension().is_none() {
-            import_path.set_extension("heme");
-        }
-        load_module_into(&import_path, visiting, loaded, functions, enums, foreigns)?;
+    let disk;
+    let source = if let Some(name) = builtin {
+        sources::standard(name).ok_or_else(|| CompileError(format!("unknown standard module std:{name}")))?
+    } else if let Some(sources) = sources {
+        sources.files.get(path).ok_or_else(|| CompileError(format!("missing snapshot of {}", path.display())))?.as_str()
+    } else {
+        disk = fs::read_to_string(path)
+            .map_err(|e| CompileError(format!("failed to read {}: {e}", path.display())))?;
+        &disk
+    };
+    if let Some(map) = trace.as_deref_mut() {
+        map.fingerprint(1, source.as_bytes());
     }
+    let imports_only = trace.as_ref().is_some_and(|map| map.imports_only);
+    let mut parser = Parser::new_prefix(source, imports_only)?;
+    parser.locations = trace
+        .as_ref()
+        .map(|_| diagnostics::FileLocations::default());
+    let imports = parser.parse_imports()?;
+    let mut enums = HashSet::new();
+    for import in &imports {
+        let import_path = sources::resolve(&key, import, sources)?;
+        let imported = load_module_into(
+            &import_path, visiting, loaded, result, trace.as_deref_mut(), sources,
+        )?;
+        if let Some(map) = trace.as_deref_mut() {
+            map.current = path.to_path_buf();
+        }
+        enums.extend(imported.enums);
+        for (name, alias) in imported.aliases {
+            if let Some(prev) = parser.aliases.insert(name.clone(), alias) {
+                if prev.typ != parser.aliases[&name].typ {
+                    return err(format!(
+                        "{}: conflicting public type alias {name}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    if imports_only {
+        let exports = TypeExports {
+            aliases: AliasMap::new(),
+            enums,
+        };
+        visiting.remove(&key);
+        loaded.insert(key, exports.clone());
+        return Ok(exports);
+    }
+    let module = parser.parse_declarations(imports, &enums)?;
+    if let (Some(map), Some(locations)) = (trace, parser.locations) {
+        map.finish_file(path, &module, locations);
+    }
+    enums.extend(module.enums.iter().map(|decl| decl.name.clone()));
+    let aliases = parser
+        .aliases
+        .into_iter()
+        .filter(|(_, item)| item.public)
+        .collect();
+    let exports = TypeExports { aliases, enums };
     visiting.remove(&key);
-    loaded.insert(key);
-    functions.extend(module.functions);
-    enums.extend(module.enums);
-    foreigns.extend(module.foreigns);
-    Ok(())
+    loaded.insert(key, exports.clone());
+    result.functions.extend(module.functions);
+    result.enums.extend(module.enums);
+    result.foreigns.extend(module.foreigns);
+    Ok(exports)
 }
 
 #[derive(Clone)]
@@ -1019,8 +1569,23 @@ pub struct Signature {
     pub effects: Vec<String>,
 }
 
-fn types_compatible(expected: &Type, actual: &Type) -> bool {
+pub(crate) fn types_compatible(expected: &Type, actual: &Type) -> bool {
     if expected == actual { return true; }
+    // Records and tuples are immutable. Their members can lose write
+    // access just like a top-level argument. Writable containers must
+    // still agree on the exact element type.
+    match (expected, actual) {
+        (Type::Record(a), Type::Record(b)) => {
+            return a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((k, t), (l, u))| k == l && types_compatible(t, u));
+        }
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            return a.len() == b.len() && a.iter().zip(b).all(|(t, u)| types_compatible(t, u));
+        }
+        _ => {}
+    }
     if let (Type::Borrow { elem: expected_elem, mutable: false }, Type::Borrow { elem: actual_elem, mutable: true }) = (expected, actual) {
         if expected_elem == actual_elem {
             return true;
@@ -1052,7 +1617,10 @@ fn types_compatible(expected: &Type, actual: &Type) -> bool {
             }
         }
     }
-    if matches!(expected, Type::I32 | Type::I64 | Type::Bool | Type::Unit | Type::Str) {
+    if matches!(
+        expected,
+        Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Unit | Type::Str
+    ) {
         if let Type::Borrow { elem, .. } = actual {
             return **elem == *expected;
         }
@@ -1068,6 +1636,14 @@ pub fn array_element_type(typ: &Type) -> Option<Type> {
 }
 
 fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>, allow_borrow: bool) -> Result<()> {
+    validate_type_names(typ, &|name| enums.contains_key(name), allow_borrow)
+}
+
+fn validate_type_names(
+    typ: &Type,
+    known: &impl Fn(&str) -> bool,
+    allow_borrow: bool,
+) -> Result<()> {
     match typ {
         Type::Borrow { elem, .. } => {
             if !allow_borrow {
@@ -1079,16 +1655,22 @@ fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>, allow_borrow: bo
             if matches!(elem.as_ref(), Type::Borrow { .. }) {
                 return err(format!("type error: nested borrow {} is not supported", typ.canonical_name()));
             }
-            validate_type(elem, enums, false)?;
+            validate_type_names(elem, known, false)?;
         }
         Type::Tuple(items) => {
-            for item in items { validate_type(item, enums, false)?; }
+            for item in items {
+                validate_type_names(item, known, false)?;
+            }
         }
-        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => validate_type(elem, enums, false)?,
+        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
+            validate_type_names(elem, known, false)?
+        }
         Type::Record(fields) => {
-            for (_, item) in fields { validate_type(item, enums, false)?; }
+            for (_, item) in fields {
+                validate_type_names(item, known, false)?;
+            }
         }
-        Type::Enum(name) if !enums.contains_key(name) => {
+        Type::Enum(name) if !known(name) => {
             return err(format!("type error: unknown enum type {name}"));
         }
         _ => {}
@@ -1096,7 +1678,7 @@ fn validate_type(typ: &Type, enums: &HashMap<String, EnumDecl>, allow_borrow: bo
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PathElem {
     Field(String),
     Tuple(usize),
@@ -1170,8 +1752,21 @@ pub fn sys_wait_result_type() -> Type {
     ])
 }
 
+/// Result type for the built-in numeric conversions and float operations.
+/// Callers check for shadowing by a user function before using this table.
+pub fn numeric_result(name: &str) -> Option<Type> {
+    match name {
+        "i32" | "f32_bits" => Some(Type::I32),
+        "i64" | "f64_bits" => Some(Type::I64),
+        "f32" | "f32_from_bits" | "f32_sqrt" => Some(Type::F32),
+        "f64" | "f64_from_bits" | "f64_sqrt" => Some(Type::F64),
+        _ => None,
+    }
+}
+
 pub fn is_intrinsic_function_name(name: &str) -> bool {
-    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "str_find_byte" | "str_find" | "tuple" | "i32" | "i64" | "sys_is_err" | "sys_errno")
+    matches!(name, "array" | "len" | "concat" | "substring" | "byte_string" | "bytepack" | "str_find_byte" | "str_find" | "tuple" | "sys_is_err" | "sys_errno")
+        || numeric_result(name).is_some()
         || all_host_import_specs().iter().any(|spec| spec.name == name)
 }
 
@@ -1180,7 +1775,9 @@ pub fn insert_host_import_signatures(functions: &mut HashMap<String, Signature>)
         functions.insert(spec.name.to_string(), Signature {
             params: spec.params.iter().map(|param| param.typ.clone()).collect(),
             result: spec.result,
-            effects: vec![spec.effect.to_string()],
+            effects: if spec.name == "sys_read_ptr" {
+                vec![spec.effect.to_string(), "memory".to_string()]
+            } else { vec![spec.effect.to_string()] },
         });
     }
 }
@@ -1210,10 +1807,17 @@ pub struct TypeChecker<'a> {
     module: &'a ModuleAst,
     functions: HashMap<String, Signature>,
     enums: HashMap<String, EnumDecl>,
+    current_stmt: std::cell::Cell<Option<usize>>,
+    uses: Option<std::cell::RefCell<ownership::Uses>>,
+    task_arrays: std::cell::Cell<bool>,
 }
 
 impl<'a> TypeChecker<'a> {
     pub fn new(module: &'a ModuleAst) -> Result<Self> {
+        Self::new_tracked(module, &mut None)
+    }
+
+    fn new_tracked(module: &'a ModuleAst, index: &mut Option<usize>) -> Result<Self> {
         let mut functions = HashMap::new();
         insert_host_import_signatures(&mut functions);
         functions.insert("sys_is_err".to_string(), Signature {
@@ -1261,9 +1865,12 @@ impl<'a> TypeChecker<'a> {
                     return err(format!("type error in foreign {}: duplicate parameter {}", foreign.name, param.name));
                 }
                 validate_type(&param.typ, &enums, false)?;
-                if !matches!(param.typ, Type::I32 | Type::I64 | Type::Ptr | Type::Str) {
+                if !matches!(
+                    param.typ,
+                    Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Ptr | Type::Str
+                ) {
                     return err(format!(
-                        "type error in foreign {}: C ABI parameter {} has unsupported type {}; supported parameter types are i32, i64, ptr, and str",
+                        "type error in foreign {}: C ABI parameter {} has unsupported type {}; supported parameter types are i32, i64, f32, f64, ptr, and str",
                         foreign.name,
                         param.name,
                         param.typ.canonical_name()
@@ -1271,9 +1878,12 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             validate_type(&foreign.return_type, &enums, false)?;
-            if !matches!(foreign.return_type, Type::I32 | Type::I64 | Type::Ptr | Type::Unit) {
+            if !matches!(
+                foreign.return_type,
+                Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Ptr | Type::Unit
+            ) {
                 return err(format!(
-                    "type error in foreign {}: unsupported C ABI return type {}; supported return types are i32, i64, ptr, and unit",
+                    "type error in foreign {}: unsupported C ABI return type {}; supported return types are i32, i64, f32, f64, ptr, and unit",
                     foreign.name,
                     foreign.return_type.canonical_name()
                 ));
@@ -1286,9 +1896,10 @@ impl<'a> TypeChecker<'a> {
                 return err(format!("type error: duplicate function or foreign name {}", foreign.name));
             }
         }
-        for f in &module.functions {
+        for (i, f) in module.functions.iter().enumerate() {
+            *index = Some(i);
             for effect in &f.effects {
-                if !matches!(effect.as_str(), "args" | "clock" | "console" | "env" | "entropy" | "ffi" | "fs" | "memory" | "pipe" | "process") {
+                if !EFFECTS.contains(&effect.as_str()) {
                     return err(format!("type error in {}: unknown effect {effect}", f.name));
                 }
             }
@@ -1301,20 +1912,39 @@ impl<'a> TypeChecker<'a> {
                 result: f.return_type.clone(),
                 effects: f.effects.clone(),
             }).is_some() {
-                return err("type error: duplicate function name");
+                return err(format!("type error: duplicate function name {}", f.name));
             }
         }
-        Ok(Self { module, functions, enums })
+        Ok(Self {
+            module,
+            functions,
+            enums,
+            current_stmt: std::cell::Cell::new(None),
+            uses: None,
+            task_arrays: std::cell::Cell::new(false),
+        })
     }
 
     pub fn check(&self) -> Result<()> {
         for f in &self.module.functions {
             self.check_function(f)?;
         }
+        self.check_task_arrays().map_err(|e| CompileError(e.message))
+    }
+
+    // The legacy profile permits copying writable slices. Named tasks that
+    // share or transfer an array require uniqueness throughout the call graph,
+    // including callers from other files. Ownership checks individual
+    // functions directly, so this entry check does not recurse.
+    fn check_task_arrays(&self) -> std::result::Result<(), ownership::Issue> {
+        if self.task_arrays.get() {
+            ownership::Policy {strict: true, ..Default::default()}.check(self.module)?;
+        }
         Ok(())
     }
 
     fn check_function(&self, f: &Function) -> Result<()> {
+        self.current_stmt.set(None);
         let mut env = vec![HashMap::new()];
         let mut borrows = vec![Vec::new()];
         for p in &f.params {
@@ -1324,9 +1954,13 @@ impl<'a> TypeChecker<'a> {
         }
         let body_type = self.check_block(&f.body, &mut env, &mut borrows, f)?;
         if body_type != Type::Never && !types_compatible(&f.return_type, &body_type) {
+            self.current_stmt
+                .set(f.body.last().map(diagnostics::stmt_id));
             return err(format!(
                 "type error in {}: body returns {}, declared return type is {}",
-                f.name, body_type.as_str(), f.return_type.as_str()
+                f.name,
+                body_type.canonical_name(),
+                f.return_type.canonical_name()
             ));
         }
         Ok(())
@@ -1509,9 +2143,16 @@ impl<'a> TypeChecker<'a> {
         env.push(HashMap::new());
         borrows.push(Vec::new());
         let mut result = Type::Unit;
+        let mut tasks = tasks::Scope::default();
         for stmt in block {
+            let outer = self.current_stmt.replace(Some(diagnostics::stmt_id(stmt)));
+            tasks.check(stmt, f, &self.functions)?;
             match stmt {
                 Stmt::Let { name, typ, expr, mutable, .. } => {
+                    if let Some(task) = name.strip_prefix(tasks::TASK)
+                        && self.lookup(env, task).is_some() {
+                        return err(format!("type error in {}: async binding {task} shadows a local", f.name));
+                    }
                     if let Some(annotation) = typ {
                         validate_type(annotation, &self.enums, true)?;
                     }
@@ -1520,9 +2161,17 @@ impl<'a> TypeChecker<'a> {
                     let temp_borrows = borrows.pop().unwrap();
                     let expr_type = expr_type_res?;
                     let resolved = typ.clone().unwrap_or_else(|| expr_type.clone());
+                    if (name == FOR_INDEX || name == FOR_LIMIT) && expr_type != Type::I32 {
+                        let bound = if name == FOR_INDEX { "start" } else { "end" };
+                        return err(format!(
+                            "type error in {}: for range {bound} must be i32, got {}",
+                            f.name,
+                            expr_type.canonical_name()
+                        ));
+                    }
                     if !types_compatible(&resolved, &expr_type) {
                         return err(format!("type error in {}: let {name} is {}, initializer is {}",
-                            f.name, resolved.as_str(), expr_type.as_str()));
+                            f.name, resolved.canonical_name(), expr_type.canonical_name()));
                     }
                     if matches!(resolved, Type::Borrow { .. }) {
                         if *mutable {
@@ -1571,7 +2220,7 @@ impl<'a> TypeChecker<'a> {
                     self.check_can_mutate(&place, borrows, f)?;
                     if !types_compatible(&typ, &expr_type) {
                         return err(format!("type error in {}: assignment to {name} expects {}, got {}",
-                            f.name, typ.as_str(), expr_type.as_str()));
+                            f.name, typ.canonical_name(), expr_type.canonical_name()));
                     }
                     result = Type::Unit;
                 }
@@ -1582,7 +2231,7 @@ impl<'a> TypeChecker<'a> {
                     let expr_type = expr_type_res?;
                     if expr_type != Type::Never && !types_compatible(&f.return_type, &expr_type) {
                         return err(format!("type error in {}: return expects {}, got {}",
-                            f.name, f.return_type.as_str(), expr_type.as_str()));
+                            f.name, f.return_type.canonical_name(), expr_type.canonical_name()));
                     }
                     result = Type::Never;
                 }
@@ -1647,7 +2296,12 @@ impl<'a> TypeChecker<'a> {
                         borrows.pop();
                         let value_type = value_type_res?;
                         if !types_compatible(&element_type, &value_type) {
-                            return err(format!("type error in {}: array element assignment expects {}, got {}", f.name, element_type.as_str(), value_type.as_str()));
+                            return err(format!(
+                                "type error in {}: array element assignment expects {}, got {}",
+                                f.name,
+                                element_type.canonical_name(),
+                                value_type.canonical_name()
+                            ));
                         }
                         Ok(())
                     })();
@@ -1670,6 +2324,13 @@ impl<'a> TypeChecker<'a> {
                     result = Type::Never;
                 }
             }
+            // On error, retain the innermost failing statement for the caller.
+            self.current_stmt.set(outer);
+        }
+        if let Err(error) = tasks.finish(f) {
+            self.current_stmt.set(block.iter().find(|stmt|
+                matches!(stmt, Stmt::Let{name,..} if name.starts_with(tasks::TASK))).map(diagnostics::stmt_id));
+            return Err(error);
         }
         borrows.pop();
         env.pop();
@@ -1694,6 +2355,31 @@ impl<'a> TypeChecker<'a> {
         f: &Function,
         check_read: bool,
     ) -> Result<Type> {
+        let typ = self.infer_expr_mode(expr, env, borrows, f, check_read)?;
+        if let Some(uses) = &self.uses {
+            // An index can evaluate arbitrary code. Leave that expression
+            // to the recursive visitor, which checks the subscript too.
+            let place = self.extract_place(expr, env)
+                .filter(|p| !p.path.contains(&PathElem::Index))
+                .map(|p| {
+                    let through_loan = matches!(env[p.scope_depth][&p.root].0, Type::Borrow { .. });
+                    let borrowed = through_loan
+                        || borrows.iter().flatten().any(|loan| places_overlap(&loan.place, &p));
+                    (p, borrowed)
+                });
+            uses.borrow_mut().record(expr, &typ, place);
+        }
+        Ok(typ)
+    }
+
+    fn infer_expr_mode(
+        &self,
+        expr: &Expr,
+        env: &mut Vec<HashMap<String, (Type, bool)>>,
+        borrows: &mut Vec<Vec<ActiveBorrow>>,
+        f: &Function,
+        check_read: bool,
+    ) -> Result<Type> {
         if check_read && matches!(expr, Expr::Var(_) | Expr::Field(_, _) | Expr::TupleIndex(_, _) | Expr::Index(_, _)) {
             if let Some(place) = self.extract_place(expr, env) {
                 self.check_can_read(&place, borrows, f)?;
@@ -1702,6 +2388,8 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::IntLit(_) => Ok(Type::I32),
             Expr::I64Lit(_) => Ok(Type::I64),
+            Expr::F32Lit(_) => Ok(Type::F32),
+            Expr::F64Lit(_) => Ok(Type::F64),
             Expr::BoolLit(_) => Ok(Type::Bool),
             Expr::StringLit(_) => Ok(Type::Str),
             Expr::Var(name) => {
@@ -1731,6 +2419,8 @@ impl<'a> TypeChecker<'a> {
                 match (op.as_str(), peel_borrow(&inner_type)) {
                     ("-", Type::I32) => Ok(Type::I32),
                     ("-", Type::I64) => Ok(Type::I64),
+                    ("-", Type::F32) => Ok(Type::F32),
+                    ("-", Type::F64) => Ok(Type::F64),
                     ("!", Type::Bool) => Ok(Type::Bool),
                     _ => err(format!("type error in {}: unary {op} cannot apply to {}", f.name, inner_type.as_str())),
                 }
@@ -1742,19 +2432,44 @@ impl<'a> TypeChecker<'a> {
                 let rp = peel_borrow(&rt);
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
-                        if lp == rp && matches!(lp, Type::I32 | Type::I64) { Ok(lp.clone()) } else {
-                            err(format!("type error in {}: arithmetic requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        if lp == rp
+                            && (matches!(lp, Type::I32 | Type::I64)
+                                || matches!(lp, Type::F32 | Type::F64) && matches!(op.as_str(), "+" | "-" | "*" | "/"))
+                        {
+                            Ok(lp.clone())
+                        } else {
+                            err(format!(
+                                "type error in {}: operator {op} requires matching numeric operands of a supported type, got {} and {}",
+                                f.name,
+                                lt.canonical_name(),
+                                rt.canonical_name()
+                            ))
                         }
                     }
                     "<" | "<=" | ">" | ">=" => {
-                        if lp == rp && matches!(lp, Type::I32 | Type::I64) { Ok(Type::Bool) } else {
-                            err(format!("type error in {}: comparison requires matching i32 or i64 operands, got {} and {}", f.name, lt.as_str(), rt.as_str()))
+                        if lp == rp && matches!(lp, Type::I32 | Type::I64 | Type::F32 | Type::F64) {
+                            Ok(Type::Bool)
+                        } else {
+                            err(format!(
+                                "type error in {}: comparison requires matching numeric operands, got {} and {}",
+                                f.name,
+                                lt.canonical_name(),
+                                rt.canonical_name()
+                            ))
                         }
                     }
                     "==" | "!=" => {
                         if lp != rp {
-                            err(format!("type error in {}: equality operands differ: {} and {}", f.name, lt.as_str(), rt.as_str()))
-                        } else if matches!(lp, Type::I32 | Type::I64 | Type::Bool | Type::Str) {
+                            err(format!(
+                                "type error in {}: equality operands differ: {} and {}",
+                                f.name,
+                                lt.canonical_name(),
+                                rt.canonical_name()
+                            ))
+                        } else if matches!(
+                            lp,
+                            Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Str
+                        ) {
                             Ok(Type::Bool)
                         } else {
                             err(format!("type error in {}: equality is not implemented for {}", f.name, lt.as_str()))
@@ -1785,7 +2500,12 @@ impl<'a> TypeChecker<'a> {
                 for item in &items[1..] {
                     let item_type = self.check_expr(item, env, borrows, f)?;
                     if item_type != element_type {
-                        return err(format!("type error in {}: array elements have types {} and {}", f.name, element_type.as_str(), item_type.as_str()));
+                        return err(format!(
+                            "type error in {}: array elements have types {} and {}",
+                            f.name,
+                            element_type.canonical_name(),
+                            item_type.canonical_name()
+                        ));
                     }
                 }
                 Ok(Type::Array(Box::new(element_type), items.len()))
@@ -1858,7 +2578,12 @@ impl<'a> TypeChecker<'a> {
                             return err(format!("type error in {}: second-class borrow cannot be stored in enum variant {enum_name}::{variant}", f.name));
                         }
                         if !types_compatible(expected, &actual_type) {
-                            return err(format!("type error in {}: variant {enum_name}::{variant} expects {}, got {}", f.name, expected.as_str(), actual_type.as_str()));
+                            return err(format!(
+                                "type error in {}: variant {enum_name}::{variant} expects {}, got {}",
+                                f.name,
+                                expected.canonical_name(),
+                                actual_type.canonical_name()
+                            ));
                         }
                     }
                     (Some(expected), None) => {
@@ -1914,7 +2639,12 @@ impl<'a> TypeChecker<'a> {
                         if arm_type != Type::Never {
                             if let Some(existing) = &result {
                                 if *existing != arm_type {
-                                    return err(format!("type error in {}: match arms return {} and {}", f.name, existing.as_str(), arm_type.as_str()));
+                                    return err(format!(
+                                        "type error in {}: match arms return {} and {}",
+                                        f.name,
+                                        existing.canonical_name(),
+                                        arm_type.canonical_name()
+                                    ));
                                 }
                             } else {
                                 result = Some(arm_type);
@@ -1951,7 +2681,7 @@ impl<'a> TypeChecker<'a> {
                 else if tt == Type::Never { Ok(et) }
                 else if et == Type::Never { Ok(tt) }
                 else {
-                    err(format!("type error in {}: if branches return {} and {}", f.name, tt.as_str(), et.as_str()))
+                    err(format!("type error in {}: if branches return {} and {}", f.name, tt.canonical_name(), et.canonical_name()))
                 }
             }
             Expr::ParMap { var, start, end, body } => {
@@ -1988,6 +2718,12 @@ impl<'a> TypeChecker<'a> {
                     let mut captured_scope = HashMap::new();
                     for cap_name in &free_vars {
                         if let Some((orig_type, _orig_mut, depth)) = self.lookup_with_depth(env, cap_name) {
+                            if var.starts_with(tasks::TASK) && !tasks::plain(&orig_type) {
+                                if !tasks::shared_input(&orig_type) {
+                                    return err(format!("type error in {}: named async task cannot capture {cap_name}. Use an await group for nested storage", f.name));
+                                }
+                                self.task_arrays.set(true);
+                            }
                             let place = BorrowPlace {
                                 root: cap_name.clone(),
                                 scope_depth: depth,
@@ -2017,6 +2753,12 @@ impl<'a> TypeChecker<'a> {
                         end: f.end,
                     };
                     let elem_type = self.check_block(body, &mut par_env, &mut par_borrows, &pure_f)?;
+                    if var.starts_with(tasks::TASK) && !tasks::plain(&elem_type) {
+                        if !tasks::owned_output(&elem_type) {
+                            return err(format!("type error in {}: named async task must return a scalar, string, plain record or tuple, or an owned array of plain elements", f.name));
+                        }
+                        self.task_arrays.set(true);
+                    }
                     if matches!(elem_type, Type::Borrow { .. }) {
                         return err(format!(
                             "type error in {}: second-class borrow cannot escape par_map",
@@ -2059,16 +2801,30 @@ impl<'a> TypeChecker<'a> {
             }
             return Ok(Type::Tuple(items));
         }
-        if name == "i64" || name == "i32" {
+        if numeric_result(name).is_some() && !self.functions.contains_key(name)
+        {
             if args.len() != 1 {
-                return err(format!("type error in {}: {name} expects exactly one integer argument", f.name));
+                return err(format!(
+                    "type error in {}: {name} expects one argument",
+                    f.name
+                ));
             }
             let actual = self.check_expr(&args[0], env, borrows, f)?;
-            let expected = if name == "i64" { Type::I32 } else { Type::I64 };
-            if *peel_borrow(&actual) != expected {
-                return err(format!("type error in {}: {name} conversion expects {}, got {}", f.name, expected.as_str(), actual.as_str()));
-            }
-            return Ok(if name == "i64" { Type::I64 } else { Type::I32 });
+            return match (name, peel_borrow(&actual)) {
+                ("i32", Type::I64 | Type::F32 | Type::F64) | ("f32_bits", Type::F32) => Ok(Type::I32),
+                ("i64", Type::I32 | Type::F32 | Type::F64) | ("f64_bits", Type::F64) => Ok(Type::I64),
+                ("f32", Type::I32 | Type::I64 | Type::F64)
+                | ("f32_from_bits", Type::I32)
+                | ("f32_sqrt", Type::F32) => Ok(Type::F32),
+                ("f64", Type::I32 | Type::I64 | Type::F32)
+                | ("f64_from_bits", Type::I64)
+                | ("f64_sqrt", Type::F64) => Ok(Type::F64),
+                _ => err(format!(
+                    "type error in {}: {name} cannot be applied to {}",
+                    f.name,
+                    actual.as_str()
+                )),
+            };
         }
         if name == "substring" {
             if args.len() != 3 {
@@ -2227,42 +2983,61 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
-fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: &str) -> Result<()> {
-    fn exprs(expr: &Expr, loop_depth: usize, function_name: &str) -> Result<()> {
-        if let Expr::If(_, then_block, else_block) = expr {
-            validate_loop_control_block(then_block, loop_depth, function_name)?;
-            validate_loop_control_block(else_block, loop_depth, function_name)?;
+fn validate_loop_control_block(
+    block: &[Stmt],
+    loop_depth: usize,
+    function_name: &str,
+    error_stmt: &mut Option<usize>,
+) -> Result<()> {
+    fn exprs(
+        expr: &Expr,
+        loop_depth: usize,
+        function_name: &str,
+        error_stmt: &mut Option<usize>,
+    ) -> Result<()> {
+        if let Expr::If(cond, then_block, else_block) = expr {
+            exprs(cond, loop_depth, function_name, error_stmt)?;
+            validate_loop_control_block(then_block, loop_depth, function_name, error_stmt)?;
+            validate_loop_control_block(else_block, loop_depth, function_name, error_stmt)?;
         }
         if let Expr::Match(_, arms) = expr {
             for arm in arms {
-                validate_loop_control_block(&arm.body, loop_depth, function_name)?;
+                validate_loop_control_block(&arm.body, loop_depth, function_name, error_stmt)?;
             }
         }
         match expr {
-            Expr::Unary(_, inner) => exprs(inner, loop_depth, function_name),
-            Expr::Borrow { target, .. } => exprs(target, loop_depth, function_name),
-            Expr::Binary(_, left, right) => {
-                exprs(left, loop_depth, function_name)?;
-                exprs(right, loop_depth, function_name)
+            Expr::Unary(_, inner) => exprs(inner, loop_depth, function_name, error_stmt),
+            Expr::Borrow { target, .. } => exprs(target, loop_depth, function_name, error_stmt),
+            Expr::Binary(_, left, right) | Expr::Index(left, right) => {
+                exprs(left, loop_depth, function_name, error_stmt)?;
+                exprs(right, loop_depth, function_name, error_stmt)
             }
-            Expr::Call(_, args) => {
-                for arg in args { exprs(arg, loop_depth, function_name)?; }
+            Expr::Call(_, args) | Expr::ArrayLit(args) => {
+                for arg in args {
+                    exprs(arg, loop_depth, function_name, error_stmt)?;
+                }
                 Ok(())
             }
-            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, loop_depth, function_name),
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => {
+                exprs(tuple, loop_depth, function_name, error_stmt)
+            }
             Expr::RecordLit(fields) => {
-                for (_, value) in fields { exprs(value, loop_depth, function_name)?; }
+                for (_, value) in fields {
+                    exprs(value, loop_depth, function_name, error_stmt)?;
+                }
                 Ok(())
             }
             Expr::EnumConstruct { payload, .. } => {
-                if let Some(payload) = payload { exprs(payload, loop_depth, function_name)?; }
+                if let Some(payload) = payload {
+                    exprs(payload, loop_depth, function_name, error_stmt)?;
+                }
                 Ok(())
             }
-            Expr::Match(scrutinee, _) => exprs(scrutinee, loop_depth, function_name),
+            Expr::Match(scrutinee, _) => exprs(scrutinee, loop_depth, function_name, error_stmt),
             Expr::ParMap { start, end, body, .. } => {
-                exprs(start, loop_depth, function_name)?;
-                exprs(end, loop_depth, function_name)?;
-                validate_loop_control_block(body, 0, function_name)
+                exprs(start, loop_depth, function_name, error_stmt)?;
+                exprs(end, loop_depth, function_name, error_stmt)?;
+                validate_loop_control_block(body, 0, function_name, error_stmt)
             }
             _ => Ok(()),
         }
@@ -2271,18 +3046,19 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
     for stmt in block {
         match stmt {
             Stmt::Break | Stmt::Continue if loop_depth == 0 => {
+                *error_stmt = Some(diagnostics::stmt_id(stmt));
                 return err(format!("type error in {function_name}: break/continue outside a loop"));
             }
             Stmt::While { cond, body } => {
-                exprs(cond, loop_depth, function_name)?;
-                validate_loop_control_block(body, loop_depth + 1, function_name)?;
+                exprs(cond, loop_depth, function_name, error_stmt)?;
+                validate_loop_control_block(body, loop_depth + 1, function_name, error_stmt)?;
             }
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
-            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, loop_depth, function_name)?,
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, loop_depth, function_name, error_stmt)?,
             Stmt::IndexAssign { array, index, expr } => {
-                exprs(array, loop_depth, function_name)?;
-                exprs(index, loop_depth, function_name)?;
-                exprs(expr, loop_depth, function_name)?;
+                exprs(array, loop_depth, function_name, error_stmt)?;
+                exprs(index, loop_depth, function_name, error_stmt)?;
+                exprs(expr, loop_depth, function_name, error_stmt)?;
             }
             _ => {}
         }
@@ -2290,7 +3066,7 @@ fn validate_loop_control_block(block: &Block, loop_depth: usize, function_name: 
     Ok(())
 }
 
-fn validate_no_return_in_par_block(block: &Block, function_name: &str) -> Result<()> {
+fn validate_no_return_in_par_block(block: &[Stmt], function_name: &str) -> Result<()> {
     fn exprs(expr: &Expr, function_name: &str) -> Result<()> {
         match expr {
             Expr::Unary(_, inner) | Expr::Borrow { target: inner, .. } | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
@@ -2380,7 +3156,13 @@ fn visit_block_exprs(block: &Block, visit: &mut dyn FnMut(&Expr)) {
 fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
     visit(expr);
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => {}
         Expr::Unary(_, inner)
         | Expr::TupleIndex(inner, _)
         | Expr::Field(inner, _)
@@ -2427,9 +3209,20 @@ fn visit_expr(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
 /// containers allowed hold scalars.
 fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut HashSet<String>) -> bool {
     match typ {
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => true,
-        Type::Array(elem, _) | Type::Slice(elem) | Type::MutSlice(elem) => {
-            matches!(**elem, Type::I32 | Type::I64 | Type::Bool)
+        Type::I32
+        | Type::I64
+        | Type::F32
+        | Type::F64
+        | Type::Bool
+        | Type::Str
+        | Type::Ptr
+        | Type::Unit
+        | Type::Never => true,
+        // A read-only slice cannot replace an element, but its elements
+        // might still expose writable storage (for example [[mut str]]).
+        Type::Slice(elem) => pointer_store_free(elem, enums, seen),
+        Type::Array(elem, _) | Type::MutSlice(elem) => {
+            matches!(**elem, Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool)
         }
         Type::Borrow { elem, .. } => pointer_store_free(elem, enums, seen),
         Type::Tuple(items) => items.iter().all(|item| pointer_store_free(item, enums, seen)),
@@ -2462,6 +3255,10 @@ fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut H
 /// skipped. A function is only scoped when it may allocate without an inner
 /// scoped call already resetting that memory.
 pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<String>) -> HashSet<String> {
+    scoped_functions(module, memoized, false)
+}
+
+fn scoped_functions(module: &ModuleAst, memoized: &HashSet<String>, wasm: bool) -> HashSet<String> {
     let enums: HashMap<&str, &EnumDecl> =
         module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect();
     let user: HashSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
@@ -2472,9 +3269,14 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
     let mut callees: HashMap<&str, HashSet<String>> = HashMap::new();
     for function in &module.functions {
         let name = function.name.as_str();
-        if name != "main"
+        // A Wasm host can invoke main repeatedly. Reclaim on the pure
+        // subset only, where no host import can retain a temporary address.
+        if (if wasm { function.effects.is_empty() } else { name != "main" })
             && !memoized.contains(name)
-            && matches!(function.return_type, Type::I32 | Type::I64 | Type::Bool | Type::Unit)
+            && matches!(
+                function.return_type,
+                Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Unit
+            )
             && function
                 .params
                 .iter()
@@ -2496,9 +3298,36 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
                 called.insert(callee.clone());
             }
             Expr::Call(callee, _) => {
-                if !matches!(
+                if numeric_result(callee).is_none() && !matches!(
                     callee.as_str(),
-                    "i32" | "i64" | "len" | "arg_count" | "clock_monotonic_ns" | "print"
+                    // These operations return scalars or access caller-owned
+                    // buffers. None advances the Heme heap on either backend.
+                    "len"
+                        | "arg_count"
+                        | "clock_monotonic_ns"
+                        | "print"
+                        | "str_find"
+                        | "str_find_byte"
+                        | "sys_is_err"
+                        | "sys_errno"
+                        | "sys_atomic_add"
+                        | "sys_atomic_add_at"
+                        | "sys_ptr_read_i64"
+                        | "sys_ptr_count_byte"
+                        | "sys_ptr_find_byte"
+                        | "sys_ptr_read_byte"
+                        | "sys_ptr_write_byte"
+                        | "sys_ptr_write_i64"
+                        | "sys_ptr_write_str"
+                        | "sys_ptr_write_str_range"
+                        | "sys_write_ptr"
+                        | "sys_read_ptr"
+                        | "sys_str_ptr"
+                        | "sys_memory_str"
+                        | "sys_sched_yield"
+                        | "sys_parallelism"
+                        | "sys_munmap"
+                        | "sys_ptr_is_null"
                 ) {
                     direct = true;
                 }
@@ -2545,6 +3374,29 @@ pub(crate) fn heap_scoped_functions(module: &ModuleAst, memoized: &HashSet<Strin
     safe.intersection(&allocates).map(|name| name.to_string()).collect()
 }
 
+// A task cannot write to its captures, call the host, or escape through a
+// return. With a scalar output, its private allocations die after the store.
+// Leave simple numeric workers alone to avoid a mark on hot map loops.
+pub(crate) fn worker_needs_scratch(
+    body: &Block,
+    result: &Type,
+    returns_pointer: impl Fn(&str) -> bool,
+) -> bool {
+    if !matches!(result, Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool) {
+        return false;
+    }
+    let mut allocates = false;
+    visit_block_exprs(body, &mut |expr| match expr {
+        Expr::ArrayLit(_) | Expr::RecordLit(_) | Expr::EnumConstruct { .. } | Expr::ParMap { .. } => {
+            allocates = true;
+        }
+        Expr::Call(name, _) if returns_pointer(name) || matches!(name.as_str(),
+            "array" | "tuple" | "concat" | "bytepack" | "byte_string" | "substring"
+        ) => allocates = true,
+        _ => {}
+    });
+    allocates
+}
 
 pub fn collect_free_vars_block(block: &Block, outer_bound: &HashSet<String>, out: &mut Vec<String>) {
     let mut bound = outer_bound.clone();
@@ -2628,7 +3480,12 @@ fn collect_free_vars_expr(expr: &Expr, bound: &HashSet<String>, out: &mut Vec<St
             inner_bound.insert(var.clone());
             collect_free_vars_block(body, &inner_bound, out);
         }
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) => {}
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_) => {}
     }
 }
 
@@ -2659,7 +3516,15 @@ fn type_contains_mutable_memory(
             }
             false
         }
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => false,
+        Type::I32
+        | Type::I64
+        | Type::F32
+        | Type::F64
+        | Type::Bool
+        | Type::Str
+        | Type::Ptr
+        | Type::Unit
+        | Type::Never => false,
     }
 }
 
@@ -2703,7 +3568,15 @@ fn freeze_type_for_par(
             }
             Ok(Type::Enum(name.clone()))
         }
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::Ptr | Type::Unit | Type::Never => Ok(typ.clone()),
+        Type::I32
+        | Type::I64
+        | Type::F32
+        | Type::F64
+        | Type::Bool
+        | Type::Str
+        | Type::Ptr
+        | Type::Unit
+        | Type::Never => Ok(typ.clone()),
     }
 }
 
@@ -2994,7 +3867,7 @@ fn collect_expr_calls(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn collect_block_calls(block: &Block, out: &mut Vec<String>) {
+fn collect_block_calls(block: &[Stmt], out: &mut Vec<String>) {
     for stmt in block {
         match stmt {
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => collect_expr_calls(expr, out),
@@ -3013,9 +3886,15 @@ fn collect_block_calls(block: &Block, out: &mut Vec<String>) {
 }
 
 pub fn remove_unreachable_functions(module: &ModuleAst) -> ModuleAst {
+    reachable_from(module, &["main".into()])
+}
+
+/// Keep only the transitive closure of selected entry points. The Wasm
+/// evaluator uses this to avoid importing capabilities of unrelated code.
+pub fn reachable_from(module: &ModuleAst, roots: &[String]) -> ModuleAst {
     let functions: HashMap<String, &Function> = module.functions.iter().map(|f| (f.name.clone(), f)).collect();
     let mut reachable = HashSet::new();
-    let mut stack = vec!["main".to_string()];
+    let mut stack = roots.to_vec();
     while let Some(name) = stack.pop() {
         if !reachable.insert(name.clone()) { continue; }
         if let Some(function) = functions.get(&name) {
@@ -3042,11 +3921,31 @@ pub fn enum_map(module: &ModuleAst) -> HashMap<String, EnumDecl> {
     module.enums.iter().map(|declaration| (declaration.name.clone(), declaration.clone())).collect()
 }
 
-pub fn typecheck(module: &ModuleAst) -> Result<()> {
-    for f in &module.functions {
-        validate_loop_control_block(&f.body, 0, &f.name)?;
+fn typecheck_with_context<E>(
+    module: &ModuleAst,
+    report: impl Fn(Option<usize>, Option<usize>, CompileError) -> E,
+) -> std::result::Result<(), E> {
+    for (i, f) in module.functions.iter().enumerate() {
+        let mut stmt = None;
+        validate_loop_control_block(&f.body, 0, &f.name, &mut stmt)
+            .map_err(|e| report(Some(i), stmt, e))?;
     }
-    TypeChecker::new(module)?.check()
+    let mut index = None;
+    let checker =
+        TypeChecker::new_tracked(module, &mut index).map_err(|e| report(index, None, e))?;
+    for (i, f) in module.functions.iter().enumerate() {
+        checker
+            .check_function(f)
+            .map_err(|e| report(Some(i), checker.current_stmt.get(), e))?;
+    }
+    checker.check_task_arrays().map_err(|e| {
+        report(e.function, e.statement, CompileError(format!("async array ownership: {}", e.message)))
+    })?;
+    Ok(())
+}
+
+pub fn typecheck(module: &ModuleAst) -> Result<()> {
+    typecheck_with_context(module, |_, _, e| e)
 }
 
 pub fn signatures(module: &ModuleAst) -> HashMap<String, Signature> {
@@ -3130,6 +4029,9 @@ struct WasmFunctionCompiler<'a> {
     loop_bases: Vec<usize>,
     free_temps: Vec<usize>,
     free_ptr_temps: Vec<usize>,
+    heap_mark: Option<usize>,
+    division_locals: [Option<(usize, usize)>; 2],
+    proven_index_exprs: HashSet<usize>,
 }
 
 impl<'a> WasmFunctionCompiler<'a> {
@@ -3139,7 +4041,22 @@ impl<'a> WasmFunctionCompiler<'a> {
         for (index, p) in f.params.iter().enumerate() {
             root.insert(p.name.clone(), (index, p.typ.clone(), false));
         }
-        Self { target, signatures, function_indices, string_offsets, enums, locals, scopes: vec![root], structured_depth: 0, loop_bases: Vec::new(), free_temps: Vec::new(), free_ptr_temps: Vec::new() }
+        Self {
+            target,
+            signatures,
+            function_indices,
+            string_offsets,
+            enums,
+            locals,
+            scopes: vec![root],
+            structured_depth: 0,
+            loop_bases: Vec::new(),
+            free_temps: Vec::new(),
+            free_ptr_temps: Vec::new(),
+            heap_mark: None,
+            division_locals: [None; 2],
+            proven_index_exprs: HashSet::new(),
+        }
     }
 
     fn alloc_temp(&mut self) -> usize {
@@ -3203,7 +4120,15 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn typed_load_for(&self, typ: &Type, offset: u32) -> Vec<u8> {
-        if wasm_valtype_for(typ, self.target) == 0x7e {
+        if *peel_borrow(typ) == Type::F32 {
+            let mut out = Self::i32_load(offset);
+            out[0] = 0x2a;
+            out
+        } else if *peel_borrow(typ) == Type::F64 {
+            let mut out = Self::i64_load(offset);
+            out[0] = 0x2b;
+            out
+        } else if wasm_valtype_for(typ, self.target) == 0x7e {
             Self::i64_load(offset)
         } else {
             Self::i32_load(offset)
@@ -3211,7 +4136,15 @@ impl<'a> WasmFunctionCompiler<'a> {
     }
 
     fn typed_store_for(&self, typ: &Type, offset: u32) -> Vec<u8> {
-        if wasm_valtype_for(typ, self.target) == 0x7e {
+        if *peel_borrow(typ) == Type::F32 {
+            let mut out = Self::i32_store(offset);
+            out[0] = 0x38;
+            out
+        } else if *peel_borrow(typ) == Type::F64 {
+            let mut out = Self::i64_store(offset);
+            out[0] = 0x39;
+            out
+        } else if wasm_valtype_for(typ, self.target) == 0x7e {
             Self::i64_store(offset)
         } else {
             Self::i32_store(offset)
@@ -3331,14 +4264,14 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(index_temp));
         out.extend(self.ptr_extend_i32_u());
         out.push(self.ptr_add_op());
-        out.push(0x2c); // i32.load8_u
+        out.push(0x2d); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
         out.extend(Self::local_get(right_temp));
         out.extend(Self::local_get(index_temp));
         out.extend(self.ptr_extend_i32_u());
         out.push(self.ptr_add_op());
-        out.push(0x2c); // i32.load8_u
+        out.push(0x2d); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
         out.push(0x47); // i32.ne
@@ -3387,7 +4320,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(index_temp));
         out.extend(self.ptr_extend_i32_u());
         out.push(self.ptr_add_op());
-        out.push(0x2c); // i32.load8_u
+        out.push(0x2d); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
         out.push(0x3a); // i32.store8
@@ -3405,6 +4338,28 @@ impl<'a> WasmFunctionCompiler<'a> {
 
     fn encode_bump_alloc(&mut self, size_bytes: Vec<u8>, ptr_temp: usize) -> Vec<u8> {
         self.encode_bump_alloc_sized(size_bytes, ptr_temp, false)
+    }
+
+    fn mark_heap(&mut self, out: &mut Vec<u8>) -> usize {
+        let mark = self.alloc_ptr_temp();
+        out.extend([0x23, 0]); // global.get heap pointer
+        out.extend(Self::local_set(mark));
+        mark
+    }
+
+    // Clear the entire discarded interval before restoring the cursor.
+    // Fresh zero arrays rely on this invariant. Using address-width sizes
+    // avoids truncating a memory64 interval. A pending return value stays
+    // below these operands on the Wasm stack. See proofs/Regions.lean.
+    fn reset_heap(&self, out: &mut Vec<u8>, mark: usize) {
+        out.extend(Self::local_get(mark));
+        out.extend(Self::i32_const(0));
+        out.extend([0x23, 0]);
+        out.extend(Self::local_get(mark));
+        out.push(self.ptr_sub_op());
+        out.extend([0xfc, 11, 0]); // memory.fill 0
+        out.extend(Self::local_get(mark));
+        out.extend([0x24, 0]); // global.set heap pointer
     }
 
     // When `size_ptr_width` is true, `size_bytes` already produces a pointer-width
@@ -3662,7 +4617,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_get(index_temp));
         out.extend(self.ptr_extend_i32_u());
         out.push(self.ptr_add_op());
-        out.push(0x2c); // i32.load8_u
+        out.push(0x2d); // i32.load8_u
         out.extend(uleb(0));
         out.extend(uleb(4));
         out.push(0x3a); // i32.store8
@@ -3826,6 +4781,8 @@ impl<'a> WasmFunctionCompiler<'a> {
         match expr {
             Expr::IntLit(_) => Type::I32,
             Expr::I64Lit(_) => Type::I64,
+            Expr::F32Lit(_) => Type::F32,
+            Expr::F64Lit(_) => Type::F64,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::Str,
             Expr::Var(name) => self.lookup(name).1,
@@ -3864,12 +4821,12 @@ impl<'a> WasmFunctionCompiler<'a> {
             },
             Expr::Call(name, args) => if name == "tuple" {
                 Type::Tuple(args.iter().map(|arg| self.infer_expr(arg)).collect())
-            } else if name == "len" || name == "i32" {
+            } else if matches!(name.as_str(), "len" | "i32" | "str_find_byte" | "str_find") {
                 Type::I32
             } else if name == "array" {
                 Type::MutSlice(Box::new(self.infer_expr(&args[1])))
-            } else if name == "i64" {
-                Type::I64
+            } else if let Some(typ) = numeric_result(name).filter(|_| !self.signatures.contains_key(name)) {
+                typ
             } else if name == "concat" || name == "byte_string" || name == "substring" || name == "bytepack" {
                 Type::Str
             } else {
@@ -3962,6 +4919,16 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out.extend(sleb(*value));
                 out
             }
+            Expr::F32Lit(bits) => {
+                let mut out = vec![0x43];
+                out.extend(bits.to_le_bytes());
+                out
+            }
+            Expr::F64Lit(bits) => {
+                let mut out = vec![0x44];
+                out.extend(bits.to_le_bytes());
+                out
+            }
             Expr::BoolLit(value) => {
                 let mut out = vec![0x41];
                 out.extend(sleb(if *value { 1 } else { 0 }));
@@ -3991,15 +4958,21 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let target_type = self.infer_expr(array);
                 let element_type = if target_type == Type::Str { Type::I32 } else { array_element_type(&target_type).unwrap_or(Type::I32) };
                 let width = type_width_for(&element_type, self.target.ptr_bytes());
-                let ptr_temp = self.alloc_ptr_temp();
-                let index_temp = self.alloc_temp();
                 let mut out = self.encode_expr(array);
-                out.extend(Self::local_set(ptr_temp));
-                out.extend(self.encode_expr(index));
-                out.extend(Self::local_set(index_temp));
-                out.extend(self.array_bounds_check(ptr_temp, index_temp));
-                out.extend(Self::local_get(ptr_temp));
-                out.extend(Self::local_get(index_temp));
+                if self.proven_index_exprs.contains(&(expr as *const Expr as usize)) {
+                    out.extend(self.encode_expr(index));
+                } else {
+                    let ptr_temp = self.alloc_ptr_temp();
+                    let index_temp = self.alloc_temp();
+                    out.extend(Self::local_set(ptr_temp));
+                    out.extend(self.encode_expr(index));
+                    out.extend(Self::local_set(index_temp));
+                    out.extend(self.array_bounds_check(ptr_temp, index_temp));
+                    out.extend(Self::local_get(ptr_temp));
+                    out.extend(Self::local_get(index_temp));
+                    self.release_temp(index_temp);
+                    self.release_ptr_temp(ptr_temp);
+                }
                 out.extend(self.ptr_extend_i32_u());
                 if target_type != Type::Str {
                     out.extend(self.ptr_const(width as u64));
@@ -4007,14 +4980,12 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 out.push(self.ptr_add_op());
                 if target_type == Type::Str {
-                    out.push(0x2c); // i32.load8_u
+                    out.push(0x2d); // i32.load8_u
                     out.extend(uleb(0));
                     out.extend(uleb(4));
                 } else {
                     out.extend(self.typed_load_for(&element_type, 4));
                 }
-                self.release_temp(index_temp);
-                self.release_ptr_temp(ptr_temp);
                 out
             }
             Expr::RecordLit(fields) => self.encode_record(fields),
@@ -4040,7 +5011,10 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Expr::Var(name) => {
-                let (index, _, _) = self.lookup(name);
+                let (index, typ, _) = self.lookup(name);
+                if typ == Type::Unit {
+                    return Vec::new();
+                }
                 let mut out = vec![0x20];
                 out.extend(uleb(index as u64));
                 out
@@ -4052,6 +5026,8 @@ impl<'a> WasmFunctionCompiler<'a> {
                     "!" => out.push(0x45),
                     "-" => {
                         let typ = self.infer_expr(inner);
+                        if *peel_borrow(&typ) == Type::F32 { out.push(0x8c); return out; }
+                        if *peel_borrow(&typ) == Type::F64 { out.push(0x9a); return out; }
                         let mut prefixed = if typ == Type::I64 { vec![0x42, 0x00] } else { vec![0x41, 0x00] };
                         prefixed.extend(out);
                         prefixed.push(wasm_numeric_opcode("-", typ));
@@ -4091,16 +5067,68 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 let mut out = self.encode_expr(left);
                 out.extend(self.encode_expr(right));
-                out.push(wasm_numeric_opcode(op, self.infer_expr(left)));
+                let ty = self.infer_expr(left);
+                let opcode = wasm_numeric_opcode(op, ty.clone());
+                // Wasm div_s traps on MIN/-1. Both expressions have been
+                // evaluated once in order. A -1 divisor only needs negation.
+                // rem_s already returns zero in this case.
+                if matches!(opcode, 0x6d | 0x7f)
+                    && !matches!(right.as_ref(), Expr::IntLit(x) if *x != -1)
+                    && !matches!(right.as_ref(), Expr::I64Lit(x) if *x != -1)
+                {
+                    let wide = opcode == 0x7f;
+                    let slot = usize::from(wide);
+                    let (a, b) = self.division_locals[slot].unwrap_or_else(|| {
+                        let pair = (self.alloc_typed_temp(&ty), self.alloc_typed_temp(&ty));
+                        self.division_locals[slot] = Some(pair);
+                        pair
+                    });
+                    let constant = if wide { 0x42 } else { 0x41 };
+                    out.extend(Self::local_set(b));
+                    out.extend(Self::local_set(a));
+                    out.extend(Self::local_get(b));
+                    out.extend([constant, 0x7f, if wide { 0x51 } else { 0x46 }]);
+                    out.extend([0x04, if wide { 0x7e } else { 0x7f }, constant, 0]);
+                    out.extend(Self::local_get(a));
+                    out.extend([if wide { 0x7d } else { 0x6b }, 0x05]);
+                    out.extend(Self::local_get(a));
+                    out.extend(Self::local_get(b));
+                    out.push(opcode);
+                    out.push(0x0b);
+                } else {
+                    out.push(opcode);
+                }
                 out
             }
             Expr::Call(name, args) => {
                 if name == "tuple" {
                     return self.encode_tuple(args);
                 }
-                if name == "i64" || name == "i32" {
+                if numeric_result(name).is_some() && !self.signatures.contains_key(name)
+                {
                     let mut out = self.encode_expr(&args[0]);
-                    out.push(if name == "i64" { 0xac } else { 0xa7 }); // extend_i32_s / wrap_i64
+                    let from = self.infer_expr(&args[0]);
+                    match (name.as_str(), peel_borrow(&from)) {
+                        ("f32", Type::I32) => out.push(0xb2),
+                        ("f32", Type::I64) => out.push(0xb4),
+                        ("f32", Type::F64) => out.push(0xb6),
+                        ("f64", Type::F32) => out.push(0xbb),
+                        ("f32_bits", _) => out.push(0xbc),
+                        ("f32_from_bits", _) => out.push(0xbe),
+                        ("f32_sqrt", _) => out.push(0x91),
+                        ("i32", Type::F32) => out.extend([0xfc, 0]),
+                        ("i64", Type::F32) => out.extend([0xfc, 4]),
+                        ("f64", Type::I32) => out.push(0xb7),
+                        ("f64", Type::I64) => out.push(0xb9),
+                        ("f64_bits", _) => out.push(0xbd),
+                        ("f64_from_bits", _) => out.push(0xbf),
+                        ("f64_sqrt", _) => out.push(0x9f),
+                        ("i32", Type::F64) => out.extend([0xfc, 2]), // trunc_sat_f64_s
+                        ("i64", Type::F64) => out.extend([0xfc, 6]),
+                        ("i64", _) => out.push(0xac),
+                        ("i32", _) => out.push(0xa7),
+                        _ => unreachable!("checked scalar conversion"),
+                    }
                     return out;
                 }
                 if name == "sys_is_err" {
@@ -4111,15 +5139,19 @@ impl<'a> WasmFunctionCompiler<'a> {
                     return out;
                 }
                 if name == "sys_errno" {
-                    let mut out = Vec::new();
+                    // Evaluating a syscall twice can consume another record or
+                    // report an errno from a different result.
+                    let rc = self.alloc_typed_temp(&Type::I64);
+                    let mut out = self.encode_expr(&args[0]);
+                    out.extend(Self::local_set(rc));
                     out.push(0x42); // i64.const 0
                     out.extend(sleb(0));
-                    out.extend(self.encode_expr(&args[0]));
+                    out.extend(Self::local_get(rc));
                     out.push(0x7d); // i64.sub (0 - rc)
                     out.push(0xa7); // i32.wrap_i64
                     out.push(0x41); // i32.const 0
                     out.extend(sleb(0));
-                    out.extend(self.encode_expr(&args[0]));
+                    out.extend(Self::local_get(rc));
                     out.push(0x42); // i64.const -4095
                     out.extend(sleb(-4095));
                     out.push(0x5a); // i64.ge_u
@@ -4184,8 +5216,8 @@ impl<'a> WasmFunctionCompiler<'a> {
                     out.extend(Self::i32_store(0));
 
                     // Zero-initializing element-by-element is redundant: linear memory is
-                    // zeroed by instantiation/growth and the leak-only bump arena never
-                    // recycles bytes, so fresh allocations are already zero. This holds
+                    // zeroed by instantiation/growth. Scoped returns and the
+                    // component hook clear used bytes before reuse. This holds
                     // only for the numeric/bool zero literals (a zero bit pattern is a
                     // valid value for exactly those types).
                     let zero_init = matches!(&args[1], Expr::IntLit(0) | Expr::I64Lit(0) | Expr::BoolLit(false));
@@ -4225,7 +5257,14 @@ impl<'a> WasmFunctionCompiler<'a> {
                     return out;
                 }
                 let mut out = Vec::new();
-                for arg in args { out.extend(self.encode_expr(arg)); }
+                for arg in args {
+                    out.extend(self.encode_expr(arg));
+                    // A unit parameter occupies an i32 ABI slot. Unit expressions
+                    // produce only effects, so supply the placeholder at the call.
+                    if self.infer_expr(arg) == Type::Unit {
+                        out.extend([0x41, 0]);
+                    }
+                }
                 out.push(0x10);
                 out.extend(uleb(self.function_indices[name] as u64));
                 out
@@ -4337,9 +5376,16 @@ impl<'a> WasmFunctionCompiler<'a> {
 
                 self.scopes.push(HashMap::new());
                 self.scopes.last_mut().unwrap().insert(var.clone(), (var_local, Type::I32, false));
+                let scratch = worker_needs_scratch(body, &element_type, |name| {
+                    self.signatures.get(name).is_some_and(|s| type_is_pointer(&s.result))
+                }).then(|| self.mark_heap(&mut out));
                 out.extend(self.encode_block(body));
                 self.scopes.pop();
                 out.extend(self.typed_store_for(&element_type, 4));
+                if let Some(mark) = scratch {
+                    self.reset_heap(&mut out, mark);
+                    self.release_ptr_temp(mark);
+                }
 
                 out.extend(Self::local_get(idx_temp));
                 out.extend(Self::i32_const(1));
@@ -4369,10 +5415,10 @@ impl<'a> WasmFunctionCompiler<'a> {
 
     fn expr_is_pure_scalar_no_trap(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) => true,
             Expr::Var(name) => {
                 let (_, typ, _) = self.lookup(name);
-                matches!(typ, Type::I32 | Type::I64 | Type::Bool)
+                matches!(typ, Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool)
             }
             Expr::Unary(_, inner) => self.expr_is_pure_scalar_no_trap(inner),
             Expr::Binary(op, left, right) => {
@@ -4436,7 +5482,7 @@ impl<'a> WasmFunctionCompiler<'a> {
         let Stmt::Assign { name: last_name, expr: last_expr } = &body[body.len() - 1] else {
             return None;
         };
-        if last_name != counter || !wasm_match_increment_by_one(last_expr, counter) {
+        if last_name != counter || !affine::match_increment_by_one(last_expr, counter) {
             return None;
         }
 
@@ -4464,7 +5510,7 @@ impl<'a> WasmFunctionCompiler<'a> {
             if typ != Type::I32 {
                 continue;
             }
-            let Some((a, b)) = wasm_match_affine_i32_step(expr, name) else {
+            let Some((a, b)) = affine::match_affine_i32_step(expr, name) else {
                 continue;
             };
             let used_before = inner[..idx].iter().any(|prev| {
@@ -4601,173 +5647,17 @@ impl<'a> WasmFunctionCompiler<'a> {
 
     fn encode_normal_while_loop(&mut self, cond: &Expr, body: &Block) -> Vec<u8> {
         let mut out = vec![0x02, 0x40, 0x03, 0x40];
+        // Both labels already enclose the condition. A break inside it
+        // still belongs to the enclosing lexical loop, if any.
+        self.structured_depth += 2;
         out.extend(self.encode_expr(cond));
         out.extend([0x45, 0x0d, 0x01]);
-        let base = self.structured_depth + 2;
-        self.structured_depth += 2;
-        self.loop_bases.push(base);
+        self.loop_bases.push(self.structured_depth);
         out.extend(self.encode_block(body));
         self.loop_bases.pop();
         self.structured_depth -= 2;
         out.extend([0x0c, 0x00, 0x0b, 0x0b]);
         out
-    }
-
-    // Exact wrapping-i32 closed form for the canonical loop
-    // `while i < limit { acc = acc + i; i = i + 1; }`.
-    // The signed 64-bit recurrence count is exact for every wrapping start/limit
-    // pair (at most 2^32 - 1 iterations), and multiplication modulo 2^32 makes the
-    // low 32 bits of the closed form identical to the loop's wrapping sum.
-    fn try_encode_arithmetic_progression_while(&mut self, cond: &Expr, body: &Block) -> Option<Vec<u8>> {
-        if body.len() != 2 {
-            return None;
-        }
-        let Expr::Binary(op, left, right) = cond else {
-            return None;
-        };
-        if op != "<" {
-            return None;
-        }
-        let Expr::Var(counter) = left.as_ref() else {
-            return None;
-        };
-        let (counter_index, counter_type, _) = self.lookup(counter);
-        if counter_type != Type::I32 {
-            return None;
-        }
-
-        enum Limit {
-            Var(String, usize),
-            Const(i32),
-        }
-        let limit = match right.as_ref() {
-            Expr::Var(limit_name) => {
-                if limit_name == counter {
-                    return None;
-                }
-                let (index, typ, _) = self.lookup(limit_name);
-                if typ != Type::I32 {
-                    return None;
-                }
-                Limit::Var(limit_name.clone(), index)
-            }
-            Expr::IntLit(value) => Limit::Const(*value),
-            _ => return None,
-        };
-
-        let Stmt::Assign { name: acc_name, expr: acc_expr } = &body[0] else {
-            return None;
-        };
-        let Stmt::Assign { name: inc_name, expr: inc_expr } = &body[1] else {
-            return None;
-        };
-        if inc_name != counter || acc_name == counter {
-            return None;
-        }
-        if let Limit::Var(limit_name, _) = &limit {
-            if acc_name == limit_name {
-                return None;
-            }
-        }
-        let (acc_index, acc_type, _) = self.lookup(acc_name);
-        if acc_type != Type::I32 {
-            return None;
-        }
-
-        let acc_matches = matches!(
-            acc_expr,
-            Expr::Binary(op, lhs, rhs)
-                if op == "+"
-                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == acc_name)
-                        && matches!(rhs.as_ref(), Expr::Var(b) if b == counter))
-                        || (matches!(lhs.as_ref(), Expr::Var(b) if b == counter)
-                            && matches!(rhs.as_ref(), Expr::Var(a) if a == acc_name)))
-        );
-        let inc_matches = matches!(
-            inc_expr,
-            Expr::Binary(op, lhs, rhs)
-                if op == "+"
-                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == counter)
-                        && matches!(rhs.as_ref(), Expr::IntLit(1)))
-                        || (matches!(lhs.as_ref(), Expr::IntLit(1))
-                            && matches!(rhs.as_ref(), Expr::Var(a) if a == counter)))
-        );
-        if !acc_matches || !inc_matches {
-            return None;
-        }
-
-        let i64_temp = self.alloc_typed_temp(&Type::I64);
-        let limit64_temp = self.alloc_typed_temp(&Type::I64);
-        let count_temp = self.alloc_typed_temp(&Type::I64);
-        let sum_temp = self.alloc_typed_temp(&Type::I64);
-        let triangular_temp = self.alloc_typed_temp(&Type::I64);
-
-        let mut out = vec![0x02, 0x40]; // block void
-        out.extend(self.encode_expr(cond));
-        out.extend([0x45, 0x0d, 0x00]); // i32.eqz; br_if done
-
-        out.extend(Self::local_get(counter_index));
-        out.push(0xac); // i64.extend_i32_s
-        out.extend(Self::local_set(i64_temp));
-        match &limit {
-            Limit::Var(_, index) => out.extend(Self::local_get(*index)),
-            Limit::Const(value) => out.extend(Self::i32_const(*value)),
-        }
-        out.push(0xac); // i64.extend_i32_s
-        out.extend(Self::local_set(limit64_temp));
-
-        // count = limit - i (exact in signed i64 for every i32 pair)
-        out.extend(Self::local_get(limit64_temp));
-        out.extend(Self::local_get(i64_temp));
-        out.push(0x7d); // i64.sub
-        out.extend(Self::local_set(count_temp));
-
-        // sum = count * i (low bits are correct modulo 2^32)
-        out.extend(Self::local_get(count_temp));
-        out.extend(Self::local_get(i64_temp));
-        out.push(0x7e); // i64.mul
-        out.extend(Self::local_set(sum_temp));
-
-        // triangular = count * (count - 1) / 2, divided before multiplication so
-        // the mathematical quotient is exact; low bits remain correct modulo 2^32.
-        out.extend(Self::local_get(count_temp));
-        out.extend(Self::i64_const(1));
-        out.push(0x83); // i64.and
-        out.push(0x50); // i64.eqz (even)
-        out.extend([0x04, 0x7e]); // if (result i64)
-        out.extend(Self::local_get(count_temp));
-        out.extend(Self::i64_const(1));
-        out.push(0x88); // i64.shr_u
-        out.extend(Self::local_get(count_temp));
-        out.extend(Self::i64_const(1));
-        out.push(0x7d); // i64.sub
-        out.push(0x7e); // i64.mul
-        out.push(0x05); // else
-        out.extend(Self::local_get(count_temp));
-        out.extend(Self::local_get(count_temp));
-        out.extend(Self::i64_const(1));
-        out.push(0x7d); // i64.sub
-        out.extend(Self::i64_const(1));
-        out.push(0x88); // i64.shr_u
-        out.push(0x7e); // i64.mul
-        out.push(0x0b); // end if
-        out.extend(Self::local_set(triangular_temp));
-
-        out.extend(Self::local_get(sum_temp));
-        out.extend(Self::local_get(triangular_temp));
-        out.push(0x7c); // i64.add
-        out.push(0xa7); // i32.wrap_i64
-        out.extend(Self::local_get(acc_index));
-        out.push(0x6a); // i32.add (wrapping)
-        out.extend(Self::local_set(acc_index));
-
-        match &limit {
-            Limit::Var(_, index) => out.extend(Self::local_get(*index)),
-            Limit::Const(value) => out.extend(Self::i32_const(*value)),
-        }
-        out.extend(Self::local_set(counter_index));
-        out.push(0x0b); // end block
-        Some(out)
     }
 
     fn encode_stmt(&mut self, stmt: &Stmt) -> Vec<u8> {
@@ -4777,20 +5667,28 @@ impl<'a> WasmFunctionCompiler<'a> {
                 let typ = self.infer_expr(expr);
                 let index = self.locals.len();
                 self.locals.push(typ.clone());
+                let unit = typ == Type::Unit;
                 self.scopes.last_mut().unwrap().insert(name.clone(), (index, typ, *mutable));
+                if unit { return out; }
                 out.push(0x21);
                 out.extend(uleb(index as u64));
                 out
             }
             Stmt::Assign { name, expr } => {
-                let (index, _, _) = self.lookup(name);
+                let (index, typ, _) = self.lookup(name);
                 let mut out = self.encode_expr(expr);
+                if typ == Type::Unit {
+                    return out;
+                }
                 out.push(0x21);
                 out.extend(uleb(index as u64));
                 out
             }
             Stmt::Return(expr) => {
                 let mut out = self.encode_expr(expr);
+                if let Some(mark) = self.heap_mark {
+                    self.reset_heap(&mut out, mark);
+                }
                 out.push(0x0f);
                 out
             }
@@ -4827,8 +5725,18 @@ impl<'a> WasmFunctionCompiler<'a> {
                 out
             }
             Stmt::While { cond, body } => {
-                if let Some(fast) = self.try_encode_arithmetic_progression_while(cond, body) {
-                    return fast;
+                let casts = !self.signatures.contains_key("i32") && !self.signatures.contains_key("i64");
+                match affine::lower(cond, body, casts, |name| Some(self.lookup(name).1)) {
+                    Some(affine::Plan::Complete(fast)) => return self.encode_block(&fast),
+                    Some(affine::Plan::Batches(batch)) => {
+                        let (code, proven) = batch.unrolled();
+                        let saved = std::mem::replace(&mut self.proven_index_exprs, proven);
+                        let mut out = self.encode_block(&code);
+                        self.proven_index_exprs = saved;
+                        out.extend(self.encode_normal_while_loop(cond, body));
+                        return out;
+                    }
+                    None => {}
                 }
                 if let Some(fast) = self.try_encode_unrolled_affine_while(cond, body) {
                     return fast;
@@ -4848,8 +5756,15 @@ impl<'a> WasmFunctionCompiler<'a> {
         }
     }
 
-    fn finish(mut self, f: &Function) -> Vec<u8> {
-        let mut body = self.encode_block(&f.body);
+    fn finish(mut self, f: &Function, scoped: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        if scoped {
+            self.heap_mark = Some(self.mark_heap(&mut body));
+        }
+        body.extend(self.encode_block(&f.body));
+        if let Some(mark) = self.heap_mark {
+            self.reset_heap(&mut body, mark);
+        }
         body.push(0x0b);
         let extra = &self.locals[f.params.len()..];
         let mut groups: Vec<(usize, u8)> = Vec::new();
@@ -4886,86 +5801,6 @@ pub(crate) fn wasm_expr_reads_var(expr: &Expr, target: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn wasm_match_i32_const(expr: &Expr) -> Option<i32> {
-    match expr {
-        Expr::IntLit(value) => Some(*value),
-        Expr::Unary(op, inner) if op == "-" => {
-            wasm_match_i32_const(inner).map(|value| value.wrapping_neg())
-        }
-        _ => None,
-    }
-}
-
-fn wasm_match_var_mul_const(expr: &Expr, var: &str) -> Option<i32> {
-    let Expr::Binary(op, left, right) = expr else {
-        return None;
-    };
-    if op != "*" {
-        return None;
-    }
-    if matches!(left.as_ref(), Expr::Var(name) if name == var) {
-        return wasm_match_i32_const(right);
-    }
-    if matches!(right.as_ref(), Expr::Var(name) if name == var) {
-        return wasm_match_i32_const(left);
-    }
-    None
-}
-
-pub(crate) fn wasm_match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
-    let (a, b) = if let Some(a) = wasm_match_var_mul_const(expr, var) {
-        (a, 0)
-    } else if let Expr::Binary(op, left, right) = expr {
-        match op.as_str() {
-            "+" => {
-                if let (Some(a), Some(b)) = (
-                    wasm_match_var_mul_const(left, var),
-                    wasm_match_i32_const(right),
-                ) {
-                    (a, b)
-                } else if let (Some(b), Some(a)) = (
-                    wasm_match_i32_const(left),
-                    wasm_match_var_mul_const(right, var),
-                ) {
-                    (a, b)
-                } else {
-                    return None;
-                }
-            }
-            "-" => {
-                if let (Some(a), Some(b)) = (
-                    wasm_match_var_mul_const(left, var),
-                    wasm_match_i32_const(right),
-                ) {
-                    (a, b.wrapping_neg())
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    } else {
-        return None;
-    };
-    if a == 0 || a == 1 {
-        return None;
-    }
-    Some((a, b))
-}
-
-pub(crate) fn wasm_match_increment_by_one(expr: &Expr, var: &str) -> bool {
-    let Expr::Binary(op, left, right) = expr else {
-        return false;
-    };
-    if op != "+" {
-        return false;
-    }
-    (matches!(left.as_ref(), Expr::Var(name) if name == var)
-        && wasm_match_i32_const(right) == Some(1))
-        || (wasm_match_i32_const(left) == Some(1)
-            && matches!(right.as_ref(), Expr::Var(name) if name == var))
 }
 
 pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
@@ -5060,6 +5895,36 @@ pub fn module_uses_function(module: &ModuleAst, wanted: &str) -> bool {
 }
 
 fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
+    if *peel_borrow(&typ) == Type::F32 {
+        return match op {
+            "+" => 0x92,
+            "-" => 0x93,
+            "*" => 0x94,
+            "/" => 0x95,
+            "==" => 0x5b,
+            "!=" => 0x5c,
+            "<" => 0x5d,
+            ">" => 0x5e,
+            "<=" => 0x5f,
+            ">=" => 0x60,
+            _ => panic!("unknown float operator {op}"),
+        };
+    }
+    if *peel_borrow(&typ) == Type::F64 {
+        return match op {
+            "+" => 0xa0,
+            "-" => 0xa1,
+            "*" => 0xa2,
+            "/" => 0xa3,
+            "==" => 0x61,
+            "!=" => 0x62,
+            "<" => 0x63,
+            ">" => 0x64,
+            "<=" => 0x65,
+            ">=" => 0x66,
+            _ => panic!("unknown float operator {op}"),
+        };
+    }
     let i64 = typ == Type::I64;
     match op {
         "+" => if i64 { 0x7c } else { 0x6a },
@@ -5086,6 +5951,8 @@ fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
 fn wasm_valtype_for(typ: &Type, target: WasmTarget) -> u8 {
     match peel_borrow(typ) {
         Type::I64 => 0x7e,
+        Type::F32 => 0x7d,
+        Type::F64 => 0x7c,
         t if type_is_pointer(t) => target.ptr_valtype(),
         _ => 0x7f,
     }
@@ -5172,6 +6039,17 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
             params: vec![hp("fd", Type::I32), hp("count", Type::I32)],
             result: sys_bytes_result_type(),
         },
+        HostImportSpec {
+            name: "sys_read_dir",
+            interface: "fs",
+            effect: "fs",
+            params: vec![
+                hp("fd", Type::I32),
+                hp("count", Type::I32),
+                hp("metadata", Type::Bool),
+            ],
+            result: sys_bytes_result_type(),
+        },
         HostImportSpec { name: "sys_ftruncate", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("length", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_fsync", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32)], result: Type::I64 },
         HostImportSpec {
@@ -5184,6 +6062,7 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "sys_dup", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32)], result: Type::I64 },
         HostImportSpec { name: "sys_dup3", interface: "pipe", effect: "pipe", params: vec![hp("oldfd", Type::I32), hp("newfd", Type::I32), hp("dup_flags", Type::I32)], result: Type::I64 },
         HostImportSpec { name: "sys_fork", interface: "process", effect: "process", params: vec![], result: Type::I64 },
+        HostImportSpec { name: "sys_parallelism", interface: "process", effect: "process", params: vec![], result: Type::I32 },
         HostImportSpec { name: "sys_sched_yield", interface: "process", effect: "process", params: vec![], result: Type::Unit },
         HostImportSpec { name: "sys_exit", interface: "process", effect: "process", params: vec![hp("status", Type::I32)], result: Type::Unit },
         HostImportSpec {
@@ -5215,6 +6094,8 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "sys_envp", interface: "env", effect: "env", params: vec![hp("index", Type::I32)], result: Type::Str },
         HostImportSpec { name: "sys_mmap_shared", interface: "memory", effect: "memory", params: vec![hp("bytes", Type::I64)], result: Type::Ptr },
         HostImportSpec { name: "sys_mmap_private", interface: "memory", effect: "memory", params: vec![hp("bytes", Type::I64)], result: Type::Ptr },
+        HostImportSpec { name: "sys_ptr_is_null", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr)], result: Type::Bool },
+        HostImportSpec { name: "sys_munmap", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("bytes", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_mmap_file", interface: "memory", effect: "memory", params: vec![hp("fd", Type::I32), hp("offset", Type::I64), hp("bytes", Type::I64)], result: Type::Ptr },
         HostImportSpec { name: "sys_memory_str", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::Str },
         HostImportSpec { name: "sys_str_ptr", interface: "memory", effect: "memory", params: vec![hp("text", Type::Str), hp("offset", Type::I32)], result: Type::Ptr },
@@ -5222,11 +6103,14 @@ pub fn all_host_import_specs() -> Vec<HostImportSpec> {
         HostImportSpec { name: "sys_atomic_add_at", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("delta", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_ptr_write_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("byte", Type::I32)], result: Type::Unit },
         HostImportSpec { name: "sys_ptr_read_i64", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_ptr_count_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("count", Type::I64), hp("byte", Type::I32)], result: Type::I64 },
+        HostImportSpec { name: "sys_ptr_find_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("count", Type::I64), hp("byte", Type::I32)], result: Type::I64 },
         HostImportSpec { name: "sys_ptr_read_byte", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64)], result: Type::I32 },
         HostImportSpec { name: "sys_ptr_write_i64", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("value", Type::I64)], result: Type::Unit },
         HostImportSpec { name: "sys_ptr_write_str", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("text", Type::Str)], result: Type::Unit },
         HostImportSpec { name: "sys_ptr_write_str_range", interface: "memory", effect: "memory", params: vec![hp("address", Type::Ptr), hp("offset", Type::I64), hp("text", Type::Str), hp("start", Type::I32), hp("count", Type::I32)], result: Type::Unit },
         HostImportSpec { name: "sys_write_ptr", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("address", Type::Ptr), hp("offset", Type::I64), hp("count", Type::I64)], result: Type::I64 },
+        HostImportSpec { name: "sys_read_ptr", interface: "fs", effect: "fs", params: vec![hp("fd", Type::I32), hp("address", Type::Ptr), hp("offset", Type::I64), hp("count", Type::I64)], result: Type::I64 },
         HostImportSpec { name: "sys_auxv", interface: "env", effect: "env", params: vec![hp("key", Type::I64)], result: Type::I64 },
     ]
 }
@@ -5280,6 +6164,19 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
     if !module.foreigns.is_empty() {
         return err("wasm backend does not yet support foreign function declarations; use the llvm backend");
     }
+    // Search is pure and requires no host capability. Emit a single copy per
+    // module using the same pointer width and bounds checks as user code.
+    // Keep these functions out of the export section and the public interface.
+    let needs_find = module_uses_function(module, "str_find");
+    let helpers = if needs_find || module_uses_function(module, "str_find_byte") {
+        let mut runtime = parse(include_str!("runtime/wasm_search.heme"))?;
+        typecheck(&runtime)?;
+        runtime.functions.retain(|f| needs_find || f.name == "str_find_byte");
+        runtime.functions
+    } else {
+        Vec::new()
+    };
+    let functions = || module.functions.iter().chain(helpers.iter());
     let import_specs = host_imports_used(module)
         .into_iter()
         .map(|spec| (
@@ -5293,7 +6190,7 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
     for (index, (name, _, _)) in import_specs.iter().enumerate() {
         function_indices.insert(name.to_string(), index);
     }
-    for (index, f) in module.functions.iter().enumerate() {
+    for (index, f) in functions().enumerate() {
         function_indices.insert(f.name.clone(), index + imported_functions);
     }
     let sigs = signatures(module);
@@ -5321,7 +6218,7 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
             type_entries.push(wasm_type_entry_for(&key.0, key.1.clone(), target));
         }
     }
-    for f in &module.functions {
+    for f in functions() {
         let key = (f.params.iter().map(|p| p.typ.clone()).collect::<Vec<_>>(), f.return_type.clone());
         if !type_map.contains_key(&key) {
             let index = type_entries.len();
@@ -5392,8 +6289,10 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
     }
     let export_section = section(7, vec_bytes(&exports));
     let enums = enum_map(module);
-    let codes = module.functions.iter().map(|f| {
-        WasmFunctionCompiler::new(target, f, &sigs, &function_indices, &string_offsets, &enums).finish(f)
+    let scoped = scoped_functions(module, &HashSet::new(), true);
+    let codes = functions().map(|f| {
+        WasmFunctionCompiler::new(target, f, &sigs, &function_indices, &string_offsets, &enums)
+            .finish(f, scoped.contains(&f.name))
     }).collect::<Vec<_>>();
     let code_section = section(10, vec_bytes(&codes));
     let data_entries = string_data.iter().map(|(offset, bytes)| {
@@ -5436,7 +6335,7 @@ pub fn compile_source_wasm_with_target(source: &str, target: WasmTarget) -> Resu
     compile_wasm_with_target(&module, target)
 }
 
-fn json_quote(value: &str) -> String {
+pub(crate) fn json_quote(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
         match c {
@@ -5457,6 +6356,8 @@ pub fn canonical_expr(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(v) => format!("[\"int\",{v}]"),
         Expr::I64Lit(v) => format!("[\"int64\",{v}]"),
+        Expr::F32Lit(bits) => format!("[\"float32\",{}]", *bits as i32),
+        Expr::F64Lit(bits) => format!("[\"float64\",{}]", *bits as i64),
         Expr::BoolLit(v) => format!("[\"bool\",{v}]"),
         Expr::StringLit(v) => format!("[\"string\",{}]", json_quote(v)),
         Expr::Var(n) => format!("[\"var\",{}]", json_quote(n)),
@@ -5556,6 +6457,28 @@ pub fn canonical_foreign(foreign: &ForeignFunction) -> String {
 }
 
 pub fn canonical_module(module: &ModuleAst) -> String {
+    let mut exported = module
+        .aliases
+        .iter()
+        .filter(|a| a.public)
+        .collect::<Vec<_>>();
+    exported.sort_by(|a, b| a.name.cmp(&b.name));
+    let aliases = if exported.is_empty() {
+        String::new()
+    } else {
+        let items = exported
+            .iter()
+            .map(|a| {
+                format!(
+                    "[{},{}]",
+                    json_quote(&a.name),
+                    json_quote(&a.typ.canonical_name())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(",\"types\":[{items}]")
+    };
     let foreigns = if module.foreigns.is_empty() {
         String::new()
     } else {
@@ -5565,7 +6488,7 @@ pub fn canonical_module(module: &ModuleAst) -> String {
         )
     };
     format!(
-        "{{\"enums\":[{}],\"functions\":[{}]{foreigns}}}",
+        "{{\"enums\":[{}],\"functions\":[{}]{foreigns}{aliases}}}",
         module.enums.iter().map(canonical_enum).collect::<Vec<_>>().join(","),
         module.functions.iter().map(canonical_function).collect::<Vec<_>>().join(",")
     )

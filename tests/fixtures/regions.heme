@@ -1,0 +1,30 @@
+# Both paths allocate 128 MiB cumulatively. Each temporary is local to
+# one scalar call or one map element, so 17 Wasm pages suffice.
+fn sample(n: i32, key: i32) -> i32 {
+  let mut a = array(n, 0);
+  let previous = a[n-1];
+  a[0] = 91;
+  a[n-1] = key;
+  if key % 2 == 0 { return previous + a[n-1]; }
+  previous + a[n-1]
+}
+
+fn test_recycle() -> bool {
+  let mut sum = 0;
+  for i in 0..128 { sum += sample(262144, i); }
+  sum == 8128
+}
+
+fn test_workers() -> bool {
+  let data = par_map i in 0..128 {
+    let mut a = array(262144, 0);
+    let prev = a[262143];
+    a[262143] = i + 1;
+    prev + a[262143]
+  };
+  data[0] == 1 && data[127] == 128
+}
+
+fn main() -> i32 {
+  if test_workers() && test_recycle() { 0 } else { 1 }
+}

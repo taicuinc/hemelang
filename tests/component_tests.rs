@@ -335,7 +335,7 @@ fn echo(first_value: i32) -> i32 {
 }
 
 #[test]
-fn component_enforces_canonical_abi_flat_parameter_limit() {
+fn component_switches_to_indirect_parameters_above_flat_limit() {
     let params16 = (0..16)
         .map(|index| format!("p{index}: i32"))
         .collect::<Vec<_>>()
@@ -348,8 +348,17 @@ fn component_enforces_canonical_abi_flat_parameter_limit() {
         .map(|index| format!("p{index}: i32"))
         .collect::<Vec<_>>()
         .join(", ");
-    let invalid = format!("fn wide({params17}) -> i32 {{ p0 }}\n");
-    let error = compile_source_component_with_target(&invalid, WasmTarget::Wasm32).unwrap_err();
+    let wide = format!("fn wide({params17}) -> i32 {{ p0 + p16 }}\n");
+    let component = compile_source_component_with_target(&wide, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+    let (mut store, instance) = instantiate_component(&component);
+    let func = instance.get_func(&mut store, "wide").unwrap();
+    use wasmtime::component::Val;
+    let inputs = (0..17).map(|i| Val::S32(i + 13)).collect::<Vec<_>>();
+    let mut results = [Val::S32(0)];
+    func.call(&mut store, &inputs, &mut results).unwrap();
+    assert_eq!(results[0], Val::S32(42));
+    let error = compile_source_component_with_target(&wide, WasmTarget::Wasm64).unwrap_err();
     assert!(
         error
             .0
@@ -574,7 +583,7 @@ fn main() -> i64 {
 }
 
 #[test]
-fn component_encoder_supports_byte_lists_and_rejects_composites_precisely() {
+fn component_encoder_supports_byte_lists_and_distinguishes_composite_imports() {
     let source = r#"
 fn greet(name: str) -> str {
   name
@@ -610,11 +619,18 @@ fn pair(x: i32) -> (i32, str) {
   tuple(x, "x")
 }
 "#;
-    let error = compile_source_component_with_target(composite_export, WasmTarget::Wasm32)
-        .unwrap_err();
-    assert!(
-        error.0.contains("tuple") && error.0.contains("not yet supported"),
-        "{error}"
+    let component =
+        compile_source_component_with_target(composite_export, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+    let (mut store, instance) = instantiate_component(&component);
+    let pair = instance.get_func(&mut store, "pair").unwrap();
+    use wasmtime::component::Val;
+    let mut results = [Val::S32(0)];
+    pair.call(&mut store, &[Val::S32(-42)], &mut results)
+        .unwrap();
+    assert_eq!(
+        results[0],
+        Val::Tuple(vec![Val::S32(-42), component_bytes(b"x")])
     );
 
     let error = compile_source_component_with_target(source, WasmTarget::Wasm64).unwrap_err();
@@ -864,7 +880,9 @@ fn main() -> i32 with pipe {
     assert!(
         error.0.contains("component capability sys_pipe2 result:")
             && error.0.contains("record is not yet supported")
-            && error.0.contains("other composite boundary types are not implemented"),
+            && error
+                .0
+                .contains("Other composite values are limited to wasm32 exports"),
         "{error}"
     );
 
@@ -878,7 +896,215 @@ fn main() -> i32 with process {
     let error = compile_source_component_with_target(process_source, WasmTarget::Wasm32).unwrap_err();
     assert!(
         error.0.contains("component capability sys_execve parameter argv:")
-            && error.0.contains("other composite boundary types are not implemented"),
+            && error.0.contains("Other composite values are limited to wasm32 exports"),
         "{error}"
     );
+}
+
+#[test]
+fn f64_component_round_trip_preserves_negative_zero_and_fractions() {
+    use wasmtime::component::Val;
+    let source = "fn half(x: f64) -> f64 { x * 0.5 }";
+    let component = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&component);
+    let (mut store, instance) = instantiate_component(&component);
+    let half = instance.get_func(&mut store, "half").unwrap();
+    for x in [-0.0_f64, 1.25, -3.5, f64::MAX] {
+        let mut results = [Val::Float64(0.0)];
+        half.call(&mut store, &[Val::Float64(x)], &mut results)
+            .unwrap();
+        let Val::Float64(y) = results[0] else {
+            panic!("expected f64")
+        };
+        assert_eq!(y.to_bits(), (x * 0.5).to_bits());
+    }
+}
+
+fn component_echo(source: &str, name: &str, cases: &[wasmtime::component::Val]) {
+    use wasmtime::component::Val;
+    let bytes = compile_source_component_with_target(source, WasmTarget::Wasm32).unwrap();
+    validate_component(&bytes);
+    let (mut store, instance) = instantiate_component(&bytes);
+    let f = instance.get_func(&mut store, name).unwrap();
+    for input in cases {
+        let mut out = [Val::S32(0)];
+        f.call(&mut store, std::slice::from_ref(input), &mut out)
+            .unwrap();
+        assert_eq!(&out[0], input);
+    }
+}
+
+#[test]
+fn f32_components_preserve_width_in_scalars_lists_and_joined_variants() {
+    use wasmtime::component::Val::*;
+    let src = "fn half(x: f32) -> f32 { x * 0.5f32 }";
+    assert!(generate_wit(&checked_module(src)).unwrap().contains("f32"));
+    let bytes = compile_source_component_with_target(src, WasmTarget::Wasm32).unwrap();
+    validate_component(&bytes);
+    let (mut store, instance) = instantiate_component(&bytes);
+    let half = instance.get_func(&mut store, "half").unwrap();
+    for x in [-0.0_f32, 1.25, -3.5, f32::MAX, f32::MIN_POSITIVE] {
+        let mut result = [Float32(0.0)];
+        half.call(&mut store, &[Float32(x)], &mut result).unwrap();
+        let Float32(y) = result[0] else { panic!("expected f32") };
+        assert_eq!(y.to_bits(), (x * 0.5).to_bits());
+    }
+    component_echo(
+        "fn echo(x: [f32]) -> [f32] { x }",
+        "echo",
+        &[List(vec![Float32(-1.25), Float32(f32::MIN_POSITIVE), Float32(3.5)])],
+    );
+    for other in ["i32", "i64", "f64"] {
+        component_echo(
+            &format!("enum Sample {{ Small(f32), Other({other}) }} fn echo(x: Sample) -> Sample {{ x }}"),
+            "echo",
+            &[Variant("small".into(), Some(Box::new(Float32(-123.75))))],
+        );
+    }
+}
+
+#[test]
+fn component_nested_record_fields_are_aligned_and_named() {
+    use wasmtime::component::Val::*;
+    let src = r#"
+type Data = { value: (bool, i64, str), aFlag: bool, rows: [{ x: f64, data: str }] };
+fn echo(arg: Data) -> Data {
+  { rows: arg.rows, value: tuple(arg.value.0, arg.value.1, arg.value.2), aFlag: arg.aFlag }
+}"#;
+    let input = Record(vec![
+        ("a-flag".into(), Bool(true)),
+        (
+            "rows".into(),
+            List(vec![
+                Record(vec![
+                    ("data".into(), component_bytes(&[0, 255, 1])),
+                    ("x".into(), Float64(3.5)),
+                ]),
+                Record(vec![
+                    ("data".into(), component_bytes(b"")),
+                    ("x".into(), Float64(-9.25)),
+                ]),
+            ]),
+        ),
+        (
+            "value".into(),
+            Tuple(vec![Bool(false), S64(i64::MIN), component_bytes(b"hello")]),
+        ),
+    ]);
+    component_echo(src, "echo", &[input]);
+}
+
+#[test]
+fn component_lists_handle_empty_large_nested_and_boolean_inputs() {
+    use wasmtime::component::Val::*;
+    component_echo(
+        "fn nums(xs: [i64]) -> [i64] { xs }",
+        "nums",
+        &[
+            List(vec![]),
+            List((0..25000).map(|i| S64(i * -77777777)).collect()),
+        ],
+    );
+    component_echo(
+        "fn boolean_list(xs: [[bool]]) -> [[bool]] { xs }",
+        "boolean-list",
+        &[List(vec![
+            List(vec![]),
+            List(vec![Bool(true), Bool(false), Bool(true)]),
+        ])],
+    );
+    component_echo(
+        "fn nested(xs: [(i32, [str])]) -> [(i32, [str])] { xs }",
+        "nested",
+        &[List(vec![Tuple(vec![
+            S32(-42),
+            List(vec![component_bytes(&[0, 128, 255])]),
+        ])])],
+    );
+}
+
+#[test]
+fn component_variant_conversions_preserve_tags_and_joined_payload_bits() {
+    use wasmtime::component::Val::*;
+    let src = r#"
+enum Choice { Empty, Text(str), Count(i32), Fraction(f64), Wide(i64) }
+fn choose(c: Choice) -> Choice {
+  match c {
+    Choice::Empty => { Choice::Empty }
+    Choice::Text(v) => { Choice::Text(v) }
+    Choice::Count(v) => { Choice::Count(v) }
+    Choice::Fraction(v) => { Choice::Fraction(v) }
+    Choice::Wide(v) => { Choice::Wide(v) }
+  }
+}"#;
+    component_echo(
+        src,
+        "choose",
+        &[
+            Variant("empty".into(), None),
+            Variant("text".into(), Some(Box::new(component_bytes(&[0, 255])))),
+            Variant("count".into(), Some(Box::new(S32(-13)))),
+            Variant("fraction".into(), Some(Box::new(Float64(-23.75)))),
+            Variant("wide".into(), Some(Box::new(S64(i64::MIN)))),
+        ],
+    );
+    component_echo(
+        "enum Flag { Off, On } fn toggle(v: Flag) -> Flag { v }",
+        "toggle",
+        &[Variant("on".into(), None), Variant("off".into(), None)],
+    );
+}
+
+#[test]
+fn component_rejects_recursive_and_mutable_boundaries_without_panicking() {
+    for src in [
+        "enum Tree { Leaf, Branch([Tree]) } fn echo(x: Tree) -> Tree { x }",
+        "fn echo(x: [mut i32]) -> [mut i32] { x }",
+        "fn echo(x: ([mut i32], bool)) -> i32 { 0 }",
+    ] {
+        let error = compile_source_component_with_target(src, WasmTarget::Wasm32).unwrap_err();
+        assert!(error.to_string().contains("boundary"), "{error}");
+    }
+}
+
+#[test]
+fn component_post_return_reuses_only_cleared_memory_after_lifting() {
+    use wasmtime::component::{Component, Linker};
+    use wasmtime::{Engine, Store, StoreLimitsBuilder};
+    let src = r#"
+fn copy_plus(data: str) -> str { concat(data, "!") }
+fn dirty(n: i32) -> i64 { let v = array(n, 99); i64(v[n - 1]) }
+fn fresh(n: i32) -> i32 { let v = array(n, 0); v[n - 1] }
+fn single(v: { x: f64 }) -> { x: f64 } { v }
+fn nothing() -> unit { return; }
+"#;
+    let bytes = compile_source_component_with_target(src, WasmTarget::Wasm32).unwrap();
+    validate_component(&bytes);
+    let engine = Engine::default();
+    let component = Component::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(4 * 65536).build(),
+    );
+    store.limiter(|limits| limits);
+    let instance = Linker::new(&engine)
+        .instantiate(&mut store, &component)
+        .unwrap();
+    let copy = instance
+        .get_typed_func::<(Vec<u8>,), (Vec<u8>,)>(&mut store, "copy-plus")
+        .unwrap();
+    let dirty = instance
+        .get_typed_func::<(i32,), (i64,)>(&mut store, "dirty")
+        .unwrap();
+    let fresh = instance
+        .get_typed_func::<(i32,), (i32,)>(&mut store, "fresh")
+        .unwrap();
+    for i in 0..32 {
+        let mut value = vec![i; 50000];
+        let (got,) = copy.call(&mut store, (value.clone(),)).unwrap();
+        value.push(b'!');
+        assert_eq!(got, value);
+        assert_eq!(dirty.call(&mut store, (16000,)).unwrap(), (99,));
+        assert_eq!(fresh.call(&mut store, (16000,)).unwrap(), (0,));
+    }
 }

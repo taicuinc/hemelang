@@ -1,0 +1,410 @@
+import "jq_scan_plan";
+
+# Parse directly over a bounded view. The fast representation is a source
+# span and a type tag for each requested field. Unsupported inputs return
+# -1 and the caller replays the uncommitted batch with the full evaluator.
+type JRow = {
+  data: ptr, plan: JScanPlan, end: i64, kinds: [mut i32],
+  starts: [mut i64], stops: [mut i64], numbers: [mut i64]
+};
+type JBatch = { data: ptr, output: ptr, plan: JScanPlan, cuts: [i64], region: i64, pieces: i32 };
+
+fn js_space(data: ptr, start: i64, stop: i64) -> i64 with memory {
+  let mut i = start;
+  while i < stop && json_space(sys_ptr_read_byte(data, i)) { i += 1i64; }
+  i
+}
+
+# Return the offset of the closing quote. Escapes and multibyte strings
+# go through the Unicode decoder in the ordinary parser.
+fn js_quote(data: ptr, start: i64, stop: i64) -> i64 with memory {
+  let mut i = start;
+  while i < stop {
+    let ch = sys_ptr_read_byte(data, i);
+    if ch == 34 { return i; }
+    if ch == 92 || ch < 32 || ch >= 127 { return -1i64; }
+    i += 1i64;
+  }
+  -1i64
+}
+
+fn js_find(row: JRow, parent: i32, start: i64, stop: i64) -> i32 with memory {
+  let first = if start == stop { 0 } else { sys_ptr_read_byte(row.data, start) };
+  let mut child = row.plan.heads[js_bucket(parent, first)];
+  while child != 0 {
+    let key = row.plan.keys[child];
+    if i64(len(key)) == stop - start {
+      let mut j = 0;
+      while j < len(key) && key[j] == sys_ptr_read_byte(row.data, start + i64(j)) { j += 1; }
+      if j == len(key) { return child; }
+    }
+    child = row.plan.next[child];
+  }
+  0
+}
+
+fn js_number(row: JRow, slot: i32, start: i64) -> i64 with memory {
+  let data = row.data;
+  let limit = row.end;
+  let neg = sys_ptr_read_byte(data, start) == 45;
+  let first = if neg { start + 1i64 } else { start };
+  if first == limit { return -1i64; }
+  let initial = sys_ptr_read_byte(data, first);
+  if !num_digit(initial) { return -1i64; }
+  let mut i = first + 1i64;
+  let mut n = i64(initial - 48);
+  if initial != 48 {
+    while i < limit {
+      let digit = sys_ptr_read_byte(data, i);
+      if !num_digit(digit) { break; }
+      n = n * 10i64 + i64(digit - 48);
+      i += 1i64;
+    }
+  }
+  if slot > 0 {
+    # We compare only exact, short integers in this representation.
+    # A decimal point or exponent will fail the delimiter check.
+    if i - first > 15i64 { return -1i64; }
+    let mut nums = row.numbers;
+    nums[slot] = if neg { -n } else { n };
+    return i;
+  }
+  # An ignored field must still contain a well-formed number.
+  if i < limit && sys_ptr_read_byte(data, i) == 46 {
+    i += 1i64;
+    let digits = i;
+    while i < limit && num_digit(sys_ptr_read_byte(data, i)) { i += 1i64; }
+    if digits == i { return -1i64; }
+  }
+  if i < limit && (sys_ptr_read_byte(data, i) | 32) == 101 {
+    i += 1i64;
+    if i < limit {
+      let sign = sys_ptr_read_byte(data, i);
+      if sign == 43 || sign == 45 { i += 1i64; }
+    }
+    let digits = i;
+    while i < limit && num_digit(sys_ptr_read_byte(data, i)) { i += 1i64; }
+    if digits == i { return -1i64; }
+  }
+  i
+}
+
+fn js_literal(data: ptr, i: i64, end: i64, word: str) -> i64 with memory {
+  if end - i < i64(len(word)) { return -1i64; }
+  let mut j = 1;
+  while j < len(word) {
+    if sys_ptr_read_byte(data, i + i64(j)) != word[j] { return -1i64; }
+    j += 1;
+  }
+  i + i64(len(word))
+}
+
+fn js_container(row: JRow, slot: i32, start: i64, object: bool, depth: i32) -> i64 with memory {
+  if depth > 48 { return -1i64; }
+  let data = row.data;
+  let limit = row.end;
+  let close = if object { 125 } else { 93 };
+  let mut i = js_space(data, start + 1i64, limit);
+  if i < limit && sys_ptr_read_byte(data, i) == close { return i + 1i64; }
+  let mut kinds = row.kinds;
+  let mut starts = row.starts;
+  let mut stops = row.stops;
+  let looking = slot != 0 && row.plan.children[slot] != 0;
+  while i < limit {
+    let mut child = 0;
+    if object {
+      if sys_ptr_read_byte(data, i) != 34 { return -1i64; }
+      let key = i + 1i64;
+      let last = js_quote(data, key, limit);
+      if last < 0i64 { return -1i64; }
+      if looking {
+        child = js_find(row, slot, key, last);
+        # Repeated selected keys require last-write-wins semantics for
+        # every descendant, including keys missing from the later object.
+        if child > 0 && kinds[child] >= 0 { return -1i64; }
+      }
+      i = js_space(data, last + 1i64, limit);
+      if i == limit || sys_ptr_read_byte(data, i) != 58 { return -1i64; }
+      i = js_space(data, i + 1i64, limit);
+      if i == limit { return -1i64; }
+    }
+    let begin = i;
+    let ch = sys_ptr_read_byte(data, i);
+    let mut kind = 0;
+    if ch == 34 {
+      kind = 4;
+      i = js_quote(data, i + 1i64, limit);
+      if i < 0i64 { return -1i64; }
+      i += 1i64;
+    } else if ch == 123 || ch == 91 {
+      kind = if ch == 123 { 6 } else { 5 };
+      i = js_container(row, child, i, ch == 123, depth + 1);
+    } else if ch == 110 { i = js_literal(data, i, limit, "null"); }
+    else if ch == 102 { kind = 1; i = js_literal(data, i, limit, "false"); }
+    else if ch == 116 { kind = 2; i = js_literal(data, i, limit, "true"); }
+    else {
+      kind = 3;
+      i = js_number(row, child, i);
+    }
+    if i < 0i64 { return -1i64; }
+    if child > 0 {
+      # .a.b is null when .a is null, but may be an error for scalars.
+      if row.plan.children[child] != 0 && kind != 6 && kind != 0 { return -1i64; }
+      kinds[child] = kind;
+      starts[child] = begin;
+      stops[child] = i;
+    }
+    i = js_space(data, i, limit);
+    if i == limit { return -1i64; }
+    let next = sys_ptr_read_byte(data, i);
+    if next == close { return i + 1i64; }
+    if next != 44 { return -1i64; }
+    i = js_space(data, i + 1i64, limit);
+  }
+  -1i64
+}
+
+fn js_compare_text(row: JRow, slot: i32, text: str) -> i32 with memory {
+  let start = row.starts[slot] + 1i64;
+  let size = i32(row.stops[slot] - start - 1i64);
+  let mut i = 0;
+  while i < size && i < len(text) {
+    let diff = sys_ptr_read_byte(row.data, start + i64(i)) - text[i];
+    if diff != 0 { return diff; }
+    i += 1;
+  }
+  size - len(text)
+}
+
+fn js_select(row: JRow) -> bool with memory {
+  let mut i = 0;
+  while i < row.plan.conditions {
+    let test = row.plan.predicates[i];
+    let id = test.slot;
+    let kind = if row.kinds[id] < 0 { 0 } else { row.kinds[id] };
+    if test.op == "" {
+      if kind <= 1 { return false; }
+    } else {
+      let mut diff = kind - test.kind;
+      if diff == 0 && kind == 3 {
+        let x = f64(row.numbers[id]);
+        diff = if x < test.number { -1 } else if x > test.number { 1 } else { 0 };
+      } else if diff == 0 && kind == 4 { diff = js_compare_text(row, id, test.text); }
+      if !jq_compare_op(test.op, diff) { return false; }
+    }
+    i += 1;
+  }
+  true
+}
+
+fn js_copy(dst: ptr, at: i64, src: ptr, start: i64, stop: i64) -> unit with memory {
+  let mut i = start;
+  let mut j = at;
+  while stop - i >= 8i64 {
+    sys_ptr_write_i64(dst, j, sys_ptr_read_i64(src, i));
+    i += 8i64;
+    j += 8i64;
+  }
+  while i < stop {
+    sys_ptr_write_byte(dst, j, sys_ptr_read_byte(src, i));
+    i += 1i64;
+    j += 1i64;
+  }
+}
+
+fn js_project(row: JRow, output: ptr, at: i64, limit: i64) -> i64 with memory {
+  let plan = row.plan;
+  let mut off = at;
+  let mut i = 0;
+  while i < plan.outputs {
+    let field = plan.fields[i];
+    let slot = field.slot;
+    let kind = row.kinds[slot];
+    if kind >= 5 { return -1i64; }
+    if plan.object {
+      if limit - off < i64(len(field.label)) { return -1i64; }
+      sys_ptr_write_str(output, off, field.label);
+      off += i64(len(field.label));
+    }
+    if kind < 1 {
+      if limit - off < 4i64 { return -1i64; }
+      sys_ptr_write_str(output, off, "null");
+      off += 4i64;
+    } else {
+      let trim = if plan.raw && kind == 4 { 1i64 } else { 0i64 };
+      let start = row.starts[slot] + trim;
+      let end = row.stops[slot] - trim;
+      if limit - off < end - start { return -1i64; }
+      js_copy(output, off, row.data, start, end);
+      off += end - start;
+    }
+    i += 1;
+  }
+  if plan.object {
+    if off == limit { return -1i64; }
+    sys_ptr_write_byte(output, off, 125);
+    off += 1i64;
+  }
+  if limit - off < i64(len(plan.separator)) { return -1i64; }
+  sys_ptr_write_str(output, off, plan.separator);
+  off + i64(len(plan.separator))
+}
+
+fn js_piece(batch: JBatch, index: i32) -> bool with memory {
+  let plan = batch.plan;
+  let end = batch.cuts[index + 1];
+  let mut kinds = array(plan.slots, -1);
+  let row: JRow = {
+    plan: plan, data: batch.data, end: end, kinds: kinds,
+    starts: array(plan.slots, 0i64), stops: array(plan.slots, 0i64), numbers: array(plan.slots, 0i64)
+  };
+  let base = 4096i64 + i64(index) * batch.region;
+  let mut off = base;
+  let mut last = 4i64;
+  let mut i = js_space(batch.data, batch.cuts[index], end);
+  kinds[1] = 6;
+  while i < end {
+    if sys_ptr_read_byte(batch.data, i) != 123 { return false; }
+    let mut j = 2;
+    while j < plan.slots { kinds[j] = -1; j += 1; }
+    i = js_container(row, 1, i, true, 1);
+    if i < 0i64 { return false; }
+    if plan.count_filter != 0 && js_select(row) {
+      off += 1i64;
+    } else if plan.count_filter == 0 && js_select(row) {
+      off = js_project(row, batch.output, off, base + batch.region);
+      if off < 0i64 { return false; }
+      last = if plan.object || kinds[plan.fields[0].slot] > 1 { 0i64 } else { 1i64 };
+    }
+    i = js_space(batch.data, i, end);
+  }
+  let meta = 64i64 + i64(index) * 16i64;
+  sys_ptr_write_i64(batch.output, meta, off - base);
+  sys_ptr_write_i64(batch.output, meta + 8i64, last);
+  true
+}
+
+fn js_worker(batch: JBatch) -> unit with memory {
+  while true {
+    let i = i32(sys_atomic_add_at(batch.output, 0i64, 1i64));
+    if i >= batch.pieces { return; }
+    if !js_piece(batch, i) {
+      sys_ptr_write_i64(batch.output, 8i64, 1i64);
+      sys_atomic_add_at(batch.output, 0i64, i64(batch.pieces));
+      return;
+    }
+  }
+}
+
+fn js_write(output: ptr, start: i64, count: i64) -> i32 with fs, memory {
+  let mut sent = 0i64;
+  while sent < count {
+    let n = sys_write_ptr(1, output, start + sent, count - sent);
+    if sys_is_err(n) {
+      if sys_errno(n) == 4 { continue; }
+      return 2;
+    }
+    if n == 0i64 { return 2; }
+    sent += n;
+  }
+  0
+}
+
+# Workers write to separate regions. Only the parent writes to stdout,
+# and only after every piece has parsed successfully. 0 means committed,
+# 1 means retry in the interpreter, 2 is an output error.
+fn js_batch(batch: JBatch, jobs: i32, state: [mut i32]) -> i32 with fs, memory, process {
+  let shared = batch.output;
+  sys_ptr_write_i64(shared, 0i64, 0i64);
+  sys_ptr_write_i64(shared, 8i64, 0i64);
+  let mut workers = 1;
+  while workers < jobs && workers * 2 < batch.pieces {
+    let pid = sys_fork();
+    if sys_is_err(pid) { break; }
+    if pid == 0i64 { js_worker(batch); sys_exit(0); }
+    workers += 1;
+  }
+  js_worker(batch);
+  let mut ok = true;
+  while workers > 1 {
+    let wait = sys_wait4(-1, 0);
+    if wait.errno == 4 { continue; }
+    if wait.errno != 0 || wait.status != 0 { ok = false; }
+    workers -= 1;
+  }
+  if !ok || sys_ptr_read_i64(shared, 8i64) != 0i64 { return 1; }
+  let mut codes = state;
+  let mut i = 0;
+  while i < batch.pieces {
+    let meta = 64i64 + i64(i) * 16i64;
+    let count = sys_ptr_read_i64(shared, meta);
+    let last = sys_ptr_read_i64(shared, meta + 8i64);
+    let base = 4096i64 + i64(i) * batch.region;
+    if batch.plan.count_filter != 0 {
+      let mut total = batch.plan.total;
+      total[0] = total[0] + count;
+    } else if js_write(shared, base, count) != 0 { return 2; }
+    if last != 4i64 { codes[0] = i32(last); }
+    i += 1;
+  }
+  0
+}
+
+# Bound the mapping and output staging space independently of file size.
+# A cut at LF is tentative until the parser has verified both sides. An
+# incomplete object, long line or worker failure restarts that batch at
+# its original descriptor offset, before any of its results are written.
+fn js_window(plan: JScanPlan, data: ptr, start: i64, end: i64, final: bool,
+             jobs: i32, status: [mut i32]) -> i64 with fs, memory, process {
+  let step = 524288i64;
+  let mut cuts = array(66, start);
+  let mut count = 0;
+  let mut pos = start;
+  while pos < end && count < 64 {
+    if end - pos <= step {
+      if !final { break; }
+      pos = end;
+    } else {
+      let begin = pos + step - 1i64;
+      let room = if end - begin < 65536i64 { end - begin } else { 65536i64 };
+      let line = sys_ptr_find_byte(data, begin, room, 10);
+      if line < 0i64 {
+        if !final || room < end - begin { break; }
+        pos = end;
+      } else { pos = line + 1i64; }
+    }
+    count += 1;
+    cuts[count] = pos;
+  }
+  if count == 0 { return 0i64; }
+  let region = if plan.count_filter != 0 { 0i64 } else { 2i64 * (step + 65536i64) };
+  let bytes = 4096i64 + region * i64(count);
+  let out = sys_mmap_shared(bytes);
+  if sys_ptr_is_null(out) { return 0i64; }
+  let batch: JBatch = { data: data, output: out, plan: plan, cuts: cuts, region: region, pieces: count };
+  let result = js_batch(batch, jobs, status);
+  sys_munmap(out, bytes);
+  if result == 2 { return -2i64; }
+  if result == 0 { pos - start } else { 0i64 }
+}
+
+fn js_file(plan: JScanPlan, fd: i32, jobs: i32, status: [mut i32]) -> i64 with fs, memory, process {
+  if plan.outputs == 0 || fd == 0 { return 0i64; }
+  let st = sys_statx(fd, "", 4096, 515);
+  if st.errno != 0 || (st.mode & 61440) != 32768 || st.size < 16384i64 { return 0i64; }
+  let mut offset = 0i64;
+  while offset < st.size {
+    let base = (offset / 16384i64) * 16384i64;
+    let bytes = if st.size - base > 33554432i64 { 33554432i64 } else { st.size - base };
+    let data = sys_mmap_file(fd, base, bytes);
+    if sys_ptr_is_null(data) { break; }
+    let done = js_window(plan, data, offset - base, bytes, st.size == base + bytes, jobs, status);
+    sys_munmap(data, bytes);
+    if done < 0i64 { return -2i64; }
+    if done == 0i64 { break; }
+    offset += done;
+  }
+  if offset == st.size { return -1i64; }
+  if offset > 0i64 && sys_lseek(fd, offset, 0) != offset { return -2i64; }
+  offset
+}

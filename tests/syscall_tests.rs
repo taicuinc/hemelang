@@ -7,6 +7,43 @@ use heme::compiler::{parse, typecheck};
 use heme::llvm::write_llvm_executable;
 use heme::native::compile_native_elf;
 
+// llvm.trap is BRK (SIGTRAP) on Apple Silicon and UD2 (SIGILL) on x86.
+const TRAP_SIGNAL: i32 = if cfg!(target_arch = "aarch64") { 5 } else { 4 };
+
+// These operations require both the Darwin kernel feature and the SDK
+// declarations. Linux always exercises the original syscall behavior.
+fn api_available_since_macos(release: u32) -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    for (tool, flag) in [
+        ("sw_vers", "-productVersion"),
+        ("xcrun", "--show-sdk-version"),
+    ] {
+        let output = heme::llvm::toolchain_command(tool)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cannot determine platform version via {tool}"
+        );
+        let version = String::from_utf8(output.stdout).unwrap();
+        if version
+            .trim()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+            < release
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn temp_bin_path(prefix: &str) -> std::path::PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -60,28 +97,32 @@ fn run_both_backends_with_signal(
     let module = parse(source).expect("parse should succeed");
     typecheck(&module).expect("typecheck should succeed");
 
-    // 1. Direct-native ELF
-    let native_path = temp_bin_path(&format!("{name}-native"));
+    // Always compile the freestanding ELF. Only Linux can execute it.
     let elf = compile_native_elf(&module).expect("native compile should succeed");
-    fs::write(&native_path, &elf).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&native_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&native_path, perms).unwrap();
-    }
-    let mut native_cmd = Command::new(&native_path);
-    native_cmd.args(args);
-    if piped_stdin {
-        native_cmd.stdin(Stdio::piped());
-    }
-    let native_out = exec_output_retry(&mut native_cmd);
-    let _ = fs::remove_file(&native_path);
-    let native_code = native_out.status.code().unwrap_or(-1);
-    let native_stdout = String::from_utf8_lossy(&native_out.stdout).to_string();
+    assert!(elf.starts_with(b"\x7fELF"));
+    let native_out = if cfg!(target_os = "linux") {
+        let native_path = temp_bin_path(&format!("{name}-native"));
+        fs::write(&native_path, &elf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&native_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&native_path, perms).unwrap();
+        }
+        let mut native_cmd = Command::new(&native_path);
+        native_cmd.args(args);
+        if piped_stdin {
+            native_cmd.stdin(Stdio::piped());
+        }
+        let native_out = exec_output_retry(&mut native_cmd);
+        let _ = fs::remove_file(&native_path);
+        Some(native_out)
+    } else {
+        None
+    };
 
-    // 2. LLVM no-libc static ELF
+    // LLVM emits an executable for the current host.
     let llvm_path = temp_bin_path(&format!("{name}-llvm"));
     write_llvm_executable(&module, &llvm_path).expect("llvm compile should succeed");
     let mut llvm_cmd = Command::new(&llvm_path);
@@ -95,19 +136,20 @@ fn run_both_backends_with_signal(
     let llvm_code = llvm_out.status.code().unwrap_or(-1);
     let llvm_stdout = String::from_utf8_lossy(&llvm_out.stdout).to_string();
 
-    assert_eq!(
-        native_code, llvm_code,
-        "exit code mismatch for {name}: native={native_code}, llvm={llvm_code}"
-    );
-    assert_eq!(
-        native_out.status.signal(), llvm_out.status.signal(),
-        "termination signal mismatch for {name}: native={native_out:?}, llvm={llvm_out:?}"
-    );
-    assert_eq!(
-        native_stdout, llvm_stdout,
-        "stdout mismatch for {name}: native={native_stdout:?}, llvm={llvm_stdout:?}"
-    );
-    (native_code, native_stdout, native_out.status.signal())
+    if let Some(native) = native_out {
+        assert_eq!(
+            native.status.code(),
+            llvm_out.status.code(),
+            "exit mismatch for {name}"
+        );
+        assert_eq!(
+            native.status.signal(),
+            llvm_out.status.signal(),
+            "signal mismatch for {name}"
+        );
+        assert_eq!(native.stdout, llvm_out.stdout, "stdout mismatch for {name}");
+    }
+    (llvm_code, llvm_stdout, llvm_out.status.signal())
 }
 
 #[test]
@@ -207,6 +249,7 @@ fn main() -> i32 with args, fs {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "reads Linux /proc/self/comm")]
 fn lseek_on_pipe_returns_espipe_and_proc_read_file_works() {
     let source = r#"
 fn main() -> i32 with fs {
@@ -326,6 +369,10 @@ fn main() -> i32 with clock, fs {
     0
 }
 "#;
+    #[cfg(target_os = "macos")]
+    let darwin = source.replace("/proc/self/comm", "Cargo.toml");
+    #[cfg(target_os = "macos")]
+    let source = darwin.as_str();
     let (code, _) = run_both_backends("par_map_vdso", source, &[], false);
     assert_eq!(code, 0);
 
@@ -347,6 +394,7 @@ fn main() -> i32 with clock {
 
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "inspects Linux vDSO")]
 fn direct_native_vdso_cache_does_not_overlap_linear_memo_slots() {
     // Direct-native reserves 1024 linear-recursion memo slots at
     // 0x500010..0x504010. The vDSO cache must live after that range; emitting it
@@ -408,7 +456,10 @@ fn main() -> i32 with args, fs, memory {
     let dirfd = i32(dir_rc);
 
     # RESOLVE_BENEATH permits an interior file but rejects escape attempts with EXDEV (18).
-    let fd_rc = sys_openat2(dirfd, "file", 578, 420, 8i64);
+    let beneath = HAS_BENEATH;
+    let opened = sys_openat2(dirfd, "file", 578, 420, 8i64);
+    if !beneath && sys_errno(opened) != 95 { return 32; }
+    let fd_rc = if beneath { opened } else { sys_openat2(dirfd, "file", 578, 420, 0i64) };
     if sys_is_err(fd_rc) { return 2; } else {};
     let fd = i32(fd_rc);
     if sys_write(fd, "abcde") != 5i64 { return 3; } else {};
@@ -417,7 +468,8 @@ fn main() -> i32 with args, fs, memory {
     if sys_close(fd) != 0i64 { return 6; } else {};
 
     let escape = sys_openat2(dirfd, "../escape", 0, 0, 8i64);
-    if sys_errno(escape) != 18 { return 7; } else {};
+    let expect = if beneath { 18 } else { 95 };
+    if sys_errno(escape) != expect { return 7; } else {};
 
     let st = sys_statx(dirfd, "file", 0, 2047);
     if st.errno != 0 { return 8; } else {};
@@ -465,7 +517,13 @@ fn main() -> i32 with args, fs, memory {
     0
 }
 "#;
-    let (code, _) = run_both_backends("modern_fs", source, &[&root_str, &file_str, &renamed_str], false);
+    let source = source.replace("HAS_BENEATH", &api_available_since_macos(26).to_string());
+    let (code, _) = run_both_backends(
+        "modern_fs",
+        &source,
+        &[&root_str, &file_str, &renamed_str],
+        false,
+    );
     let _ = fs::remove_dir_all(&root);
     assert_eq!(code, 0);
 }
@@ -502,6 +560,20 @@ fn main() -> i32 with env, entropy {
     0
 }
 "#;
+    // Darwin reports its real hardware page size and has no ELF AT_RANDOM.
+    #[cfg(target_os = "macos")]
+    let darwin = source
+        .replace(
+            "sys_auxv(6i64) != 4096i64",
+            if cfg!(target_arch = "aarch64") {
+                "sys_auxv(6i64) != 16384i64"
+            } else {
+                "sys_auxv(6i64) != 4096i64"
+            },
+        )
+        .replace("sys_auxv(25i64) == 0i64", "sys_auxv(25i64) != 0i64");
+    #[cfg(target_os = "macos")]
+    let source = darwin.as_str();
     let (code, _) = run_both_backends("env_entropy", source, &[], false);
     assert_eq!(code, 0);
 }
@@ -515,6 +587,7 @@ fn modern_syscall_builtins_enforce_effects() {
         ("sys_unlinkat", "let _ = sys_unlinkat(0 - 100, \"/tmp/x\", 0);"),
         ("sys_renameat2", "let _ = sys_renameat2(0 - 100, \"a\", 0 - 100, \"b\", 0);"),
         ("sys_getdents64", "let _ = sys_getdents64(0, 1);"),
+        ("sys_read_dir", "let _ = sys_read_dir(0, 4096, true);"),
         ("sys_ftruncate", "let _ = sys_ftruncate(0, 0i64);"),
         ("sys_fsync", "let _ = sys_fsync(0);"),
         ("sys_getrandom", "let _ = sys_getrandom(1);"),
@@ -542,13 +615,14 @@ fn main() -> i32 with fs, env, entropy {
     let un = sys_unlinkat(0 - 100, "/tmp/x", 512);
     let rn = sys_renameat2(0 - 100, "a", 0 - 100, "b", 0);
     let entries = sys_getdents64(0, 16);
+    let bulk = sys_read_dir(0, 4096, true);
     let tr = sys_ftruncate(0, 0i64);
     let sy = sys_fsync(0);
     let random = sys_getrandom(4);
     let count = sys_envp_count();
     let first = sys_envp(0);
     let pagesz = sys_auxv(6i64);
-    if st.errno == 22 && len(entries.data) == 0 && len(random.data) == 0 && count == 0 && len(first) == 0 && pagesz == 0i64 && fd == mk && un == rn && tr == sy { 1 } else { 0 }
+    if bulk.errno == 0 && st.errno == 22 && len(entries.data) == 0 && len(random.data) == 0 && count == 0 && len(first) == 0 && pagesz == 0i64 && fd == mk && un == rn && tr == sy { 1 } else { 0 }
 }
 "#;
     let module = parse(source).unwrap();
@@ -679,7 +753,11 @@ fn main() -> i32 with args, fs {
     for mode in ["write", "read"] {
         let (code, stdout, signal) = run_both_backends_with_signal("embedded_nul_file_api", source, &[&prefix_str, mode], false);
         assert_eq!(code, -1, "{mode} should trap in both backends");
-        assert_eq!(signal, Some(4), "{mode} embedded-NUL trap should be SIGILL in both backends");
+        assert_eq!(
+            signal,
+            Some(TRAP_SIGNAL),
+            "{mode} embedded-NUL trap delivered the wrong signal"
+        );
         assert_eq!(stdout, "");
         assert_eq!(fs::read(&prefix).unwrap(), b"original");
     }
@@ -731,12 +809,17 @@ fn main() -> i32 with args, env {
     for mode in ["negative", "at-count"] {
         let (code, stdout, signal) = run_both_backends_with_signal("envp_invalid_index", source, &[mode], false);
         assert_eq!(code, -1, "{mode} should trap in both backends");
-        assert_eq!(signal, Some(4), "{mode} invalid sys_envp index should trap with SIGILL in both backends");
+        assert_eq!(
+            signal,
+            Some(TRAP_SIGNAL),
+            "{mode} invalid sys_envp index delivered the wrong trap signal"
+        );
         assert_eq!(stdout, "");
     }
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "runs Linux ELF")]
 fn direct_native_oversized_buffer_syscall_traps_before_heap_end() {
     let source = r#"
 fn main() -> i32 with entropy {
@@ -759,6 +842,7 @@ fn main() -> i32 with entropy {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "runs Linux ELF")]
 fn direct_native_read_file_heap_guard_accepts_exact_boundary_and_traps_overflow() {
     const HEAP_SIZE: u64 = 1024 * 1024 * 1024;
     const HEAP_METADATA: u64 = 16 + 65536;
@@ -831,7 +915,12 @@ fn pipe_dup_process_roundtrip_and_nonzero_exit_status() {
 fn main() -> i32 with fs, pipe, process {
     # O_CLOEXEC = 524288. The duplicated stdout endpoint below intentionally
     # clears CLOEXEC so it survives execve; the original pipe ends do not.
-    let p = sys_pipe2(524288);
+    let cloexec = HAS_PIPE_CLOEXEC;
+    let requested = sys_pipe2(524288);
+    if !cloexec && requested.errno != 95 { return 13; }
+    let p = if cloexec { requested } else { sys_pipe2(0) };
+    let expected = if cloexec { 9 } else { 95 };
+    if sys_errno(sys_dup3(-1, 1, 524288)) != expected { return 14; }
     if p.errno != 0 { return 1; } else {};
 
     let child_rc = sys_fork();
@@ -865,7 +954,11 @@ fn main() -> i32 with fs, pipe, process {
     0
 }
 "#;
-    let (code, _) = run_both_backends("process_pipe_roundtrip", source, &[], false);
+    let source = source.replace(
+        "HAS_PIPE_CLOEXEC",
+        &api_available_since_macos(27).to_string(),
+    );
+    let (code, _) = run_both_backends("process_pipe_roundtrip", &source, &[], false);
     assert_eq!(code, 0);
 }
 
@@ -917,12 +1010,51 @@ fn main() -> i32 with fs, pipe, process {
 }
 
 #[test]
+fn parallelism_is_a_bounded_process_hint() {
+    let source = r#"
+fn main() -> i32 with process {
+    let n = sys_parallelism();
+    if n < 1 || n > 32 { return 100; }
+    let a = array(n, 9);
+    len(a)
+}
+"#;
+    let (cores, _) = run_both_backends("parallelism", source, &[], false);
+    assert!((1..=32).contains(&cores), "parallelism returned {cores}");
+    // Linux affinity can differ from both the installed CPU count and
+    // cgroup CPU quotas. Inspect this test thread's actual mask if available.
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/thread-self/status") {
+        if let Some(mask) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed:"))
+        {
+            let digits = mask
+                .chars()
+                .filter_map(|c| c.to_digit(16))
+                .collect::<Vec<_>>();
+            let allowed = digits.iter().map(|v| v.count_ones()).sum::<u32>();
+            if !digits.is_empty() && digits.len() <= 256 {
+                assert_eq!(cores, allowed.clamp(1, 32) as i32);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(cpus) = std::thread::available_parallelism() {
+        assert_eq!(cores, cpus.get().min(32) as i32);
+    }
+    let wrong = parse("fn main() -> i32 with process { sys_parallelism(1) }").unwrap();
+    assert!(typecheck(&wrong).is_err());
+}
+
+#[test]
 fn pipe_process_builtins_enforce_granular_effects() {
     for (name, call) in [
         ("sys_pipe2", "let _ = sys_pipe2(0);"),
         ("sys_dup", "let _ = sys_dup(0);"),
         ("sys_dup3", "let _ = sys_dup3(0, 1, 0);"),
         ("sys_fork", "let _ = sys_fork();"),
+        ("sys_parallelism", "let _ = sys_parallelism();"),
         ("sys_execve", "let argv = [\"sh\"]; let envp = array(0, \"\"); let _ = sys_execve(\"/bin/sh\", argv, envp);"),
         ("sys_wait4", "let _ = sys_wait4(0, 0);"),
     ] {
@@ -940,6 +1072,7 @@ fn pipe_process_imports_validate_in_wasm32_and_wasm64() {
     use heme::compiler::{compile_wasm_with_target, WasmTarget};
     let source = r#"
 fn main() -> i32 with pipe, process {
+    let cores = sys_parallelism();
     let p = sys_pipe2(0);
     let d = sys_dup(0);
     let d3 = sys_dup3(0, 1, 0);
@@ -948,7 +1081,7 @@ fn main() -> i32 with pipe, process {
     let envp = array(0, "");
     let e = sys_execve("/bin/sh", argv, envp);
     let w = sys_wait4(0, 0);
-    if p.errno == 22 && d == d3 && f == e && w.errno == 10 { 1 } else { 0 }
+    if p.errno == 22 && d == d3 && f == e && w.errno == 10 { cores } else { 0 }
 }
 "#;
     let module = parse(source).unwrap();
@@ -957,4 +1090,202 @@ fn main() -> i32 with pipe, process {
         let wasm = compile_wasm_with_target(&module, target).unwrap();
         wasmparser::Validator::new().validate_all(&wasm).unwrap();
     }
+}
+
+#[test]
+fn directory_snapshots_match_descriptor_relative_stat_and_preserve_effects() {
+    let root = temp_bin_path("batch");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("payload"), vec![42; 66000]).unwrap();
+    fs::hard_link(root.join("payload"), root.join("another")).unwrap();
+    std::os::unix::fs::symlink("payload", root.join("link")).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    for n in 0..120 {
+        fs::write(root.join(format!("混合-{n}-{}", "x".repeat(n))), b"").unwrap();
+    }
+    let source = r#"
+fn want_metadata(a: [mut i32]) -> bool {
+    let mut x = a;
+    x[0] = x[0] + 1;
+    true
+}
+fn main() -> i32 with args, fs, memory {
+    let fd = sys_openat(-100, arg(1), 65536, 0);
+    if sys_is_err(fd) { return 1; }
+    let mut seen = 0;
+    let mut calls = 0;
+    let mut hits = array(1, 0);
+    while true {
+        let entries = sys_read_dir(i32(fd), 4096, want_metadata(hits));
+        calls += 1;
+        if entries.errno != 0 { return 2; }
+        let data = entries.data;
+        if len(data) == 0 { break; }
+        let mut p = 0;
+        while p < len(data) {
+            let width = data[p + 16] + data[p + 17] * 256;
+            if width < 20 || p + width > len(data) { return 3; }
+            let kind = data[p + 18];
+            let end = str_find_byte(data, 0, p + 19);
+            if end < 0 || end >= p + width { return 4; }
+            let name = substring(data, p + 19, end - p - 19);
+            let raw = sys_str_ptr(data, p);
+            p += width;
+            if name == "." || name == ".." { continue; }
+            let st = sys_statx(i32(fd), name, 256, 4095);
+            if st.errno != 0 { return 5; }
+            if (kind & 127) != 0 && (kind & 127) != ((st.mode & 61440) >> 12) { return 6; }
+            if (kind & 128) != 0 {
+                let pos = i64(width) - 40i64;
+                if sys_ptr_read_i64(raw, 0i64) != st.ino { return 7; }
+                if sys_ptr_read_i64(raw, pos) != st.size { return 8; }
+                if sys_ptr_read_i64(raw, pos + 8i64) != st.blocks { return 9; }
+                if sys_ptr_read_i64(raw, pos + 16i64) != i64(st.dev_major) { return 10; }
+                if sys_ptr_read_i64(raw, pos + 24i64) != i64(st.dev_minor) { return 11; }
+                if sys_ptr_read_i64(raw, pos + 32i64) != i64(st.nlink) { return 12; }
+            }
+            seen += 1;
+        }
+    }
+    sys_close(i32(fd));
+    if seen != 124 || hits[0] != calls || calls < 3 { 13 } else { 0 }
+}
+"#;
+    let path = root.to_str().unwrap();
+    let (code, out) = run_both_backends("dir-batch", source, &[path], false);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!((code, out.as_str()), (0, ""));
+}
+
+#[test]
+fn bounded_byte_scans_match_scalar_results_on_offsets_and_tails() {
+    let source = r#"
+fn main() -> i32 with memory {
+    if !sys_ptr_is_null(sys_mmap_file(0 - 1, 0i64, 4096i64)) { return 13; }
+    if !sys_ptr_is_null(sys_mmap_private(0i64)) { return 14; }
+    let data = sys_mmap_private(65536i64);
+    if sys_ptr_is_null(data) { return 15; }
+    let miss = 0i64 - 1i64;
+    if sys_ptr_count_byte(data, 13i64, 65523i64, 0) != 65523i64 { return 1; }
+    if sys_ptr_find_byte(data, 13i64, 65523i64, 1) != miss { return 2; }
+    if sys_ptr_count_byte(data, 0i64, 0i64, 0) != 0i64 { return 3; }
+    if sys_ptr_count_byte(data, miss, 20i64, 0) != 0i64 { return 4; }
+    if sys_ptr_count_byte(data, 5i64, miss, 0) != 0i64 { return 5; }
+    if sys_ptr_count_byte(data, 0i64, 64i64, 256) != 0i64 { return 6; }
+    if sys_ptr_find_byte(data, 0i64, 64i64, 256) != miss { return 7; }
+    if sys_ptr_find_byte(data, 9223372036854775807i64, 3i64, 0) != miss { return 8; }
+    let mut i = 0i64;
+    while i < 65536i64 {
+        sys_ptr_write_byte(data, i, 255);
+        i += 31i64;
+    }
+    let mut start = 0i64;
+    while start <= 40i64 {
+        let mut size = 0i64;
+        let mut count = 0i64;
+        let mut first = miss;
+        while size <= 289i64 {
+            if sys_ptr_count_byte(data, start, size, 255) != count { return 9; }
+            if sys_ptr_find_byte(data, start, size, 255) != first { return 10; }
+            if (start + size) % 31i64 == 0i64 {
+                count += 1i64;
+                if first == miss { first = start + size; }
+            }
+            size += 1i64;
+        }
+        start += 1i64;
+    }
+    if sys_ptr_count_byte(data, 0i64, 65536i64, 255) != 2115i64 { return 11; }
+    if sys_munmap(data, 65536i64) != 0i64 { return 16; }
+    let p = sys_str_ptr("a,b,c", 0);
+    if sys_ptr_find_byte(p, 2i64, 3i64, 44) != 3i64 { return 12; }
+    0
+}
+"#;
+    assert_eq!(
+        run_both_backends("byte-scans", source, &[], false),
+        (0, String::new())
+    );
+    for op in ["sys_ptr_count_byte", "sys_ptr_find_byte"] {
+        let program = format!("fn missing(p: ptr) -> i64 {{ {op}(p, 0i64, 1i64, 0) }}");
+        let e = typecheck(&parse(&program).unwrap()).unwrap_err();
+        assert!(e.to_string().contains("memory"), "{e}");
+    }
+}
+
+#[test]
+fn reading_into_a_window_checks_both_effects_and_preserves_offsets() {
+    for effects in ["fs", "memory"] {
+        let source = format!(
+            "fn fill(fd: i32, p: ptr) -> i64 with {effects} {{ sys_read_ptr(fd, p, 0i64, 1i64) }}"
+        );
+        assert!(typecheck(&parse(&source).unwrap()).is_err());
+    }
+    let input = temp_bin_path("read-into");
+    fs::write(&input, b"A\x00B\xff").unwrap();
+    let source = r#"
+fn main() -> i32 with args, fs, memory {
+  let fd = i32(sys_openat(-100, arg(1), 0, 0));
+  if fd < 0 { return 1; }
+  let data = sys_mmap_private(4096i64);
+  if sys_ptr_is_null(data) { return 2; }
+  sys_ptr_write_byte(data, 19i64, 222);
+  sys_ptr_write_byte(data, 24i64, 111);
+  if sys_read_ptr(fd, data, 20i64, 0i64) != 0i64 { return 3; }
+  if sys_read_ptr(fd, data, 20i64, 32i64) != 4i64 { return 4; }
+  if sys_read_ptr(fd, data, 20i64, 1i64) != 0i64 { return 5; }
+  if sys_ptr_read_byte(data, 19i64) != 222 || sys_ptr_read_byte(data, 24i64) != 111 { return 6; }
+  if sys_ptr_read_byte(data, 20i64) != 65 || sys_ptr_read_byte(data, 21i64) != 0 { return 7; }
+  if sys_ptr_read_byte(data, 22i64) != 66 || sys_ptr_read_byte(data, 23i64) != 255 { return 8; }
+  sys_close(fd);
+  if sys_errno(sys_read_ptr(fd, data, 20i64, 1i64)) != 9 { return 9; }
+  sys_munmap(data, 4096i64);
+  42
+}"#;
+    let (code, _) = run_both_backends("read-window", source, &[input.to_str().unwrap()], false);
+    fs::remove_file(input).unwrap();
+    assert_eq!(code, 42);
+}
+
+#[test]
+fn short_reads_keep_distinct_strings_and_reuse_only_the_unused_tail() {
+    let path = temp_bin_path("short-input");
+    fs::write(&path, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789").unwrap();
+    // Each category alone requests more than the direct emitter's 1 GiB
+    // arena. The actual retained data fits in a few hundred KiB.
+    let src = r#"
+fn main() -> i32 with args, fs {
+    let fd = i32(sys_openat(-100, arg(1), 0, 0));
+    if fd < 0 { return 1; }
+    let mut keep = array(1100, "");
+    let mut i = 0;
+    while i < len(keep) {
+        let offset = i % 36;
+        if sys_lseek(fd, i64(offset), 0) != i64(offset) { return 2; }
+        let chunk = sys_read(fd, 1048576);
+        if chunk.errno != 0 { return 3; }
+        keep[i] = chunk.data;
+        let eof = sys_read(fd, 1048576);
+        if eof.errno != 0 || len(eof.data) != 0 { return 4; }
+        let bad = sys_read(-1, 1048576);
+        if bad.errno != 9 || len(bad.data) != 0 { return 5; }
+        let dir = sys_read_dir(-1, 1048576, false);
+        if dir.errno != 9 || len(dir.data) != 0 { return 6; }
+        i += 1;
+    }
+    if sys_close(fd) != 0i64 { return 7; }
+    let clean = array(2048, 0);
+    for c in clean { if c != 0 { return 8; } }
+    while i > 0 {
+        i -= 1;
+        let offset = i % 36;
+        let expected = substring("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", offset, 36 - offset);
+        if keep[i] != expected { return 9; }
+    }
+    0
+}
+"#;
+    let (code, out) = run_both_backends("retained_reads", src, &[path.to_str().unwrap()], false);
+    let _ = fs::remove_file(path);
+    assert_eq!((code, out), (0, String::new()));
 }

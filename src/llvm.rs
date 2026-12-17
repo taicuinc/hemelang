@@ -3,10 +3,29 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+mod affine;
+mod simd;
+
+use crate::compiler::affine::{match_affine_i32_step, match_i32_const, match_increment_by_one};
 use crate::compiler::{
     collect_free_vars_block, heap_scoped_functions, peel_borrow, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, Block,
     CompileError, EnumDecl, Expr, ForeignFunction, Function, ModuleAst, Stmt, Type,
 };
+
+/// Run a compiler tool in its native architecture. Under Rosetta, the
+/// system clang and ar shims can otherwise request the Intel slice of
+/// libxcrun even when the installed developer tools are arm64-only.
+/// The output architecture is selected separately with clang's -arch.
+pub fn toolchain_command(tool: &str) -> Command {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let mut command = Command::new("/usr/bin/arch");
+        command.args(["-arm64", "-x86_64", tool]);
+        command
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    Command::new(tool)
+}
 
 pub type Result<T> = std::result::Result<T, CompileError>;
 
@@ -14,10 +33,54 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
     Err(CompileError(message.into()))
 }
 
+// A unit result has no LLVM value. As an operand (parameter, local or
+// aggregate field) it has the same singleton representation as in Wasm.
+fn llvm_result_type(typ: &Type) -> Result<&'static str> {
+    if *typ == Type::Unit {
+        Ok("void")
+    } else {
+        llvm_type(typ)
+    }
+}
+
+// Small homogeneous floating-point aggregates have no observable identity.
+// Use an LLVM array rather than a vector so a three-component value has
+// stride 3 * sizeof(T), including in par_map buffers. LLVM can pass these
+// aggregates in registers or scalarize them after inlining.
+fn float_product(typ: &Type) -> Option<(&'static str, u64)> {
+    let (first, len) = match peel_borrow(typ) {
+        Type::Tuple(items) if (2..=4).contains(&items.len()) => {
+            let first = &items[0];
+            if !items.iter().all(|ty| ty == first) { return None; }
+            (first, items.len())
+        }
+        Type::Record(fields) if (2..=4).contains(&fields.len()) => {
+            let first = &fields[0].1;
+            if !fields.iter().all(|(_, ty)| ty == first) { return None; }
+            (first, fields.len())
+        }
+        _ => return None,
+    };
+    match (first, len) {
+        (Type::F32, 2) => Some(("[2 x float]", 8)),
+        (Type::F32, 3) => Some(("[3 x float]", 12)),
+        (Type::F32, 4) => Some(("[4 x float]", 16)),
+        (Type::F64, 2) => Some(("[2 x double]", 16)),
+        (Type::F64, 3) => Some(("[3 x double]", 24)),
+        (Type::F64, 4) => Some(("[4 x double]", 32)),
+        _ => None,
+    }
+}
+
 fn llvm_type(typ: &Type) -> Result<&'static str> {
+    if let Some((llvm, _)) = float_product(typ) {
+        return Ok(llvm);
+    }
     match peel_borrow(typ) {
         Type::I32 => Ok("i32"),
         Type::I64 => Ok("i64"),
+        Type::F32 => Ok("float"),
+        Type::F64 => Ok("double"),
         Type::Bool => Ok("i1"),
         Type::Str
         | Type::Ptr
@@ -27,7 +90,7 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
         | Type::Tuple(_)
         | Type::Record(_)
         | Type::Enum(_) => Ok("i8*"),
-        Type::Unit => Ok("void"),
+        Type::Unit => Ok("i32"),
         other => err(format!(
             "llvm backend does not yet support {} values",
             other.as_str()
@@ -36,8 +99,12 @@ fn llvm_type(typ: &Type) -> Result<&'static str> {
 }
 
 fn zero_value(typ: &Type) -> Result<&'static str> {
+    if float_product(typ).is_some() {
+        return Ok("zeroinitializer");
+    }
     match peel_borrow(typ) {
-        Type::I32 | Type::I64 => Ok("0"),
+        Type::I32 | Type::I64 | Type::Unit => Ok("0"),
+        Type::F32 | Type::F64 => Ok("0.0"),
         Type::Bool => Ok("false"),
         Type::Str
         | Type::Ptr
@@ -73,19 +140,14 @@ fn array_element_type(typ: &Type) -> Option<Type> {
     }
 }
 
-fn array_conversion_compatible(from: &Type, to: &Type) -> bool {
-    match (peel_borrow(from), peel_borrow(to)) {
-        (Type::Array(left, _), Type::Slice(right)) => left == right,
-        (Type::Array(left, _), Type::MutSlice(right)) => left == right,
-        (Type::MutSlice(left), Type::Slice(right)) => left == right,
-        (left, right) => left == right,
-    }
-}
-
 fn element_stride(typ: &Type) -> Result<u64> {
+    if let Some((_, bytes)) = float_product(typ) {
+        return Ok(bytes);
+    }
     match peel_borrow(typ) {
-        Type::I32 | Type::Bool => Ok(4),
+        Type::I32 | Type::F32 | Type::Bool => Ok(4),
         Type::I64
+        | Type::F64
         | Type::Str
         | Type::Ptr
         | Type::Array(_, _)
@@ -297,6 +359,8 @@ impl<'m> FunctionCompiler<'m> {
         match expr {
             Expr::IntLit(_) => Ok(Type::I32),
             Expr::I64Lit(_) => Ok(Type::I64),
+            Expr::F32Lit(_) => Ok(Type::F32),
+            Expr::F64Lit(_) => Ok(Type::F64),
             Expr::BoolLit(_) => Ok(Type::Bool),
             Expr::StringLit(_) => Ok(Type::Str),
             Expr::Var(name) => Ok(self.lookup(name)?.typ),
@@ -316,11 +380,12 @@ impl<'m> FunctionCompiler<'m> {
                 other => err(format!("llvm backend unknown operator {other}")),
             },
             Expr::Call(name, args) => {
-                if name == "i32" {
-                    return Ok(Type::I32);
+                if let Some(typ) = crate::compiler::numeric_result(name)
+                    .filter(|_| !self.signatures.contains_key(name))
+                {
+                    return Ok(typ);
                 }
-                if name == "i64"
-                    || name == "clock_monotonic_ns"
+                if name == "clock_monotonic_ns"
                     || name == "sys_openat"
                     || name == "sys_openat_ptr"
                     || name == "sys_close"
@@ -343,13 +408,25 @@ impl<'m> FunctionCompiler<'m> {
                 {
                     return Ok(Type::I64);
                 }
-                if name == "sys_is_err" {
+                if name == "sys_is_err" || name == "sys_ptr_is_null" {
                     return Ok(Type::Bool);
                 }
-                if name == "len" || name == "arg_count" || name == "sys_errno" || name == "sys_envp_count" || name == "str_find_byte" || name == "str_find" || name == "sys_ptr_read_byte" {
+                if name == "len"
+                    || name == "arg_count"
+                    || name == "sys_errno"
+                    || name == "sys_envp_count"
+                    || name == "sys_parallelism"
+                    || name == "str_find_byte"
+                    || name == "str_find"
+                    || name == "sys_ptr_read_byte"
+                {
                     return Ok(Type::I32);
                 }
-                if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
+                if name == "sys_read"
+                    || name == "sys_getdents64"
+                    || name == "sys_read_dir"
+                    || name == "sys_getrandom"
+                {
                     return Ok(sys_bytes_result_type());
                 }
                 if name == "sys_statx" || name == "sys_statx_ptr" {
@@ -361,7 +438,15 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "sys_wait4" {
                     return Ok(sys_wait_result_type());
                 }
-                if name == "sys_atomic_add" || name == "sys_atomic_add_at" || name == "sys_write_ptr" || name == "sys_ptr_read_i64" {
+                if name == "sys_atomic_add"
+                    || name == "sys_atomic_add_at"
+                    || name == "sys_write_ptr"
+                    || name == "sys_read_ptr"
+                    || name == "sys_ptr_read_i64"
+                    || name == "sys_ptr_count_byte"
+                    || name == "sys_ptr_find_byte"
+                    || name == "sys_munmap"
+                {
                     return Ok(Type::I64);
                 }
                 if name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_str_range" || name == "sys_ptr_write_i64" {
@@ -529,10 +614,10 @@ impl<'m> FunctionCompiler<'m> {
                 encoded.push(format!("{} {}", llvm_type(&param.typ)?, value.0));
             }
         }
-        let llvm_result = llvm_type(&foreign.return_type)?;
+        let llvm_result = llvm_result_type(&foreign.return_type)?;
         if foreign.return_type == Type::Unit {
             self.emit(format!("call void @{}({})", foreign.name, encoded.join(", ")));
-            Ok(("void".to_string(), Type::Unit))
+            Ok(("0".to_string(), Type::Unit))
         } else {
             let temp = self.fresh_temp();
             self.emit(format!(
@@ -553,8 +638,34 @@ impl<'m> FunctionCompiler<'m> {
         if value.1 == *target {
             return Ok(value);
         }
-        if array_conversion_compatible(&value.1, target) {
+        // Losing write access, including inside immutable composites,
+        // leaves the representation of the value unchanged.
+        let source = peel_borrow(&value.1);
+        if crate::compiler::types_compatible(target, source)
+            || matches!((source, target), (Type::Array(a, _), Type::MutSlice(b)) if a == b)
+        {
             return Ok((value.0, target.clone()));
+        }
+        if matches!(target, Type::F32 | Type::F64) || matches!(source, Type::F32 | Type::F64) {
+            let temp = self.fresh_temp();
+            let from = llvm_type(source)?;
+            let to = llvm_type(target)?;
+            let op = match (source, target) {
+                (Type::I32 | Type::I64, Type::F32 | Type::F64) => "sitofp",
+                (Type::F32, Type::F64) => "fpext",
+                (Type::F64, Type::F32) => "fptrunc",
+                (Type::F32 | Type::F64, Type::I32 | Type::I64) => {
+                    // Plain fptosi is poison on NaN and overflow.
+                    self.emit(format!(
+                        "{temp} = call {to} @llvm.fptosi.sat.{to}.{}({from} {})",
+                        source.as_str(), value.0
+                    ));
+                    return Ok((temp, target.clone()));
+                }
+                _ => return err("llvm conversion requires a numeric operand"),
+            };
+            self.emit(format!("{temp} = {op} {from} {} to {to}", value.0));
+            return Ok((temp, target.clone()));
         }
         let from_bits = match value.1 {
             Type::I32 => 32,
@@ -699,40 +810,17 @@ impl<'m> FunctionCompiler<'m> {
         index64: &str,
         typ: &Type,
     ) -> Result<(String, Type)> {
-        let _ = element_stride(typ)?;
-        if Self::pointer_storage(typ) {
-            let elem_ptr = self.compile_array_element_ptr(array, index64, "i8*");
+        element_stride(typ)?;
+        let ty = if *typ == Type::Bool { "i32" } else { llvm_type(typ)? };
+        let ptr = self.compile_array_element_ptr(array, index64, ty);
+        let raw = self.fresh_temp();
+        self.emit(format!("{raw} = load {ty}, {ty}* {ptr}"));
+        if *typ == Type::Bool {
             let temp = self.fresh_temp();
-            self.emit(format!("{temp} = load i8*, i8** {elem_ptr}"));
-            Ok((temp, typ.clone()))
-        } else {
-            match typ {
-                Type::I32 => {
-                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
-                    let temp = self.fresh_temp();
-                    self.emit(format!("{temp} = load i32, i32* {elem_ptr}"));
-                    Ok((temp, Type::I32))
-                }
-                Type::I64 => {
-                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i64");
-                    let temp = self.fresh_temp();
-                    self.emit(format!("{temp} = load i64, i64* {elem_ptr}"));
-                    Ok((temp, Type::I64))
-                }
-                Type::Bool => {
-                    let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
-                    let raw = self.fresh_temp();
-                    let temp = self.fresh_temp();
-                    self.emit(format!("{raw} = load i32, i32* {elem_ptr}"));
-                    self.emit(format!("{temp} = icmp ne i32 {raw}, 0"));
-                    Ok((temp, Type::Bool))
-                }
-                other => err(format!(
-                    "llvm arrays cannot load {}",
-                    other.as_str()
-                )),
-            }
+            self.emit(format!("{temp} = icmp ne i32 {raw}, 0"));
+            return Ok((temp, Type::Bool));
         }
+        Ok((raw, typ.clone()))
     }
 
     fn compile_array_store(
@@ -742,34 +830,16 @@ impl<'m> FunctionCompiler<'m> {
         typ: &Type,
         value: &str,
     ) -> Result<()> {
-        let _ = element_stride(typ)?;
-        if Self::pointer_storage(typ) {
-            let elem_ptr = self.compile_array_element_ptr(array, index64, "i8*");
-            self.emit(format!("store i8* {value}, i8** {elem_ptr}"));
-            return Ok(());
-        }
-        match typ {
-            Type::I32 => {
-                let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
-                self.emit(format!("store i32 {value}, i32* {elem_ptr}"));
-            }
-            Type::I64 => {
-                let elem_ptr = self.compile_array_element_ptr(array, index64, "i64");
-                self.emit(format!("store i64 {value}, i64* {elem_ptr}"));
-            }
-            Type::Bool => {
-                let wide = self.fresh_temp();
-                self.emit(format!("{wide} = zext i1 {value} to i32"));
-                let elem_ptr = self.compile_array_element_ptr(array, index64, "i32");
-                self.emit(format!("store i32 {wide}, i32* {elem_ptr}"));
-            }
-            other => {
-                return err(format!(
-                    "llvm arrays cannot store {}",
-                    other.as_str()
-                ));
-            }
-        }
+        element_stride(typ)?;
+        let (ty, val) = if *typ == Type::Bool {
+            let wide = self.fresh_temp();
+            self.emit(format!("{wide} = zext i1 {value} to i32"));
+            ("i32", wide)
+        } else {
+            (llvm_type(typ)?, value.to_owned())
+        };
+        let ptr = self.compile_array_element_ptr(array, index64, ty);
+        self.emit(format!("store {ty} {val}, {ty}* {ptr}"));
         Ok(())
     }
 
@@ -796,6 +866,42 @@ impl<'m> FunctionCompiler<'m> {
         Ok(raw)
     }
 
+    fn compile_product<'a>(
+        &mut self,
+        typ: Type,
+        values: impl ExactSizeIterator<Item = &'a (String, Type)>,
+    ) -> Result<(String, Type)> {
+        if let Some((ty, _)) = float_product(&typ) {
+            let mut result = "undef".to_string();
+            for (i, (value, element)) in values.enumerate() {
+                let tmp = self.fresh_temp();
+                let scalar = llvm_type(element)?;
+                self.emit(format!("{tmp} = insertvalue {ty} {result}, {scalar} {value}, {i}"));
+                result = tmp;
+            }
+            return Ok((result, typ));
+        }
+        let result = self.compile_composite_allocation(values.len())?;
+        for (i, (value, element)) in values.enumerate() {
+            self.compile_composite_store(&result, i, element, value)?;
+        }
+        Ok((result, typ))
+    }
+
+    fn compile_projection(
+        &mut self,
+        aggregate: &(String, Type),
+        index: usize,
+        element: &Type,
+    ) -> Result<(String, Type)> {
+        if let Some((ty, _)) = float_product(&aggregate.1) {
+            let tmp = self.fresh_temp();
+            self.emit(format!("{tmp} = extractvalue {ty} {}, {index}", aggregate.0));
+            return Ok((tmp, element.clone()));
+        }
+        self.compile_composite_load(&aggregate.0, index, element)
+    }
+
     fn compile_composite_store(
         &mut self,
         composite: &str,
@@ -811,7 +917,18 @@ impl<'m> FunctionCompiler<'m> {
         ));
         if Self::pointer_storage(typ) {
             self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
-            self.emit(format!("store i8* {value}, i8** {casted}"));
+            // Mixed records, enum payloads and capture environments retain
+            // their uniform eight-byte slots. Box only at that boundary.
+            if let Some((ty, bytes)) = float_product(typ) {
+                let raw = self.fresh_temp();
+                let slot = self.fresh_temp();
+                self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {bytes})"));
+                self.emit(format!("{slot} = bitcast i8* {raw} to {ty}*"));
+                self.emit(format!("store {ty} {value}, {ty}* {slot}"));
+                self.emit(format!("store i8* {raw}, i8** {casted}"));
+            } else {
+                self.emit(format!("store i8* {value}, i8** {casted}"));
+            }
             return Ok(());
         }
         match typ {
@@ -819,9 +936,10 @@ impl<'m> FunctionCompiler<'m> {
                 self.emit(format!("{casted} = bitcast i8* {byteptr} to i32*"));
                 self.emit(format!("store i32 {value}, i32* {casted}"));
             }
-            Type::I64 => {
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
-                self.emit(format!("store i64 {value}, i64* {casted}"));
+            Type::I64 | Type::F32 | Type::F64 => {
+                let ty = llvm_type(typ)?;
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to {ty}*"));
+                self.emit(format!("store {ty} {value}, {ty}* {casted}"));
             }
             Type::Bool => {
                 let wide = self.fresh_temp();
@@ -855,6 +973,13 @@ impl<'m> FunctionCompiler<'m> {
             let temp = self.fresh_temp();
             self.emit(format!("{casted} = bitcast i8* {byteptr} to i8**"));
             self.emit(format!("{temp} = load i8*, i8** {casted}"));
+            if let Some((ty, _)) = float_product(typ) {
+                let slot = self.fresh_temp();
+                let result = self.fresh_temp();
+                self.emit(format!("{slot} = bitcast i8* {temp} to {ty}*"));
+                self.emit(format!("{result} = load {ty}, {ty}* {slot}"));
+                return Ok((result, typ.clone()));
+            }
             return Ok((temp, typ.clone()));
         }
         match typ {
@@ -864,11 +989,12 @@ impl<'m> FunctionCompiler<'m> {
                 self.emit(format!("{temp} = load i32, i32* {casted}"));
                 Ok((temp, Type::I32))
             }
-            Type::I64 => {
+            Type::I64 | Type::F32 | Type::F64 => {
+                let ty = llvm_type(typ)?;
                 let temp = self.fresh_temp();
-                self.emit(format!("{casted} = bitcast i8* {byteptr} to i64*"));
-                self.emit(format!("{temp} = load i64, i64* {casted}"));
-                Ok((temp, Type::I64))
+                self.emit(format!("{casted} = bitcast i8* {byteptr} to {ty}*"));
+                self.emit(format!("{temp} = load {ty}, {ty}* {casted}"));
+                Ok((temp, typ.clone()))
             }
             Type::Bool => {
                 let raw = self.fresh_temp();
@@ -921,10 +1047,48 @@ impl<'m> FunctionCompiler<'m> {
         Ok((temp, Type::Bool))
     }
 
+    // LLVM sdiv and srem are undefined for zero and MIN/-1. Trap on
+    // zero, and use MIN/1 and MIN%1 for the two wrapping results.
+    fn checked_divisor(&mut self, ty: &str, lhs: &str, rhs: &str) -> String {
+        if matches!(rhs.parse::<i64>(), Ok(v) if v != 0 && v != -1) {
+            return rhs.to_owned();
+        }
+        let zero = self.fresh_temp();
+        let invalid = self.fresh_label("div.zero");
+        let valid = self.fresh_label("div.nonzero");
+        self.emit(format!("{zero} = icmp eq {ty} {rhs}, 0"));
+        self.emit(format!("br i1 {zero}, label %{invalid}, label %{valid}"));
+        self.terminated = true;
+        self.emit_label(&invalid);
+        self.emit("call void @abort()");
+        self.emit("unreachable");
+        self.terminated = true;
+        self.emit_label(&valid);
+        let min = if ty == "i64" {
+            i64::MIN
+        } else {
+            i64::from(i32::MIN)
+        };
+        let is_min = self.fresh_temp();
+        let minus_one = self.fresh_temp();
+        let overflow = self.fresh_temp();
+        let safe = self.fresh_temp();
+        self.emit(format!("{is_min} = icmp eq {ty} {lhs}, {min}"));
+        self.emit(format!("{minus_one} = icmp eq {ty} {rhs}, -1"));
+        self.emit(format!("{overflow} = and i1 {is_min}, {minus_one}"));
+        self.emit(format!("{safe} = select i1 {overflow}, {ty} 1, {ty} {rhs}"));
+        safe
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<(String, Type)> {
         match expr {
             Expr::IntLit(value) => Ok((value.to_string(), Type::I32)),
             Expr::I64Lit(value) => Ok((value.to_string(), Type::I64)),
+            // LLVM writes hexadecimal float constants as exact binary64 bit patterns.
+            Expr::F32Lit(bits) => Ok((
+                format!("0x{:016X}", f64::from(f32::from_bits(*bits)).to_bits()), Type::F32,
+            )),
+            Expr::F64Lit(bits) => Ok((format!("0x{bits:016X}"), Type::F64)),
             Expr::BoolLit(value) => Ok((
                 if *value { "true" } else { "false" }.to_string(),
                 Type::Bool,
@@ -949,6 +1113,11 @@ impl<'m> FunctionCompiler<'m> {
             Expr::Unary(op, inner) => {
                 let value = self.compile_expr(inner)?;
                 match op.as_str() {
+                    "-" if matches!(value.1, Type::F32 | Type::F64) => {
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = fneg {} {}", llvm_type(&value.1)?, value.0));
+                        Ok((temp, value.1))
+                    }
                     "-" => {
                         signedness(&value.1)?;
                         let temp = self.fresh_temp();
@@ -989,6 +1158,26 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 let rhs = self.compile_conversion(rhs, &lhs.1)?;
                 let temp = self.fresh_temp();
+                if matches!(peel_borrow(&lhs.1), Type::F32 | Type::F64) {
+                    let (instruction, typ) = match op.as_str() {
+                        "+" => ("fadd", lhs.1.clone()),
+                        "-" => ("fsub", lhs.1.clone()),
+                        "*" => ("fmul", lhs.1.clone()),
+                        "/" => ("fdiv", lhs.1.clone()),
+                        "==" => ("fcmp oeq", Type::Bool),
+                        "!=" => ("fcmp une", Type::Bool),
+                        "<" => ("fcmp olt", Type::Bool),
+                        "<=" => ("fcmp ole", Type::Bool),
+                        ">" => ("fcmp ogt", Type::Bool),
+                        ">=" => ("fcmp oge", Type::Bool),
+                        _ => return err(format!("invalid float operator {op}")),
+                    };
+                    self.emit(format!(
+                        "{temp} = {instruction} {} {}, {}",
+                        llvm_type(&lhs.1)?, lhs.0, rhs.0
+                    ));
+                    return Ok((temp, typ));
+                }
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => {
                         signedness(&lhs.1)?;
@@ -1013,7 +1202,9 @@ impl<'m> FunctionCompiler<'m> {
                             _ => unreachable!(),
                         };
                         let llvm = llvm_type(&lhs.1)?;
-                        let rhs_operand = if matches!(op.as_str(), "<<" | ">>" | ">>>") {
+                        let rhs_operand = if matches!(op.as_str(), "/" | "%") {
+                            self.checked_divisor(llvm, &lhs.0, &rhs.0)
+                        } else if matches!(op.as_str(), "<<" | ">>" | ">>>") {
                             let mask = if lhs.1 == Type::I64 { 63 } else { 31 };
                             let masked = self.fresh_temp();
                             self.emit(format!("{masked} = and {llvm} {}, {mask}", rhs.0));
@@ -1048,26 +1239,31 @@ impl<'m> FunctionCompiler<'m> {
                 }
             }
             Expr::Call(name, args) => {
-                if name == "i32" || name == "i64" {
-                    if args.len() != 1 {
-                        return err(format!("{name} expects one argument"));
+                if let Some(typ) = crate::compiler::numeric_result(name)
+                    .filter(|_| !self.signatures.contains_key(name))
+                {
+                    let (value, from) = self.compile_expr(&args[0])?;
+                    if matches!(name.as_str(), "i32" | "i64" | "f32" | "f64") {
+                        return self.compile_conversion((value, from), &typ);
                     }
-                    let value = self.compile_expr(&args[0])?;
-                    return self.compile_conversion(
-                        value,
-                        &if name == "i32" { Type::I32 } else { Type::I64 },
-                    );
+                    let temp = self.fresh_temp();
+                    let to = llvm_type(&typ)?;
+                    if matches!(name.as_str(), "f32_sqrt" | "f64_sqrt") {
+                        self.emit(format!(
+                            "{temp} = call {to} @llvm.sqrt.{}({to} {value})", typ.as_str()
+                        ));
+                    } else {
+                        self.emit(format!(
+                            "{temp} = bitcast {} {value} to {to}", llvm_type(&from)?
+                        ));
+                    }
+                    return Ok((temp, typ));
                 }
                 match name.as_str() {
                     "tuple" => {
-                        let tuple = self.compile_composite_allocation(args.len())?;
-                        let mut types = Vec::new();
-                        for (index, arg) in args.iter().enumerate() {
-                            let value = self.compile_expr(arg)?;
-                            types.push(value.1.clone());
-                            self.compile_composite_store(&tuple, index, &value.1, &value.0)?;
-                        }
-                        return Ok((tuple, Type::Tuple(types)));
+                        let values = args.iter().map(|a| self.compile_expr(a)).collect::<Result<Vec<_>>>()?;
+                        let types = values.iter().map(|(_, ty)| ty.clone()).collect();
+                        return self.compile_product(Type::Tuple(types), values.iter());
                     }
                     "array" => {
                         if args.len() != 2 {
@@ -1078,6 +1274,7 @@ impl<'m> FunctionCompiler<'m> {
                         let zero_initial = matches!(
                             &args[1],
                             Expr::IntLit(0) | Expr::I64Lit(0) | Expr::BoolLit(false)
+                                | Expr::F32Lit(0) | Expr::F64Lit(0)
                         );
                         let initial = self.compile_expr(&args[1])?;
                         let element = initial.1.clone();
@@ -1106,21 +1303,38 @@ impl<'m> FunctionCompiler<'m> {
                         let lenptr = self.fresh_temp();
                         self.emit(format!("{lenwide} = zext i32 {} to i64", len_value.0));
                         self.emit(format!("{bytes} = mul i64 {lenwide}, {stride}"));
-                        self.emit(format!("{size} = add i64 {bytes}, 8"));
-                        self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {size})"));
+                        if matches!(element, Type::F32 | Type::F64) {
+                            // Keep the length at data[-8] like every other array, while
+                            // preserving the allocator's 16-byte alignment for SIMD.
+                            let base = self.fresh_temp();
+                            self.emit(format!("{size} = add i64 {bytes}, 16"));
+                            self.emit(format!("{base} = call noalias i8* @heme_rt_malloc(i64 {size})"));
+                            self.emit(format!("{raw} = getelementptr inbounds i8, i8* {base}, i64 8"));
+                        } else {
+                            self.emit(format!("{size} = add i64 {bytes}, 8"));
+                            self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {size})"));
+                        }
                         self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
                         self.emit(format!("store i64 {lenwide}, i64* {lenptr}"));
                         if !zero_initial {
                             let cond_label = self.fresh_label("array.init.cond");
                             let body_label = self.fresh_label("array.init.body");
                             let end_label = self.fresh_label("array.init.end");
-                            if matches!(element, Type::I32 | Type::I64 | Type::Bool) {
+                            if matches!(element, Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool) {
                                 // heme_rt_malloc always returns zeroed bytes (fresh mappings,
                                 // or reused ones it re-zeroes); skipping the fill also leaves
                                 // untouched pages unfaulted.
                                 let llvm = llvm_type(&element)?;
                                 let is_zero = self.fresh_temp();
-                                self.emit(format!("{is_zero} = icmp eq {llvm} {}, 0", initial.0));
+                                if matches!(element, Type::F32 | Type::F64) {
+                                    // Only positive zero has an all-zero storage pattern.
+                                    let int = if element == Type::F32 { "i32" } else { "i64" };
+                                    let bits = self.fresh_temp();
+                                    self.emit(format!("{bits} = bitcast {llvm} {} to {int}", initial.0));
+                                    self.emit(format!("{is_zero} = icmp eq {int} {bits}, 0"));
+                                } else {
+                                    self.emit(format!("{is_zero} = icmp eq {llvm} {}, 0", initial.0));
+                                }
                                 self.emit(format!(
                                     "br i1 {is_zero}, label %{end_label}, label %{cond_label}"
                                 ));
@@ -1225,7 +1439,7 @@ impl<'m> FunctionCompiler<'m> {
                             "call void @heme_rt_write_file(i8* {}, i8* {})",
                             path.0, data.0
                         ));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "len" => {
                         if args.len() != 1 {
@@ -1585,17 +1799,25 @@ impl<'m> FunctionCompiler<'m> {
                         ));
                         return Ok((temp, Type::I64));
                     }
-                    "sys_getdents64" => {
-                        if args.len() != 2 {
-                            return err("sys_getdents64 expects (fd, max_bytes)");
+                    "sys_getdents64" | "sys_read_dir" => {
+                        if args.len() != if name == "sys_read_dir" { 3 } else { 2 } {
+                            return err(format!("{name}: wrong argument count"));
                         }
                         let fd_raw = self.compile_expr(&args[0])?;
                         let fd = self.compile_conversion(fd_raw, &Type::I32)?;
                         let max_bytes_raw = self.compile_expr(&args[1])?;
                         let max_bytes = self.compile_conversion(max_bytes_raw, &Type::I32)?;
+                        let detail = if name == "sys_read_dir" {
+                            let metadata = self.compile_expr(&args[2])?;
+                            let flag = self.fresh_temp();
+                            self.emit(format!("{flag} = zext i1 {} to i64", metadata.0));
+                            flag
+                        } else {
+                            "0".to_owned()
+                        };
                         let temp = self.fresh_temp();
                         self.emit(format!(
-                            "{temp} = call i8* @heme_rt_sys_getdents64(i32 {}, i32 {})",
+                            "{temp} = call i8* @heme_rt_sys_getdents64(i32 {}, i32 {}, i64 {detail})",
                             fd.0, max_bytes.0
                         ));
                         return Ok((temp, sys_bytes_result_type()));
@@ -1672,6 +1894,27 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("{temp} = call i32 @heme_rt_sys_ptr_read_byte(i8* {}, i64 {})", address.0, offset.0));
                         return Ok((temp, Type::I32));
                     }
+                    "sys_ptr_count_byte" | "sys_ptr_find_byte" => {
+                        if args.len() != 4 {
+                            return err(format!("{name} expects (address, offset, count, byte)"));
+                        }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr {
+                            return err(format!("{name} address must be ptr"));
+                        }
+                        let offset = self.compile_expr(&args[1])?;
+                        let offset = self.compile_conversion(offset, &Type::I64)?;
+                        let count = self.compile_expr(&args[2])?;
+                        let count = self.compile_conversion(count, &Type::I64)?;
+                        let byte = self.compile_expr(&args[3])?;
+                        let byte = self.compile_conversion(byte, &Type::I32)?;
+                        let temp = self.fresh_temp();
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_{name}(i8* {}, i64 {}, i64 {}, i32 {})",
+                            address.0, offset.0, count.0, byte.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
                     "sys_ptr_read_i64" => {
                         if args.len() != 2 { return err("sys_ptr_read_i64 expects (address, offset)"); }
                         let address = self.compile_expr(&args[0])?;
@@ -1691,7 +1934,7 @@ impl<'m> FunctionCompiler<'m> {
                         let value = self.compile_expr(&args[2])?;
                         let value = self.compile_conversion(value, &Type::I64)?;
                         self.emit(format!("call void @heme_rt_sys_ptr_write_i64(i8* {}, i64 {}, i64 {})", address.0, offset.0, value.0));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "sys_ptr_write_byte" => {
                         if args.len() != 3 {
@@ -1704,7 +1947,7 @@ impl<'m> FunctionCompiler<'m> {
                         let byte = self.compile_expr(&args[2])?;
                         let byte = self.compile_conversion(byte, &Type::I32)?;
                         self.emit(format!("call void @heme_rt_sys_ptr_write_byte(i8* {}, i64 {}, i32 {})", address.0, offset.0, byte.0));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "sys_ptr_write_str" => {
                         if args.len() != 3 {
@@ -1717,7 +1960,7 @@ impl<'m> FunctionCompiler<'m> {
                         let text = self.compile_expr(&args[2])?;
                         if text.1 != Type::Str { return err("sys_ptr_write_str text must be str"); }
                         self.emit(format!("call void @heme_rt_sys_ptr_write_str(i8* {}, i64 {}, i8* {})", address.0, offset.0, text.0));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "sys_ptr_write_str_range" => {
                         if args.len() != 5 { return err("sys_ptr_write_str_range expects (address, offset, text, start, count)"); }
@@ -1732,22 +1975,55 @@ impl<'m> FunctionCompiler<'m> {
                         let count = self.compile_expr(&args[4])?;
                         let count = self.compile_conversion(count, &Type::I32)?;
                         self.emit(format!("call void @heme_rt_sys_ptr_write_str_range(i8* {}, i64 {}, i8* {}, i32 {}, i32 {})", address.0, offset.0, text.0, start.0, count.0));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
-                    "sys_write_ptr" => {
+                    "sys_write_ptr" | "sys_read_ptr" => {
                         if args.len() != 4 {
-                            return err("sys_write_ptr expects (fd, address, offset, count)");
+                            return err(format!("{name} expects (fd, address, offset, count)"));
                         }
                         let fd = self.compile_expr(&args[0])?;
                         let fd = self.compile_conversion(fd, &Type::I32)?;
                         let address = self.compile_expr(&args[1])?;
-                        if address.1 != Type::Ptr { return err("sys_write_ptr address must be ptr"); }
+                        if address.1 != Type::Ptr {
+                            return err(format!("{name} address must be ptr"));
+                        }
                         let offset = self.compile_expr(&args[2])?;
                         let offset = self.compile_conversion(offset, &Type::I64)?;
                         let count = self.compile_expr(&args[3])?;
                         let count = self.compile_conversion(count, &Type::I64)?;
                         let temp = self.fresh_temp();
-                        self.emit(format!("{temp} = call i64 @heme_rt_sys_write_ptr(i32 {}, i8* {}, i64 {}, i64 {})", fd.0, address.0, offset.0, count.0));
+                        self.emit(format!(
+                            "{temp} = call i64 @heme_rt_{name}(i32 {}, i8* {}, i64 {}, i64 {})",
+                            fd.0, address.0, offset.0, count.0
+                        ));
+                        return Ok((temp, Type::I64));
+                    }
+                    "sys_ptr_is_null" => {
+                        if args.len() != 1 {
+                            return err("sys_ptr_is_null expects a pointer");
+                        }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr {
+                            return err("sys_ptr_is_null address must be ptr");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = icmp eq i8* {}, null", address.0));
+                        return Ok((temp, Type::Bool));
+                    }
+                    "sys_munmap" => {
+                        if args.len() != 2 {
+                            return err("sys_munmap expects (address, bytes)");
+                        }
+                        let address = self.compile_expr(&args[0])?;
+                        if address.1 != Type::Ptr {
+                            return err("sys_munmap address must be ptr");
+                        }
+                        let bytes = self.compile_expr(&args[1])?;
+                        let bytes = self.compile_conversion(bytes, &Type::I64)?;
+                        let raw = self.fresh_temp();
+                        self.emit(format!("{raw} = ptrtoint i8* {} to i64", address.0));
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i64 @heme_rt_syscall(i64 11, i64 {raw}, i64 {}, i64 0, i64 0, i64 0, i64 0)", bytes.0));
                         return Ok((temp, Type::I64));
                     }
                     "sys_mmap_file" => {
@@ -1828,10 +2104,18 @@ impl<'m> FunctionCompiler<'m> {
                         self.emit(format!("{temp} = call i64 @heme_rt_sys_atomic_add_at(i8* {}, i64 {}, i64 {})", address.0, offset.0, delta.0));
                         return Ok((temp, Type::I64));
                     }
+                    "sys_parallelism" => {
+                        if !args.is_empty() {
+                            return err("sys_parallelism expects no arguments");
+                        }
+                        let temp = self.fresh_temp();
+                        self.emit(format!("{temp} = call i32 @heme_rt_detect_cpus()"));
+                        return Ok((temp, Type::I32));
+                    }
                     "sys_sched_yield" => {
                         if !args.is_empty() { return err("sys_sched_yield expects no arguments"); }
                         self.emit("call void @heme_rt_sys_sched_yield()".to_string());
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "sys_exit" => {
                         if args.len() != 1 {
@@ -1840,7 +2124,7 @@ impl<'m> FunctionCompiler<'m> {
                         let status = self.compile_expr(&args[0])?;
                         let status = self.compile_conversion(status, &Type::I32)?;
                         self.emit(format!("call void @heme_rt_sys_exit(i32 {})", status.0));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "sys_fork" => {
                         if !args.is_empty() {
@@ -1941,7 +2225,7 @@ impl<'m> FunctionCompiler<'m> {
                             return err("print expects a string");
                         }
                         self.emit(format!("call void @heme_rt_print(i8* {})", value.0));
-                        return Ok(("void".to_string(), Type::Unit));
+                        return Ok(("0".to_string(), Type::Unit));
                     }
                     "concat" => {
                         if args.len() != 2 {
@@ -1997,23 +2281,14 @@ impl<'m> FunctionCompiler<'m> {
                     let value = self.compile_conversion(value, param_type)?;
                     encoded.push(format!("{} {}", llvm_type(param_type)?, value.0));
                 }
-                let llvm_result = llvm_type(&result)?;
-                let symbol = if let Some((self_name, target_symbol)) = &self.self_call_target {
-                    if name == self_name {
-                        target_symbol.clone()
-                    } else if name == "main" {
-                        "heme_user_main".to_string()
-                    } else {
-                        format!("heme_{name}")
-                    }
-                } else if name == "main" {
-                    "heme_user_main".to_string()
-                } else {
-                    format!("heme_{name}")
+                let llvm_result = llvm_result_type(&result)?;
+                let symbol = match &self.self_call_target {
+                    Some((self_name, inner)) if name == self_name => inner.clone(),
+                    _ => llvm_user_symbol(name),
                 };
                 if result == Type::Unit {
                     self.emit(format!("call void @{symbol}({})", encoded.join(", ")));
-                    Ok(("void".to_string(), Type::Unit))
+                    Ok(("0".to_string(), Type::Unit))
                 } else {
                     let temp = self.fresh_temp();
                     self.emit(format!(
@@ -2027,6 +2302,12 @@ impl<'m> FunctionCompiler<'m> {
                 self.compile_if_expr(cond, then_block, else_block)
             }
             Expr::Index(target, index) => {
+                if let Some(name) = crate::compiler::tasks::joined(expr) {
+                    let slot = self.lookup(&format!(".join.{name}"))?;
+                    let handle = self.fresh_temp();
+                    self.emit(format!("{handle} = load i8*, i8** {}", slot.ptr));
+                    self.emit(format!("call void @heme_rt_async_join(i8* {handle})"));
+                }
                 let proven = self
                     .proven_index_exprs
                     .contains(&(expr as *const Expr as usize));
@@ -2093,7 +2374,7 @@ impl<'m> FunctionCompiler<'m> {
                 let Some(element) = items.get(*field).cloned() else {
                     return err(format!("llvm tuple field .{field} is out of range"));
                 };
-                self.compile_composite_load(&tuple_value.0, *field, &element)
+                self.compile_projection(&tuple_value, *field, &element)
             }
             Expr::RecordLit(fields) => {
                 let mut evaluated = Vec::new();
@@ -2102,13 +2383,8 @@ impl<'m> FunctionCompiler<'m> {
                     evaluated.push((name.clone(), compiled));
                 }
                 evaluated.sort_by(|a, b| a.0.cmp(&b.0));
-                let record = self.compile_composite_allocation(evaluated.len())?;
-                let mut typed = Vec::new();
-                for (index, (name, value)) in evaluated.iter().enumerate() {
-                    typed.push((name.clone(), value.1.clone()));
-                    self.compile_composite_store(&record, index, &value.1, &value.0)?;
-                }
-                Ok((record, Type::Record(typed)))
+                let fields = evaluated.iter().map(|(name, (_, ty))| (name.clone(), ty.clone())).collect();
+                self.compile_product(Type::Record(fields), evaluated.iter().map(|(_, v)| v))
             }
             Expr::Field(record, field) => {
                 let record_value = self.compile_expr(record)?;
@@ -2122,7 +2398,7 @@ impl<'m> FunctionCompiler<'m> {
                 else {
                     return err(format!("llvm record has no field {field}"));
                 };
-                self.compile_composite_load(&record_value.0, index, element)
+                self.compile_projection(&record_value, index, element)
             }
             Expr::EnumConstruct { enum_name, variant, payload } => {
                 let Some(declaration) = self.enums.get(enum_name).cloned() else {
@@ -2190,6 +2466,21 @@ impl<'m> FunctionCompiler<'m> {
         ));
         self.emit(format!("{diff} = sub i32 {}, {}", end_val.0, start_val.0));
         self.emit(format!("{len32} = select i1 {has_elems}, i32 {diff}, i32 0"));
+        // A positive mathematical distance may exceed the language's i32
+        // length. Reject it before allocating or starting any workers.
+        let valid = self.fresh_temp();
+        let allocate = self.fresh_label("par.range.valid");
+        let overflow = self.fresh_label("par.range.overflow");
+        self.emit(format!("{valid} = icmp sge i32 {len32}, 0"));
+        self.emit(format!(
+            "br i1 {valid}, label %{allocate}, label %{overflow}"
+        ));
+        self.terminated = true;
+        self.emit_label(&overflow);
+        self.emit("call void @abort()");
+        self.emit("unreachable");
+        self.terminated = true;
+        self.emit_label(&allocate);
         self.emit(format!("{len64} = zext i32 {len32} to i64"));
         self.emit(format!("{data_bytes} = mul i64 {len64}, {stride}"));
         self.emit(format!("{total_bytes} = add i64 {data_bytes}, 8"));
@@ -2241,7 +2532,7 @@ impl<'m> FunctionCompiler<'m> {
 
         // Outline worker function: void @worker(i32 %chunk_start, i32 %chunk_end, i8* %env)
         self.par_counter += 1;
-        let worker_sym = format!("{}_par_{}", self.fn_symbol, self.par_counter);
+        let worker_sym = format!("{}.par.{}", self.fn_symbol, self.par_counter);
         let mut worker = FunctionCompiler::new(self._module, self.strings);
         worker.fn_symbol = worker_sym.clone();
 
@@ -2293,6 +2584,16 @@ impl<'m> FunctionCompiler<'m> {
                 typ: Type::I32,
             },
         );
+        // The output buffer belongs to the caller and predates this mark.
+        // Recycle private allocations on the worker that actually made them.
+        let scratch = crate::compiler::worker_needs_scratch(body, &element_type, |name| {
+            self.signatures.get(name).is_some_and(|s| crate::compiler::type_is_pointer(&s.1))
+        });
+        if scratch {
+            worker.emit("%scratch = call { i8*, i64 } @heme_rt_heap_mark()");
+            worker.emit("%scratch.base = extractvalue { i8*, i64 } %scratch, 0");
+            worker.emit("%scratch.offset = extractvalue { i8*, i64 } %scratch, 1");
+        }
         let elem_val = worker.compile_block(body)?;
         worker.scopes.pop();
         if !worker.terminated {
@@ -2305,6 +2606,9 @@ impl<'m> FunctionCompiler<'m> {
             worker.emit(format!("{out_idx32} = sub i32 {cur_idx}, {w_base_start}"));
             worker.emit(format!("{out_idx64} = zext i32 {out_idx32} to i64"));
             worker.compile_array_store(&w_out, &out_idx64, &element_type, &converted.0)?;
+            if scratch {
+                worker.emit("call void @heme_rt_heap_reset(i8* %scratch.base, i64 %scratch.offset)");
+            }
             let next_idx = worker.fresh_temp();
             worker.emit(format!("{next_idx} = add i32 {cur_idx}, 1"));
             worker.emit(format!("store i32 {next_idx}, i32* {idx_slot}"));
@@ -2324,10 +2628,18 @@ impl<'m> FunctionCompiler<'m> {
         self.extra_functions.extend(worker.extra_functions);
         self.extra_functions.push(worker_ir);
 
-        self.emit(format!(
-            "call void @heme_rt_par_dispatch(i32 {}, i32 {}, void (i32, i32, i8*)* @{worker_sym}, i8* {env_ptr})",
-            start_val.0, end_val.0
-        ));
+        if let Some(name) = var.strip_prefix(crate::compiler::tasks::TASK) {
+            let ptr = self.fresh_alloca(&Type::Ptr)?;
+            let handle = self.fresh_temp();
+            self.emit(format!("{handle} = call i8* @heme_rt_async_start(void (i32, i32, i8*)* @{worker_sym}, i8* {env_ptr})"));
+            self.emit(format!("store i8* {handle}, i8** {ptr}"));
+            self.scopes.last_mut().unwrap().insert(format!(".join.{name}"), Binding {ptr,typ:Type::Ptr});
+        } else {
+            self.emit(format!(
+                "call void @heme_rt_par_dispatch(i32 {}, i32 {}, void (i32, i32, i8*)* @{worker_sym}, i8* {env_ptr})",
+                start_val.0, end_val.0
+            ));
+        }
 
         Ok((out_ptr, Type::MutSlice(Box::new(element_type))))
     }
@@ -2348,9 +2660,6 @@ impl<'m> FunctionCompiler<'m> {
                 } => {
                     let value = self.compile_expr(expr)?;
                     let resolved = typ.clone().unwrap_or(value.1.clone());
-                    if resolved == Type::Unit {
-                        return err("llvm backend cannot bind unit values; use unit calls as expression statements or unit returns");
-                    }
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
                     let llvm = llvm_type(&resolved)?;
@@ -2432,9 +2741,6 @@ impl<'m> FunctionCompiler<'m> {
                 } => {
                     let value = self.compile_expr(expr)?;
                     let resolved = typ.clone().unwrap_or(value.1.clone());
-                    if resolved == Type::Unit {
-                        return err("llvm backend cannot bind unit values; use unit calls as expression statements or unit returns");
-                    }
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
                     let llvm = llvm_type(&resolved)?;
@@ -2631,7 +2937,7 @@ impl<'m> FunctionCompiler<'m> {
             self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
             Ok((temp, result_type))
         } else {
-            Ok(("void".to_string(), result_type))
+            Ok(("0".to_string(), result_type))
         }
     }
 
@@ -2741,7 +3047,7 @@ impl<'m> FunctionCompiler<'m> {
             self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
             Ok((temp, result_type))
         } else {
-            Ok(("void".to_string(), result_type))
+            Ok(("0".to_string(), result_type))
         }
     }
 
@@ -2982,6 +3288,17 @@ impl<'m> FunctionCompiler<'m> {
     }
 
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
+        use crate::compiler::affine::{lower, Plan};
+        let casts = !self.signatures.contains_key("i32") && !self.signatures.contains_key("i64");
+        match lower(cond, body, casts, |name| self.lookup(name).ok().map(|binding| binding.typ)) {
+            Some(Plan::Complete(fast)) => return self.compile_affine_jump(cond, body, &fast),
+            // LLVM already vectorizes the bounds-versioned plain sum.
+            Some(Plan::Batches(batch)) if batch.factor != 1 => {
+                self.compile_affine_groups(&batch)?;
+                return self.compile_while_loop(cond, body, false);
+            }
+            _ => {}
+        }
         if self.try_compile_range_versioned_while(cond, body)? {
             return Ok(());
         }
@@ -3194,6 +3511,7 @@ impl<'m> FunctionCompiler<'m> {
         let saved_exprs = std::mem::replace(&mut self.proven_index_exprs, proven_exprs);
         let saved_stmts = std::mem::replace(&mut self.proven_index_stmts, proven_stmts);
         let saved_nsw = std::mem::replace(&mut self.proven_nsw_add_exprs, proven_nsw);
+        self.float_prefix(cond, body, &lo64, &end64, &iv_binding.ptr)?;
         let fast = self.compile_while_loop(cond, body, false);
         self.proven_index_exprs = saved_exprs;
         self.proven_index_stmts = saved_stmts;
@@ -3283,7 +3601,13 @@ fn scan_block_effects(block: &[Stmt], effects: &mut BodyEffects) {
 
 fn scan_expr_effects(expr: &Expr, effects: &mut BodyEffects) {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => {}
         Expr::Unary(_, inner) | Expr::TupleIndex(inner, _) | Expr::Field(inner, _) => {
             scan_expr_effects(inner, effects)
         }
@@ -3342,7 +3666,7 @@ fn scan_expr_effects(expr: &Expr, effects: &mut BodyEffects) {
 /// and string lengths are immutable) whose value depends only on `vars`.
 fn loop_invariant_pure_expr(expr: &Expr, vars: &mut HashSet<String>) -> bool {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) => true,
         Expr::Var(name) => {
             vars.insert(name.clone());
             true
@@ -3426,7 +3750,13 @@ fn collect_block_index_sites<'e>(block: &'e [Stmt], sites: &mut Vec<IndexSite<'e
 
 fn collect_expr_index_sites<'e>(expr: &'e Expr, sites: &mut Vec<IndexSite<'e>>) {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => {}
         Expr::Index(target, index) => {
             if let Expr::Var(name) = target.as_ref() {
                 sites.push(IndexSite {
@@ -3482,7 +3812,9 @@ fn collect_expr_index_sites<'e>(expr: &'e Expr, sites: &mut Vec<IndexSite<'e>>) 
 
 fn expr_is_pure_scalar_no_trap(expr: &Expr) -> bool {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => true,
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {
+            true
+        }
         Expr::Unary(_, inner) => expr_is_pure_scalar_no_trap(inner),
         Expr::Binary(op, left, right) => {
             op != "/"
@@ -3507,78 +3839,6 @@ fn expr_reads_var(expr: &Expr, target: &str) -> bool {
     }
 }
 
-fn match_i32_const(expr: &Expr) -> Option<i32> {
-    match expr {
-        Expr::IntLit(v) => Some(*v),
-        Expr::Unary(op, inner) if op == "-" => match_i32_const(inner).map(|v| v.wrapping_neg()),
-        _ => None,
-    }
-}
-
-fn match_var_mul_const(expr: &Expr, var: &str) -> Option<i32> {
-    let Expr::Binary(op, left, right) = expr else {
-        return None;
-    };
-    if op != "*" {
-        return None;
-    }
-    if matches!(left.as_ref(), Expr::Var(name) if name == var) {
-        return match_i32_const(right);
-    }
-    if matches!(right.as_ref(), Expr::Var(name) if name == var) {
-        return match_i32_const(left);
-    }
-    None
-}
-
-fn match_affine_i32_step(expr: &Expr, var: &str) -> Option<(i32, i32)> {
-    let (a, b) = if let Some(a) = match_var_mul_const(expr, var) {
-        (a, 0)
-    } else if let Expr::Binary(op, left, right) = expr {
-        match op.as_str() {
-            "+" => {
-                if let (Some(a), Some(b)) = (match_var_mul_const(left, var), match_i32_const(right))
-                {
-                    (a, b)
-                } else if let (Some(b), Some(a)) =
-                    (match_i32_const(left), match_var_mul_const(right, var))
-                {
-                    (a, b)
-                } else {
-                    return None;
-                }
-            }
-            "-" => {
-                if let (Some(a), Some(b)) = (match_var_mul_const(left, var), match_i32_const(right))
-                {
-                    (a, b.wrapping_neg())
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    } else {
-        return None;
-    };
-    if a == 0 || a == 1 {
-        return None;
-    }
-    Some((a, b))
-}
-
-fn match_increment_by_one(expr: &Expr, var: &str) -> bool {
-    let Expr::Binary(op, left, right) = expr else {
-        return false;
-    };
-    if op != "+" {
-        return false;
-    }
-    (matches!(left.as_ref(), Expr::Var(name) if name == var) && match_i32_const(right) == Some(1))
-        || (match_i32_const(left) == Some(1)
-            && matches!(right.as_ref(), Expr::Var(name) if name == var))
-}
-
 fn compile_function(
     module: &ModuleAst,
     function: &Function,
@@ -3587,13 +3847,9 @@ fn compile_function(
     self_call_target: Option<(String, String)>,
     fn_attrs: &str,
 ) -> Result<String> {
-    let symbol = symbol_override.map(str::to_string).unwrap_or_else(|| {
-        if function.name == "main" {
-            "heme_user_main".to_string()
-        } else {
-            format!("heme_{}", function.name)
-        }
-    });
+    let symbol = symbol_override
+        .map(str::to_string)
+        .unwrap_or_else(|| llvm_user_symbol(&function.name));
     let mut compiler = FunctionCompiler::new(module, strings);
     compiler.self_call_target = self_call_target;
     compiler.fn_symbol = symbol.clone();
@@ -3655,7 +3911,7 @@ fn compile_function(
             }
         }
     }
-    let result_type = llvm_type(&function.return_type)?;
+    let result_type = llvm_result_type(&function.return_type)?;
     let linkage = "internal ";
     let attrs_suffix = if fn_attrs.is_empty() {
         String::new()
@@ -3719,11 +3975,9 @@ fn block_has_tail_self_call(block: &Block, fn_name: &str, arity: usize, in_tail:
 }
 
 fn is_llvm_builtin_name(name: &str) -> bool {
-    matches!(
+    crate::compiler::numeric_result(name).is_some() || matches!(
         name,
-        "i32"
-            | "i64"
-            | "tuple"
+        "tuple"
             | "array"
             | "byte_string"
             | "bytepack"
@@ -3754,26 +4008,33 @@ fn is_llvm_builtin_name(name: &str) -> bool {
             | "sys_unlinkat"
             | "sys_renameat2"
             | "sys_getdents64"
+            | "sys_read_dir"
             | "sys_ftruncate"
             | "sys_fsync"
             | "sys_pipe2"
             | "sys_dup"
             | "sys_dup3"
             | "sys_fork"
+            | "sys_parallelism"
             | "sys_exit"
             | "sys_sched_yield"
             | "sys_mmap_shared"
             | "sys_mmap_private"
             | "sys_mmap_file"
+            | "sys_munmap"
+            | "sys_ptr_is_null"
             | "sys_memory_str"
             | "sys_str_ptr"
             | "sys_ptr_write_byte"
             | "sys_ptr_read_i64"
             | "sys_ptr_read_byte"
+            | "sys_ptr_count_byte"
+            | "sys_ptr_find_byte"
             | "sys_ptr_write_i64"
             | "sys_ptr_write_str"
             | "sys_ptr_write_str_range"
             | "sys_write_ptr"
+            | "sys_read_ptr"
             | "sys_atomic_add"
             | "sys_execve"
             | "sys_wait4"
@@ -3813,7 +4074,13 @@ fn scan_expr_recursion(
 ) {
     stats.nodes += 1;
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => {}
         Expr::Unary(_, inner)
         | Expr::TupleIndex(inner, _)
         | Expr::Field(inner, _)
@@ -3929,7 +4196,13 @@ fn recursive_inline_depth(function: &Function) -> usize {
 
 fn expr_calls_function(expr: &Expr, name: &str) -> bool {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => false,
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => false,
         Expr::Unary(_, inner)
         | Expr::TupleIndex(inner, _)
         | Expr::Field(inner, _)
@@ -3993,7 +4266,7 @@ fn memoization_candidate(function: &Function) -> bool {
 }
 
 fn compile_heap_scope_wrapper(function: &Function, inner_symbol: &str) -> Result<String> {
-    let result_type = llvm_type(&function.return_type)?;
+    let result_type = llvm_result_type(&function.return_type)?;
     let mut params = Vec::new();
     let mut args = Vec::new();
     for param in &function.params {
@@ -4011,18 +4284,19 @@ fn compile_heap_scope_wrapper(function: &Function, inner_symbol: &str) -> Result
         )
     };
     Ok(format!(
-        "define internal {result_type} @heme_{name}({params}) nounwind {{\nentry:\n  %heapmark = call {{ i8*, i64 }} @heme_rt_heap_mark()\n  %heapbase = extractvalue {{ i8*, i64 }} %heapmark, 0\n  %heapoffset = extractvalue {{ i8*, i64 }} %heapmark, 1\n{call_line}\n  call void @heme_rt_heap_reset(i8* %heapbase, i64 %heapoffset)\n{ret_line}\n}}\n\n",
-        name = function.name,
+        "define internal {result_type} @{name}({params}) nounwind {{\nentry:\n  %heapmark = call {{ i8*, i64 }} @heme_rt_heap_mark()\n  %heapbase = extractvalue {{ i8*, i64 }} %heapmark, 0\n  %heapoffset = extractvalue {{ i8*, i64 }} %heapmark, 1\n{call_line}\n  call void @heme_rt_heap_reset(i8* %heapbase, i64 %heapoffset)\n{ret_line}\n}}\n\n",
+        name = llvm_user_symbol(&function.name),
         params = params.join(", "),
     ))
 }
 
 fn compile_memo_wrapper(function: &Function) -> String {
+    let symbol = llvm_user_symbol(&function.name);
     let name = &function.name;
     format!(
         r#"@heme_memo_{name} = internal global [3072 x i32] zeroinitializer, align 64
 
-define internal i32 @heme_{name}(i32 %arg_value) {{
+define internal i32 @{symbol}(i32 %arg_value) {{
 entry:
   %masked = and i32 %arg_value, 1023
   %slotbase = mul i32 %masked, 3
@@ -4078,7 +4352,7 @@ fn collect_expr_strings(expr: &Expr, literals: &mut Vec<String>) {
                 literals.push(value.clone());
             }
         }
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
         Expr::Unary(_, inner)
         | Expr::TupleIndex(inner, _)
         | Expr::Field(inner, _)
@@ -4195,14 +4469,14 @@ tls_ok:
   %argc = trunc i64 %argc64 to i32
   store i32 %argc, i32* @heme_argc
   store i8** %argv, i8*** @heme_argv
-  %result = call i32 @heme_user_main()
+  %result = call i32 @heme.entry()
   %exitcode = zext i32 %result to i64
   %exit = call i64 @heme_rt_syscall(i64 231, i64 %exitcode, i64 0, i64 0, i64 0, i64 0, i64 0)
   unreachable
 }
 "#;
 
-const LLVM_RUNTIME_IR: &str = r#"
+const LINUX_STARTUP_IR: &str = r#"
 module asm ".globl heme_rt_clone_thread\0Aheme_rt_clone_thread:\0A  subq $16, %rdi\0A  movq %rsi, 0(%rdi)\0A  movq %rdx, 8(%rdi)\0A  movq %rdi, %rsi\0A  movq $0x50f00, %rdi\0A  xorq %rdx, %rdx\0A  xorq %r10, %r10\0A  xorq %r8, %r8\0A  movq $56, %rax\0A  syscall\0A  testq %rax, %rax\0A  jnz .Lheme_clone_parent\0A  xorq %rbp, %rbp\0A  popq %rax\0A  popq %rdi\0A  call *%rax\0A  xorq %rdi, %rdi\0A  movq $60, %rax\0A  syscall\0A.Lheme_clone_parent:\0A  ret\0A"
 
 declare i64 @heme_rt_clone_thread(i8*, void (i8*)*, i8*)
@@ -4223,7 +4497,9 @@ declare i64 @llvm.ctpop.i64(i64)
 @heme_par_next = internal global i64 0, align 8
 @heme_par_chunk = internal global i64 1, align 8
 
-define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {
+"#;
+
+const LINUX_SYSCALL_AND_TRAPS_IR: &str = r#"define internal i64 @heme_rt_syscall(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6) {
 entry:
   %ret = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"(i64 %num, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6)
   ret i64 %ret
@@ -4241,14 +4517,23 @@ entry:
   unreachable
 }
 
+"#;
+
+const LINUX_PRIVATE_SLAB_IR: &str = r#"define internal i64* @heme_rt_slab() alwaysinline {
+  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
+  %slab = inttoptr i64 %slab_int to i64*
+  ret i64* %slab
+}
+"#;
+
+const HEAP_IR: &str = r#"
 define internal noalias i8* @heme_rt_malloc(i64 %size) noinline nounwind {
 entry:
   %nonzero = icmp eq i64 %size, 0
   %effective = select i1 %nonzero, i64 16, i64 %size
   %aligned0 = add i64 %effective, 15
   %aligned = and i64 %aligned0, -16
-  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
-  %slab = inttoptr i64 %slab_int to i64*
+  %slab = call i64* @heme_rt_slab()
   %base_slot = getelementptr i64, i64* %slab, i64 1
   %off_slot = getelementptr i64, i64* %slab, i64 2
   %end_slot = getelementptr i64, i64* %slab, i64 3
@@ -4315,8 +4600,7 @@ entry:
   %effective = select i1 %nonzero, i64 16, i64 %size
   %aligned0 = add i64 %effective, 15
   %aligned = and i64 %aligned0, -16
-  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
-  %slab = inttoptr i64 %slab_int to i64*
+  %slab = call i64* @heme_rt_slab()
   %base_slot = getelementptr i64, i64* %slab, i64 1
   %off_slot = getelementptr i64, i64* %slab, i64 2
   %end_slot = getelementptr i64, i64* %slab, i64 3
@@ -4382,8 +4666,7 @@ mapped:
 ; 4 dirty high-water mark).
 define internal { i8*, i64 } @heme_rt_heap_mark() {
 entry:
-  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
-  %slab = inttoptr i64 %slab_int to i64*
+  %slab = call i64* @heme_rt_slab()
   %base_slot = getelementptr i64, i64* %slab, i64 1
   %off_slot = getelementptr i64, i64* %slab, i64 2
   %base_int = load i64, i64* %base_slot
@@ -4400,8 +4683,7 @@ entry:
 ; heme_rt_malloc zeroes them again before reuse.
 define internal void @heme_rt_heap_reset(i8* %savedbase, i64 %savedoffset) {
 entry:
-  %slab_int = call i64 asm "movq %fs:0, $0", "=r"()
-  %slab = inttoptr i64 %slab_int to i64*
+  %slab = call i64* @heme_rt_slab()
   %base_slot = getelementptr i64, i64* %slab, i64 1
   %off_slot = getelementptr i64, i64* %slab, i64 2
   %dirty_slot = getelementptr i64, i64* %slab, i64 4
@@ -4418,6 +4700,9 @@ entry:
   ret void
 }
 
+"#;
+
+const LINUX_WORKERS_AND_MEMORY_IR: &str = r#"
 define internal i32 @heme_rt_detect_cpus() {
 entry:
   %mask = alloca [16 x i64], align 8
@@ -4708,7 +4993,9 @@ finish:
   ret i8* %dst
 }
 
-define internal void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len) {
+"#;
+
+const LINUX_BYTE_ROUTINES_IR: &str = r#"define internal void @heme_rt_memcpy(i8* %dst, i8* %src, i64 %len) {
 entry:
   br label %loop
 
@@ -4736,7 +5023,9 @@ entry:
 loop:
   %index = phi i64 [ 0, %entry ], [ %next, %body ]
   %ptr = getelementptr i8, i8* %text, i64 %index
-  %byte = load i8, i8* %ptr
+  ; Keep LLVM's loop idiom pass from introducing a libc strlen dependency
+  ; when it inlines this scan into argv and envp readers.
+  %byte = load volatile i8, i8* %ptr
   %done = icmp eq i8 %byte, 0
   br i1 %done, label %finish, label %body
 
@@ -4779,9 +5068,11 @@ equal:
   ret i32 0
 }
 
-declare i16 @llvm.cttz.i16(i16, i1)
 declare i32 @llvm.cttz.i32(i32, i1)
 declare i64 @llvm.cttz.i64(i64, i1)
+"#;
+
+const STRINGS_IR: &str = r#"
 declare void @llvm.memcpy.p0i8.p0i8.i64(i8*, i8*, i64, i1)
 
 define internal noalias i8* @heme_rt_alloc_string(i32 %len) {
@@ -4957,6 +5248,9 @@ entry:
 }
 
 
+"#;
+
+const X86_SEARCH_IR: &str = r#"
 @heme_rt_avx2_state = internal global i32 -1, align 4
 @heme_rt_avx512bw_state = internal global i32 -1, align 4
 
@@ -5548,6 +5842,16 @@ notfound:
   ret i32 -1
 }
 
+"#;
+
+const BUILTINS_IR: &str = r#"
+declare i32 @llvm.fptosi.sat.i32.f32(float)
+declare i64 @llvm.fptosi.sat.i64.f32(float)
+declare float @llvm.sqrt.f32(float)
+declare i32 @llvm.fptosi.sat.i32.f64(double)
+declare i64 @llvm.fptosi.sat.i64.f64(double)
+declare double @llvm.sqrt.f64(double)
+declare i32 @llvm.vector.reduce.add.v32i32(<32 x i32>)
 define internal i8* @heme_rt_bytepack(i8* %array) {
 entry:
   %lenptr = bitcast i8* %array to i64*
@@ -5741,7 +6045,7 @@ failed:
 }
 "#;
 
-const LLVM_SYSCALL_RUNTIME_IR: &str = r#"
+const LINUX_CLOCK_IR: &str = r#"
 @heme_vdso_clock_gettime = internal global i8* null, align 8
 @heme_vdso_probed = internal global i32 0, align 4
 @.vdso_cg_name = private constant [21 x i8] c"__vdso_clock_gettime\00"
@@ -6043,6 +6347,9 @@ ret_ok:
   ret i64 %total
 }
 
+"#;
+
+const SYSCALL_IR: &str = r#"
 define internal i1 @heme_rt_path_has_embedded_nul(i8* %path) {
 entry:
   %lenptr = bitcast i8* %path to i32*
@@ -6200,6 +6507,59 @@ ret_done:
   ret i64 %nextoffset
 }
 
+; The syscall result string is the most recent allocation. Return its
+; unused tail to this thread's arena, keeping the length, bytes, terminator
+; and alignment. heap_reset records the previous dirty high-water mark so
+; later zeroed allocations cannot observe bytes from this syscall.
+define internal void @heme_rt_finish_read(i8* %rec, i8* %buf, i64 %capacity, i64 %chunk) {
+entry:
+  %error = icmp uge i64 %chunk, -4095
+  %used = select i1 %error, i64 0, i64 %chunk
+  %neg = sub i64 0, %chunk
+  %errno = select i1 %error, i64 %neg, i64 0
+  %length = trunc i64 %used to i32
+  %code = trunc i64 %errno to i32
+  %lenptr = bitcast i8* %buf to i32*
+  store i32 %length, i32* %lenptr
+  %data = getelementptr i8, i8* %buf, i64 4
+  %nul = getelementptr i8, i8* %data, i64 %used
+  store i8 0, i8* %nul
+  %strptr = bitcast i8* %rec to i8**
+  store i8* %buf, i8** %strptr
+  %slot = getelementptr i8, i8* %rec, i64 8
+  %codeptr = bitcast i8* %slot to i32*
+  store i32 %code, i32* %codeptr
+
+  ; Round 4 bytes of length + data + 1 NUL up to 16 bytes.
+  %cap_plus = add i64 %capacity, 20
+  %reserved = and i64 %cap_plus, -16
+  %size_plus = add i64 %used, 20
+  %needed = and i64 %size_plus, -16
+  %short = icmp ult i64 %needed, %reserved
+  br i1 %short, label %check_last, label %done
+
+check_last:
+  %end = call { i8*, i64 } @heme_rt_heap_mark()
+  %base = extractvalue { i8*, i64 } %end, 0
+  %off = extractvalue { i8*, i64 } %end, 1
+  %heap = ptrtoint i8* %base to i64
+  %addr = ptrtoint i8* %buf to i64
+  %start = sub i64 %addr, %heap
+  %past = add i64 %start, %reserved
+  %last = icmp eq i64 %past, %off
+  %in_chunk = icmp uge i64 %off, %reserved
+  %ok = and i1 %last, %in_chunk
+  br i1 %ok, label %trim, label %done
+
+trim:
+  %next = add i64 %start, %needed
+  call void @heme_rt_heap_reset(i8* %base, i64 %next)
+  br label %done
+
+done:
+  ret void
+}
+
 define internal i8* @heme_rt_sys_read(i32 %fd, i32 %max_bytes) {
 entry:
   %rec = call noalias i8* @heme_rt_malloc(i64 16)
@@ -6233,11 +6593,12 @@ ret_empty:
   ret i8* %rec
 
 alloc_buf:
-  %buf = call i8* @heme_rt_alloc_string(i32 %max_bytes)
+  %max64 = zext i32 %max_bytes to i64
+  %space = add i64 %max64, 5
+  %buf = call noalias i8* @heme_rt_malloc_dirty(i64 %space)
   %data = getelementptr i8, i8* %buf, i64 4
   %dataint = ptrtoint i8* %data to i64
   %fd64 = sext i32 %fd to i64
-  %max64 = zext i32 %max_bytes to i64
   br label %loop
 
 loop:
@@ -6246,33 +6607,7 @@ loop:
   br i1 %is_eintr, label %loop, label %check_err
 
 check_err:
-  %is_err = icmp uge i64 %chunk, -4095
-  br i1 %is_err, label %ret_err, label %ret_ok
-
-ret_err:
-  %blen0 = bitcast i8* %buf to i32*
-  store i32 0, i32* %blen0
-  store i8 0, i8* %data
-  %neg_err = sub i64 0, %chunk
-  %errno32 = trunc i64 %neg_err to i32
-  %rec_de = bitcast i8* %rec to i8**
-  store i8* %buf, i8** %rec_de
-  %rec_eeb = getelementptr i8, i8* %rec, i64 8
-  %rec_ee = bitcast i8* %rec_eeb to i32*
-  store i32 %errno32, i32* %rec_ee
-  ret i8* %rec
-
-ret_ok:
-  %n32 = trunc i64 %chunk to i32
-  %blen1 = bitcast i8* %buf to i32*
-  store i32 %n32, i32* %blen1
-  %nul = getelementptr i8, i8* %data, i64 %chunk
-  store i8 0, i8* %nul
-  %rec_do = bitcast i8* %rec to i8**
-  store i8* %buf, i8** %rec_do
-  %rec_eob = getelementptr i8, i8* %rec, i64 8
-  %rec_eo = bitcast i8* %rec_eob to i32*
-  store i32 0, i32* %rec_eo
+  call void @heme_rt_finish_read(i8* %rec, i8* %buf, i64 %max64, i64 %chunk)
   ret i8* %rec
 }
 
@@ -6680,7 +7015,7 @@ ok:
   store i32 %uid, i32* %u80p
   ret i8* %rec
 }
-define internal i8* @heme_rt_sys_getdents64(i32 %fd, i32 %max_bytes) {
+define internal i8* @heme_rt_sys_getdents64(i32 %fd, i32 %max_bytes, i64 %detail) {
 entry:
   %rec = call noalias i8* @heme_rt_malloc(i64 16)
   %neg = icmp slt i32 %max_bytes, 0
@@ -6698,46 +7033,21 @@ invalid:
   ret i8* %rec
 
 alloc_buf:
-  %buf = call i8* @heme_rt_alloc_string(i32 %max_bytes)
+  %max64 = zext i32 %max_bytes to i64
+  %space = add i64 %max64, 5
+  %buf = call noalias i8* @heme_rt_malloc_dirty(i64 %space)
   %data = getelementptr i8, i8* %buf, i64 4
   %dataint = ptrtoint i8* %data to i64
   %fd64 = sext i32 %fd to i64
-  %max64 = zext i32 %max_bytes to i64
   br label %loop
 
 loop:
-  %chunk = call i64 @heme_rt_syscall(i64 217, i64 %fd64, i64 %dataint, i64 %max64, i64 0, i64 0, i64 0)
+  %chunk = call i64 @heme_rt_syscall(i64 217, i64 %fd64, i64 %dataint, i64 %max64, i64 %detail, i64 0, i64 0)
   %is_eintr = icmp eq i64 %chunk, -4
   br i1 %is_eintr, label %loop, label %check_err
 
 check_err:
-  %is_err = icmp uge i64 %chunk, -4095
-  br i1 %is_err, label %ret_err, label %ret_ok
-
-ret_err:
-  %blen0 = bitcast i8* %buf to i32*
-  store i32 0, i32* %blen0
-  store i8 0, i8* %data
-  %neg_err = sub i64 0, %chunk
-  %errno32 = trunc i64 %neg_err to i32
-  %rec_de = bitcast i8* %rec to i8**
-  store i8* %buf, i8** %rec_de
-  %rec_eeb = getelementptr i8, i8* %rec, i64 8
-  %rec_ee = bitcast i8* %rec_eeb to i32*
-  store i32 %errno32, i32* %rec_ee
-  ret i8* %rec
-
-ret_ok:
-  %n32 = trunc i64 %chunk to i32
-  %blen1 = bitcast i8* %buf to i32*
-  store i32 %n32, i32* %blen1
-  %nul = getelementptr i8, i8* %data, i64 %chunk
-  store i8 0, i8* %nul
-  %rec_do = bitcast i8* %rec to i8**
-  store i8* %buf, i8** %rec_do
-  %rec_eob = getelementptr i8, i8* %rec, i64 8
-  %rec_eo = bitcast i8* %rec_eob to i32*
-  store i32 0, i32* %rec_eo
+  call void @heme_rt_finish_read(i8* %rec, i8* %buf, i64 %max64, i64 %chunk)
   ret i8* %rec
 }
 
@@ -6774,10 +7084,11 @@ ret_empty:
   ret i8* %rec
 
 alloc_buf:
-  %buf = call i8* @heme_rt_alloc_string(i32 %max_bytes)
+  %max64 = zext i32 %max_bytes to i64
+  %space = add i64 %max64, 5
+  %buf = call noalias i8* @heme_rt_malloc_dirty(i64 %space)
   %data = getelementptr i8, i8* %buf, i64 4
   %dataint = ptrtoint i8* %data to i64
-  %max64 = zext i32 %max_bytes to i64
   br label %loop
 
 loop:
@@ -6786,33 +7097,7 @@ loop:
   br i1 %is_eintr, label %loop, label %check_err
 
 check_err:
-  %is_err = icmp uge i64 %chunk, -4095
-  br i1 %is_err, label %ret_err, label %ret_ok
-
-ret_err:
-  %blen0 = bitcast i8* %buf to i32*
-  store i32 0, i32* %blen0
-  store i8 0, i8* %data
-  %neg_err = sub i64 0, %chunk
-  %errno32 = trunc i64 %neg_err to i32
-  %rec_de = bitcast i8* %rec to i8**
-  store i8* %buf, i8** %rec_de
-  %rec_eeb = getelementptr i8, i8* %rec, i64 8
-  %rec_ee = bitcast i8* %rec_eeb to i32*
-  store i32 %errno32, i32* %rec_ee
-  ret i8* %rec
-
-ret_ok:
-  %n32 = trunc i64 %chunk to i32
-  %blen1 = bitcast i8* %buf to i32*
-  store i32 %n32, i32* %blen1
-  %nul = getelementptr i8, i8* %data, i64 %chunk
-  store i8 0, i8* %nul
-  %rec_do = bitcast i8* %rec to i8**
-  store i8* %buf, i8** %rec_do
-  %rec_eob = getelementptr i8, i8* %rec, i64 8
-  %rec_eo = bitcast i8* %rec_eob to i32*
-  store i32 0, i32* %rec_eo
+  call void @heme_rt_finish_read(i8* %rec, i8* %buf, i64 %max64, i64 %chunk)
   ret i8* %rec
 }
 
@@ -6877,7 +7162,7 @@ define internal i64 @heme_rt_sys_ptr_read_i64(i8* %address, i64 %offset) {
 entry:
   %dst = getelementptr i8, i8* %address, i64 %offset
   %cell = bitcast i8* %dst to i64*
-  %value = load volatile i64, i64* %cell
+  %value = load volatile i64, i64* %cell, align 1
   ret i64 %value
 }
 
@@ -6885,7 +7170,7 @@ define internal void @heme_rt_sys_ptr_write_i64(i8* %address, i64 %offset, i64 %
 entry:
   %dst = getelementptr i8, i8* %address, i64 %offset
   %cell = bitcast i8* %dst to i64*
-  store volatile i64 %value, i64* %cell
+  store volatile i64 %value, i64* %cell, align 1
   ret void
 }
 
@@ -6933,6 +7218,15 @@ entry:
   %base = getelementptr i8, i8* %address, i64 %offset
   %addr = ptrtoint i8* %base to i64
   %rc = call i64 @heme_rt_syscall(i64 1, i64 %fd64, i64 %addr, i64 %count, i64 0, i64 0, i64 0)
+  ret i64 %rc
+}
+
+define internal i64 @heme_rt_sys_read_ptr(i32 %fd, i8* %address, i64 %offset, i64 %count) {
+entry:
+  %fd64 = sext i32 %fd to i64
+  %base = getelementptr i8, i8* %address, i64 %offset
+  %addr = ptrtoint i8* %base to i64
+  %rc = call i64 @heme_rt_syscall(i64 0, i64 %fd64, i64 %addr, i64 %count, i64 0, i64 0, i64 0)
   ret i64 %rc
 }
 
@@ -7150,11 +7444,7 @@ env_done:
 
 define internal i32 @heme_rt_sys_envp_count() {
 entry:
-  %argv = load i8**, i8*** @heme_argv
-  %argc = load i32, i32* @heme_argc
-  %argc64 = sext i32 %argc to i64
-  %envbaseidx = add i64 %argc64, 1
-  %env0 = getelementptr i8*, i8** %argv, i64 %envbaseidx
+  %env0 = call i8** @heme_rt_env_base()
   br label %loop
 
 loop:
@@ -7182,13 +7472,9 @@ entry:
   br i1 %validindex, label %valid, label %invalid
 
 valid:
-  %argv = load i8**, i8*** @heme_argv
-  %argc = load i32, i32* @heme_argc
-  %argc64 = sext i32 %argc to i64
+  %env0 = call i8** @heme_rt_env_base()
   %index64 = sext i32 %index to i64
-  %envidx = add i64 %argc64, 1
-  %slotidx = add i64 %envidx, %index64
-  %slot = getelementptr i8*, i8** %argv, i64 %slotidx
+  %slot = getelementptr i8*, i8** %env0, i64 %index64
   %cstr = load i8*, i8** %slot
   %len64 = call i64 @heme_rt_strlen(i8* %cstr)
   %len32 = trunc i64 %len64 to i32
@@ -7202,6 +7488,18 @@ valid:
 invalid:
   call void @heme_rt_trap()
   unreachable
+}
+
+"#;
+
+const LINUX_AUXV_IR: &str = r#"
+define internal i8** @heme_rt_env_base() {
+  %argv = load i8**, i8*** @heme_argv
+  %argc = load i32, i32* @heme_argc
+  %argc64 = sext i32 %argc to i64
+  %envbaseidx = add i64 %argc64, 1
+  %env0 = getelementptr i8*, i8** %argv, i64 %envbaseidx
+  ret i8** %env0
 }
 
 define internal i64 @heme_rt_sys_auxv(i64 %key) {
@@ -7257,10 +7555,45 @@ missing:
 }
 "#;
 
-fn is_generated_par_worker_symbol(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("heme_") else { return false };
-    let Some((worker, digits)) = rest.rsplit_once("_par_") else { return false };
-    !worker.is_empty() && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+fn reserved_llvm_symbol(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "_start"
+            | "abort"
+            | "memcpy"
+            | "memset"
+            | "memmove"
+            | "heme_user_main"
+            | "heme_start"
+            | "heme_argc"
+            | "heme_argv"
+            | "heme_envp"
+            | "heme_tls"
+            | "heme_tls_slabs"
+    ) || [
+        "heme_rt_",
+        "heme_memo_",
+        "heme_impl_",
+        "heme_par_",
+        "heme_vdso_",
+    ]
+    .iter()
+    .any(|prefix| symbol.starts_with(prefix))
+}
+
+// Keep ordinary names stable for IR consumers. A dot cannot appear in a
+// Heme identifier, so the escape namespace and worker suffixes cannot be
+// spelled by source code, even for functions named like runtime globals.
+fn llvm_user_symbol(name: &str) -> String {
+    if name == "main" {
+        return "heme_user_main".to_owned();
+    }
+    let candidate = format!("heme_{name}");
+    if reserved_llvm_symbol(&candidate) {
+        format!("heme.fn.{name}")
+    } else {
+        candidate
+    }
 }
 
 fn validate_foreign_symbols(module: &ModuleAst) -> Result<()> {
@@ -7269,25 +7602,14 @@ fn validate_foreign_symbols(module: &ModuleAst) -> Result<()> {
         if !seen.insert(foreign.name.clone()) {
             return err(format!("llvm backend duplicate foreign symbol {}", foreign.name));
         }
-        if matches!(foreign.name.as_str(), "_start" | "abort" | "memcpy" | "memset" | "memmove" | "heme_user_main" | "heme_start" | "heme_argc" | "heme_argv" | "heme_tls_slabs")
-            || foreign.name.starts_with("heme_rt_")
-            || foreign.name.starts_with("heme_memo_")
-            || foreign.name.starts_with("heme_impl_")
-            || foreign.name.starts_with("heme_par_")
-            || foreign.name.starts_with("heme_vdso_")
-            || is_generated_par_worker_symbol(&foreign.name)
-        {
+        if reserved_llvm_symbol(&foreign.name) {
             return err(format!(
                 "llvm backend foreign symbol {} collides with a reserved runtime/generated symbol",
                 foreign.name
             ));
         }
         for function in &module.functions {
-            let generated = if function.name == "main" {
-                "heme_user_main".to_string()
-            } else {
-                format!("heme_{}", function.name)
-            };
+            let generated = llvm_user_symbol(&function.name);
             if foreign.name == generated {
                 return err(format!(
                     "llvm backend foreign symbol {} collides with generated symbol for Heme function {}",
@@ -7314,7 +7636,7 @@ fn compile_foreign_declarations(module: &ModuleAst) -> Result<String> {
         }
         out.push_str(&format!(
             "declare {} @{}({})\n",
-            llvm_type(&foreign.return_type)?,
+            llvm_result_type(&foreign.return_type)?,
             foreign.name,
             params.join(", ")
         ));
@@ -7325,15 +7647,103 @@ fn compile_foreign_declarations(module: &ModuleAst) -> Result<String> {
     Ok(out)
 }
 
-fn compile_llvm_ir_impl(module: &ModuleAst) -> Result<String> {
+/// The direct ELF emitter stays Linux-specific. Hosted LLVM targets leave
+/// process startup and thread-local storage to libc or Darwin libSystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LlvmTarget {
+    LinuxX86_64,
+    LinuxX86_64Libc,
+    MacOsArm64,
+    MacOsX86_64,
+}
+
+impl LlvmTarget {
+    pub fn host() -> Self {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Self::MacOsArm64
+        } else if cfg!(target_os = "macos") {
+            Self::MacOsX86_64
+        } else {
+            Self::LinuxX86_64
+        }
+    }
+
+    fn triple(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 | Self::LinuxX86_64Libc => "x86_64-pc-linux-gnu",
+            Self::MacOsArm64 => "arm64-apple-macosx11.0.0",
+            Self::MacOsX86_64 => "x86_64-apple-macosx11.0.0",
+        }
+    }
+
+    fn append_runtime(self, out: &mut String) {
+        if self == Self::LinuxX86_64 {
+            out.push_str(r#"
+define internal i8* @heme_rt_async_start(void (i32, i32, i8*)* %fn, i8* %env) {
+  call void %fn(i32 0, i32 1, i8* %env)
+  ret i8* null
+}
+define internal void @heme_rt_async_join(i8* %task) {
+  ret void
+}
+"#);
+        } else {
+            out.push_str("declare i8* @heme_rt_async_start(void (i32, i32, i8*)*, i8*)\ndeclare void @heme_rt_async_join(i8*)\n");
+        }
+        if matches!(self, Self::LinuxX86_64 | Self::LinuxX86_64Libc) {
+            let freestanding = self == Self::LinuxX86_64;
+            out.push_str(if freestanding {
+                LINUX_STARTUP_IR
+            } else {
+                include_str!("runtime/linux_libc.ll")
+            });
+            out.push_str(LINUX_SYSCALL_AND_TRAPS_IR);
+            if freestanding {
+                out.push_str(LINUX_PRIVATE_SLAB_IR);
+                out.push_str(LINUX_WORKERS_AND_MEMORY_IR);
+            }
+            out.push_str(LINUX_BYTE_ROUTINES_IR);
+            out.push_str(X86_SEARCH_IR);
+            out.push_str(LINUX_CLOCK_IR);
+            out.push_str(LINUX_AUXV_IR);
+            if freestanding {
+                out.push_str(MAIN_WRAPPER_IR);
+            }
+        } else {
+            out.push_str(include_str!("runtime/macos.ll"));
+        }
+        out.push_str(include_str!("runtime/byte_scan.ll"));
+        out.push_str(HEAP_IR);
+        out.push_str(STRINGS_IR);
+        out.push_str(BUILTINS_IR);
+        out.push_str(SYSCALL_IR);
+    }
+}
+
+fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String> {
     let Some(main_function) = module.functions.iter().find(|function| function.name == "main") else {
         return err("llvm backend requires a main function");
     };
-    if main_function.return_type != Type::I32 {
-        return err("llvm backend currently requires main to return i32");
+    // Preserve the declared signature for calls from Heme. Only the OS
+    // entry point converts a scalar result to a process status.
+    let exit_value = match main_function.return_type {
+        Type::I32 => "  %result = call i32 @heme_user_main()\n  ret i32 %result",
+        Type::I64 => {
+            "  %result = call i64 @heme_user_main()\n  %code = trunc i64 %result to i32\n  ret i32 %code"
+        }
+        Type::Bool => {
+            "  %result = call i1 @heme_user_main()\n  %code = zext i1 %result to i32\n  ret i32 %code"
+        }
+        Type::Unit => "  call void @heme_user_main()\n  ret i32 0",
+        _ => return err("llvm executable requires main to return i32, i64, bool or unit"),
+    };
+    if !main_function.params.is_empty() {
+        return err(
+            "llvm backend requires main to take no parameters; use arg_count() and arg(i) with args",
+        );
     }
     let strings = collect_string_globals(module);
-    let mut out = String::from("target triple = \"x86_64-pc-linux-gnu\"\n\n");
+    let mut out = format!("target triple = \"{}\"\n\n", target.triple());
     out.push_str(&compile_foreign_declarations(module)?);
     out.push_str(&strings.definitions);
     let memoized: HashSet<String> = module
@@ -7362,7 +7772,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst) -> Result<String> {
             let base_symbol = if scoped {
                 format!("heme.scoped.{}", function.name)
             } else {
-                format!("heme_{}", function.name)
+                llvm_user_symbol(&function.name)
             };
             let final_symbol = scoped.then(|| base_symbol.clone());
             // Keeping the scoped body out of line means every access to memory it
@@ -7430,13 +7840,18 @@ fn compile_llvm_ir_impl(module: &ModuleAst) -> Result<String> {
             }
         }
     }
-    out.push_str(LLVM_RUNTIME_IR);
-    out.push_str(LLVM_SYSCALL_RUNTIME_IR);
-    out.push_str(MAIN_WRAPPER_IR);
+    out.push_str("define internal i32 @heme.entry() alwaysinline {\n");
+    out.push_str(exit_value);
+    out.push_str("\n}\n");
+    target.append_runtime(&mut out);
     Ok(out)
 }
 
 pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
+    compile_llvm_ir_for_target(module, LlvmTarget::host())
+}
+
+pub fn compile_llvm_ir_for_target(module: &ModuleAst, target: LlvmTarget) -> Result<String> {
     // Deeply nested Heme control flow is compiled recursively. Run that recursion
     // on a dedicated large-stack thread instead of depending on the caller's
     // platform/test-harness stack size.
@@ -7444,7 +7859,7 @@ pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
         let handle = std::thread::Builder::new()
             .name("heme-llvm-compiler".to_string())
             .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(scope, || compile_llvm_ir_impl(module))
+            .spawn_scoped(scope, || compile_llvm_ir_impl(module, target))
             .map_err(|e| CompileError(format!("failed to spawn LLVM compiler thread: {e}")))?;
         match handle.join() {
             Ok(result) => result,
@@ -7462,25 +7877,82 @@ pub fn write_llvm_executable_with_objects(
     output: &Path,
     objects: &[impl AsRef<Path>],
 ) -> Result<()> {
-    let ir = compile_llvm_ir(module)?;
+    write_llvm_executable_for_target(module, output, objects, LlvmTarget::host())
+}
+
+pub fn write_llvm_executable_for_target(
+    module: &ModuleAst,
+    output: &Path,
+    objects: &[impl AsRef<Path>],
+    target: LlvmTarget,
+) -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let ir = compile_llvm_ir_for_target(module, target)?;
     let ir_path = output.with_extension("ll");
     fs::write(&ir_path, ir)
         .map_err(|e| CompileError(format!("failed to write {}: {e}", ir_path.display())))?;
-    let mut command = Command::new("clang");
-    command
-        .arg("-O3")
-        .arg("-nostdlib")
-        .arg("-static")
-        .arg("-Wl,-z,noseparate-code")
-        .arg(&ir_path);
+    let mut command = toolchain_command("clang");
+    command.arg("-O3");
+    if matches!(target, LlvmTarget::LinuxX86_64 | LlvmTarget::LinuxX86_64Libc) {
+        if cfg!(target_os = "macos") {
+            command.args(["--target=x86_64-pc-linux-gnu", "-fuse-ld=lld"]);
+        }
+        if target == LlvmTarget::LinuxX86_64 {
+            command.args(["-nostdlib", "-static", "-Wl,-z,noseparate-code"]);
+        } else {
+            command.arg("-pthread");
+        }
+    } else {
+        let arch = if target == LlvmTarget::MacOsArm64 {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        command.args([
+            "-arch",
+            arch,
+            "-flto",
+            "-Wl,-dead_strip",
+            "-Wno-override-module",
+        ]);
+    }
+    command.arg(&ir_path);
     for object in objects {
         command.arg(object.as_ref());
     }
-    let status = command
-        .arg("-o")
-        .arg(output)
-        .status()
+    // Darwin provides libm through libSystem. On hosted Linux it is a
+    // separate library and must follow the object files that reference it.
+    if target == LlvmTarget::LinuxX86_64Libc {
+        command.arg("-lm");
+    }
+    command.arg("-o").arg(output);
+    if target != LlvmTarget::LinuxX86_64 {
+        // Embed the platform bindings so installed compilers need no checkout.
+        command.args(["-x", "c", "-"]).stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
         .map_err(|e| CompileError(format!("failed to run clang: {e}")))?;
+    let sent = if let Some(mut pipe) = child.stdin.take() {
+        let runtime = if target == LlvmTarget::LinuxX86_64Libc {
+            include_str!("runtime/posix_threads.c")
+        } else {
+            concat!(
+                include_str!("runtime/macos.c"),
+                "\n",
+                include_str!("runtime/posix_threads.c")
+            )
+        };
+        pipe.write_all(runtime.as_bytes())
+    } else {
+        Ok(())
+    };
+    let status = child
+        .wait()
+        .map_err(|e| CompileError(format!("failed to wait for clang: {e}")))?;
+    sent.map_err(|e| CompileError(format!("failed to send hosted runtime to clang: {e}")))?;
     if !status.success() {
         return err(format!("clang failed with status {status}"));
     }

@@ -1,0 +1,1 @@
+fn main() -> i32 with process { sys_parallelism(1) }

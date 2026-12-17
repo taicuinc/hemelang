@@ -1,0 +1,403 @@
+import "directory";
+import "glob";
+import "cli";
+
+# A chain per source keeps priority independent of directory depth. Files
+# are immutable once parsed. A child extends the chains for its own subtree.
+enum IgnoreFiles {
+  Empty,
+  File({ older: IgnoreFiles, text: str, rules: [mut i32], used: i32, base: i32, prefix: str }),
+  Error(i32)
+}
+
+enum IgnoreSet {
+  Disabled,
+  Active({ app: str, filename: str, specific: IgnoreFiles, generic: IgnoreFiles, git: IgnoreFiles, exclude: IgnoreFiles,
+           vcs: bool, repo: bool }),
+  Error(i32)
+}
+
+fn ignore_empty(enabled: bool, vcs: bool, app: str, filename: str) -> IgnoreSet {
+  if enabled {
+    let empty = IgnoreFiles::Empty;
+    IgnoreSet::Active({ app: app, filename: filename, specific: empty, generic: empty, git: empty, exclude: empty, vcs: vcs, repo: false })
+  } else { IgnoreSet::Disabled }
+}
+
+fn ignore_path(dir: str, name: str) -> str {
+  if len(dir) == 0 { return name; } else {};
+  if dir[len(dir) - 1] == 47 { concat(dir, name) } else { concat(concat(dir, "/"), name) }
+}
+
+fn ignore_base(dir: str) -> i32 {
+  if len(dir) == 0 || dir[len(dir) - 1] == 47 { len(dir) } else { len(dir) + 1 }
+}
+
+# Parent rules apply when a search starts inside a repository. Only a
+# parent rule containing a slash needs the path back down to the search
+# root. Resolve that path lazily using descriptor identity, including for
+# ".", "../", symlink roots, and directories that cross a mount point.
+enum IgnoreLocation {
+  Local,
+  Ancestor({ rootfd: i32, levels: i32 })
+}
+
+fn ignore_parent_name(child: i32, parent: i32) -> str with fs {
+  let target = sys_statx(child, ".", 256, 4095);
+  if target.errno != 0 { return ""; } else {};
+  while true {
+    let read = dir_batch(parent, 32768, false);
+    let data = read.data;
+    if read.errno != 0 || len(data) == 0 { break; } else {};
+    let mut pos = 0;
+    while pos + 19 < len(data) {
+      let size = dir_record_size(data, pos);
+      if size == 0 { return ""; } else {};
+      let kind = data[pos + 18];
+      let start = pos + 19;
+      pos = pos + size;
+      if kind == 4 || kind == 0 {
+        let end = dir_name_end(data, start, pos);
+        if end <= start { return ""; } else {};
+        let name = substring(data, start, end - start);
+        if name == "." || name == ".." { continue; } else {};
+        let st = sys_statx(parent, name, 256, 4095);
+        if st.errno == 0 && st.ino == target.ino && st.dev_major == target.dev_major && st.dev_minor == target.dev_minor {
+          return name;
+        } else {};
+      } else {};
+    }
+  }
+  ""
+}
+
+fn ignore_prefix(rootfd: i32, levels: i32) -> str with fs {
+  let mut child = rootfd;
+  let mut n = 0;
+  let mut prefix = "";
+  while n < levels {
+    let fd = sys_openat(child, "..", 589824, 0);
+    let name = if sys_is_err(fd) { "" } else { ignore_parent_name(child, i32(fd)) };
+    if n > 0 { let _ = sys_close(child); } else {};
+    if len(name) == 0 {
+      if !sys_is_err(fd) { let _ = sys_close(i32(fd)); } else {};
+      return "";
+    } else {};
+    prefix = concat(name, concat("/", prefix));
+    child = i32(fd);
+    n = n + 1;
+  }
+  if n > 0 { let _ = sys_close(child); } else {};
+  prefix
+}
+
+fn ignore_ancestors(initial: IgnoreSet, fd: i32, rootfd: i32, path: str, levels: i32) -> IgnoreSet with fs {
+  let cur = sys_statx(fd, ".", 256, 4095);
+  let up = sys_statx(fd, "..", 256, 4095);
+  if cur.errno != 0 || up.errno != 0 ||
+     (cur.ino == up.ino && cur.dev_major == up.dev_major && cur.dev_minor == up.dev_minor) {
+    return initial;
+  } else {};
+  let parent = sys_openat(fd, "..", 589824, 0);
+  if sys_is_err(parent) { return initial; } else {};
+  let prior = ignore_ancestors(initial, i32(parent), rootfd, path, levels + 1);
+  let here = IgnoreLocation::Ancestor({ rootfd: rootfd, levels: levels + 1 });
+  let result = ignore_extend(prior, i32(parent), path, here, 15);
+  let _ = sys_close(i32(parent));
+  result
+}
+
+fn ignore_root(initial: IgnoreSet, fd: i32, path: str) -> IgnoreSet with fs {
+  match initial {
+    IgnoreSet::Disabled => { initial }
+    IgnoreSet::Error(code) => { initial }
+    IgnoreSet::Active(rules) => {
+      let parent = ignore_ancestors(initial, fd, fd, path, 0);
+      ignore_extend(parent, fd, path, IgnoreLocation::Local, 15)
+    }
+  }
+}
+
+fn ignore_line_end(text: str, start: i32, limit: i32) -> i32 {
+  let mut end = limit;
+  if end > start && text[end - 1] == 13 { end = end - 1; } else {};
+  while end > start && text[end - 1] == 32 {
+    let mut i = end - 1;
+    while i > start && text[i - 1] == 92 { i = i - 1; }
+    if (end - 1 - i) % 2 == 1 { return end; } else {};
+    end = end - 1;
+  }
+  end
+}
+
+# Three integers per line: byte range [begin, end) and flags for negation,
+# directory-only, and relative-path matching. No fixed rule count.
+fn ignore_parse(older: IgnoreFiles, text: str, base: i32, location: IgnoreLocation) -> IgnoreFiles with fs {
+  let mut lines = 1;
+  let mut i = 0;
+  while i < len(text) {
+    if text[i] == 10 { lines = lines + 1; } else {};
+    i = i + 1;
+  }
+  let mut rules = array(3 * lines, 0);
+  let mut used = 0;
+  let mut relative = false;
+  let mut pos = 0;
+  if len(text) >= 3 && text[0] == 239 && text[1] == 187 && text[2] == 191 { pos = 3; } else {};
+  while pos < len(text) {
+    let mut start = pos;
+    let nl = str_find_byte(text, 10, pos);
+    let limit = if nl < 0 { len(text) } else { nl };
+    pos = limit + 1;
+    if text[start] == 35 { continue; } else {};
+    let mut end = ignore_line_end(text, start, limit);
+    let mut flags = 0;
+    if start < end && text[start] == 33 { flags = 1; start = start + 1; } else {};
+    if start < end && text[end - 1] == 47 { flags = flags | 2; end = end - 1; } else {};
+    if start < end && text[start] == 47 {
+      flags = flags | 4;
+      start = start + 1;
+    } else {
+      if glob_slash(text, start, end) < end { flags = flags | 4; } else {};
+    };
+    if start < end {
+      if (flags & 4) != 0 { relative = true; } else {};
+      rules[used] = start;
+      rules[used + 1] = end;
+      rules[used + 2] = flags;
+      used = used + 3;
+    } else {};
+  }
+  if used == 0 { older } else {
+    let mut prefix = "";
+    if relative {
+      match location {
+        IgnoreLocation::Local => {}
+        IgnoreLocation::Ancestor(a) => {
+          prefix = ignore_prefix(a.rootfd, a.levels);
+          if len(prefix) == 0 { return IgnoreFiles::Error(5); } else {};
+        }
+      };
+    } else {};
+    IgnoreFiles::File({ older: older, text: text, rules: rules, used: used, base: base, prefix: prefix })
+  }
+}
+
+fn ignore_read(fd: i32) -> { data: str, errno: i32 } with fs {
+  let limit = 1048576;
+  let st = sys_statx(fd, "", 4096, 4095);
+  if st.errno != 0 { return { data: "", errno: st.errno }; } else {};
+  if (st.mode & 61440) != 32768 { return { data: "", errno: 0 }; } else {};
+  if st.size > i64(limit) { return { data: "", errno: 27 }; } else {};
+  let mut text = "";
+  let mut count = i32(st.size) + 1;
+  while true {
+    let chunk = sys_read(fd, count);
+    if chunk.errno != 0 { return { data: "", errno: chunk.errno }; } else {};
+    if len(chunk.data) == 0 { break; } else {};
+    if len(text) + len(chunk.data) > limit { return { data: "", errno: 27 }; } else {};
+    text = if len(text) == 0 { chunk.data } else { concat(text, chunk.data) };
+    count = 4096;
+  }
+  { data: text, errno: 0 }
+}
+
+fn ignore_load(app: str, dirfd: i32, dir: str, name: str, older: IgnoreFiles, location: IgnoreLocation) -> IgnoreFiles with fs {
+  # O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK. Never hang on a FIFO named .ignore.
+  let fd = sys_openat(dirfd, name, 657408, 0);
+  if sys_is_err(fd) {
+    let code = sys_errno(fd);
+    if code == 2 || code == 20 || code == 40 { return older; } else {};
+    cli_report_error(app, ignore_path(dir, name), code);
+    return IgnoreFiles::Error(code);
+  } else {};
+  let input = ignore_read(i32(fd));
+  let _ = sys_close(i32(fd));
+  if input.errno != 0 {
+    cli_report_error(app, ignore_path(dir, name), input.errno);
+    IgnoreFiles::Error(input.errno)
+  } else {
+    let rules = ignore_parse(older, input.data, ignore_base(dir), location);
+    let error = ignore_file_error(rules);
+    if error != 0 { cli_report_error(app, ignore_path(dir, name), error); } else {};
+    rules
+  }
+}
+
+fn ignore_file_error(files: IgnoreFiles) -> i32 {
+  match files {
+    IgnoreFiles::Error(code) => { code }
+    IgnoreFiles::File(f) => { 0 }
+    IgnoreFiles::Empty => { 0 }
+  }
+}
+
+# Bits 1, 2, 4 and 8 denote the tool file, .ignore, .git and .gitignore.
+# Ancestors and the initial root use all four before enumeration starts.
+fn ignore_extend(set: IgnoreSet, dirfd: i32, dir: str, location: IgnoreLocation, candidates: i32) -> IgnoreSet with fs {
+  match set {
+    IgnoreSet::Disabled => { set }
+    IgnoreSet::Error(code) => { set }
+    IgnoreSet::Active(parent) => {
+      let specific = if (candidates & 1) != 0 {
+        ignore_load(parent.app, dirfd, dir, parent.filename, parent.specific, location)
+      } else { parent.specific };
+      let generic = if (candidates & 2) != 0 {
+        ignore_load(parent.app, dirfd, dir, ".ignore", parent.generic, location)
+      } else { parent.generic };
+      let mut git = parent.git;
+      let mut exclude = parent.exclude;
+      let mut repo = parent.repo;
+      if parent.vcs && (candidates & 4) != 0 {
+        let marker = sys_statx(dirfd, ".git", 256, 4095);
+        if marker.errno == 0 {
+          repo = true;
+          git = IgnoreFiles::Empty;
+          exclude = IgnoreFiles::Empty;
+          if (marker.mode & 61440) == 16384 {
+            exclude = ignore_load(parent.app, dirfd, dir, ".git/info/exclude", exclude, location);
+          } else {};
+        } else {};
+      } else {};
+      if parent.vcs && repo && (candidates & 8) != 0 {
+        git = ignore_load(parent.app, dirfd, dir, ".gitignore", git, location);
+      }
+      let mut error = ignore_file_error(specific);
+      if error == 0 { error = ignore_file_error(generic); } else {};
+      if error == 0 { error = ignore_file_error(git); } else {};
+      if error == 0 { error = ignore_file_error(exclude); } else {};
+      if error != 0 { IgnoreSet::Error(error) } else {
+        IgnoreSet::Active({ app: parent.app, filename: parent.filename, specific: specific, generic: generic, git: git, exclude: exclude, vcs: parent.vcs, repo: repo })
+      }
+    }
+  }
+}
+
+fn ignore_error(set: IgnoreSet) -> i32 {
+  match set {
+    IgnoreSet::Error(code) => { code }
+    IgnoreSet::Active(rules) => { 0 }
+    IgnoreSet::Disabled => { 0 }
+  }
+}
+
+# 0 means no decision, 1 means ignore, 2 means explicitly include. Make
+# the relative path only if a slash pattern needs it.
+fn ignore_decide(files: IgnoreFiles, dir: str, name: str, isdir: bool) -> i32 {
+  let mut cursor = files;
+  let mut path = "";
+  while true {
+    match cursor {
+      IgnoreFiles::Empty => { return 0; }
+      IgnoreFiles::Error(code) => { return 1; }
+      IgnoreFiles::File(file) => {
+        let mut index = file.used;
+        let mut relative = "";
+        while index > 0 {
+          index = index - 3;
+          let flags = file.rules[index + 2];
+          if (flags & 2) == 0 || isdir {
+            let start = file.rules[index];
+            let end = file.rules[index + 1];
+            let mut hit = false;
+            if (flags & 4) == 0 {
+              hit = glob_segment(file.text, start, end, name, 0, len(name), false);
+            } else {
+              if len(path) == 0 { path = ignore_path(dir, name); } else {};
+              if len(file.prefix) == 0 {
+                hit = glob_path(file.text, start, end, path, file.base, false);
+              } else {
+                if len(relative) == 0 {
+                  relative = concat(file.prefix, substring(path, file.base, len(path) - file.base));
+                } else {};
+                hit = glob_path(file.text, start, end, relative, 0, false);
+              };
+            };
+            if hit { return 1 + (flags & 1); } else {};
+          } else {};
+        }
+        cursor = file.older;
+      }
+    };
+  }
+  0
+}
+
+fn ignore_visible(set: IgnoreSet, dir: str, name: str, isdir: bool, hidden: bool) -> bool {
+  let default = hidden || name[0] != 46;
+  match set {
+    IgnoreSet::Disabled => { default }
+    IgnoreSet::Error(code) => { false }
+    IgnoreSet::Active(s) => {
+      let mut decision = ignore_decide(s.specific, dir, name, isdir);
+      if decision == 0 { decision = ignore_decide(s.generic, dir, name, isdir); } else {};
+      if decision == 0 { decision = ignore_decide(s.git, dir, name, isdir); } else {};
+      if decision == 0 { decision = ignore_decide(s.exclude, dir, name, isdir); } else {};
+      if decision == 0 { default } else { decision == 2 }
+    }
+  }
+}
+
+# Avoid missing-file probes when all the directory entries fit in one
+# read. A candidate merely triggers the usual openat or statx. Fold ASCII
+# for case-insensitive volumes and fall back on any ambiguous dotfile.
+fn ignore_name_is(data: str, start: i32, size: i32, name: str) -> bool {
+  if len(name) != size { return false; }
+  let mut i = 1;
+  while i < size {
+    if glob_fold(data[start + i]) != name[i] { return false; }
+    i += 1;
+  }
+  true
+}
+
+fn ignore_candidates(data: str, specific: str) -> i32 {
+  let mut pos = 0;
+  let mut mask = 0;
+  while pos + 19 < len(data) {
+    let size = dir_record_size(data, pos);
+    if size == 0 { return 15; }
+    let start = pos + 19;
+    pos += size;
+    if data[start] != 46 { continue; }
+    let mut i = start + 1;
+    while i < pos && data[i] != 0 {
+      if data[i] >= 128 { return 15; }
+      i += 1;
+    }
+    if i == pos { return 15; }
+    let n = i - start;
+    if n < 4 { continue; }
+    if ignore_name_is(data, start, n, specific) { mask = mask | 1; }
+    if ignore_name_is(data, start, n, ".ignore") { mask = mask | 2; }
+    if ignore_name_is(data, start, n, ".git") { mask = mask | 4; }
+    if ignore_name_is(data, start, n, ".gitignore") { mask = mask | 8; }
+  }
+  if pos == len(data) { mask } else { 15 }
+}
+
+fn ignore_scan_start(dirfd: i32, path: str, inherited: IgnoreSet, root: bool)
+    -> { rules: IgnoreSet, entries: { data: str, errno: i32 }, peek: { data: str, errno: i32 }, checked: bool } with fs {
+  let mut rules = inherited;
+  let entries = dir_batch(dirfd, 8192, false);
+  let mut peek = { data: "", errno: 0 };
+  let mut checked = false;
+  if !root && entries.errno == 0 && len(entries.data) > 0 {
+    match inherited {
+      IgnoreSet::Disabled => {}
+      IgnoreSet::Error(code) => {}
+      IgnoreSet::Active(parent) => {
+        let mut candidates = ignore_candidates(entries.data, parent.filename);
+        if candidates != 15 {
+          peek = dir_batch(dirfd, 8192, false);
+          checked = true;
+          if peek.errno != 0 || len(peek.data) > 0 { candidates = 15; }
+        }
+        if candidates != 0 {
+          rules = ignore_extend(inherited, dirfd, path, IgnoreLocation::Local, candidates);
+        }
+      }
+    };
+  } else {};
+  { rules: rules, entries: entries, peek: peek, checked: checked }
+}

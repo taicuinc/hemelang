@@ -1,60 +1,106 @@
-# Shared helpers for the small CLI application examples.
-# They intentionally use only the currently implemented primitive syscall surface.
+import "cli_base";
+import "../../lib/text";
 
-fn cli_int_to_string(n: i32) -> str {
-  if n < 0 {
-    concat("-", cli_int_to_string(0 - n))
-  } else {
-    if n < 10 {
-      byte_string(48 + n)
-    } else {
-      concat(cli_int_to_string(n / 10), byte_string(48 + (n % 10)))
-    }
-  }
+# A shared ticket lock for whole output batches across forked workers.
+# The caller owns a shared mapping of at least 136 bytes. Leave offset
+# zero free for the job queue and keep the two counters on separate lines.
+fn cli_output_lock(queue: ptr) -> unit with memory, process {
+  let ticket = sys_atomic_add_at(queue, 64i64, 1i64);
+  while sys_atomic_add_at(queue, 128i64, 0i64) != ticket { sys_sched_yield(); }
 }
 
-fn cli_write_all(fd: i32, data: str) -> i32 with fs {
-  let mut offset = 0;
-  let mut errno = 0;
-  while errno == 0 && offset < len(data) {
-    let written = sys_write(fd, substring(data, offset, len(data) - offset));
+fn cli_output_unlock(queue: ptr) -> unit with memory {
+  let _ = sys_atomic_add_at(queue, 128i64, 1i64);
+}
+
+fn cli_parse_int(text: str) -> i32 {
+  if len(text) == 0 { return 0 - 1; } else {};
+  let mut value = 0;
+  let mut index = 0;
+  while index < len(text) {
+    let ch = text[index];
+    if ch < 48 || ch > 57 || value > 214748364 || (value == 214748364 && ch > 55) { return 0 - 1; } else {};
+    value = value * 10 + (ch - 48);
+    index = index + 1;
+  }
+  value
+}
+
+# Read an opened file with a recoverable error. The common case needs
+# one allocation and one read. Also handle EINTR, short reads, and virtual
+# files which report a size of zero despite having readable contents.
+fn cli_read_fd(fd: i32) -> { data: str, errno: i32 } with fs {
+  # Darwin reports the *currently buffered* byte count as st_size for
+  # pipes. Only regular files provide a usable final size.
+  let st = sys_statx(fd, "", 4096, 515);
+
+  let size = if st.errno == 0 && (st.mode & 61440) == 32768 { st.size } else { 0i64 };
+  if size > 2147483647i64 { return { data: "", errno: 75 }; }
+  let pending = text_builder();
+  let mut total = 0;
+  while size == 0i64 || total < i32(size) {
+    let chunk = sys_read(fd, if size == 0i64 { 65536 } else { i32(size) - total });
+    if chunk.errno == 4 { continue; }
+    if chunk.errno != 0 { return { data: "", errno: chunk.errno }; }
+    if len(chunk.data) == 0 { break; }
+    if len(chunk.data) > 2147483647 - total { return { data: "", errno: 75 }; }
+    if total == 0 && len(chunk.data) == i32(size) { return { data: chunk.data, errno: 0 }; }
+    text_add(pending, chunk.data);
+    total += len(chunk.data);
+  }
+  { data: text_finish(pending), errno: 0 }
+}
+
+fn cli_read_regular_at(parent: i32, name: str) -> { data: str, errno: i32 } with fs {
+  let fd = sys_openat(parent, name, 657408, 0);
+  if sys_is_err(fd) { return { data: "", errno: sys_errno(fd) }; }
+  let data = cli_read_fd(i32(fd));
+  let _ = sys_close(i32(fd));
+  data
+}
+
+# One writer per buffer. Use the memory API to batch records without
+# building an ever-growing chain of concatenated strings on the Heme heap.
+fn cli_buffer() -> ptr with memory { sys_mmap_private(65544i64) }
+
+fn cli_flush(out: ptr) -> i32 with fs, memory {
+  let count = sys_ptr_read_i64(out, 0i64);
+  let mut pos = 0i64;
+  while pos < count {
+    let written = sys_write_ptr(1, out, pos + 8i64, count - pos);
     if sys_is_err(written) {
-      errno = sys_errno(written);
-    } else {
-      let count = i32(written);
-      if count <= 0 {
-        errno = 5;
-      } else {
-        offset = offset + count;
-      };
-    };
+      if sys_errno(written) == 4 { continue; }
+      return sys_errno(written);
+    }
+    if written == 0i64 { return 5; }
+    pos += written;
   }
-  errno
+  sys_ptr_write_i64(out, 0i64, 0i64);
+  0
 }
 
-fn cli_write_stdout(data: str) -> i32 with fs {
-  cli_write_all(1, data)
-}
-
-fn cli_write_stderr(data: str) -> i32 with fs {
-  cli_write_all(2, data)
-}
-
-fn cli_report_error(prefix: str, path: str, errno: i32) -> unit with fs {
-  let message = concat(concat(concat(concat(prefix, ": "), path), ": errno "), concat(cli_int_to_string(errno), "\n"));
-  let _ = cli_write_stderr(message);
-}
-
-fn cli_open_input(path: str) -> i64 with fs {
-  if path == "-" {
-    0i64
-  } else {
-    sys_openat(0 - 100, path, 0, 0)
+fn cli_append(out: ptr, data: str) -> i32 with fs, memory {
+  let mut pos = sys_ptr_read_i64(out, 0i64);
+  if pos + i64(len(data)) > 65536i64 {
+    let error = cli_flush(out);
+    if error != 0 { return error; }
+    if len(data) > 65536 { return cli_write_stdout(data); }
+    pos = 0i64;
   }
+  sys_ptr_write_str(out, pos + 8i64, data);
+  sys_ptr_write_i64(out, 0i64, pos + i64(len(data)));
+  0
 }
 
-fn cli_close_input(fd: i32) -> unit with fs {
-  if fd != 0 {
-    let _ = sys_close(fd);
-  } else {}
+fn cli_compare_from(a: str, start: i32, b: str, other: i32) -> i32 {
+  let mut i = start;
+  let mut j = other;
+  while i < len(a) && j < len(b) {
+    if a[i] != b[j] { return a[i] - b[j]; }
+    i += 1;
+    j += 1;
+  }
+  (len(a) - i) - (len(b) - j)
 }
+
+fn cli_compare(a: str, b: str) -> i32 { cli_compare_from(a, 0, b, 0) }

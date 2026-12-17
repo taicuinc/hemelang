@@ -1,0 +1,20 @@
+# Both runtimes expose the linux_dirent64 prefix. The kernel may split
+# a directory across batches even when the first batch was short.
+fn dir_batch(fd: i32, capacity: i32, metadata: bool) -> { data: str, errno: i32 } with fs {
+  let mut batch = sys_read_dir(fd, capacity, metadata);
+  while batch.errno == 4 { batch = sys_read_dir(fd, capacity, metadata); }
+  batch
+}
+
+# A valid record includes the 19-byte prefix and a NUL-terminated name.
+# Zero marks a truncated record. Callers always pass a nonnegative offset.
+fn dir_record_size(data: str, pos: i32) -> i32 {
+  if len(data) - pos < 20 { return 0; }
+  let size = data[pos + 16] + data[pos + 17] * 256;
+  if size >= 20 && size <= len(data) - pos { size } else { 0 }
+}
+
+fn dir_name_end(data: str, start: i32, stop: i32) -> i32 {
+  let end = str_find_byte(data, 0, start);
+  if end < start || end >= stop { 0 - 1 } else { end }
+}

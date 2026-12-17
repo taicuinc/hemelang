@@ -1,70 +1,57 @@
-import "lib/cli";
+import "lib/cli_base";
 
-# Both LLVM and direct-native heap-scope this scalar helper, reclaiming its
-# per-chunk allocations after every call.
-fn hcat_pump(fd: i32) -> i32 with fs {
-  let chunk = sys_read(fd, 8192);
-  if chunk.errno != 0 {
-    let _ = cli_write_stderr(concat(concat("hcat: read failed: errno ", cli_int_to_string(chunk.errno)), "\n"));
-    1
-  } else {
-    if len(chunk.data) == 0 {
-      0
-    } else {
-      let write_errno = cli_write_stdout(chunk.data);
-      if write_errno != 0 {
-        let _ = cli_write_stderr(concat(concat("hcat: write failed: errno ", cli_int_to_string(write_errno)), "\n"));
-        2
-      } else {
-        3
-      }
-    }
-  }
-}
-
+# Return after one chunk so both native backends can reuse its storage.
+# A negative result requests another read. Zero is EOF, one is failure.
 fn hcat_stream(fd: i32) -> i32 with fs {
-  let mut done = false;
-  let mut status = 0;
-  while !done {
-    let pump_status = hcat_pump(fd);
-    if pump_status == 0 {
-      done = true;
-    } else {
-      if pump_status == 3 {
-      } else {
-        status = 1;
-        done = true;
-      };
-    };
+  let chunk = io_read_some(fd, 524288);
+  if chunk.errno != 0 {
+    cli_report_error("hcat", "read failed", chunk.errno);
+    return 1;
   }
-  status
+  if len(chunk.data) == 0 { return 0; }
+  let error = io_stdout(chunk.data);
+  if error != 0 {
+    cli_report_error("hcat", "write failed", error);
+    return 1;
+  }
+  return -1;
 }
 
 fn hcat_file(path: str) -> i32 with fs {
-  let fd_result = cli_open_input(path);
-  if sys_is_err(fd_result) {
-    cli_report_error("hcat", path, sys_errno(fd_result));
-    1
-  } else {
-    let fd = i32(fd_result);
-    let status = hcat_stream(fd);
-    cli_close_input(fd);
-    status
+  let opened = cli_open_input(path);
+  if sys_is_err(opened) {
+    cli_report_error("hcat", path, sys_errno(opened));
+    return 1;
   }
+  let fd = i32(opened);
+  let out = sys_statx(1, "", 4096, 2047);
+  if out.errno == 0 && (out.mode & 61440) == 32768 {
+    let source = sys_statx(fd, "", 4096, 2047);
+    if source.errno == 0 && source.ino == out.ino && source.dev_major == out.dev_major
+        && source.dev_minor == out.dev_minor {
+      cli_close_input(fd);
+      cli_write_stderr(concat(concat("hcat: ", path), ": input file is output file\n"));
+      return 1;
+    }
+  }
+  let mut status = -1;
+  while status < 0 { status = hcat_stream(fd); }
+  cli_close_input(fd);
+  status
 }
 
 fn main() -> i32 with args, fs {
-  if arg_count() < 2 {
-    hcat_file("-")
-  } else {
-    let mut status = 0;
-    let mut index = 1;
-    while index < arg_count() {
-      if hcat_file(arg(index)) != 0 {
-        status = 1;
-      } else {};
-      index = index + 1;
-    }
-    status
+  let mut index = 1;
+  if index < arg_count() && arg(index) == "--version" { return cli_version("hcat"); }
+  if index < arg_count() && arg(index) == "--" { index += 1; }
+  else if index < arg_count() && arg(index) == "--help" {
+    return cli_write_stdout("usage: hcat [--] [FILE...]\nRead standard input for - or no arguments.\n");
   }
+  let mut status = 0;
+  if index >= arg_count() { status = hcat_file("-"); }
+  while index < arg_count() {
+    if hcat_file(arg(index)) != 0 { status = 1; }
+    index += 1;
+  }
+  status
 }

@@ -15,7 +15,9 @@ enum ValKind {
   VI1,
   VI32,
   VI64,
-  VPtr
+  VPtr,
+  VF64,
+  VF32
 }
 
 enum Ty {
@@ -29,7 +31,9 @@ enum Ty {
   TySlice({ elem: i32, mutable: bool }),
   TyTuple([mut i32]),
   TyRecord([mut TField]),
-  TyEnum(i32)
+  TyEnum(i32),
+  TyF64,
+  TyF32
 }
 
 enum TField {
@@ -263,6 +267,8 @@ fn tir_kind(ty: Ty) -> i32 {
   match ty {
     Ty::TyI32 => { 0 }
     Ty::TyI64 => { 1 }
+    Ty::TyF64 => { 11 }
+    Ty::TyF32 => { 12 }
     Ty::TyBool => { 2 }
     Ty::TyStr => { 3 }
     Ty::TyUnit => { 4 }
@@ -279,6 +285,8 @@ fn tir_ty_elem(ty: Ty) -> i32 {
   match ty {
     Ty::TyI32 => { 0 - 1 }
     Ty::TyI64 => { 0 - 1 }
+    Ty::TyF64 => { 0 - 1 }
+    Ty::TyF32 => { 0 - 1 }
     Ty::TyBool => { 0 - 1 }
     Ty::TyStr => { 0 - 1 }
     Ty::TyUnit => { 0 - 1 }
@@ -295,6 +303,8 @@ fn tir_ty_len(ty: Ty) -> i32 {
   match ty {
     Ty::TyI32 => { 0 - 1 }
     Ty::TyI64 => { 0 - 1 }
+    Ty::TyF64 => { 0 - 1 }
+    Ty::TyF32 => { 0 - 1 }
     Ty::TyBool => { 0 - 1 }
     Ty::TyStr => { 0 - 1 }
     Ty::TyUnit => { 0 - 1 }
@@ -311,6 +321,8 @@ fn tir_ty_mutable(ty: Ty) -> bool {
   match ty {
     Ty::TyI32 => { false }
     Ty::TyI64 => { false }
+    Ty::TyF64 => { false }
+    Ty::TyF32 => { false }
     Ty::TyBool => { false }
     Ty::TyStr => { false }
     Ty::TyUnit => { false }
@@ -327,6 +339,8 @@ fn tir_ty_enum_id(ty: Ty) -> i32 {
   match ty {
     Ty::TyI32 => { 0 - 1 }
     Ty::TyI64 => { 0 - 1 }
+    Ty::TyF64 => { 0 - 1 }
+    Ty::TyF32 => { 0 - 1 }
     Ty::TyBool => { 0 - 1 }
     Ty::TyStr => { 0 - 1 }
     Ty::TyUnit => { 0 - 1 }
@@ -344,6 +358,8 @@ fn tir_ty_arity(ty: Ty) -> i32 {
   match ty {
     Ty::TyI32 => { 0 }
     Ty::TyI64 => { 0 }
+    Ty::TyF64 => { 0 }
+    Ty::TyF32 => { 0 }
     Ty::TyBool => { 0 }
     Ty::TyStr => { 0 }
     Ty::TyUnit => { 0 }
@@ -361,6 +377,8 @@ fn tir_ty_item(ty: Ty, index: i32) -> i32 {
   match ty {
     Ty::TyI32 => { 0 - 1 }
     Ty::TyI64 => { 0 - 1 }
+    Ty::TyF64 => { 0 - 1 }
+    Ty::TyF32 => { 0 - 1 }
     Ty::TyBool => { 0 - 1 }
     Ty::TyStr => { 0 - 1 }
     Ty::TyUnit => { 0 - 1 }
@@ -377,6 +395,8 @@ fn tir_ty_item_name(ty: Ty, index: i32) -> str {
   match ty {
     Ty::TyI32 => { "" }
     Ty::TyI64 => { "" }
+    Ty::TyF64 => { "" }
+    Ty::TyF32 => { "" }
     Ty::TyBool => { "" }
     Ty::TyStr => { "" }
     Ty::TyUnit => { "" }
@@ -410,6 +430,8 @@ fn tir_canonical(ty: Ty) -> Ty {
   match ty {
     Ty::TyI32 => { ty }
     Ty::TyI64 => { ty }
+    Ty::TyF64 => { ty }
+    Ty::TyF32 => { ty }
     Ty::TyBool => { ty }
     Ty::TyStr => { ty }
     Ty::TyUnit => { ty }
@@ -621,6 +643,8 @@ fn tir_val_code(val: ValKind) -> i32 {
     ValKind::VI1 => { 1 }
     ValKind::VI32 => { 2 }
     ValKind::VI64 => { 3 }
+    ValKind::VF64 => { 5 }
+    ValKind::VF32 => { 6 }
     ValKind::VPtr => { 4 }
   }
 }
@@ -631,6 +655,8 @@ fn tir_val_text(val: ValKind) -> str {
     ValKind::VI1 => { "i1" }
     ValKind::VI32 => { "i32" }
     ValKind::VI64 => { "i64" }
+    ValKind::VF64 => { "f64" }
+    ValKind::VF32 => { "f32" }
     ValKind::VPtr => { "ptr" }
   }
 }
@@ -821,23 +847,36 @@ fn tir_add_variant(m: TirModule, enum_id: i32, name: str, payload: i32) -> { tag
 
 fn tir_slot_size(m: TirModule, id: i32) -> i32 {
   let k = tir_kind(tir_type(m, id));
-  if k == 0 || k == 2 { 4 } else { if k == 1 { 8 } else { if k == 4 || k == 5 { 0 } else { tir_ptr_bytes(m) } } }
+  if k == 0 || k == 2 || k == 12 { 4 } else { if k == 1 || k == 11 { 8 } else { if k == 4 || k == 5 { 0 } else { tir_ptr_bytes(m) } } }
 }
 
 fn tir_slot_align(m: TirModule, id: i32) -> i32 {
   let k = tir_kind(tir_type(m, id));
-  if k == 0 || k == 2 { 4 } else { if k == 1 { 8 } else { if k == 4 || k == 5 { 1 } else { tir_ptr_bytes(m) } } }
+  if k == 0 || k == 2 || k == 12 { 4 } else { if k == 1 || k == 11 { 8 } else { if k == 4 || k == 5 { 1 } else { tir_ptr_bytes(m) } } }
+}
+
+# Primitive ids 0..5 are stable. Additional types are interned on first use.
+fn tir_is_float(m: TirModule, id: i32) -> bool {
+  if id < 6 { return false; }
+  let k = tir_kind(tir_type(m, id));
+  k == 11 || k == 12
+}
+
+fn tir_is_single(m: TirModule, id: i32) -> bool {
+  id >= 6 && tir_kind(tir_type(m, id)) == 12
 }
 
 fn tir_val_kind(m: TirModule, id: i32) -> ValKind {
   let k = tir_kind(tir_type(m, id));
+  if k == 11 { return ValKind::VF64; }
+  if k == 12 { return ValKind::VF32; }
   if k == 0 { ValKind::VI32 } else { if k == 1 { ValKind::VI64 } else { if k == 2 { ValKind::VI1 } else { if k == 4 || k == 5 { ValKind::VVoid } else { ValKind::VPtr } } } }
 }
 
-# Array element stride: 4 for i32/bool, 8 for everything else (one ABI for every backend).
+# Array element stride: 4 for i32/bool/f32, 8 for everything else (one ABI for every backend).
 fn tir_elem_stride(m: TirModule, elem: i32) -> i32 {
   let k = tir_kind(tir_type(m, elem));
-  if k == 0 || k == 2 { 4 } else { 8 }
+  if k == 0 || k == 2 || k == 12 { 4 } else { 8 }
 }
 
 fn tir_aggregate_layout(m: TirModule, ty: Ty, size: i32, align: i32) -> LayoutInfo {
@@ -950,6 +989,8 @@ fn tir_type_list_text(m: TirModule, ty: Ty) -> str {
 fn tir_type_text(m: TirModule, id: i32) -> str {
   let ty = tir_type(m, id);
   let k = tir_kind(ty);
+  if k == 11 { return "f64"; }
+  if k == 12 { return "f32"; }
   if k == 0 { "i32" } else {
   if k == 1 { "i64" } else {
   if k == 2 { "bool" } else {

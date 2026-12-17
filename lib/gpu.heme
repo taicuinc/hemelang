@@ -1,0 +1,20 @@
+# Each function computes one output element. Compile with heme gpu --fn
+# or call from par_map for a CPU reference with the same inputs.
+fn gpu_axpy32(i: i32, x: [f32], y: [f32], scale: f32) -> f32 {
+  scale * x[i] + y[i]
+}
+
+# Dispatch rows * cols cells for row-major (rows x inner) * (inner x cols).
+fn gpu_matmul32(i: i32, a: [f32], b: [f32], inner: i32, cols: i32) -> f32 {
+  let row = i / cols;
+  let col = i % cols;
+  let mut sum = 0f32;
+  for j in 0..inner {
+    sum += a[row * inner + j] * b[j * cols + col];
+  }
+  sum
+}
+
+fn gpu_transpose32(i: i32, a: [f32], rows: i32, cols: i32) -> f32 {
+  a[(i % rows) * cols + i / rows]
+}

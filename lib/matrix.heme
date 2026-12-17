@@ -1,0 +1,243 @@
+# Dense row-major matrices with immutable public storage. Validate incoming
+# views even when they were built directly as structural records.
+pub type Matrix32 = { rows: i32, cols: i32, data: [f32] };
+pub type Matrix64 = { rows: i32, cols: i32, data: [f64] };
+enum MatrixError { InvalidShape, Incompatible, TooLarge, Singular, NonFinite }
+enum Matrix32Result { Ok(Matrix32), Err(MatrixError) }
+enum Matrix64Result { Ok(Matrix64), Err(MatrixError) }
+
+fn matrix_shape(rows: i32, cols: i32, size: i32) -> bool {
+  rows > 0 && cols > 0 && i64(rows) * i64(cols) == i64(size)
+}
+
+fn matrix32(rows: i32, cols: i32, data: [f32]) -> Matrix32Result {
+  if !matrix_shape(rows, cols, len(data)) { return Matrix32Result::Err(MatrixError::InvalidShape); }
+  Matrix32Result::Ok({ rows: rows, cols: cols, data: data })
+}
+
+fn identity32(size: i32) -> Matrix32Result {
+  if size <= 0 { return Matrix32Result::Err(MatrixError::InvalidShape); }
+  if size > 46340 { return Matrix32Result::Err(MatrixError::TooLarge); }
+  let mut data = array(size * size, 0f32);
+  for i in 0..size { data[i * size + i] = 1f32; }
+  matrix32(size, size, data)
+}
+
+fn transpose32(a: Matrix32) -> Matrix32Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) { return Matrix32Result::Err(MatrixError::InvalidShape); }
+  let mut out = array(len(a.data), 0f32);
+  for i in 0..a.rows {
+    for j in 0..a.cols { out[j * a.rows + i] = a.data[i * a.cols + j]; }
+  }
+  matrix32(a.cols, a.rows, out)
+}
+
+fn matadd32(a: Matrix32, b: Matrix32) -> Matrix32Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) || !matrix_shape(b.rows, b.cols, len(b.data)) {
+    return Matrix32Result::Err(MatrixError::InvalidShape);
+  }
+  if a.rows != b.rows || a.cols != b.cols { return Matrix32Result::Err(MatrixError::Incompatible); }
+  let left = a.data;
+  let right = b.data;
+  let mut out = array(len(left), 0f32);
+  let mut i = 0;
+  while i < len(left) { out[i] = left[i] + right[i]; i += 1; }
+  matrix32(a.rows, a.cols, out)
+}
+
+fn matmul32(a: Matrix32, b: Matrix32) -> Matrix32Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) || !matrix_shape(b.rows, b.cols, len(b.data)) {
+    return Matrix32Result::Err(MatrixError::InvalidShape);
+  }
+  if a.cols != b.rows { return Matrix32Result::Err(MatrixError::Incompatible); }
+  if i64(a.rows) * i64(b.cols) > 2147483647i64 { return Matrix32Result::Err(MatrixError::TooLarge); }
+  let left = a.data;
+  let right = b.data;
+  let width = b.cols;
+  let mut out = array(a.rows * width, 0f32);
+  # The inner loop walks contiguous rows. Columns are independent, and
+  # every dot product still visits its terms in increasing k order.
+  for row in 0..a.rows {
+    let dst = row * width;
+    let base = row * a.cols;
+    let mut k = 0;
+    # Reuse one output vector for four successive terms. The parentheses
+    # keep exactly the same multiply and add order for each column.
+    while k <= a.cols - 4 {
+      let x0 = left[base + k];
+      let x1 = left[base + k + 1];
+      let x2 = left[base + k + 2];
+      let x3 = left[base + k + 3];
+      let s0 = k * width;
+      let s1 = s0 + width;
+      let s2 = s1 + width;
+      let s3 = s2 + width;
+      let mut j = 0;
+      while j < width {
+        out[dst + j] = (((out[dst + j] + x0 * right[s0 + j]) + x1 * right[s1 + j])
+                        + x2 * right[s2 + j]) + x3 * right[s3 + j];
+        j += 1;
+      }
+      k += 4;
+    }
+    while k < a.cols {
+      let x = left[base + k];
+      let src = k * width;
+      let mut j = 0;
+      while j < width {
+        out[dst + j] = out[dst + j] + x * right[src + j];
+        j += 1;
+      }
+      k += 1;
+    }
+  }
+  matrix32(a.rows, width, out)
+}
+
+fn matrix64(rows: i32, cols: i32, data: [f64]) -> Matrix64Result {
+  if !matrix_shape(rows, cols, len(data)) { return Matrix64Result::Err(MatrixError::InvalidShape); }
+  Matrix64Result::Ok({ rows: rows, cols: cols, data: data })
+}
+
+fn identity64(size: i32) -> Matrix64Result {
+  if size <= 0 { return Matrix64Result::Err(MatrixError::InvalidShape); }
+  if size > 46340 { return Matrix64Result::Err(MatrixError::TooLarge); }
+  let mut data = array(size * size, 0.0);
+  for i in 0..size { data[i * size + i] = 1.0; }
+  matrix64(size, size, data)
+}
+
+fn transpose64(a: Matrix64) -> Matrix64Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) { return Matrix64Result::Err(MatrixError::InvalidShape); }
+  let mut out = array(len(a.data), 0.0);
+  for i in 0..a.rows {
+    for j in 0..a.cols { out[j * a.rows + i] = a.data[i * a.cols + j]; }
+  }
+  matrix64(a.cols, a.rows, out)
+}
+
+fn matadd64(a: Matrix64, b: Matrix64) -> Matrix64Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) || !matrix_shape(b.rows, b.cols, len(b.data)) {
+    return Matrix64Result::Err(MatrixError::InvalidShape);
+  }
+  if a.rows != b.rows || a.cols != b.cols { return Matrix64Result::Err(MatrixError::Incompatible); }
+  let left = a.data;
+  let right = b.data;
+  let mut out = array(len(left), 0.0);
+  let mut i = 0;
+  while i < len(left) { out[i] = left[i] + right[i]; i += 1; }
+  matrix64(a.rows, a.cols, out)
+}
+
+fn matmul64(a: Matrix64, b: Matrix64) -> Matrix64Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) || !matrix_shape(b.rows, b.cols, len(b.data)) {
+    return Matrix64Result::Err(MatrixError::InvalidShape);
+  }
+  if a.cols != b.rows { return Matrix64Result::Err(MatrixError::Incompatible); }
+  if i64(a.rows) * i64(b.cols) > 2147483647i64 { return Matrix64Result::Err(MatrixError::TooLarge); }
+  let left = a.data;
+  let right = b.data;
+  let width = b.cols;
+  let mut out = array(a.rows * width, 0.0);
+  # The inner loop walks contiguous rows. Columns are independent, and
+  # every dot product still visits its terms in increasing k order.
+  for row in 0..a.rows {
+    let dst = row * width;
+    let base = row * a.cols;
+    let mut k = 0;
+    # Reuse one output vector for four successive terms. The parentheses
+    # keep exactly the same multiply and add order for each column.
+    while k <= a.cols - 4 {
+      let x0 = left[base + k];
+      let x1 = left[base + k + 1];
+      let x2 = left[base + k + 2];
+      let x3 = left[base + k + 3];
+      let s0 = k * width;
+      let s1 = s0 + width;
+      let s2 = s1 + width;
+      let s3 = s2 + width;
+      let mut j = 0;
+      while j < width {
+        out[dst + j] = (((out[dst + j] + x0 * right[s0 + j]) + x1 * right[s1 + j])
+                        + x2 * right[s2 + j]) + x3 * right[s3 + j];
+        j += 1;
+      }
+      k += 4;
+    }
+    while k < a.cols {
+      let x = left[base + k];
+      let src = k * width;
+      let mut j = 0;
+      while j < width {
+        out[dst + j] = out[dst + j] + x * right[src + j];
+        j += 1;
+      }
+      k += 1;
+    }
+  }
+  matrix64(a.rows, width, out)
+}
+
+fn matrix_abs(x: f64) -> f64 { f64_from_bits(f64_bits(x) & 0x7fffffffffffffffi64) }
+fn matrix_finite(x: f64) -> bool { matrix_abs(x) < f64_from_bits(0x7ff0000000000000i64) }
+
+# Solve A X = B for one or more right-hand sides by Gaussian elimination
+# with partial pivoting. A zero pivot is singular. A successful solve does
+# not certify that the system is well-conditioned.
+fn solve64(a: Matrix64, b: Matrix64) -> Matrix64Result {
+  if !matrix_shape(a.rows, a.cols, len(a.data)) || !matrix_shape(b.rows, b.cols, len(b.data)) {
+    return Matrix64Result::Err(MatrixError::InvalidShape);
+  }
+  if a.rows != a.cols || a.rows != b.rows { return Matrix64Result::Err(MatrixError::Incompatible); }
+  let n = a.rows;
+  let m = b.cols;
+  let mut coeff = array(len(a.data), 0.0);
+  let mut rhs = array(len(b.data), 0.0);
+  for i in 0..len(coeff) {
+    if !matrix_finite(a.data[i]) { return Matrix64Result::Err(MatrixError::NonFinite); }
+    coeff[i] = a.data[i];
+  }
+  for i in 0..len(rhs) {
+    if !matrix_finite(b.data[i]) { return Matrix64Result::Err(MatrixError::NonFinite); }
+    rhs[i] = b.data[i];
+  }
+  for k in 0..n {
+    let mut pivot = k;
+    for i in (k + 1)..n {
+      if matrix_abs(coeff[i * n + k]) > matrix_abs(coeff[pivot * n + k]) { pivot = i; }
+    }
+    if coeff[pivot * n + k] == 0.0 { return Matrix64Result::Err(MatrixError::Singular); }
+    if pivot != k {
+      for j in k..n {
+        let tmp = coeff[pivot * n + j];
+        coeff[pivot * n + j] = coeff[k * n + j];
+        coeff[k * n + j] = tmp;
+      }
+      for j in 0..m {
+        let tmp = rhs[pivot * m + j];
+        rhs[pivot * m + j] = rhs[k * m + j];
+        rhs[k * m + j] = tmp;
+      }
+    }
+    for i in (k + 1)..n {
+      let factor = coeff[i * n + k] / coeff[k * n + k];
+      for j in (k + 1)..n {
+        let value = coeff[i * n + j] - factor * coeff[k * n + j];
+        if !matrix_finite(value) { return Matrix64Result::Err(MatrixError::NonFinite); }
+        coeff[i * n + j] = value;
+      }
+      for j in 0..m { rhs[i * m + j] = rhs[i * m + j] - factor * rhs[k * m + j]; }
+    }
+  }
+  for rev in 0..n {
+    let i = n - 1 - rev;
+    for j in 0..m {
+      let mut value = rhs[i * m + j];
+      for k in (i + 1)..n { value -= coeff[i * n + k] * rhs[k * m + j]; }
+      let x = value / coeff[i * n + i];
+      if !matrix_finite(x) { return Matrix64Result::Err(MatrixError::NonFinite); }
+      rhs[i * m + j] = x;
+    }
+  }
+  matrix64(n, m, rhs)
+}

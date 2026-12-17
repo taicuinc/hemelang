@@ -1,0 +1,230 @@
+import "jq_parser";
+
+pub type JCtx = {
+  nodes: [JNode], link: [i32], vars: [mut Json],
+  error: [mut str], depth: [mut i32]
+};
+
+fn jq_context(plan: JPlan) -> JCtx {
+  let mut slots = array(len(plan.bindings), Json::Null);
+  let mut i = 0;
+  while i < len(slots) { slots[i] = plan.bindings[i]; i += 1; }
+  { nodes: plan.nodes, link: plan.link, vars: slots, error: array(1, ""), depth: array(1, 0) }
+}
+
+fn jq_error(c: JCtx, msg: str) -> Json {
+  let mut err = c.error;
+  if err[0] == "" { err[0] = if msg == "" { "error" } else { msg }; }
+  Json::Null
+}
+
+fn jq_fail(c: JCtx, msg: str) -> [Json] {
+  jq_error(c, msg);
+  json_empty()
+}
+
+fn jq_string(v: Json) -> str {
+  if json_kind(v) == 4 { json_text(v) } else { json_render(v, json_compact(), 0) }
+}
+
+fn jq_first(xs: [Json]) -> Json {
+  if len(xs) > 0 { xs[0] } else { Json::Null }
+}
+
+fn jq_integer(i: i32) -> Json { json_num(f64(i)) }
+
+fn jq_get(c: JCtx, v: Json, key: Json) -> Json {
+  let kind = json_kind(v);
+  let index = json_kind(key);
+  if kind == 0 && (index == 3 || index == 4) { return Json::Null; }
+  if kind == 6 && index == 4 { return json_member(v, json_text(key)); }
+  if kind == 5 && index == 3 {
+    let xs = json_items(v);
+    let mut i = i32(json_as_num(key));
+    if i < 0 { i += len(xs); }
+    if i >= 0 && i < len(xs) { return xs[i]; }
+    return Json::Null;
+  }
+  if kind == 5 && index == 5 { return Json::List(jq_indices(c, v, key)); }
+  jq_error(c, concat("cannot index ", concat(json_typename(kind), concat(" with ", json_typename(index)))))
+}
+
+fn jq_slice_index(c: JCtx, v: Json, size: i32, last: bool) -> i32 {
+  if json_kind(v) == 0 { return if last { size } else { 0 }; }
+  if json_kind(v) != 3 { jq_error(c, "slice bounds must be numbers"); return 0; }
+  let mut n = json_as_num(v);
+  if n < 0.0 { n += f64(size); }
+  if n <= 0.0 { return 0; }
+  if n >= f64(size) { return size; }
+  if last { i32(-math_floor(-n)) } else { i32(n) }
+}
+
+fn jq_slice(c: JCtx, v: Json, from: Json, to: Json) -> Json {
+  let k = json_kind(v);
+  if k == 0 { return v; }
+  if k != 4 && k != 5 { return jq_error(c, "only arrays and strings can be sliced"); }
+  let n = if k == 4 { json_char_count(json_text(v)) } else { len(json_items(v)) };
+  let start = jq_slice_index(c, from, n, false);
+  let stop = jq_slice_index(c, to, n, true);
+  if k == 5 { return Json::List(json_part(json_items(v), start, stop)); }
+  if stop <= start { return Json::Text(""); }
+  let s = json_text(v);
+  let a = json_char_offset(s, start);
+  Json::Text(substring(s, a, json_char_offset(s, stop) - a))
+}
+
+fn jq_indices(c: JCtx, v: Json, sub: Json) -> [Json] {
+  let k = json_kind(v);
+  let mut found = json_list(4);
+  if k == 4 && json_kind(sub) == 4 {
+    let s = json_text(v);
+    let needle = json_text(sub);
+    let mut pos = 0;
+    while len(needle) > 0 && pos < len(s) {
+      let i = str_find(s, needle, pos);
+      if i < 0 { break; }
+      # jq 1.7 indices are byte offsets, slices use code points.
+      found = json_push(found, jq_integer(i));
+      pos = i + 1;
+    }
+  } else if k == 5 {
+    let xs = json_items(v);
+    let ys = if json_kind(sub) == 5 { json_items(sub) } else { json_one(sub) };
+    let mut i = 0;
+    while len(ys) > 0 && i <= len(xs) - len(ys) {
+      let mut j = 0;
+      while j < len(ys) && json_compare(xs[i + j], ys[j]) == 0 { j += 1; }
+      if j == len(ys) { found = json_push(found, jq_integer(i)); }
+      i += 1;
+    }
+  } else { return jq_fail(c, "invalid arguments for indices"); }
+  json_finish(found)
+}
+
+fn jq_split(s: str, divider: str) -> Json {
+  let mut result = json_list(4);
+  let mut start = 0;
+  if divider == "" {
+    while start < len(s) {
+      let n = json_utf8_width(s, start);
+      let width = if n == 0 { 1 } else { n };
+      result = json_push(result, Json::Text(substring(s, start, width)));
+      start += width;
+    }
+  } else if s != "" {
+    while true {
+      let i = str_find(s, divider, start);
+      let end = if i == -1 { len(s) } else { i };
+      result = json_push(result, Json::Text(substring(s, start, end - start)));
+      if i < 0 { break; }
+      start = i + len(divider);
+    }
+  }
+  Json::List(json_finish(result))
+}
+
+fn jq_merge(a: Json, b: Json, recursive: bool) -> Json {
+  let x = json_keys(a);
+  let y = json_keys(b);
+  let xs = json_items(a);
+  let ys = json_items(b);
+  let mut dict = json_map(len(x) + len(y));
+  let mut i = 0;
+  while i < len(x) { dict = json_put(dict, x[i], xs[i]); i += 1; }
+  i = 0;
+  while i < len(y) {
+    let mut item = ys[i];
+    if recursive && json_kind(item) == 6 {
+      let old = json_member(a, y[i]);
+      if json_kind(old) == 6 { item = jq_merge(old, item, true); }
+    }
+    dict = json_put(dict, y[i], item);
+    i += 1;
+  }
+  json_object(dict)
+}
+
+fn jq_contains(a: Json, b: Json) -> bool {
+  let k = json_kind(a);
+  if k != json_kind(b) { return false; }
+  if k == 4 { return str_find(json_text(a), json_text(b), 0) >= 0; }
+  if k < 5 { return json_compare(a, b) == 0; }
+  let xs = json_items(a);
+  let ys = json_items(b);
+  let mut i = 0;
+  while i < len(ys) {
+    if k == 5 {
+      let mut j = 0;
+      while j < len(xs) && !jq_contains(xs[j], ys[i]) { j += 1; }
+      if j == len(xs) { return false; }
+    } else {
+      let j = json_find(json_keys(a), json_keys(b)[i]);
+      if j < 0 || !jq_contains(xs[j], ys[i]) { return false; }
+    }
+    i += 1;
+  }
+  true
+}
+
+fn jq_compare_op(op: str, diff: i32) -> bool {
+  if op == "==" { return diff == 0; }
+  if op == "!=" { return diff != 0; }
+  if op == "<" { return diff < 0; }
+  if op == ">" { return diff > 0; }
+  if op == "<=" { return diff <= 0; }
+  diff >= 0
+}
+
+fn jq_binary(c: JCtx, op: str, a: Json, b: Json) -> Json {
+  if jq_prec(op) == 7 { return json_bool(jq_compare_op(op, json_compare(a, b))); }
+  let x = json_kind(a);
+  let y = json_kind(b);
+  if x == 3 && y == 3 {
+    let p = json_as_num(a);
+    let q = json_as_num(b);
+    if op == "+" { return json_num(p + q); }
+    if op == "-" { return json_num(p - q); }
+    if op == "*" { return json_num(p * q); }
+    if op == "/" && q != 0.0 { return json_num(p / q); }
+    if op == "%" && i64(q) != 0i64 {
+      if i64(q) == -1i64 { return json_num(0.0); }
+      return json_num(f64(i64(p) % i64(q)));
+    }
+    return jq_error(c, "division by zero");
+  }
+  if op == "+" {
+    if x == 0 { return b; }
+    if y == 0 { return a; }
+    if x == 4 && y == 4 { return Json::Text(concat(json_text(a), json_text(b))); }
+    if x == 5 && y == 5 {
+      let list = json_list(len(json_items(a)) + len(json_items(b)));
+      return Json::List(json_finish(json_extend(json_extend(list, json_items(a)), json_items(b))));
+    }
+    if x == 6 && y == 6 { return jq_merge(a, b, false); }
+  }
+  if op == "-" && x == 5 && y == 5 {
+    let xs = json_items(a);
+    let ys = json_items(b);
+    let mut out = json_list(len(xs));
+    let mut i = 0;
+    while i < len(xs) {
+      let mut j = 0;
+      while j < len(ys) && json_compare(xs[i], ys[j]) != 0 { j += 1; }
+      if j == len(ys) { out = json_push(out, xs[i]); }
+      i += 1;
+    }
+    return Json::List(json_finish(out));
+  }
+  if op == "*" {
+    if x == 6 && y == 6 { return jq_merge(a, b, true); }
+    if x == 3 && y == 4 { return jq_binary(c, op, b, a); }
+    if x == 4 && y == 3 {
+      let count = json_as_num(b);
+      if count < 0.0 { return Json::Null; }
+      if count * f64(len(json_text(a))) > 268435456.0 { return jq_error(c, "string too large"); }
+      return Json::Text(text_repeat(json_text(a), i32(count)));
+    }
+  }
+  if op == "/" && x == 4 && y == 4 { return jq_split(json_text(a), json_text(b)); }
+  jq_error(c, concat("invalid operands for ", op))
+}

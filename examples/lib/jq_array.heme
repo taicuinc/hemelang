@@ -1,0 +1,206 @@
+import "jq_path";
+
+fn jq_keys(c: JCtx, v: Json, sorted: bool) -> Json {
+  let k = json_kind(v);
+  if k < 5 { return jq_error(c, "expected an array or object"); }
+  let xs = json_items(v);
+  let mut out = array(len(xs), Json::Null);
+  let mut i = 0;
+  if k == 6 && sorted {
+    let order = json_order(json_keys(v), json_empty());
+    while i < len(xs) { out[i] = jq_key_at(v, order[i]); i += 1; }
+  } else {
+    while i < len(xs) { out[i] = jq_key_at(v, i); i += 1; }
+  }
+  Json::List(out)
+}
+
+fn jq_map(c: JCtx, v: Json, filter: i32, update: bool) -> Json {
+  if json_kind(v) < 5 { return jq_error(c, "expected an array or object"); }
+  let xs = json_items(v);
+  let mut i = 0;
+  if update && json_kind(v) == 6 {
+    let mut dict = json_map(len(xs));
+    let keys = json_keys(v);
+    while i < len(xs) && c.error[0] == "" {
+      let ys = jq_eval(c, filter, xs[i]);
+      if len(ys) > 0 { dict = json_put(dict, keys[i], ys[0]); }
+      i += 1;
+    }
+    return json_object(dict);
+  }
+  let mut list = json_list(len(xs));
+  while i < len(xs) && c.error[0] == "" {
+    let ys = jq_eval(c, filter, xs[i]);
+    if !update { list = json_extend(list, ys); }
+    else if len(ys) > 0 { list = json_push(list, ys[0]); }
+    i += 1;
+  }
+  Json::List(json_finish(list))
+}
+
+fn jq_entries(c: JCtx, v: Json) -> Json {
+  if json_kind(v) < 5 { return jq_error(c, "expected an array or object"); }
+  let xs = json_items(v);
+  let mut out = array(len(xs), Json::Null);
+  let mut i = 0;
+  while i < len(xs) {
+    out[i] = Json::Object({ keys: ["key", "value"], values: [jq_key_at(v, i), xs[i]] });
+    i += 1;
+  }
+  Json::List(out)
+}
+
+fn jq_from_entries(c: JCtx, v: Json) -> Json {
+  if json_kind(v) != 5 { return jq_error(c, "expected an array of entries"); }
+  let xs = json_items(v);
+  let mut dict = json_map(len(xs));
+  let aliases = ["key", "Key", "name", "Name"];
+  let mut i = 0;
+  while i < len(xs) {
+    let mut j = 0;
+    let mut key = Json::Null;
+    while j < 4 && !json_truth(key) { key = json_member(xs[i], aliases[j]); j += 1; }
+    if json_kind(key) != 4 { return jq_error(c, "entry key must be a string"); }
+    let name = if json_find(json_keys(xs[i]), "value") >= 0 { "value" } else { "Value" };
+    dict = json_put(dict, json_text(key), json_member(xs[i], name));
+    i += 1;
+  }
+  json_object(dict)
+}
+
+# Compute the key stream once per element. An array of keys gives
+# sort_by(.a, .b) lexicographic order, including empty or multiple keys.
+fn jq_ordered(c: JCtx, v: Json, name: str, filter: i32) -> Json {
+  if json_kind(v) != 5 { return jq_error(c, "expected an array"); }
+  let xs = json_items(v);
+  let mut keys = array(len(xs), Json::Null);
+  let mut i = 0;
+  let min = name == "min" || name == "min_by";
+  let max = name == "max" || name == "max_by";
+  let mut best = 0;
+  while i < len(xs) && c.error[0] == "" {
+    keys[i] = if filter == 0 { xs[i] } else { Json::List(jq_eval(c, filter, xs[i])) };
+    if i > 0 && (min || max) {
+      let diff = json_compare(keys[i], keys[best]);
+      if (min && diff < 0) || (max && diff >= 0) { best = i; }
+    }
+    i += 1;
+  }
+  if min || max { return if len(xs) == 0 { Json::Null } else { xs[best] }; }
+  let order = json_order(array(0, ""), keys);
+  let mut out = json_list(len(xs));
+  i = 0;
+  while i < len(xs) {
+    let start = i;
+    let first = order[start];
+    i += 1;
+    if name == "group_by" || name == "unique" || name == "unique_by" {
+      while i < len(xs) && json_compare(keys[first], keys[order[i]]) == 0 { i += 1; }
+    }
+    if name == "group_by" {
+      let mut group = array(i - start, Json::Null);
+      let mut j = start;
+      while j < i { group[j - start] = xs[order[j]]; j += 1; }
+      out = json_push(out, Json::List(group));
+    } else { out = json_push(out, xs[first]); }
+  }
+  Json::List(json_finish(out))
+}
+
+fn jq_flatten(xs: [Json], level: i32, list: JsonList) -> JsonList {
+  let mut out = list;
+  let mut i = 0;
+  while i < len(xs) {
+    if level > 0 && json_kind(xs[i]) == 5 { out = jq_flatten(json_items(xs[i]), level - 1, out); }
+    else { out = json_push(out, xs[i]); }
+    i += 1;
+  }
+  out
+}
+
+fn jq_transpose(c: JCtx, v: Json) -> Json {
+  if json_kind(v) != 5 { return jq_error(c, "transpose requires nested arrays"); }
+  let rows = json_items(v);
+  let mut i = 0;
+  let mut width = 0;
+  while i < len(rows) {
+    if json_kind(rows[i]) != 5 { return jq_error(c, "transpose requires nested arrays"); }
+    if len(json_items(rows[i])) > width { width = len(json_items(rows[i])); }
+    i += 1;
+  }
+  let mut out = array(width, Json::Null);
+  let mut j = 0;
+  while j < width {
+    let mut col = array(len(rows), Json::Null);
+    i = 0;
+    while i < len(rows) {
+      let row = json_items(rows[i]);
+      if j < len(row) { col[i] = row[j]; }
+      i += 1;
+    }
+    out[j] = Json::List(col);
+    j += 1;
+  }
+  Json::List(out)
+}
+
+fn jq_add(c: JCtx, v: Json) -> Json {
+  if json_kind(v) < 5 { return jq_error(c, "expected an array or object"); }
+  let xs = json_items(v);
+  let mut out = Json::Null;
+  let mut i = 0;
+  # Repeated concatenation would copy every preceding element.
+  let mut mode = 0;
+  while i < len(xs) {
+    let k = json_kind(xs[i]);
+    if k != 0 {
+      if mode == 0 { mode = k; }
+      if mode != k { return jq_error(c, "incompatible types in add"); }
+    }
+    i += 1;
+  }
+  i = 0;
+  if mode == 4 {
+    let b = text_builder();
+    while i < len(xs) { text_add(b, json_text(xs[i])); i += 1; }
+    return Json::Text(text_finish(b));
+  }
+  if mode == 5 {
+    let mut list = json_list(0);
+    while i < len(xs) { list = json_extend(list, json_items(xs[i])); i += 1; }
+    return Json::List(json_finish(list));
+  }
+  if mode == 6 {
+    let mut dict = json_map(4);
+    while i < len(xs) {
+      let keys = json_keys(xs[i]);
+      let values = json_items(xs[i]);
+      let mut j = 0;
+      while j < len(keys) { dict = json_put(dict, keys[j], values[j]); j += 1; }
+      i += 1;
+    }
+    return json_object(dict);
+  }
+  while i < len(xs) && c.error[0] == "" {
+    out = jq_binary(c, "+", out, xs[i]);
+    i += 1;
+  }
+  out
+}
+
+fn jq_range(c: JCtx, start: Json, end: Json, step: Json, limit: i32) -> [Json] {
+  if json_kind(start) != 3 || json_kind(end) != 3 || json_kind(step) != 3 {
+    return jq_fail(c, "range expects numbers");
+  }
+  let mut i = json_as_num(start);
+  let stop = json_as_num(end);
+  let delta = json_as_num(step);
+  let mut out = json_list(0);
+  while out.size < limit && ((delta > 0.0 && i < stop) || (delta < 0.0 && i > stop)) {
+    if out.size >= 4194304 || i == i + delta { return jq_fail(c, "range is too large"); }
+    out = json_push(out, if out.size == 0 { start } else { json_num(i) });
+    i += delta;
+  }
+  json_finish(out)
+}

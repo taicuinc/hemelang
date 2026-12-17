@@ -1,0 +1,24 @@
+import "std:image";
+
+fn test_rgba() -> bool {
+  let px = [image_rgba(255, 0, 3, 255), image_rgba(0, 255, 12, 127)];
+  match image_png(2, 1, px) {
+    ImagePng::Ok(s) => {
+      len(s) == 77 && s[0] == 137 && s[48] == 0 && s[49] == 255 && s[56] == 127
+    }
+    ImagePng::InvalidShape => { false }
+    ImagePng::TooLarge => { false }
+  }
+}
+
+fn test_shape() -> bool {
+  match image_png(65536, 65536, array(0, 0)) {
+    ImagePng::InvalidShape => { true }
+    ImagePng::Ok(s) => { false }
+    ImagePng::TooLarge => { false }
+  }
+}
+
+fn main() -> i32 {
+  if test_rgba() && test_shape() { 0 } else { 1 }
+}

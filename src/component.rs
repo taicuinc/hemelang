@@ -11,9 +11,9 @@ use crate::compiler::{
     wasm_memory_layout,
 };
 use crate::component_glue::{
-    RUNTIME_HEAP, RUNTIME_MEMORY, RUNTIME_REALLOC, boundary_type_supported, canonical_flat_len,
-    export_needs_wrapper, export_wrapper_module, import_adapter_module, runtime_module,
-    uses_byte_list,
+    MAX_FLAT_PARAMS, RUNTIME_HEAP, RUNTIME_MEMORY, RUNTIME_REALLOC, boundary_type_supported,
+    boxed_value, canonical_flat_len, export_needs_wrapper, export_wrapper_module,
+    import_adapter_module, runtime_module, uses_byte_list,
 };
 
 const WIT_PACKAGE: &str = "heme:component@0.1.0";
@@ -22,8 +22,6 @@ const COMPONENT_IMPORT_NAMESPACE: &str = "heme:component";
 fn cerr(message: impl Into<String>) -> CompileError {
     CompileError(message.into())
 }
-
-const MAX_FLAT_PARAMS: usize = 16;
 
 const WIT_KEYWORDS: &[&str] = &[
     "use",
@@ -167,6 +165,8 @@ impl<'a> WitTypeRenderer<'a> {
         match typ {
             Type::I32 => Ok("s32".to_string()),
             Type::I64 => Ok("s64".to_string()),
+            Type::F32 => Ok("f32".to_string()),
+            Type::F64 => Ok("f64".to_string()),
             Type::Bool => Ok("bool".to_string()),
             Type::Str => Ok("list<u8>".to_string()),
             Type::Array(elem, len) => {
@@ -372,6 +372,9 @@ pub fn generate_wit(module: &ModuleAst) -> Result<String> {
     }
 
     let mut renderer = WitTypeRenderer::new(&enums);
+    renderer
+        .used_type_names
+        .extend(module.functions.iter().map(|f| wit_ident(&f.name)));
     let mut exports = Vec::new();
     let mut seen_exports = HashSet::new();
     for function in &module.functions {
@@ -424,6 +427,8 @@ fn scalar_valtype(typ: &Type) -> Option<PrimitiveValType> {
     match typ {
         Type::I32 => Some(PrimitiveValType::S32),
         Type::I64 => Some(PrimitiveValType::S64),
+        Type::F32 => Some(PrimitiveValType::F32),
+        Type::F64 => Some(PrimitiveValType::F64),
         Type::Bool => Some(PrimitiveValType::Bool),
         _ => None,
     }
@@ -431,7 +436,7 @@ fn scalar_valtype(typ: &Type) -> Option<PrimitiveValType> {
 
 fn unsupported_boundary_type_error(typ: &Type) -> CompileError {
     cerr(format!(
-        "component encoder boundary type error: {} is not yet supported; this component slice supports i32, i64, bool, str as list<u8>, and unit results; other composite boundary types are not implemented",
+        "component encoder boundary type error: {} is not yet supported at this boundary. Capability imports support i32, i64, f32, f64, bool, str as list<u8>, and unit results. Other composite values are limited to wasm32 exports",
         typ.as_str()
     ))
 }
@@ -447,7 +452,7 @@ fn validate_boundary_type(typ: &Type, target: WasmTarget) -> Result<()> {
     }
     if uses_byte_list(typ) && target.is_wasm64() {
         return Err(cerr(
-            "component encoder boundary type error: str/list<u8> canonical-ABI glue is implemented for wasm32 only; memory64 uses i64 canonical-ABI pointers and is not yet supported"
+            "component encoder boundary type error: str/list<u8> canonical-ABI glue is implemented for wasm32 only; memory64 uses i64 canonical-ABI pointers and is not yet supported",
         ));
     }
     Ok(())
@@ -458,11 +463,28 @@ fn component_boundary_type(typ: &Type, byte_list_type: Option<u32>) -> Result<Co
         return Ok(ComponentValType::Primitive(scalar));
     }
     if uses_byte_list(typ) {
-        return Ok(ComponentValType::Type(byte_list_type.expect(
-            "byte-list component type must be allocated before use",
-        )));
+        return Ok(ComponentValType::Type(
+            byte_list_type.expect("byte-list component type must be allocated before use"),
+        ));
     }
     Err(unsupported_boundary_type_error(typ))
+}
+
+fn validate_export(typ: &Type, target: WasmTarget) -> Result<()> {
+    if matches!(typ, Type::Ptr | Type::Str) || !boxed_value(typ) {
+        return validate_boundary_type(typ, target);
+    }
+    if target.is_wasm64() {
+        return Err(cerr(
+            "component composite boundary glue is implemented for wasm32 only; memory64 is not yet supported",
+        ));
+    }
+    match typ {
+        Type::Record(_) | Type::Tuple(_) | Type::Enum(_) | Type::Slice(_) => Ok(()),
+        Type::Borrow { .. } => Err(cerr("borrows cannot cross a component boundary")),
+        Type::MutSlice(_) => Err(cerr("mutable slices cannot cross a component boundary")),
+        _ => Err(unsupported_boundary_type_error(typ)),
+    }
 }
 
 fn validate_component_function_boundary(module: &ModuleAst, target: WasmTarget) -> Result<()> {
@@ -474,7 +496,7 @@ fn validate_component_function_boundary(module: &ModuleAst, target: WasmTarget) 
                 "component encoder boundary error: exported functions have canonically duplicate WIT names around {export_name}"
             )));
         }
-        let mut flat_params = 0usize;
+        let flat_params = function.params.len();
         let mut seen_params = HashSet::new();
         for param in &function.params {
             let param_name = validate_wit_name(&param.name, "parameter")?;
@@ -484,23 +506,21 @@ fn validate_component_function_boundary(module: &ModuleAst, target: WasmTarget) 
                     function.name
                 )));
             }
-            validate_boundary_type(&param.typ, target).map_err(|e| {
+            validate_export(&param.typ, target).map_err(|e| {
                 cerr(format!(
                     "component export {} parameter {}: {}",
                     function.name, param.name, e.0
                 ))
             })?;
-            flat_params += canonical_flat_len(&param.typ);
         }
-        if flat_params > MAX_FLAT_PARAMS {
+        if target.is_wasm64() && flat_params > MAX_FLAT_PARAMS {
             return Err(cerr(format!(
                 "component encoder boundary error in {}: {} flattened parameters exceed the canonical ABI maximum of {MAX_FLAT_PARAMS} flat scalar parameters; memory-passed parameter tuples are not yet implemented",
-                function.name,
-                flat_params
+                function.name, flat_params
             )));
         }
         if function.return_type != Type::Unit {
-            validate_boundary_type(&function.return_type, target).map_err(|e| {
+            validate_export(&function.return_type, target).map_err(|e| {
                 cerr(format!(
                     "component export {} result: {}",
                     function.name, e.0
@@ -526,8 +546,7 @@ fn validate_component_imports(imports: &[HostImportSpec], target: WasmTarget) ->
         if flat_params > MAX_FLAT_PARAMS {
             return Err(cerr(format!(
                 "component capability {} is not encodable because {} flattened parameters exceed the canonical ABI maximum of {MAX_FLAT_PARAMS} flat scalar parameters; memory-passed parameter tuples are not yet implemented",
-                import.name,
-                flat_params
+                import.name, flat_params
             )));
         }
         if import.result != Type::Unit {
@@ -542,39 +561,117 @@ fn validate_component_imports(imports: &[HostImportSpec], target: WasmTarget) ->
     Ok(())
 }
 
-fn ensure_byte_list_type(builder: &mut ComponentBuilder, slot: &mut Option<u32>) -> u32 {
-    if let Some(index) = *slot {
-        return index;
+// Define nested types before their users. Records and variants cross the
+// component boundary under WIT world type names. Import a structural equality
+// constraint for each name and reference that identity in later signatures.
+struct ExportTypes<'a> {
+    names: WitTypeRenderer<'a>,
+    defined: HashMap<Type, u32>,
+}
+
+impl<'a> ExportTypes<'a> {
+    fn new(enums: &'a HashMap<String, EnumDecl>, module: &ModuleAst) -> Self {
+        let mut names = WitTypeRenderer::new(enums);
+        names
+            .used_type_names
+            .extend(module.functions.iter().map(|f| wit_ident(&f.name)));
+        Self {
+            names,
+            defined: HashMap::new(),
+        }
     }
-    let (index, encoder) = builder.type_defined(Some("heme-byte-list"));
-    encoder.list(PrimitiveValType::U8);
-    *slot = Some(index);
-    index
+
+    fn encode(&mut self, builder: &mut ComponentBuilder, typ: &Type) -> Result<ComponentValType> {
+        if let Some(primitive) = scalar_valtype(typ) {
+            return Ok(ComponentValType::Primitive(primitive));
+        }
+        if let Some(index) = self.defined.get(typ) {
+            return Ok(ComponentValType::Type(*index));
+        }
+        let index = match typ {
+            Type::Str => {
+                let (idx, encoder) = builder.type_defined(Some("heme-byte-list"));
+                encoder.list(PrimitiveValType::U8);
+                idx
+            }
+            Type::Slice(item) => {
+                let value = self.encode(builder, item)?;
+                let (idx, encoder) = builder.type_defined(None);
+                encoder.list(value);
+                idx
+            }
+            Type::Tuple(items) => {
+                let slots = items
+                    .iter()
+                    .map(|t| self.encode(builder, t))
+                    .collect::<Result<Vec<_>>>()?;
+                let (idx, encoder) = builder.type_defined(None);
+                encoder.tuple(slots);
+                idx
+            }
+            Type::Record(fields) => {
+                let name = self.names.render(typ)?;
+                let slots = fields
+                    .iter()
+                    .map(|(field, t)| Ok((wit_ident(field), self.encode(builder, t)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let (idx, encoder) = builder.type_defined(Some(&name));
+                encoder.record(slots.iter().map(|(key, ty)| (key.as_str(), *ty)));
+                builder.import(
+                    name,
+                    ComponentTypeRef::Type(wasm_encoder::TypeBounds::Eq(idx)),
+                )
+            }
+            Type::Enum(enum_name) => {
+                let name = self.names.render(typ)?;
+                let declaration = &self.names.enums[enum_name];
+                let slots = declaration
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        Ok((
+                            wit_ident(&v.name),
+                            v.payload
+                                .as_ref()
+                                .map(|t| self.encode(builder, t))
+                                .transpose()?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let (idx, encoder) = builder.type_defined(Some(&name));
+                encoder.variant(slots.iter().map(|(key, ty)| (key.as_str(), *ty)));
+                builder.import(
+                    name,
+                    ComponentTypeRef::Type(wasm_encoder::TypeBounds::Eq(idx)),
+                )
+            }
+            _ => return Err(unsupported_boundary_type_error(typ)),
+        };
+        self.defined.insert(typ.clone(), index);
+        Ok(ComponentValType::Type(index))
+    }
 }
 
 fn encode_function_type(
     builder: &mut ComponentBuilder,
-    byte_list_type: &mut Option<u32>,
+    boundary: &mut ExportTypes<'_>,
     debug_name: Option<&str>,
     params: &[(String, Type)],
     result: &Type,
 ) -> Result<u32> {
-    if params.iter().any(|(_, typ)| uses_byte_list(typ)) || uses_byte_list(result) {
-        ensure_byte_list_type(builder, byte_list_type);
+    let mut rendered = Vec::new();
+    for (name, typ) in params {
+        rendered.push((name.as_str(), boundary.encode(builder, typ)?));
     }
-    let byte_list = *byte_list_type;
+    let ret = if *result == Type::Unit {
+        None
+    } else {
+        Some(boundary.encode(builder, result)?)
+    };
     let (type_index, encoder) = builder.ty(debug_name);
     let mut function = encoder.function();
-    let mut rendered_params = Vec::new();
-    for (name, typ) in params {
-        rendered_params.push((name.as_str(), component_boundary_type(typ, byte_list)?));
-    }
-    function.params(rendered_params);
-    if *result == Type::Unit {
-        function.result(None);
-    } else {
-        function.result(Some(component_boundary_type(result, byte_list)?));
-    }
+    function.params(rendered);
+    function.result(ret);
     Ok(type_index)
 }
 
@@ -627,9 +724,13 @@ fn encode_import_instance_type(specs: &[HostImportSpec]) -> Result<InstanceType>
     Ok(instance_type)
 }
 
-fn lowering_canonical_options(spec: &HostImportSpec, memory: u32, realloc: u32) -> Vec<CanonicalOption> {
-    let needs_memory = spec.params.iter().any(|param| uses_byte_list(&param.typ))
-        || uses_byte_list(&spec.result);
+fn lowering_canonical_options(
+    spec: &HostImportSpec,
+    memory: u32,
+    realloc: u32,
+) -> Vec<CanonicalOption> {
+    let needs_memory =
+        spec.params.iter().any(|param| uses_byte_list(&param.typ)) || uses_byte_list(&spec.result);
     if !needs_memory {
         return Vec::new();
     }
@@ -640,17 +741,26 @@ fn lowering_canonical_options(spec: &HostImportSpec, memory: u32, realloc: u32) 
     options
 }
 
-fn lifting_canonical_options(function: &crate::compiler::Function, memory: u32, realloc: u32) -> Vec<CanonicalOption> {
-    if function.params.iter().any(|param| uses_byte_list(&param.typ)) {
-        return vec![CanonicalOption::Memory(memory), CanonicalOption::Realloc(realloc)];
+fn lifting_canonical_options(
+    function: &crate::compiler::Function,
+    memory: u32,
+    realloc: u32,
+) -> Vec<CanonicalOption> {
+    if function.params.len() > MAX_FLAT_PARAMS
+        || function.params.iter().any(|param| boxed_value(&param.typ))
+    {
+        return vec![
+            CanonicalOption::Memory(memory),
+            CanonicalOption::Realloc(realloc),
+        ];
     }
-    if uses_byte_list(&function.return_type) {
+    if boxed_value(&function.return_type) {
         return vec![CanonicalOption::Memory(memory)];
     }
     Vec::new()
 }
 
-fn compile_component_with_byte_glue(
+fn compile_component_with_glue(
     module: &ModuleAst,
     target: WasmTarget,
     imports: Vec<HostImportSpec>,
@@ -671,12 +781,16 @@ fn compile_component_with_byte_glue(
     let wrapper_core = if wrapper_functions.is_empty() {
         None
     } else {
-        Some(export_wrapper_module(&wrapper_functions))
+        Some(export_wrapper_module(
+            &wrapper_functions,
+            &enum_map(module),
+        )?)
     };
     let main_core = compile_wasm_importing_runtime_with_target(module, target)?;
 
     let mut builder = ComponentBuilder::default();
-    let runtime_module_index = builder.core_module_raw(Some("heme-canonical-runtime"), &runtime_core);
+    let runtime_module_index =
+        builder.core_module_raw(Some("heme-canonical-runtime"), &runtime_core);
     let adapter_module_index = adapter_core
         .as_ref()
         .map(|bytes| builder.core_module_raw(Some("heme-import-adapter"), bytes));
@@ -765,7 +879,9 @@ fn compile_component_with_byte_glue(
         )
     });
 
-    let mut byte_list_type = None;
+    let enums = enum_map(module);
+    let mut boundary = ExportTypes::new(&enums, module);
+    let mut post_returns = HashMap::new();
     let mut type_indices: HashMap<(Vec<(String, Type)>, Type), u32> = HashMap::new();
     for function in &module.functions {
         let params = function
@@ -779,7 +895,7 @@ fn compile_component_with_byte_glue(
         } else {
             let index = encode_function_type(
                 &mut builder,
-                &mut byte_list_type,
+                &mut boundary,
                 Some(&function.name),
                 &params,
                 &function.return_type,
@@ -788,7 +904,7 @@ fn compile_component_with_byte_glue(
             index
         };
         let export_instance = if export_needs_wrapper(function) {
-            wrapper_instance.expect("byte-list exports must have a wrapper instance")
+            wrapper_instance.expect("composite exports must have a wrapper instance")
         } else {
             main_instance
         };
@@ -798,12 +914,14 @@ fn compile_component_with_byte_glue(
             &function.name,
             ExportKind::Func,
         );
-        let component_func = builder.lift_func(
-            Some(&function.name),
-            core_func,
-            type_index,
-            lifting_canonical_options(function, canonical_memory, canonical_realloc),
-        );
+        let symbol = crate::component_glue::post_return_symbol(&function.return_type);
+        let post_return = *post_returns.entry(symbol).or_insert_with(|| {
+            builder.core_alias_export(Some(symbol), runtime_instance, symbol, ExportKind::Func)
+        });
+        let mut options = lifting_canonical_options(function, canonical_memory, canonical_realloc);
+        options.push(CanonicalOption::PostReturn(post_return));
+        let component_func =
+            builder.lift_func(Some(&function.name), core_func, type_index, options);
         builder.export(
             wit_ident(&function.name),
             ComponentExportKind::Func,
@@ -825,14 +943,13 @@ pub fn compile_component_with_target(module: &ModuleAst, target: WasmTarget) -> 
     validate_component_function_boundary(module, target)?;
     let imports = host_imports_used(module);
     validate_component_imports(&imports, target)?;
-    let needs_byte_glue = module.functions.iter().any(|function| {
-        function.params.iter().any(|param| uses_byte_list(&param.typ))
-            || uses_byte_list(&function.return_type)
-    }) || imports.iter().any(|spec| {
-        spec.params.iter().any(|param| uses_byte_list(&param.typ)) || uses_byte_list(&spec.result)
-    });
-    if needs_byte_glue {
-        return compile_component_with_byte_glue(module, target, imports);
+    let needs_glue = module.functions.iter().any(export_needs_wrapper)
+        || imports.iter().any(|spec| {
+            spec.params.iter().any(|param| uses_byte_list(&param.typ))
+                || uses_byte_list(&spec.result)
+        });
+    if needs_glue {
+        return compile_component_with_glue(module, target, imports);
     }
 
     let core_module = compile_wasm_with_target(module, target)?;
@@ -904,7 +1021,8 @@ pub fn compile_component_with_target(module: &ModuleAst, target: WasmTarget) -> 
         )
     };
 
-    let mut byte_list_type = None;
+    let enums = enum_map(module);
+    let mut boundary = ExportTypes::new(&enums, module);
     let mut type_indices: HashMap<(Vec<(String, Type)>, Type), u32> = HashMap::new();
     for function in &module.functions {
         let params = function
@@ -918,7 +1036,7 @@ pub fn compile_component_with_target(module: &ModuleAst, target: WasmTarget) -> 
         } else {
             let index = encode_function_type(
                 &mut builder,
-                &mut byte_list_type,
+                &mut boundary,
                 Some(&function.name),
                 &params,
                 &function.return_type,

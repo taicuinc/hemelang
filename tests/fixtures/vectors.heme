@@ -1,0 +1,70 @@
+fn check(first: i32, end: i32, mask: i32, bias: i32) -> i32 {
+  let mut xs = array(end + 3, 0);
+  let mut i = 0;
+  while i < len(xs) { xs[i] = bias; i += 1; }
+  i = first;
+  while i < end { xs[i] = (i & mask) + bias; i += 1; }
+  if i != end { return 1; }
+  i = first;
+  while i < end { xs[i] = (xs[i] ^ 23) - 17; i += 1; }
+  if i != end { return 2; }
+
+  let mut sum = 739;
+  let mut diff = -91;
+  let mut bits = 17;
+  let mut any = 32;
+  let mut every = -1;
+  i = first;
+  while i < end { sum += xs[i]; i += 1; }
+  if i != end { return 3; }
+  i = first;
+  while i < end { diff -= xs[i] & mask; i += 1; }
+  i = first;
+  while i < end { bits = (xs[i] + 14) ^ bits; i += 1; }
+  i = first;
+  while i < end { any |= xs[i]; i += 1; }
+  i = first;
+  while i < len(xs) { every &= xs[i]; i += 1; }
+  if i != len(xs) { return 4; }
+
+  let mut union = 32;
+  let mut expected = -1;
+  i = 0;
+  while i < len(xs) {
+    let x = if i < first || i >= end { bias } else { (((i & mask) + bias) ^ 23) - 17 };
+    if x != xs[i] { return 5; }
+    if i >= first {
+      expected &= x;
+      if i < end {
+        sum -= x;
+        diff += x & mask;
+        bits ^= x + 14;
+        union |= x;
+      }
+    }
+    i += 1;
+  }
+  if union != any { return 6; }
+  if sum != 739 || diff != -91 || bits != 17 || every != expected { return 7; }
+  0
+}
+
+fn main() -> i32 {
+  let mut n = 0;
+  while n < 131 {
+    let start = n & 7;
+    let result = check(start, start + n, 247, 2147483643 - n);
+    if result != 0 { return result; }
+    n += 1;
+  }
+  let mut a = array(32, 1);
+  let mut i = -1;
+  while i < -2 { a[i] = i; i += 1; }
+  if i != -1 { return 8; }
+  # Changing bounds must stay scalar.
+  let mut end = 32;
+  i = 0;
+  while i < end { end -= a[i]; i += 1; }
+  if i != 16 || end != 16 { return 9; }
+  42
+}

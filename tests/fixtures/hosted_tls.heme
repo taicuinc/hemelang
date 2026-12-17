@@ -1,0 +1,11 @@
+foreign "C" fn hosted_probe() -> i32;
+
+fn main() -> i32 with ffi, args, env {
+  if arg_count() != 2 || arg(1) != "hosted" { return 1; }
+  if hosted_probe() != 1 || sys_auxv(6i64) < 4096i64 { return 2; }
+  let lengths = par_map i in 0..32768 { len(concat("abc", "de")) + i };
+  let again = par_map j in 0..32768 { lengths[j] - j };
+  for i in 0..32768 { if again[i] != 5 { return 3; } }
+  if hosted_probe() != 2 { return 4; }
+  0
+}

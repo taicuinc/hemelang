@@ -1,0 +1,28 @@
+fn check(n: i32, start: i32) -> i32 {
+  let x = 19;
+  let mut items = array(n, 0);
+  for x in start..len(items) { items[x] = (x & 45) - 19; }
+  let mut a = 13;
+  let mut b = 7;
+  for x in items { a += x ^ 7; }
+  for x in start..n { b -= items[x] + 5; }
+
+  let mut i = 0;
+  while i < n {
+    let expect = if i < start { 0 } else { (i & 45) - 19 };
+    if items[i] != expect { return 1; }
+    a -= expect ^ 7;
+    if i >= start { b += expect + 5; }
+    i += 1;
+  }
+  if a != 13 || b != 7 || x != 19 { return 2; }
+  0
+}
+
+fn main() -> i32 {
+  for n in 0..132 {
+    let result = check(n, n & 7);
+    if result != 0 { return result; }
+  }
+  42
+}

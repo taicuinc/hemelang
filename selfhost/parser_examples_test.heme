@@ -48,6 +48,8 @@ fn expr_size(expr: ExprNode) -> i32 {
   match expr {
     ExprNode::EInt(x) => { 1 }
     ExprNode::EI64(x) => { 1 }
+    ExprNode::EF64(x) => { 1 }
+    ExprNode::EF32(x) => { 1 }
     ExprNode::EBool(x) => { 1 }
     ExprNode::EString(x) => { 1 }
     ExprNode::EVar(x) => { 1 }

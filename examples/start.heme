@@ -1,0 +1,12 @@
+fn sum(values: [i32]) -> i32 {
+  let mut result = 0;
+  for n in values { result += n; }
+  result
+}
+
+fn test_sum() -> bool { sum([12, 14, 16]) == 42 }
+
+fn main() -> i32 with console {
+  if sum([12, 14, 16]) == 42 { print("hello from Heme\n"); }
+  0
+}

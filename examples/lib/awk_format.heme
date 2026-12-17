@@ -1,0 +1,164 @@
+import "awk_store";
+
+# Printf flags use individual bits for -, +, space, 0 and #.
+pub type AwFormat = { flags: i32, width: i32, prec: i32, code: i32, end: i32 };
+
+fn aw_format_spec(fmt: str, start: i32) -> AwFormat {
+  let mut i = start;
+  let mut flags = 0;
+  while i < len(fmt) {
+    let flag = str_find_byte("-+ 0#", fmt[i], 0);
+    if flag < 0 { break; }
+    flags |= 1 << flag;
+    i += 1;
+  }
+  let mut width = 0;
+  if i < len(fmt) && fmt[i] == 42 { width = -2; i += 1; }
+  else {
+    while i < len(fmt) && num_digit(fmt[i]) {
+      if width < 65537 { width = width * 10 + fmt[i] - 48; }
+      i += 1;
+    }
+  }
+  let mut prec = -1;
+  if i < len(fmt) && fmt[i] == 46 {
+    prec = 0;
+    i += 1;
+    if i < len(fmt) && fmt[i] == 42 { prec = -2; i += 1; }
+    else {
+      while i < len(fmt) && num_digit(fmt[i]) {
+        if prec < 65537 { prec = prec * 10 + fmt[i] - 48; }
+        i += 1;
+      }
+    }
+  }
+  while i < len(fmt) && (fmt[i] == 108 || fmt[i] == 104) { i += 1; }
+  let code = if i < len(fmt) { fmt[i] } else { 0 };
+  { code: code, end: i + 1, flags: flags, prec: prec, width: width }
+}
+
+fn aw_unsigned(value: i64, base: i32, upper: bool) -> str {
+  if value == 0i64 { return "0"; }
+  let alphabet = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" };
+  let mut n = value;
+  let mut result = "";
+  while n != 0i64 {
+    let half = n >>> 1i64;
+    let q = half / i64(base / 2);
+    let digit = i32(n - q * i64(base));
+    result = concat(byte_string(alphabet[digit]), result);
+    n = q;
+  }
+  result
+}
+
+fn aw_render(code: i32, w: i32, precision: i32, flags: i32, number: f64, s: str) -> str {
+  let left = (flags & 1) != 0 || w < 0;
+  let width = if w < 0 { -w } else { w };
+  let alt = (flags & 16) != 0;
+  let mut zero = (flags & 8) != 0 && !left;
+  let mut prefix = if (flags & 2) != 0 { "+" } else if (flags & 4) != 0 { " " } else { "" };
+  let mut body = "";
+  if code == 115 || code == 99 {
+    prefix = "";
+    zero = false;
+    if code == 99 { body = if len(s) == 0 { byte_string(i32(number) & 255) } else { byte_string(s[0]) }; }
+    else { body = if precision >= 0 && precision < len(s) { substring(s, 0, precision) } else { s }; }
+  } else if (f64_bits(number) & 9218868437227405312i64) == 9218868437227405312i64 {
+    zero = false;
+    prefix = if f64_bits(number) < 0i64 { "-" } else { "+" };
+    body = num_magnitude(number, code, precision, false);
+  } else if str_find_byte("fgGeEF", code, 0) >= 0 {
+    body = num_magnitude(number, code, precision, alt);
+    if f64_bits(number) < 0i64 { prefix = "-"; }
+  } else if (code == 100 || code == 105) && (number >= 9223372036854775808.0 || number < -9223372036854775808.0) {
+    body = num_magnitude(number, 102, 0, false);
+    if number < 0.0 { prefix = "-"; }
+  } else if number >= 18446744073709551616.0 || number < -9223372036854775808.0 {
+    body = num_format(number, 103, 6, false);
+    prefix = "";
+  } else {
+    let signed = code == 100 || code == 105;
+    let base = if code == 111 { 8 } else if code == 120 || code == 88 { 16 } else { 10 };
+    let v = if number >= 9223372036854775808.0 {
+      i64(number - 9223372036854775808.0) | (1i64 << 63i64)
+    } else { i64(number) };
+    if !signed { prefix = ""; }
+    else if v < 0i64 { prefix = "-"; }
+    if v != 0i64 || precision != 0 { body = aw_unsigned(if signed && v < 0i64 { -v } else { v }, base, code == 88); }
+    if precision >= 0 {
+      zero = false;
+      if precision > len(body) { body = concat(text_repeat("0", precision - len(body)), body); }
+    }
+    if alt && base == 8 && (len(body) == 0 || body[0] != 48) { prefix = "0"; }
+    if alt && base == 16 && v != 0i64 { prefix = if code == 88 { "0X" } else { "0x" }; }
+  }
+  let pad = width - len(prefix) - len(body);
+  if pad <= 0 { return concat(prefix, body); }
+  if left { return concat(prefix, concat(body, text_repeat(" ", pad))); }
+  if zero { return concat(prefix, concat(text_repeat("0", pad), body)); }
+  concat(text_repeat(" ", pad), concat(prefix, body))
+}
+
+fn aw_number_text(n: f64, format: str) -> str {
+  if n >= -9223372036854775808.0 && n < 9223372036854775808.0 && f64(i64(n)) == n {
+    return num_integer(i64(n));
+  }
+  if (f64_bits(n) & 9218868437227405312i64) == 9218868437227405312i64 {
+    return aw_render(103, 0, 6, 0, n, "");
+  }
+  # Outside i64 every finite binary64 value is already integral.
+  if n < -9223372036854775808.0 || n >= 9223372036854775808.0 { return num_format(n, 102, 0, false); }
+  if format == "%.6g" || len(format) == 0 || format[0] != 37 { return num_format(n, 103, 6, false); }
+  let spec = aw_format_spec(format, 1);
+  if spec.end != len(format) || spec.width < 0 || spec.width > 65536 || spec.prec < -1 || spec.prec > 65536 ||
+     str_find_byte("fgGeEFdi", spec.code, 0) < 0 { return num_format(n, 103, 6, false); }
+  aw_render(spec.code, spec.width, spec.prec, spec.flags, n, "")
+}
+
+fn aw_text(r: AwRun, v: AwVal) -> str with memory {
+  if v.kind != 1 { return v.text; }
+  aw_number_text(v.num, aw_get(r, 12).text)
+}
+
+fn aw_print_text(r: AwRun, v: AwVal) -> str with memory {
+  if v.kind != 1 { return v.text; }
+  aw_number_text(v.num, aw_get(r, 13).text)
+}
+
+fn aw_s(r: AwRun, id: i32) -> str with memory { aw_text(r, aw_get(r, id)) }
+
+fn aw_sprintf(r: AwRun, fmt: str, values: [AwVal], first: i32) -> str with fs, memory, process {
+  let out = text_builder();
+  let mut arg = first;
+  let mut i = 0;
+  while i < len(fmt) {
+    let pct = str_find_byte(fmt, 37, i);
+    if pct < 0 { text_add(out, substring(fmt, i, len(fmt) - i)); break; }
+    if pct > i { text_add(out, substring(fmt, i, pct - i)); }
+    i = pct + 1;
+    if i < len(fmt) && fmt[i] == 37 { text_add(out, "%"); i += 1; continue; }
+    let spec = aw_format_spec(fmt, i);
+    if str_find_byte("diouxXfeEgGFcs", spec.code, 0) < 0 { aw_die(r, "invalid printf conversion"); }
+    let mut width = spec.width;
+    let mut prec = spec.prec;
+    if width == -2 {
+      if arg >= len(values) { aw_die(r, "missing printf width"); }
+      width = i32(aw_as_num(values[arg]));
+      arg += 1;
+    }
+    if prec == -2 {
+      if arg >= len(values) { aw_die(r, "missing printf precision"); }
+      prec = i32(aw_as_num(values[arg]));
+      arg += 1;
+    }
+    if width < -65536 || width > 65536 || prec > 65536 { aw_die(r, "printf field exceeds 65536 bytes"); }
+    if arg >= len(values) { aw_die(r, "missing printf argument"); }
+    let v = values[arg];
+    let s = if spec.code == 115 || (spec.code == 99 && v.kind == 2) { aw_text(r, v) } else { "" };
+    text_add(out, aw_render(spec.code, width, prec, spec.flags, aw_as_num(v), s));
+    arg += 1;
+    i = spec.end;
+  }
+  text_finish(out)
+}

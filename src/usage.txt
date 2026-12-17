@@ -1,0 +1,56 @@
+Heme developer preview
+
+Start a program
+  heme new <directory> [--lib] [--json]
+  heme check <input.heme|-> [--json] [--symbols] [--strict] [--allow EFFECTS]
+    Use - for a single UTF-8 file on stdin. Standard imports work in memory.
+  heme build <input.heme> [-o output] [--backend llvm|native] [--link object-or-archive]...
+  heme run <input.heme> [--backend llvm|native] [--link PATH]... [--no-cache] [-- ARGS...]
+    Host defaults to LLVM on macOS and direct native on x86-64 Linux. Foreign calls use LLVM.
+  heme capabilities --json
+  heme std [MODULE] [--find NAME | --source] [--json]
+    Search embedded signatures and effects, or inspect a module without network access.
+  heme test <project|input.heme|-> [--filter NAME] [--json] [--fuel N]
+  heme eval <project|input.heme|-> [--fn NAME] [--arg VALUE]... [--json] [--fuel N]
+    Run pure test_*() -> bool functions or a pure scalar function in fresh Wasm instances.
+    Evaluation always uses strict checking, a memory cap and no host imports.
+
+Check, build, run and explicit compilation targets accept these options
+  --strict         Check moves and loans. Exclude raw pointers, FFI and memory effects.
+  --allow EFFECTS  Allow only comma-separated effects across the module, or 'pure' for none.
+                   These checks provide no runtime sandbox.
+  --locked         Require a project with a matching heme.lock.
+
+Offline packages
+  heme pkg add DIR DEPENDENCY_DIR [--json]
+  heme pkg remove DIR NAME [--json]
+  heme pkg lock|verify|tree DIR [--json]
+    Pass a project directory to check, run or build. Its heme.json declares effects.
+    Projects always use strict checking and verify pins for local dependencies.
+    Import compiler modules with "std:math" and local dependencies with "pkg:name".
+
+Choose a target
+  heme gpu <project|input.heme|-> --fn NAME [--js] [--json] [-o output]
+    Emit a WebGPU compute shader or an ES module with run(device, count, ...inputs).
+  heme compile <input.heme> [-o output.wasm] [--target wasm32|wasm64]
+  heme component <input.heme> [-o output.component.wasm] [--target wasm32|wasm64]
+  heme wit <input.heme> [-o output.wit]
+  heme native <input.heme> [-o output]  (direct x86-64 Linux ELF)
+  heme llvm <input.heme> [-o output] [--target TARGET] [--link object-or-archive]...
+  heme llvm-ir <input.heme> [-o output.ll] [--target TARGET]
+    LLVM targets: host (default), linux-x86_64, linux-x86_64-libc, macos-arm64, macos-x86_64
+
+Inspect and edit Linux artifacts
+  heme artifact observe <elf-path> [--range <range-id>] [--pretty]
+  heme artifact verify <elf> --source <file.heme|project> [--locked] [--strict] [--allow EFFECTS]
+  heme artifact apply <elf> --base <old> --source <new> --range fn:<name> -o <new-dir> [--locked] [--strict] [--allow EFFECTS]
+  heme artifact rollback <bundle-dir> --expect <receipt-sha256> -o <new-dir>
+
+Track definitions
+  heme ingest <input.heme> [--db .heme/codebase.db]
+  heme worktree create <name> [--parent main] [--db .heme/codebase.db]
+  heme worktree list [--db .heme/codebase.db]
+  heme merge <base> <ours> <theirs> -o <output> [--db .heme/codebase.db]
+  heme merge <base> <ours> <theirs> --dry-run [--json]
+
+Use heme --version to show the compiler version and host.

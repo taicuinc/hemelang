@@ -1,0 +1,4 @@
+fn main() -> i32 with process {
+  let n = sys_parallelism();
+  if n >= 1 && n <= 32 { 42 } else { 1 }
+}

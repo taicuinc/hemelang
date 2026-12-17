@@ -1,0 +1,16 @@
+fn num_integer(value: i64) -> str {
+  let neg = value < 0i64;
+  # Work in the negative half, where the most negative i64 fits.
+  let mut n = if neg { value } else { -value };
+  let mut width = if neg { 2 } else { 1 };
+  let mut probe = n;
+  while probe <= -10i64 { width += 1; probe /= 10i64; }
+  let mut digits = array(width, 45);
+  while true {
+    width -= 1;
+    digits[width] = 48 - i32(n % 10i64);
+    n /= 10i64;
+    if n == 0i64 { break; }
+  }
+  bytepack(digits)
+}

@@ -1,6 +1,9 @@
 # Pure-Heme regular-expression compiler and Thompson NFA matcher.
-# Supported syntax: literals, escapes, '.', character classes/ranges/negation,
-# concatenation, alternation, grouping, '*', '+', '?', '^', and '$'.
+# Byte-oriented, with ASCII character sets and case folding. The compiler
+# stores [opcode, operand, successor] triples followed by class bitmaps and
+# optional Shift-And tables. The last five words hold the two literal
+# lengths or the start and accept masks, instruction count, entry and plan.
+# Parser state: position, next node, error, class words, next PC, nesting.
 
 fn rx_node(nodes: [mut i32], state: [mut i32], op: i32, arg: i32, left: i32, right: i32, classoff: i32) -> i32 {
   let mut nodes = nodes;
@@ -38,159 +41,232 @@ fn rx_class_range(bits: [mut i32], base: i32, lo: i32, hi: i32) -> unit {
   }
 }
 
-fn rx_parse_escape(pattern: str, state: [mut i32], nodes: [mut i32], classbits: [mut i32]) -> i32 {
-  let mut state = state;
-  let mut nodes = nodes;
-  let mut classbits = classbits;
-  let pos = state[0] + 1;
-  if pos >= len(pattern) {
-    state[0] = pos;
-    rx_node(nodes, state, 1, 92, 0, 0, 0)
-  } else {
-    let ch = pattern[pos];
-    state[0] = pos + 1;
-    if ch == 100 || ch == 119 || ch == 115 {
-      let idx = rx_node(nodes, state, 3, 0, 0, 0, state[3]);
-      let base = state[3];
-      state[3] = state[3] + 8;
-      if ch == 100 {
-        rx_class_range(classbits, base, 48, 57);
-      } else {
-        if ch == 119 {
-          rx_class_range(classbits, base, 48, 57);
-          rx_class_range(classbits, base, 65, 90);
-          rx_class_range(classbits, base, 97, 122);
-          rx_class_set(classbits, base, 95);
-        } else {
-          rx_class_set(classbits, base, 9);
-          rx_class_set(classbits, base, 10);
-          rx_class_set(classbits, base, 11);
-          rx_class_set(classbits, base, 12);
-          rx_class_set(classbits, base, 13);
-          rx_class_set(classbits, base, 32);
-        };
-      };
-      idx
-    } else {
-      rx_node(nodes, state, 1, ch, 0, 0, 0)
-    }
+# Shorthands are byte sets, including when used inside a bracket class.
+fn rx_shorthand(ch: i32) -> bool {
+  ch == 100 || ch == 68 || ch == 119 || ch == 87 || ch == 115 || ch == 83
+}
+
+fn rx_is_word(ch: i32) -> bool {
+  (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn rx_add_shorthand(bits: [mut i32], base: i32, kind: i32) -> unit {
+  let mut ch = 0;
+  let lower = kind | 32;
+  while ch < 256 {
+    let present = if lower == 119 { rx_is_word(ch) } else {
+      if lower == 100 { ch >= 48 && ch <= 57 } else { ch == 32 || (ch >= 9 && ch <= 13) }
+    };
+    if present == (lower == kind) { rx_class_set(bits, base, ch); } else {};
+    ch = ch + 1;
   }
 }
 
-fn rx_parse_class(pattern: str, state: [mut i32], nodes: [mut i32], classbits: [mut i32]) -> i32 {
+fn rx_hex(ch: i32) -> i32 {
+  if ch >= 48 && ch <= 57 { return ch - 48; } else {};
+  let lower = ch | 32;
+  if lower >= 97 && lower <= 102 { lower - 87 } else { 0 - 1 }
+}
+
+# Read one literal or escaped byte. A number after a backslash is never
+# silently turned into a literal: this engine does not implement references.
+fn rx_byte(pattern: str, state: [mut i32]) -> i32 {
   let mut state = state;
-  let mut nodes = nodes;
-  let mut classbits = classbits;
-  let mut pos = state[0] + 1;
-  let mut negate = 0;
-  if pos < len(pattern) && (pattern[pos] == 94 || pattern[pos] == 33) {
-    negate = 1000000;
-    pos = pos + 1;
+  let pos = state[0];
+  state[0] = pos + 1;
+  if pattern[pos] != 92 { return pattern[pos]; } else {};
+  if pos + 1 < len(pattern) {
+    let ch = pattern[pos + 1];
+    state[0] = pos + 2;
+    if ch == 110 { return 10; } else {};
+    if ch == 114 { return 13; } else {};
+    if ch == 116 { return 9; } else {};
+    if ch == 97 { return 7; } else {};
+    if ch == 102 { return 12; } else {};
+    if ch == 118 { return 11; } else {};
+    if ch == 120 && pos + 3 < len(pattern) {
+      let high = rx_hex(pattern[pos + 2]);
+      let low = rx_hex(pattern[pos + 3]);
+      if high >= 0 && low >= 0 { state[0] = pos + 4; return high * 16 + low; } else {};
+    } else {};
+    if ch >= 32 && ch <= 126 && (!rx_is_word(ch) || ch == 95) { return ch; } else {};
   } else {};
+  state[2] = 1;
+  0
+}
+
+# POSIX named bracket classes in the C locale, for example [[:digit:]].
+fn rx_named_class(bits: [mut i32], base: i32, name: str) -> bool {
+  let mut ch = 0;
+  while ch < 128 {
+    let lower = ch >= 97 && ch <= 122;
+    let upper = ch >= 65 && ch <= 90;
+    let digit = ch >= 48 && ch <= 57;
+    let alnum = lower || upper || digit;
+    let graph = ch > 32 && ch < 127;
+    let yes = if name == "alnum" { alnum }
+      else if name == "alpha" { lower || upper }
+      else if name == "ascii" { true }
+      else if name == "blank" { ch == 9 || ch == 32 }
+      else if name == "cntrl" { ch < 32 || ch == 127 }
+      else if name == "digit" { digit }
+      else if name == "graph" { graph }
+      else if name == "lower" { lower }
+      else if name == "print" { graph || ch == 32 }
+      else if name == "punct" { graph && !alnum }
+      else if name == "space" { ch == 32 || (ch >= 9 && ch <= 13) }
+      else if name == "upper" { upper }
+      else if name == "word" { rx_is_word(ch) }
+      else if name == "xdigit" { rx_hex(ch) >= 0 }
+      else { return false; };
+    if yes { rx_class_set(bits, base, ch); }
+    ch += 1;
+  }
+  true
+}
+
+fn rx_parse_class(pattern: str, state: [mut i32], nodes: [mut i32], bits: [mut i32]) -> i32 {
+  let mut state = state;
+  state[0] = state[0] + 1;
+  let negate = state[0] < len(pattern) && pattern[state[0]] == 94;
+  if negate { state[0] = state[0] + 1; } else {};
   let base = state[3];
-  state[3] = state[3] + 8;
-  let idx = rx_node(nodes, state, 3, negate, 0, 0, base);
-  let mut closed = false;
+  state[3] = base + 8;
   let mut first = true;
-  while pos < len(pattern) && !closed {
+  while state[0] < len(pattern) && state[2] == 0 {
+    let pos = state[0];
     if pattern[pos] == 93 && !first {
-      closed = true;
-      pos = pos + 1;
-    } else {
-      let mut ch = pattern[pos];
-      if ch == 92 && pos + 1 < len(pattern) {
-        pos = pos + 1;
-        ch = pattern[pos];
-      } else {};
-      if pos + 2 < len(pattern) && pattern[pos + 1] == 45 && pattern[pos + 2] != 93 {
-        let hi = pattern[pos + 2];
-        rx_class_range(classbits, base, ch, hi);
-        pos = pos + 3;
-      } else {
-        rx_class_set(classbits, base, ch);
-        pos = pos + 1;
-      };
+      state[0] = pos + 1;
+      return rx_node(nodes, state, 3, if negate { 1000000 } else { 0 }, 0, 0, base);
+    } else {};
+    if pos + 1 < len(pattern) && pattern[pos] == 91 && pattern[pos + 1] == 58 {
+      let end = str_find(pattern, ":]", pos + 2);
+      if end < 0 || !rx_named_class(bits, base, substring(pattern, pos + 2, end - pos - 2)) {
+        state[2] = 1;
+        return 0;
+      }
+      state[0] = end + 2;
       first = false;
+      continue;
+    }
+    # Do not interpret nested classes or set algebra as literal bytes.
+    if pattern[pos] == 91 || (pos + 1 < len(pattern) && pattern[pos] == pattern[pos + 1]
+        && (pattern[pos] == 38 || pattern[pos] == 45 || pattern[pos] == 126)) {
+      state[2] = 1;
+      return 0;
+    } else {};
+    first = false;
+    if pattern[pos] == 92 && pos + 1 < len(pattern) && rx_shorthand(pattern[pos + 1]) {
+      rx_add_shorthand(bits, base, pattern[pos + 1]);
+      state[0] = pos + 2;
+    } else {
+      let ch = rx_byte(pattern, state);
+      let after = state[0];
+      if after + 1 < len(pattern) && pattern[after] == 45 && pattern[after + 1] != 93 {
+        state[0] = after + 1;
+        let hi = rx_byte(pattern, state);
+        if hi < ch { state[2] = 1; } else { rx_class_range(bits, base, ch, hi); };
+      } else { rx_class_set(bits, base, ch); };
     };
   }
-  if !closed { state[2] = 1; } else {};
-  state[0] = pos;
-  idx
+  state[2] = 1;
+  0
 }
 
-fn rx_parse_atom(pattern: str, state: [mut i32], nodes: [mut i32], classbits: [mut i32]) -> i32 {
+fn rx_parse_atom(pattern: str, state: [mut i32], nodes: [mut i32], bits: [mut i32]) -> i32 {
   let mut state = state;
-  let mut nodes = nodes;
-  let mut classbits = classbits;
   let pos = state[0];
-  if pos >= len(pattern) {
-    rx_node(nodes, state, 0, 0, 0, 0, 0)
-  } else {
-    let ch = pattern[pos];
-    if ch == 40 {
-      state[0] = pos + 1;
-      let inner = rx_parse_alt(pattern, state, nodes, classbits);
-      if state[0] < len(pattern) && pattern[state[0]] == 41 {
-        state[0] = state[0] + 1;
-      } else {
+  let ch = pattern[pos];
+  if ch == 40 {
+    state[0] = pos + 1;
+    if pos + 1 < len(pattern) && pattern[pos + 1] == 63 {
+      if pos + 2 >= len(pattern) || pattern[pos + 2] != 58 {
         state[2] = 1;
-      };
-      inner
-    } else {
-      if ch == 46 {
-        state[0] = pos + 1;
-        rx_node(nodes, state, 2, 0, 0, 0, 0)
-      } else {
-        if ch == 94 {
-          state[0] = pos + 1;
-          rx_node(nodes, state, 9, 0, 0, 0, 0)
-        } else {
-          if ch == 36 {
-            state[0] = pos + 1;
-            rx_node(nodes, state, 10, 0, 0, 0, 0)
-          } else {
-            if ch == 91 {
-              rx_parse_class(pattern, state, nodes, classbits)
-            } else {
-              if ch == 92 {
-                state[0] = pos;
-                rx_parse_escape(pattern, state, nodes, classbits)
-              } else {
-                state[0] = pos + 1;
-                rx_node(nodes, state, 1, ch, 0, 0, 0)
-              }
-            }
-          }
-        }
-      }
-    }
+        return 0;
+      } else {};
+      state[0] = pos + 3;
+    } else {};
+    if state[5] >= 128 { state[2] = 1; return 0; } else {};
+    state[5] = state[5] + 1;
+    let inner = rx_parse_alt(pattern, state, nodes, bits);
+    state[5] = state[5] - 1;
+    if state[0] < len(pattern) && pattern[state[0]] == 41 {
+      state[0] = state[0] + 1;
+    } else { state[2] = 1; };
+    return inner;
+  } else {};
+  if ch == 91 { return rx_parse_class(pattern, state, nodes, bits); } else {};
+  if ch == 42 || ch == 43 || ch == 63 || ch == 123 {
+    state[2] = 1;
+    return 0;
+  } else {};
+  if ch == 46 || ch == 94 || ch == 36 {
+    state[0] = pos + 1;
+    let op = if ch == 46 { 2 } else { if ch == 94 { 9 } else { 10 } };
+    return rx_node(nodes, state, op, 0, 0, 0, 0);
+  } else {};
+  if ch == 92 && pos + 1 < len(pattern) {
+    let esc = pattern[pos + 1];
+    if rx_shorthand(esc) {
+      let base = state[3];
+      rx_add_shorthand(bits, base, esc);
+      state[3] = base + 8;
+      state[0] = pos + 2;
+      return rx_node(nodes, state, 3, 0, 0, 0, base);
+    } else {};
+    if esc == 65 || esc == 122 || esc == 98 || esc == 66 {
+      state[0] = pos + 2;
+      let op = if esc == 65 { 9 } else { if esc == 122 { 10 } else { if esc == 98 { 12 } else { 13 } } };
+      return rx_node(nodes, state, op, 0, 0, 0, 0);
+    } else {};
+  } else {};
+  let byte = rx_byte(pattern, state);
+  rx_node(nodes, state, 1, byte, 0, 0, 0)
+}
+
+fn rx_count(pattern: str, state: [mut i32]) -> i32 {
+  let mut state = state;
+  let begin = state[0];
+  let mut n = 0;
+  while state[0] < len(pattern) {
+    let ch = pattern[state[0]];
+    if ch < 48 || ch > 57 { break; } else {};
+    n = n * 10 + ch - 48;
+    if n > 10000 { state[2] = 1; return 0; } else {};
+    state[0] = state[0] + 1;
   }
+  if begin == state[0] { state[2] = 1; } else {};
+  n
 }
 
 fn rx_parse_repeat(pattern: str, state: [mut i32], nodes: [mut i32], classbits: [mut i32]) -> i32 {
   let mut state = state;
-  let mut nodes = nodes;
-  let mut classbits = classbits;
   let mut atom = rx_parse_atom(pattern, state, nodes, classbits);
-  let mut continuing = true;
-  while continuing && state[0] < len(pattern) {
+  while state[2] == 0 && state[0] < len(pattern) {
     let ch = pattern[state[0]];
-    if ch == 42 {
-      atom = rx_node(nodes, state, 6, 0, atom, 0, 0);
+    if ch == 123 {
       state[0] = state[0] + 1;
-    } else {
-      if ch == 43 {
-        atom = rx_node(nodes, state, 7, 0, atom, 0, 0);
+      let low = rx_count(pattern, state);
+      let mut high = low;
+      if state[0] < len(pattern) && pattern[state[0]] == 44 {
         state[0] = state[0] + 1;
-      } else {
-        if ch == 63 {
-          atom = rx_node(nodes, state, 8, 0, atom, 0, 0);
-          state[0] = state[0] + 1;
+        if state[0] < len(pattern) && pattern[state[0]] == 125 {
+          high = 0 - 1;
         } else {
-          continuing = false;
+          high = rx_count(pattern, state);
+          if high < low { state[2] = 1; } else {};
         };
-      };
+      } else {};
+      if state[0] >= len(pattern) || pattern[state[0]] != 125 { state[2] = 1; return 0; } else {};
+      atom = rx_node(nodes, state, 11, low, atom, high, 0);
+    } else {
+      if ch != 42 && ch != 43 && ch != 63 { break; } else {};
+      let op = if ch == 42 { 6 } else { if ch == 43 { 7 } else { 8 } };
+      atom = rx_node(nodes, state, op, 0, atom, 0, 0);
     };
+    state[0] = state[0] + 1;
+    # A lazy quantifier changes match order, not whether a match exists.
+    if state[0] < len(pattern) && pattern[state[0]] == 63 { state[0] = state[0] + 1; } else {};
   }
   atom
 }
@@ -204,7 +280,7 @@ fn rx_parse_concat(pattern: str, state: [mut i32], nodes: [mut i32], classbits: 
   } else {
     let mut result = rx_parse_repeat(pattern, state, nodes, classbits);
     let mut continuing = true;
-    while continuing && state[0] < len(pattern) {
+    while state[2] == 0 && continuing && state[0] < len(pattern) {
       let ch = pattern[state[0]];
       if ch == 41 || ch == 124 {
         continuing = false;
@@ -222,7 +298,7 @@ fn rx_parse_alt(pattern: str, state: [mut i32], nodes: [mut i32], classbits: [mu
   let mut nodes = nodes;
   let mut classbits = classbits;
   let mut left = rx_parse_concat(pattern, state, nodes, classbits);
-  while state[0] < len(pattern) && pattern[state[0]] == 124 {
+  while state[2] == 0 && state[0] < len(pattern) && pattern[state[0]] == 124 {
     state[0] = state[0] + 1;
     let right = rx_parse_concat(pattern, state, nodes, classbits);
     left = rx_node(nodes, state, 5, 0, left, right, 0);
@@ -230,135 +306,99 @@ fn rx_parse_alt(pattern: str, state: [mut i32], nodes: [mut i32], classbits: [mu
   left
 }
 
-fn rx_inst_alloc(inst: [mut i32], state: [mut i32]) -> i32 {
+# AST nodes are created in postorder. Bound both the instruction count
+# and compilation work before expanding counted groups, including nested
+# repetitions of empty subexpressions. No partially compiled program escapes.
+fn rx_budget(nodes: [mut i32], count: i32, root: i32) -> i32 {
+  let mut cost = array(count, 0);
+  let mut node = 1;
+  while node < count {
+    let base = node * 5;
+    let op = nodes[base];
+    let mut n = 1;
+    if op == 4 || op == 5 {
+      n = n + cost[nodes[base + 2]] + cost[nodes[base + 3]];
+    } else {
+      if op >= 6 && op <= 8 { n = n + cost[nodes[base + 2]]; } else {};
+      if op == 11 {
+        let low = nodes[base + 1];
+        let high = nodes[base + 3];
+        let copies = if high < 0 { low + 1 } else { high };
+        n = n + copies * (cost[nodes[base + 2]] + 1);
+      } else {};
+    };
+    if n > 65536 { return 0; } else {};
+    cost[node] = n;
+    node = node + 1;
+  }
+  cost[root]
+}
+
+fn rx_emit(inst: [mut i32], state: [mut i32], op: i32, arg: i32, out: i32) -> i32 {
   let mut inst = inst;
   let mut state = state;
-  let idx = state[4];
-  state[4] = state[4] + 1;
-  idx
+  let pc = state[4];
+  state[4] = pc + 1;
+  inst[pc * 3] = op;
+  inst[pc * 3 + 1] = arg;
+  inst[pc * 3 + 2] = out;
+  pc
 }
 
 fn rx_compile_node(nodes: [mut i32], node: i32, out: i32, inst: [mut i32], state: [mut i32]) -> i32 {
-  let mut nodes = nodes;
   let mut inst = inst;
-  let mut state = state;
   let base = node * 5;
   let op = nodes[base];
-  if op == 0 {
-    out
-  } else {
-    if op == 1 {
-      let idx = rx_inst_alloc(inst, state);
-      let ib = idx * 3;
-      inst[ib] = 1;
-      inst[ib + 1] = nodes[base + 1];
-      inst[ib + 2] = out;
-      idx
+  let arg = nodes[base + 1];
+  let left = nodes[base + 2];
+  let right = nodes[base + 3];
+  if op == 0 { return out; } else {};
+  if op == 1 || op == 2 { return rx_emit(inst, state, op, arg, out); } else {};
+  if op == 3 { return rx_emit(inst, state, 3, nodes[base + 4] + arg, out); } else {};
+  if op == 4 {
+    let r = rx_compile_node(nodes, right, out, inst, state);
+    return rx_compile_node(nodes, left, r, inst, state);
+  } else {};
+  if op == 5 {
+    let l = rx_compile_node(nodes, left, out, inst, state);
+    let r = rx_compile_node(nodes, right, out, inst, state);
+    return rx_emit(inst, state, 4, l, r);
+  } else {};
+  if op == 6 || op == 7 {
+    let split = rx_emit(inst, state, 4, 0, out);
+    let child = rx_compile_node(nodes, left, split, inst, state);
+    inst[split * 3 + 1] = child;
+    return if op == 6 { split } else { child };
+  } else {};
+  if op == 8 {
+    let child = rx_compile_node(nodes, left, out, inst, state);
+    return rx_emit(inst, state, 4, child, out);
+  } else {};
+  if op == 11 {
+    # Build backwards: optional tail (or a star), then mandatory copies.
+    let mut next = out;
+    if right < 0 {
+      let split = rx_emit(inst, state, 4, 0, out);
+      let child = rx_compile_node(nodes, left, split, inst, state);
+      inst[split * 3 + 1] = child;
+      next = split;
     } else {
-      if op == 2 {
-        let idx = rx_inst_alloc(inst, state);
-        let ib = idx * 3;
-        inst[ib] = 2;
-        inst[ib + 1] = 0;
-        inst[ib + 2] = out;
-        idx
-      } else {
-        if op == 3 {
-          let idx = rx_inst_alloc(inst, state);
-          let ib = idx * 3;
-          inst[ib] = 3;
-          inst[ib + 1] = nodes[base + 4] + nodes[base + 1];
-          inst[ib + 2] = out;
-          idx
-        } else {
-          if op == 4 {
-            let r = rx_compile_node(nodes, nodes[base + 3], out, inst, state);
-            rx_compile_node(nodes, nodes[base + 2], r, inst, state)
-          } else {
-            if op == 5 {
-              let split = rx_inst_alloc(inst, state);
-              let l = rx_compile_node(nodes, nodes[base + 2], out, inst, state);
-              let r = rx_compile_node(nodes, nodes[base + 3], out, inst, state);
-              let sb = split * 3;
-              inst[sb] = 4;
-              inst[sb + 1] = l;
-              inst[sb + 2] = r;
-              split
-            } else {
-              if op == 6 {
-                let split = rx_inst_alloc(inst, state);
-                let child = rx_compile_node(nodes, nodes[base + 2], split, inst, state);
-                let sb = split * 3;
-                inst[sb] = 4;
-                inst[sb + 1] = child;
-                inst[sb + 2] = out;
-                split
-              } else {
-                if op == 7 {
-                  let split = rx_inst_alloc(inst, state);
-                  let child = rx_compile_node(nodes, nodes[base + 2], split, inst, state);
-                  let sb = split * 3;
-                  inst[sb] = 4;
-                  inst[sb + 1] = child;
-                  inst[sb + 2] = out;
-                  child
-                } else {
-                  if op == 8 {
-                    let split = rx_inst_alloc(inst, state);
-                    let child = rx_compile_node(nodes, nodes[base + 2], out, inst, state);
-                    let sb = split * 3;
-                    inst[sb] = 4;
-                    inst[sb + 1] = child;
-                    inst[sb + 2] = out;
-                    split
-                  } else {
-                    if op == 9 || op == 10 {
-                      let idx = rx_inst_alloc(inst, state);
-                      let ib = idx * 3;
-                      inst[ib] = op - 2;
-                      inst[ib + 1] = 0;
-                      inst[ib + 2] = out;
-                      idx
-                    } else {
-                      out
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-fn rx_add_state(inst: [mut i32], classbits: [mut i32], pc: i32, pos: i32, textlen: i32, list: [mut i32], count: [mut i32], mark: [mut i32], epoch: i32) -> unit {
-  let mut inst = inst;
-  let mut classbits = classbits;
-  let mut list = list;
-  let mut count = count;
-  let mut mark = mark;
-  if pc >= 0 && mark[pc] != epoch {
-    mark[pc] = epoch;
-    let ib = pc * 3;
-    let op = inst[ib];
-    if op == 4 {
-      rx_add_state(inst, classbits, inst[ib + 1], pos, textlen, list, count, mark, epoch);
-      rx_add_state(inst, classbits, inst[ib + 2], pos, textlen, list, count, mark, epoch);
-    } else {
-      if op == 7 {
-        if pos == 0 { rx_add_state(inst, classbits, inst[ib + 2], pos, textlen, list, count, mark, epoch); } else {};
-      } else {
-        if op == 8 {
-          if pos == textlen { rx_add_state(inst, classbits, inst[ib + 2], pos, textlen, list, count, mark, epoch); } else {};
-        } else {
-          list[count[0]] = pc;
-          count[0] = count[0] + 1;
-        }
+      let mut i = arg;
+      while i < right {
+        let child = rx_compile_node(nodes, left, next, inst, state);
+        next = rx_emit(inst, state, 4, child, next);
+        i = i + 1;
       }
     };
+    let mut j = 0;
+    while j < arg {
+      next = rx_compile_node(nodes, left, next, inst, state);
+      j = j + 1;
+    }
+    return next;
   } else {};
+  # Assertions: start, end, word boundary, non-boundary.
+  rx_emit(inst, state, if op < 11 { op - 2 } else { op - 3 }, 0, out)
 }
 
 fn rx_ascii_lower(ch: i32) -> i32 {
@@ -395,81 +435,310 @@ fn rx_class_match_ci(classbits: [mut i32], encoded: i32, ch: i32, insensitive: b
   if negate { !present } else { present }
 }
 
-fn rx_run_compiled(inst: [mut i32], classbits: [mut i32], start: i32, text: str, insensitive: bool, instcount: i32) -> bool {
-  let mut inst = inst;
-  let mut classbits = classbits;
-  let cap = instcount;
-  let mut current = array(cap, 0);
-  let mut next = array(cap, 0);
-  let mut ccount = array(1, 0);
-  let mut ncount = array(1, 0);
-  let mut mark = array(cap, 0);
-  let mut pos = 0;
-  let mut epoch = 1;
-  let mut found = false;
-  rx_add_state(inst, classbits, start, pos, len(text), current, ccount, mark, epoch);
-  let mut done = false;
-  while !done && !found {
-    let mut scan = 0;
-    while scan < ccount[0] {
-      let pc = current[scan];
-      if inst[pc * 3] == 6 { found = true; } else {};
-      scan = scan + 1;
-    }
-    if found || pos >= len(text) {
-      done = true;
-    } else {
-      ncount[0] = 0;
-      let nextepoch = epoch + 1;
-      let ch = text[pos];
-      scan = 0;
-      while scan < ccount[0] {
-        let pc = current[scan];
-        let ib = pc * 3;
-        let op = inst[ib];
-        if op == 1 && rx_char_eq(inst[ib + 1], ch, insensitive) {
-          rx_add_state(inst, classbits, inst[ib + 2], pos + 1, len(text), next, ncount, mark, nextepoch);
-        } else {
-          if op == 2 && ch != 10 {
-            rx_add_state(inst, classbits, inst[ib + 2], pos + 1, len(text), next, ncount, mark, nextepoch);
-          } else {
-            if op == 3 && rx_class_match_ci(classbits, inst[ib + 1], ch, insensitive) {
-              rx_add_state(inst, classbits, inst[ib + 2], pos + 1, len(text), next, ncount, mark, nextepoch);
-            } else {};
-          };
-        };
-        scan = scan + 1;
-      }
-      current = next;
-      ccount[0] = ncount[0];
-      pos = pos + 1;
-      epoch = nextepoch;
-      rx_add_state(inst, classbits, start, pos, len(text), current, ccount, mark, epoch);
-    };
+# Literal instructions are emitted backwards. Verify the whole chain
+# once. Its last edge may jump to accept over another alternative.
+# Zero means no specialization, a negative length means an end anchor.
+fn rx_literal_length(program: [mut i32], start: i32) -> i32 {
+  let mut pc = start;
+  if program[pc * 3] == 7 { pc = program[pc * 3 + 2]; } else {};
+  let mut n = 0;
+  while program[pc * 3] == 1 {
+    let next = program[pc * 3 + 2];
+    n = n + 1;
+    if next == 0 { return n; } else {};
+    if program[next * 3] == 8 && program[next * 3 + 2] == 0 { return 0 - n; } else {};
+    if next != pc - 1 { return 0; } else {};
+    pc = next;
   }
-  found
+  0
+}
+
+fn rx_literal_plan(program: [mut i32], start: i32) -> i32 {
+  let mut program = program;
+  let base = len(program) - 5;
+  if program[start * 3] == 4 {
+    program[base] = rx_literal_length(program, program[start * 3 + 1]);
+    program[base + 1] = rx_literal_length(program, program[start * 3 + 2]);
+    if program[base] != 0 && program[base + 1] != 0 { return 2; } else {};
+  } else {
+    program[base] = rx_literal_length(program, start);
+    if program[base] != 0 { return 1; } else {};
+  };
+  0
+}
+
+fn rx_literal_search(program: [mut i32], start: i32, length: i32, text: str, begin: i32, end: i32, insensitive: bool) -> bool {
+  let prefix = program[start * 3] == 7;
+  let first = if prefix { program[start * 3 + 2] } else { start };
+  let suffix = length < 0;
+  let bytes = if suffix { 0 - length } else { length };
+  let tail = first - bytes;
+  let last = end - bytes;
+  if last < begin || (prefix && suffix && last != begin) { return false; } else {};
+  let mut pos = if suffix { last } else { begin };
+  let limit = if prefix { begin } else { last };
+  let initial = program[first * 3 + 1];
+  while pos <= limit {
+    if rx_char_eq(initial, text[pos], insensitive) {
+      let mut pc = first - 1;
+      while pc > tail && rx_char_eq(program[pc * 3 + 1], text[pos + (first - pc)], insensitive) {
+        pc = pc - 1;
+      }
+      if pc == tail { return true; } else {};
+    } else {};
+    pos = pos + 1;
+  }
+  false
+}
+
+# Shift-And packs short alternatives into one 32-bit word. Each arm
+# must consume at least one byte and reach accept without another split.
+# Strictly decreasing PCs and the shared budget exclude cycles and bound
+# expansion when several arms share a suffix.
+fn rx_arm_width(code: [mut i32], entry: i32, limit: i32) -> i32 {
+  if entry == 0 || limit <= 0 { return 0; }
+  if code[entry * 3] == 4 {
+    let left = code[entry * 3 + 1];
+    let right = code[entry * 3 + 2];
+    if left >= entry || right >= entry { return 0; }
+    let a = rx_arm_width(code, left, limit - 1);
+    if a == 0 { return 0; }
+    let b = rx_arm_width(code, right, limit - a);
+    return if b == 0 { 0 } else { a + b };
+  }
+  let mut pc = entry;
+  let mut n = 0;
+  while pc != 0 {
+    let op = code[pc * 3];
+    let next = code[pc * 3 + 2];
+    if n == limit || op < 1 || op > 3 || next >= pc { return 0; }
+    n += 1;
+    pc = next;
+  }
+  n
+}
+
+fn rx_arm_masks(code: [mut i32], entry: i32, offset: i32) -> i32 {
+  let mut code = code;
+  if code[entry * 3] == 4 {
+    let next = rx_arm_masks(code, code[entry * 3 + 1], offset);
+    return rx_arm_masks(code, code[entry * 3 + 2], next);
+  }
+  let header = len(code) - 5;
+  let base = header - 512;
+  let mut pc = entry;
+  let mut index = offset;
+  code[header] = code[header] | (1 << index);
+  while pc != 0 {
+    let op = code[pc * 3];
+    let arg = code[pc * 3 + 1];
+    let bit = 1 << index;
+    if op == 1 {
+      code[base + arg] = code[base + arg] | bit;
+      let lower = base + 256 + rx_ascii_lower(arg);
+      let upper = base + 256 + rx_ascii_upper(arg);
+      code[lower] = code[lower] | bit;
+      code[upper] = code[upper] | bit;
+    } else {
+      for ch in 0..256 {
+        let exact = if op == 2 { ch != 10 } else { rx_class_match_ci(code, arg, ch, false) };
+        let folded = if op == 2 { exact } else { rx_class_match_ci(code, arg, ch, true) };
+        if exact { code[base + ch] = code[base + ch] | bit; }
+        if folded { code[base + 256 + ch] = code[base + 256 + ch] | bit; }
+      }
+    }
+    index += 1;
+    pc = code[pc * 3 + 2];
+    if pc == 0 { code[header + 1] = code[header + 1] | bit; }
+  }
+  index
+}
+
+# Only build the extra byte tables for a predicate that will be reused.
+# The NFA stays intact for spans, prefixes and unsupported expressions.
+fn regex_compile_search(pattern: str) -> [mut i32] {
+  let code = regex_compile(pattern);
+  if len(code) < 5 { return code; }
+  let header = len(code) - 5;
+  let start = code[header + 3];
+  if code[header + 2] > 64 || code[start * 3] != 4 || rx_arm_width(code, start, 32) == 0 {
+    return code;
+  }
+  let mut plan = array(len(code) + 512, 0);
+  for i in 0..header { plan[i] = code[i]; }
+  plan[len(plan) - 3] = code[header + 2];
+  plan[len(plan) - 2] = start;
+  plan[len(plan) - 1] = 3;
+  let _ = rx_arm_masks(plan, start, 0);
+  plan
+}
+
+# Collect a pair of required bytes for every arm in a validated
+# Shift-And plan. A missing byte, a wildcard at one of the two
+# positions or too many arms disables this filter for the whole plan.
+fn rx_arm_pairs_at(code: [mut i32], pc: i32, left: i32, right: i32, pairs: [mut i32], n: i32) -> i32 {
+  if n == len(pairs) { return 0; }
+  if code[pc * 3] == 4 {
+    let next = rx_arm_pairs_at(code, code[pc * 3 + 1], left, right, pairs, n);
+    if next == 0 { return 0; }
+    return rx_arm_pairs_at(code, code[pc * 3 + 2], left, right, pairs, next);
+  }
+  let first = if left == 0 { pc } else { code[pc * 3 + 2] };
+  if first == 0 || code[first * 3] != 1 { return 0; }
+  let next = code[first * 3 + 2];
+  if next == 0 { return 0; }
+  let last = if right - left == 1 { next } else { code[next * 3 + 2] };
+  if last == 0 || code[last * 3] != 1 { return 0; }
+  let mut out = pairs;
+  out[n] = code[first * 3 + 1] + code[last * 3 + 1] * 256;
+  n + 1
+}
+
+# The caller supplies one of the pairs (0,2), (1,2) or (0,1). Only plans
+# checked by rx_arm_width can enter the recursive traversal.
+fn rx_arm_pairs(code: [mut i32], left: i32, right: i32, pairs: [mut i32]) -> i32 {
+  if len(code) < 5 || code[len(code) - 1] != 3 { return 0; }
+  rx_arm_pairs_at(code, code[len(code) - 2], left, right, pairs, 0)
+}
+
+fn rx_arm_search(code: [mut i32], text: str, begin: i32, end: i32, fold: bool) -> bool {
+  let header = len(code) - 5;
+  let starts = code[header];
+  let accepts = code[header + 1];
+  let base = if fold { header - 256 } else { header - 512 };
+  let mut state = 0;
+  let mut pos = begin;
+  # Each first position can start afresh on this byte. This also makes a
+  # carry from the previous arm's last position harmless. Check four steps
+  # together since this predicate needs only the existence of a match.
+  while pos <= end - 4 {
+    let a = ((state << 1) | starts) & code[base + text[pos]];
+    let b = ((a << 1) | starts) & code[base + text[pos + 1]];
+    let c = ((b << 1) | starts) & code[base + text[pos + 2]];
+    state = ((c << 1) | starts) & code[base + text[pos + 3]];
+    if ((a | b | c | state) & accepts) != 0 { return true; }
+    pos += 4;
+  }
+  while pos < end {
+    state = ((state << 1) | starts) & code[base + text[pos]];
+    if (state & accepts) != 0 { return true; }
+    pos += 1;
+  }
+  false
+}
+
+
+# Keep separate queues and visited marks for the two byte positions.
+# Marks are stamped per position and reused across searches. A scratch
+# buffer belongs to one caller and can be reused for every path or line.
+fn regex_scratch(compiled: [mut i32]) -> [mut i32] {
+  if len(compiled) < 3 || compiled[len(compiled) - 1] != 0 { array(1, 0) } else {
+    array(1 + 4 * compiled[len(compiled) - 3], 0)
+  }
+}
+
+fn rx_enqueue(work: [mut i32], base: i32, size: i32, count: i32, epoch: i32, pc: i32) -> i32 {
+  let mut work = work;
+  if work[base + pc] == epoch { return count; } else {};
+  work[base + pc] = epoch;
+  work[base + size + count] = pc;
+  count + 1
+}
+
+# Search [begin,end) as an independent string. Anchors and boundaries are
+# relative to these bounds, including for empty lines and embedded NUL bytes.
+fn regex_match_range(program: [mut i32], text: str, begin: i32, end: i32, insensitive: bool, work: [mut i32]) -> bool {
+  let mut work = work;
+  if len(program) < 3 || begin < 0 || end < begin || end > len(text) { return false; } else {};
+  let size = program[len(program) - 3];
+  let start = program[len(program) - 2];
+  let plan = program[len(program) - 1];
+  if plan == 3 { return rx_arm_search(program, text, begin, end, insensitive); }
+  if plan == 1 { return rx_literal_search(program, start, program[len(program) - 5], text, begin, end, insensitive); } else {};
+  if plan == 2 {
+    return rx_literal_search(program, program[start * 3 + 1], program[len(program) - 5], text, begin, end, insensitive)
+        || rx_literal_search(program, program[start * 3 + 2], program[len(program) - 4], text, begin, end, insensitive);
+  } else {};
+  if len(work) < 1 + 4 * size { return false; } else {};
+  if work[0] > 2147483647 - (end - begin) - 2 {
+    let mut i = 0;
+    while i < len(work) { work[i] = 0; i = i + 1; }
+  } else {};
+  let mut epoch = work[0] + 1;
+  work[0] = epoch + (end - begin);
+  let mut current = 1;
+  let mut next = current + size * 2;
+  let mut count = 0;
+  let mut pos = begin;
+  let initial = program[start * 3];
+  while pos <= end {
+    if count == 0 && initial == 7 && pos > begin { return false; } else {};
+    if count == 0 && initial == 1 && !insensitive && end == len(text) {
+      let hit = str_find_byte(text, program[start * 3 + 1], pos);
+      if hit < 0 { return false; } else {};
+      pos = hit;
+    } else {};
+    count = rx_enqueue(work, current, size, count, epoch, start);
+    let mut ncount = 0;
+    let ch = if pos < end { text[pos] } else { 0 - 1 };
+    let mut i = 0;
+    while i < count {
+      let pc = work[current + size + i];
+      if pc == 0 { return true; } else {};
+      let op = program[pc * 3];
+      let arg = program[pc * 3 + 1];
+      let out = program[pc * 3 + 2];
+      if op == 4 {
+        count = rx_enqueue(work, current, size, count, epoch, arg);
+        count = rx_enqueue(work, current, size, count, epoch, out);
+      } else {
+        if op >= 7 {
+          let mut pass = (op == 7 && pos == begin) || (op == 8 && pos == end);
+          if op >= 9 {
+            let left = pos > begin && rx_is_word(text[pos - 1]);
+            pass = (left != rx_is_word(ch)) == (op == 9);
+          } else {};
+          if pass { count = rx_enqueue(work, current, size, count, epoch, out); } else {};
+        } else {
+          if pos < end && ((op == 1 && rx_char_eq(arg, ch, insensitive)) || (op == 2 && ch != 10)
+                          || (op == 3 && rx_class_match_ci(program, arg, ch, insensitive))) {
+            ncount = rx_enqueue(work, next, size, ncount, epoch + 1, out);
+          } else {};
+        };
+      };
+      i = i + 1;
+    }
+    if pos == end { return false; } else {};
+    let tmp = current;
+    current = next;
+    next = tmp;
+    count = ncount;
+    epoch = epoch + 1;
+    pos = pos + 1;
+  }
+  false
 }
 
 fn regex_compile(pattern: str) -> [mut i32] {
+  if len(pattern) > 4096 { return array(1, 0 - 1); } else {};
   let nodecap = len(pattern) * 4 + 16;
-  let instcap = nodecap + 4;
   let mut nodes = array(nodecap * 5, 0);
-  let mut classbits = array(nodecap * 8, 0);
+  let mut classbits = array(len(pattern) * 4 + 8, 0);
   let mut state = array(8, 0);
   state[1] = 1;
   state[4] = 1;
-  let mut inst = array(instcap * 3, 0);
-  inst[0] = 6;
-  inst[1] = 0;
-  inst[2] = 0;
   let root = rx_parse_alt(pattern, state, nodes, classbits);
   if state[0] != len(pattern) { state[2] = 1; } else {};
   if state[2] != 0 {
     array(1, 0 - 1)
   } else {
+    let cost = rx_budget(nodes, state[1], root);
+    if cost == 0 { return array(1, 0 - 1); } else {};
+    let mut inst = array((cost + 1) * 3, 0);
+    inst[0] = 6;
     let start = rx_compile_node(nodes, root, 0, inst, state);
     let instlen = state[4] * 3;
-    let mut result = array(instlen + state[3] + 3, 0);
+    let mut result = array(instlen + state[3] + 5, 0);
     let mut copy = 0;
     while copy < instlen {
       result[copy] = inst[copy];
@@ -487,20 +756,15 @@ fn regex_compile(pattern: str) -> [mut i32] {
       result[copy + instlen] = classbits[copy];
       copy = copy + 1;
     }
-    result[instlen + state[3]] = state[4];
-    result[instlen + state[3] + 1] = start;
-    result[instlen + state[3] + 2] = state[3];
+    result[len(result) - 3] = state[4];
+    result[len(result) - 2] = start;
+    result[len(result) - 1] = rx_literal_plan(result, start);
     result
   }
 }
 
 fn regex_match_compiled_mode(compiled: [mut i32], text: str, insensitive: bool) -> bool {
-  if len(compiled) == 1 {
-    false
-  } else {
-    let meta = len(compiled) - 3;
-    rx_run_compiled(compiled, compiled, compiled[meta + 1], text, insensitive, compiled[meta])
-  }
+  regex_match_range(compiled, text, 0, len(text), insensitive, regex_scratch(compiled))
 }
 
 fn regex_match_compiled(compiled: [mut i32], text: str) -> bool {
@@ -513,4 +777,156 @@ fn regex_match_compiled_icase(compiled: [mut i32], text: str) -> bool {
 
 fn regex_match(pattern: str, text: str) -> bool {
   regex_match_compiled(regex_compile(pattern), text)
+}
+
+fn regex_is_literal(pattern: str) -> bool {
+  let mut plain = true;
+  let mut index = 0;
+  while plain && index < len(pattern) {
+    let ch = pattern[index];
+    if ch == 46 || ch == 94 || ch == 36 || ch == 42 || ch == 43 || ch == 63 || ch == 40 || ch == 41 || ch == 91 || ch == 93 || ch == 123 || ch == 124 || ch == 92 {
+      plain = false;
+    } else {};
+    index = index + 1;
+  }
+  plain
+}
+
+# Extract only a mandatory run of literal bytes at the start of the NFA.
+# A branch, class, or repetition ends the proof. A LF never occurs inside
+# one line, so do not use such a prefix to skip candidate lines.
+fn regex_line_prefix(program: [mut i32]) -> str {
+  if len(program) < 5 { return ""; }
+  let mut pc = program[len(program) - 2];
+  if program[pc * 3] == 7 { pc = program[pc * 3 + 2]; }
+  let first = pc;
+  let mut n = 0;
+  while program[pc * 3] == 1 {
+    if program[pc * 3 + 1] == 10 { return ""; }
+    pc = program[pc * 3 + 2];
+    n += 1;
+  }
+  if n == 0 { return ""; }
+  let mut bytes = array(n, 0);
+  pc = first;
+  let mut j = 0;
+  while j < n {
+    bytes[j] = program[pc * 3 + 1];
+    pc = program[pc * 3 + 2];
+    j += 1;
+  }
+  bytepack(bytes)
+}
+
+fn regex_find_icase(text: str, needle: str, begin: i32) -> i32 {
+  rx_find_icase_range(text, needle, begin, len(text))
+}
+
+fn rx_find_icase_range(text: str, needle: str, begin: i32, end: i32) -> i32 {
+  if len(needle) == 0 { return begin; }
+  let first = rx_ascii_lower(needle[0]);
+  let mut i = begin;
+  let limit = end - len(needle);
+  while i <= limit {
+    if rx_ascii_lower(text[i]) == first {
+      let mut j = 1;
+      while j < len(needle) && rx_ascii_lower(text[i + j]) == rx_ascii_lower(needle[j]) { j += 1; }
+      if j == len(needle) { return i; }
+    }
+    i += 1;
+  }
+  0 - 1
+}
+
+# Return both ends of a leftmost-longest match. The fast boolean matcher
+# can stop at the first acceptance. Splitting and substitution instead
+# need to remember the earliest start and keep all of its alternatives.
+# Two ordered frontiers of (pc, origin), visited stamps and an explicit
+# epsilon stack cost O(program size) irrespective of the input length.
+fn regex_span_work(program: [mut i32]) -> [mut i32] {
+  if len(program) < 3 { array(2, 0) }
+  else { array(6 + 7 * program[len(program) - 3], 0) }
+}
+
+# High word = start, low word = exclusive end. -1 means no match.
+# A streaming caller can inspect work[1] to see whether more input
+# might change the result. Anchors continue to refer to the whole text.
+fn regex_span(program: [mut i32], text: str, from: i32, nonempty: bool,
+              dotall: bool, insensitive: bool, work: [mut i32]) -> i64 {
+  if len(program) < 3 || from < 0 || from > len(text) { return -1i64; }
+  let size = program[len(program) - 3];
+  let start = program[len(program) - 2];
+  let mut w = work;
+  if len(w) < 6 + size * 7 { return -1i64; }
+  w[1] = 0;
+  let mut current = 2 + size;
+  let mut next = current + 2 * size;
+  let stack = next + 2 * size;
+  let mut count = 0;
+  let mut pos = from;
+  let mut best = -1;
+  let mut until = -1;
+  while pos <= len(text) {
+    if w[0] == 2147483647 {
+      let mut z = 0;
+      while z < size { w[z + 2] = 0; z += 1; }
+      w[0] = 0;
+    }
+    let epoch = w[0] + 1;
+    w[0] = epoch;
+    let ch = if pos < len(text) { text[pos] } else { -1 };
+    let mut ncount = 0;
+    let mut i = 0;
+    # Seed a new path after all older live paths, so the first visit
+    # to a program counter always has the earliest possible origin.
+    while i <= count {
+      let origin = if i == count { pos } else { w[current + 2 * i + 1] };
+      if best >= 0 && origin > best { break; }
+      w[stack] = if i == count { start } else { w[current + 2 * i] };
+      let mut top = 1;
+      while top > 0 {
+        top -= 1;
+        let pc = w[stack + top];
+        if w[2 + pc] == epoch { continue; }
+        w[2 + pc] = epoch;
+        if pc == 0 {
+          if !nonempty || pos > origin { best = origin; until = pos; }
+          continue;
+        }
+        let op = program[pc * 3];
+        let arg = program[pc * 3 + 1];
+        let out = program[pc * 3 + 2];
+        if op == 4 {
+          w[stack + top] = arg;
+          w[stack + top + 1] = out;
+          top += 2;
+        } else if op >= 7 {
+          let mut pass = (op == 7 && pos == 0) || (op == 8 && ch < 0);
+          if op >= 9 {
+            let left = pos > 0 && rx_is_word(text[pos - 1]);
+            pass = (left != rx_is_word(ch)) == (op == 9);
+          }
+          if ch < 0 && op != 7 { w[1] = 1; }
+          if pass { w[stack + top] = out; top += 1; }
+        } else if ch < 0 {
+          w[1] = 1;
+        } else if (op == 1 && rx_char_eq(arg, ch, insensitive)) ||
+                  (op == 2 && (dotall || ch != 10)) ||
+                  (op == 3 && rx_class_match_ci(program, arg, ch, insensitive)) {
+          w[next + 2 * ncount] = out;
+          w[next + 2 * ncount + 1] = origin;
+          ncount += 1;
+        }
+      }
+      i += 1;
+    }
+    if pos == len(text) || (best >= 0 && ncount == 0) { break; }
+    if ncount == 0 && program[start * 3] == 7 { break; }
+    let tmp = current;
+    current = next;
+    next = tmp;
+    count = ncount;
+    pos += 1;
+  }
+  if best < 0 { -1i64 } else { (i64(best) << 32i64) | i64(until) }
 }

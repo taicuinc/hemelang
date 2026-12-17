@@ -1,0 +1,24 @@
+type Outer = { tag: i32, nested: { z: i32, a: i32 } };
+
+fn bump(xs: [mut i32]) -> i32 {
+  let mut a = xs;
+  a[0] = a[0] + 1;
+  a[0]
+}
+
+fn make(xs: [mut i32]) -> Outer {
+  { tag: bump(xs), nested: { z: bump(xs), a: bump(xs) } }
+}
+
+fn main() -> i32 {
+  let ticks = array(1, 0);
+  let v = make(ticks);
+  if v.tag != 1 || v.nested.z != 2 || v.nested.a != 3 { return 1; }
+  let mut dest = array(16, 0);
+  let idx = [{ key: 7 }, { key: 8 }];
+  let src = [30];
+  dest[idx[0].key] = src[0];
+  dest[idx[1].key] = 7;
+  dest[bump(ticks)] = bump(ticks);
+  dest[7] + dest[8] + dest[4]
+}

@@ -1,19 +1,20 @@
 import "pipeline";
 import "llvm_backend";
 
-fn compile_file(path: str) -> LlvmResult with fs {
+fn compile_file(path: str, target: str) -> LlvmResult with fs {
   match compile_frontend_file(path) {
     FrontendResult::FrontendError(message) => { LlvmResult::LlvmError(message) }
-    FrontendResult::FrontendOk(module) => { compile_scalar_llvm(module) }
+    FrontendResult::FrontendOk(module) => { compile_scalar_llvm_target(module, target) }
   }
 }
 
 fn main() -> i32 with args, fs, console {
-  if arg_count() < 3 {
-    print("usage: heme-llvm-stage1 <input.heme> <output.ll>\n");
+  if arg_count() != 3 && (arg_count() != 5 || arg(3) != "--target") {
+    print("usage: heme-llvm-stage1 <input.heme> <output.ll> [--target linux-x86_64|macos-arm64|macos-x86_64]\n");
     1
   } else {
-    match compile_file(arg(1)) {
+    let target = if arg_count() == 5 { arg(4) } else { "linux-x86_64" };
+    match compile_file(arg(1), target) {
       LlvmResult::LlvmError(message) => {
         print(concat(concat("error: ", message), "\n"));
         1

@@ -1,0 +1,236 @@
+import "crc32";
+import "adler32";
+
+# RGBA8 PNG writer for native programs. Pixels are 0xAABBGGRR words.
+# Scale by integer replication while streaming a single zlib stream in
+# stored DEFLATE blocks. Memory usage is independent of the output size.
+
+# Open a PNG once, then feed consecutive groups of complete unscaled
+# scanlines to png_rows. Always call png_finish, even after a write error.
+# Aliases share the same cursor, checksum and closed flag.
+pub type PngWriter = { fd: i32, buf: ptr, table: [i32], w: i32, zoom: i32, state: [mut i32] };
+enum PngOpen { Ready(PngWriter), Failed(i32) }
+
+fn png_crc(table: [i32], crc: i32, buf: ptr, start: i32, end: i32) -> i32 with memory {
+  let mut c = crc;
+  let mut i = start;
+  while end - i >= 8 {
+    c = crc32_word(table, c, sys_ptr_read_i64(buf, i64(i)));
+    i += 8;
+  }
+  while i < end {
+    c = crc32_byte(table, c, sys_ptr_read_byte(buf, i64(i)));
+    i += 1;
+  }
+  c
+}
+
+fn png_be(buf: ptr, offset: i64, value: i32) -> unit with memory {
+  sys_ptr_write_byte(buf, offset, value >>> 24);
+  sys_ptr_write_byte(buf, offset + 1i64, value >>> 16);
+  sys_ptr_write_byte(buf, offset + 2i64, value >>> 8);
+  sys_ptr_write_byte(buf, offset + 3i64, value);
+}
+
+fn png_write(fd: i32, buf: ptr, size: i32) -> i32 with fs, memory {
+  let mut pos = 0i64;
+  while pos < i64(size) {
+    let n = sys_write_ptr(fd, buf, pos, i64(size) - pos);
+    if sys_is_err(n) {
+      if sys_errno(n) == 4 { continue; }
+      return sys_errno(n);
+    }
+    if n == 0i64 { return 5; }
+    pos += n;
+  }
+  0
+}
+
+fn png_header(fd: i32, buf: ptr, table: [i32], w: i32, h: i32, raw: i32) -> i32 with fs, memory {
+  let blocks = 1 + (raw - 1) / 65535;
+  # Signature, IHDR, then the length and type of the single IDAT chunk.
+  sys_ptr_write_i64(buf, 0i64, 0x0a1a0a0d474e5089i64);
+  png_be(buf, 8i64, 13);
+  sys_ptr_write_str(buf, 12i64, "IHDR");
+  png_be(buf, 16i64, w);
+  png_be(buf, 20i64, h);
+  sys_ptr_write_i64(buf, 24i64, 0x0608i64);
+  png_be(buf, 29i64, png_crc(table, -1, buf, 12, 29) ^ -1);
+  png_be(buf, 33i64, raw + 5 * blocks + 6);
+  sys_ptr_write_str(buf, 37i64, "IDAT");
+  sys_ptr_write_byte(buf, 41i64, 0x78);
+  sys_ptr_write_byte(buf, 42i64, 1);
+  png_write(fd, buf, 43)
+}
+
+# Carry the CRC over all IDAT bytes and Adler-32 over the scanline bytes.
+# One block adds at most 65535 * (65520 + 65535 * 255) to the wide sum.
+fn png_block(fd: i32, buf: ptr, table: [i32], state: [mut i32], n: i32, last: bool) -> i32 with fs, memory {
+  sys_ptr_write_byte(buf, 0i64, if last { 1 } else { 0 });
+  sys_ptr_write_byte(buf, 1i64, n);
+  sys_ptr_write_byte(buf, 2i64, n >>> 8);
+  sys_ptr_write_byte(buf, 3i64, n ^ 255);
+  sys_ptr_write_byte(buf, 4i64, (n >>> 8) ^ 255);
+  let mut s = state;
+  let mut a = i64(s[1]);
+  let mut b = i64(s[2]);
+  let mut j = 5;
+  while j + 8 <= n + 5 {
+    let sums = adler32_word(sys_ptr_read_i64(buf, i64(j)));
+    b += 8i64 * a + i64(sums >>> 16);
+    a += i64(sums & 65535);
+    j += 8;
+  }
+  for i in j..n + 5 {
+    a += i64(sys_ptr_read_byte(buf, i64(i)));
+    b += a;
+  }
+  s[1] = i32(a % 65521i64);
+  s[2] = i32(b % 65521i64);
+  if last {
+    png_be(buf, i64(n + 5), (s[2] << 16) | s[1]);
+    png_be(buf, i64(n + 9), png_crc(table, s[0], buf, 0, n + 9) ^ -1);
+    png_be(buf, i64(n + 13), 0);
+    sys_ptr_write_str(buf, i64(n + 17), "IEND");
+    png_be(buf, i64(n + 21), 0xae426082);
+    return png_write(fd, buf, n + 25);
+  }
+  s[0] = png_crc(table, s[0], buf, 0, n + 5);
+  png_write(fd, buf, n + 5)
+}
+
+# Check the maximum PNG chunk length before opening or truncating a file.
+fn png_fits(w: i32, h: i32, zoom: i32) -> bool {
+  if w <= 0 || h <= 0 || zoom <= 0 { return false; }
+  let width = i64(w) * i64(zoom);
+  let height = i64(h) * i64(zoom);
+  if width > 536870911i64 || height > 2147483647i64 { return false; }
+  let raw = (width * 4i64 + 1i64) * height;
+  raw + 5i64 * (1i64 + (raw - 1i64) / 65535i64) + 6i64 <= 2147483647i64
+}
+
+fn png_open(path: str, w: i32, h: i32, zoom: i32) -> PngOpen with fs, memory {
+  if !png_fits(w, h, zoom) { return PngOpen::Failed(22); }
+  let buf = sys_mmap_private(65560i64);
+  if sys_ptr_is_null(buf) { return PngOpen::Failed(12); }
+  let fd = sys_openat(-100, path, 577, 438);
+  if sys_is_err(fd) {
+    let _ = sys_munmap(buf, 65560i64);
+    return PngOpen::Failed(sys_errno(fd));
+  }
+  let table = crc32_table();
+  let raw = (w * zoom * 4 + 1) * h * zoom;
+  let err = png_header(i32(fd), buf, table, w * zoom, h * zoom, raw);
+  if err != 0 {
+    let closed = sys_close(i32(fd));
+    let _ = sys_munmap(buf, 65560i64);
+    return PngOpen::Failed(err);
+  }
+  # CRC, Adler A and B, bytes in current block, rows left, errno (-1 after close).
+  let mut state = array(6, 0);
+  state[0] = png_crc(table, -1, buf, 37, 43);
+  state[1] = 1;
+  state[4] = h;
+  PngOpen::Ready({ fd: i32(fd), buf: buf, table: table, w: w, zoom: zoom, state: state })
+}
+
+fn png_rows(writer: PngWriter, px: [i32]) -> i32 with fs, memory {
+  let mut sums = writer.state;
+  if sums[5] < 0 { return 9; }
+  if sums[5] > 0 { return sums[5]; }
+  let w = writer.w;
+  let h = len(px) / w;
+  if h > sums[4] || h * w != len(px) { sums[5] = 22; return 22; }
+  let fd = writer.fd;
+  let buf = writer.buf;
+  let table = writer.table;
+  let zoom = writer.zoom;
+  let mut used = sums[3];
+  for y in 0..h {
+    for row in 0..zoom {
+      if used == 65535 {
+        let rc = png_block(fd, buf, table, sums, used, false);
+        if rc != 0 { sums[5] = rc; return rc; }
+        used = 0;
+      }
+      sys_ptr_write_byte(buf, i64(5 + used), 0);
+      used += 1;
+      if zoom == 1 && w * 4 <= 65535 - used {
+        # Copy two adjacent RGBA pixels per write when the whole row fits.
+        let base = y * w;
+        let start = 5 + used;
+        for j in 0..w / 2 {
+          let at = base + 2 * j;
+          let pair = (i64(px[at]) & 0xffffffffi64) | (i64(px[at + 1]) << 32i64);
+          sys_ptr_write_i64(buf, i64(start + 8 * j), pair);
+        }
+        if (w & 1) != 0 {
+          sys_ptr_write_i64(buf, i64(start + 4 * (w - 1)), i64(px[base + w - 1]));
+        }
+        used += 4 * w;
+        continue;
+      }
+      if (zoom == 2 || zoom == 3) && w * zoom * 4 <= 65535 - used {
+        # Expand each pixel into one pair and an optional third copy.
+        let start = 5 + used;
+        for j in 0..w {
+          let pixel = i64(px[y * w + j]) & 0xffffffffi64;
+          let offset = i64(start + 4 * zoom * j);
+          sys_ptr_write_i64(buf, offset, pixel | (pixel << 32i64));
+          if zoom == 3 { sys_ptr_write_i64(buf, offset + 8i64, pixel); }
+        }
+        used += w * zoom * 4;
+        continue;
+      }
+      for x in 0..w {
+        let pixel = px[y * w + x];
+        for copy in 0..zoom {
+          if used <= 65531 {
+            # The next write replaces the extra four bytes in the padding.
+            sys_ptr_write_i64(buf, i64(5 + used), i64(pixel));
+            used += 4;
+          } else {
+            # A block boundary can split any channel, including alpha.
+            for k in 0..4 {
+              if used == 65535 {
+                let rc = png_block(fd, buf, table, sums, used, false);
+                if rc != 0 { sums[5] = rc; return rc; }
+                used = 0;
+              }
+              sys_ptr_write_byte(buf, i64(5 + used), pixel >>> (k * 8));
+              used += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  sums[3] = used;
+  sums[4] = sums[4] - h;
+  0
+}
+
+fn png_finish(writer: PngWriter) -> i32 with fs, memory {
+  let mut state = writer.state;
+  if state[5] < 0 { return 9; }
+  let rc = if state[5] != 0 { state[5] } else if state[4] != 0 { 22 } else {
+    png_block(writer.fd, writer.buf, writer.table, state, state[3], true)
+  };
+  state[5] = -1;
+  let close = sys_close(writer.fd);
+  let _ = sys_munmap(writer.buf, 65560i64);
+  if rc == 0 && sys_is_err(close) { sys_errno(close) } else { rc }
+}
+
+# Return 0 on success or a positive errno on invalid input or I/O failure.
+fn png_save(path: str, w: i32, h: i32, px: [i32], zoom: i32) -> i32 with fs, memory {
+  if !png_fits(w, h, zoom) || len(px) != w * h { return 22; }
+  match png_open(path, w, h, zoom) {
+    PngOpen::Failed(code) => { code }
+    PngOpen::Ready(writer) => {
+      let _ = png_rows(writer, px);
+      png_finish(writer)
+    }
+  }
+}

@@ -1,8 +1,43 @@
 # Heme Language Specification
 
-Status: **design draft + executable bootstrap v0.1**. This document defines the target language; only the subset marked “implemented” is executable today.
+## Executable language
 
-Heme is a pure, compiled, agent-native systems language inspired by Blood’s safety/incrementality and Bend’s proofs/parallelism. It is not a wrapper, macro layer, DSL, or transpiler over another language.
+The Rust bootstrap is the reference implementation. [Section 15](#15-bootstrap-v01-implemented-subset) and the tests describe current behavior. The [agent guide](docs/agents.md) covers strict ownership, packages and tasks. The [numerics guide](docs/numerics.md) covers SIMD and WebGPU. The design sections also describe future features, including language-level proof checking and general effect handlers. Checked effects constrain calls at compile time. They provide no runtime isolation from a foreign function or raw pointer.
+
+```heme
+pub type Sample = { label: str, value: f64 };
+
+fn sum(samples: [Sample]) -> f64 {
+  let mut total = 0.0;
+  for sample in samples { total += sample.value; }
+  total
+}
+
+fn main() -> i32 {
+  let data = [{ label: "a", value: 1.25e1 }, { label: "b", value: 29.5 }];
+  i32(sum(data))
+}
+```
+
+### Working semantics
+
+- `type Name = T;` creates an alias. A `pub type` can be used by importing files. Aliases are transparent to type checking. Record fields are structural and layout follows canonical field order. Recursive values use nominal enums. Cyclic alias expansions are rejected.
+- `for i in start..end` evaluates two `i32` bounds once, left to right. It visits the half-open interval in increasing order and does nothing for reversed or empty bounds. `for x in values` evaluates the array, slice or string expression once. It visits successive elements, or bytes as `i32` for a string. A loop binding is immutable and scoped to the body. A later iteration can observe an update through another alias of the collection. `continue` advances to the next item. `break` leaves the nearest loop.
+- Signed `i32` and `i64` addition, subtraction, negation and multiplication wrap at their width. Division truncates toward zero. Remainder follows the dividend’s sign. A zero divisor traps at runtime and is an error in a required constant evaluation. `MIN / -1` wraps to `MIN` and `MIN % -1` is zero. Shifts mask the count to the operand width. `>>` is arithmetic and `>>>` is logical.
+- A `0x` literal gives a 32-bit integer bit pattern. Add `i64` for 64 bits. For example, `0xffffffff` is -1 and `0xffffffffi64` is 4294967295. Values that exceed their selected width are errors.
+- `f32` and `f64` use IEEE 754 binary32 and binary64. Unsuffixed decimal fractions and exponents default to `f64`. Use `2f32`, `1.25f32` or `3e-2f32` for single precision. Decimal literals round directly to their declared width, ties to even. Overflowing literals are rejected.
+- Float arithmetic and comparisons require the same width. Convert explicitly with `f32(x)`, `f64(x)`, `i32(x)` or `i64(x)`. Float-to-integer conversion truncates and saturates, mapping NaN to zero. `f32_bits` and `f32_from_bits` reinterpret an `f32` as an `i32` and vice versa. The `f64` versions use `i64`. Both preserve negative zero. `f32_sqrt` and `f64_sqrt` compute square roots. The [numeric libraries](lib/) include decimal conversion and math helpers.
+- `str` stores immutable bytes with a length and trailing NUL. Indexing, `len` and `substring` count bytes. A triple-quoted literal such as `"""a\b"""` preserves the enclosed bytes without processing escapes. Paths and C strings reject embedded NUL bytes.
+- Indexing a string returns an `i32` in `0..=255`. Both search intrinsics return an absolute byte index or `-1` on a miss. Embedded NUL bytes participate in the search.
+  - `str_find_byte(text, byte, start)` searches for the low eight bits of `byte`. A negative start or a start at or beyond the length misses.
+  - `str_find(text, key, start)` finds the first occurrence at or after `start`. For a nonempty key it treats a negative start as zero. For an empty key it returns `start` unchanged if `start <= len(text)`, otherwise `-1`.
+  - The bootstrap emits these operations directly for native code or as private Heme helpers in wasm32 and wasm64. Neither needs a host import.
+- Arrays and slices can share storage. `[T]` restricts writes through that view. Binding a `[mut T]` to another variable transfers the owner under strict checking. Standalone files in legacy mode allow aliases. The current arenas can reclaim temporary allocations on return from a conservatively selected set of scalar-result functions.
+- `par_map i in start..end { expr }` produces an ordered array for eligible expressions. The LLVM backend can distribute work across native workers. Pure Heme control flow, builtins and explicit capability annotations are checked. The [platform notes](docs/syscall-roadmap.md) describe syscall availability.
+- `unit` is a singleton value. A function returning `unit` can still perform declared effects. The LLVM backend evaluates such calls before binding or passing the result. The external C result type remains `void`.
+- A host program has a parameterless `main` returning `i32`, `i64`, `bool` or `unit`. The process receives the low exit-status bits. `true` maps to 1, `false` and `unit` to 0. Wasm exports retain their Wasm result signatures.
+
+Examples in the design sections below can use proposed syntax. See [examples](examples/) and [tests/fixtures](tests/fixtures/) for executable programs.
 
 ## 1. Design axioms
 
@@ -94,7 +129,7 @@ A typed effect/capability layer.
 
 ### 5.1 Base types
 
-Implemented bootstrap: `i32`, `bool`, `unit`.
+The bootstrap supports signed integers, binary32, binary64, booleans, byte strings, arrays, slices, records, tuples, recursive enums, opaque pointers and unit.
 
 Target:
 
@@ -125,7 +160,11 @@ This is inspired by Bend’s affine discipline but adapted for direct systems co
 
 ### 5.3 Ownership and memory
 
-Heme has no garbage collector.
+The bootstrap has no garbage collector. Projects, `test`, `eval` and `--strict` check moves of fixed arrays, writable slices and aggregates that contain them. Shared borrows allow reads. Mutable borrows require exclusive access. A move on any surviving branch invalidates the old binding until reinitialization. Each path back to a loop condition must restore any consumed outer owner. Repeated initialization cannot duplicate writable storage.
+
+Strict checking also excludes raw pointers, foreign calls and the `memory` and `ffi` effects. A record field or tuple member can move independently. After a partial move, disjoint members remain usable, and whole-value access requires reinitialization. Moving writable storage out of an indexed collection is forbidden. The preview uses lexical loans and conservative checks on escaping views. It lacks general lifetime inference and deterministic destruction.
+
+The longer-term design has these goals.
 
 - Each affine value has one owner.
 - Mutable access requires unique ownership or a unique borrow.
@@ -225,14 +264,28 @@ Because purity and affine ownership remove mutable sharing, independence is a ty
 
 ### 7.2 Structured concurrency
 
-Effectful concurrent computations use structured tasks:
+The bootstrap implements block-scoped pure tasks. A named task must be awaited exactly once in the block that creates it. Pending tasks cannot survive an early exit or overlap effects in the enclosing block. A captured buffer is read-only until all its readers have joined. A task can return its own new array. Grouped tasks return results in source order.
+
+```heme
+fn example(x: i32) -> i32 {
+  let job = async { x * x };
+  let doubled = x + x;
+  let squared = await job;
+  let values = await [async { squared }, async { doubled }];
+  values[0] + values[1]
+}
+```
+
+Hosted LLVM can overlap independent named tasks on a bounded pool. An implementation can run a task inline. Wasm and freestanding builds complete named tasks eagerly. See [tasks.heme](examples/tasks.heme).
+
+Effectful scheduling, cancellation and the following syntax are proposals.
 
 ```heme
 let task = spawn worker(input) with scheduler;
 let result = join(task) with scheduler;
 ```
 
-Guarantees:
+Design goals include the following guarantees.
 
 - tasks have typed inputs/outputs/effects;
 - cancellation scopes are explicit;
@@ -391,7 +444,7 @@ Bootstrap status:
 
 ### Native
 
-Initial target: static x86-64 Linux ELF without libc. Production targets:
+Current targets include direct static x86-64 Linux ELF, LLVM for x86-64 Linux and LLVM for Apple Silicon and Intel macOS. The design also considers the following targets and profiles.
 
 - x86-64 SysV and Windows;
 - aarch64 Linux/macOS;
@@ -407,11 +460,11 @@ Foreign machine code is never implicitly linked or hidden. The implemented first
 foreign "C" fn heme_add(a: i32, b: i32) -> i32;
 ```
 
-Every foreign call carries the `ffi` effect, so pure and non-`ffi` functions cannot invoke foreign code. The initial LLVM-backend implementation supports x86-64 SysV C calls with `i32`, `i64`, opaque `ptr`, and `str` parameters plus `i32`/`i64`/`ptr`/`unit` returns. Heme strings are copied into checked NUL-terminated temporary C strings; embedded NUL bytes trap. Foreign functions must not free or retain Heme memory. Foreign `unit` returns are valid as expression statements or `unit` returns, but unit-value storage is explicitly rejected until the LLVM backend has a first-class representation. Functions that directly or indirectly call foreign code are conservatively excluded from heap-scope reset until the boundary gains memory/no-capture contracts. Foreign declarations cannot capture intrinsic/host names or generated/runtime symbol names; Heme provides global freestanding `memcpy`/`memset`/`memmove` implementations because LLVM lowering can emit references to them; foreign objects may reference those symbols but must not redefine them, and must provide any other standard/compiler-runtime symbols they need. SQLite ingestion/semantic merge currently reject modules containing foreign declarations rather than dropping them, and the self-hosted front end explicitly diagnoses `foreign`/`ptr`/`ffi` as unsupported. This boundary is an audit capability, not a safety proof: foreign code can violate memory safety unless separately verified or sandboxed.
+Every foreign call requires the `ffi` effect. The bootstrap LLVM backend uses the target C ABI on x86-64 Linux and arm64 or x86-64 macOS. Accepted arguments are `i32`, `i64`, `f32`, `f64`, `ptr` and `str`. Results are `i32`, `i64`, `f32`, `f64`, `ptr` or `unit`. A C string is borrowed for the call and must contain no embedded NUL. See [C interop](README.md#c-interop) for linking, memory and backend restrictions.
 
 ### WebAssembly
 
-WASM is a first-class backend, not a JavaScript wrapper.
+The bootstrap emits wasm32 and wasm64 modules and can generate WIT. Component exports accept scalars and, on wasm32, byte strings, read-only lists, tuples, records and nonrecursive variants. The encoder supports indirect parameter passing above 16 flat scalar slots and a post-return cleanup step. Capability imports accept scalars and wasm32 byte strings. Fixed arrays, mutable slices, borrows and opaque pointers cannot cross the component boundary. See [the component tests](tests/component_tests.rs).
 
 Roadmap:
 
@@ -436,6 +489,10 @@ GPU parallelism inside WASM is limited by host capability. Heme will expose it t
 - deterministic replay journals effect results, not pure recomputation.
 
 ## 13. Package ecosystem and security
+
+The bootstrap resolves local `heme.json` projects and embedded `std:` modules offline. A `pkg:name` import selects an explicitly declared local dependency. A project always uses strict checking. Each package declares its allowed effects. The root `heme.lock` pins the dependency graph, including source contents, with SHA-256. Use `heme pkg verify DIR` to check pins and `heme check DIR --locked` to require a lock and check the program. Resolution executes no install hooks. The lock must itself be trusted. Publisher authentication and a remote registry remain open.
+
+The intended ecosystem builds on these principles.
 
 - immutable packages identified by content hash;
 - readable aliases are only versioned pointers to hashes;
@@ -466,19 +523,25 @@ Methodology: fixed machine metadata, warm/cold cache separation, interleaved ABB
 
 ## 15. Bootstrap v0.1 implemented subset
 
-Implemented now:
+These features are available in the Rust bootstrap.
+
+- Strict ownership checking, effect allowlists, local package locks and searchable standard modules.
+- JSON diagnostics and typed symbols, capability discovery, and fuel-limited pure tests and evaluation in Wasm32.
+- Scoped `async` and `await` for pure computations, including ordered groups.
+- Checked single- and double-precision matrices, guarded SIMD in LLVM and explicit WGSL emission for a numeric subset.
+- Lean-checked arithmetic and partition models for selected loop optimizations. The compiler implementation is tested separately.
 
 - lexer/parser for `import` declarations, functions, `let`, mutable locals, assignment, `return`, `while`, `break`, `continue`, `if/else`, direct calls, integer/bool arithmetic/comparison/logical/bitwise/shift expressions, array literals, tuple construction and numeric field access, record literals and named field access, enum construction, exhaustive `match` expressions, indexing, and index assignment;
-- type checker for fixed-width signed `i32`/`i64`, `bool`, length-prefixed `str`, homogeneous fixed-size `[T; N]` arrays, read-only `[T]` slices, allocated mutable `[mut T]` slices, structural tuple and record types, recursive nominal enum types, opaque foreign `ptr` values, and `unit`;
-- direct mutable linear memory for arrays on WASM and native x86-64, with runtime bounds checks that trap (`unreachable`/`ud2`); allocation is a leak-only bump arena in the bootstrap, not the final ownership model;
+- type checker for fixed-width signed `i32`/`i64`, `f32`/`f64`, `bool`, length-prefixed `str`, homogeneous fixed-size `[T; N]` arrays, read-only `[T]` slices, allocated mutable `[mut T]` slices, structural tuple and record types, recursive nominal enum types, opaque foreign `ptr` values, and `unit`;
+- mutable array storage with checked bounds on Wasm and native targets. Native arenas can reset on return from functions with a proven local allocation lifetime. Wasm32 and Wasm64 use `memory.fill` before reusing eligible pure functions’ storage. Scalar task bodies can also reclaim private storage per iteration.
 - type-polymorphic homogeneous arrays and read-only slice parameters plus primitive `len` and runtime-sized `array(len, initial)` allocation;
 - string length, byte indexing, deep equality, `concat`, `byte_string`, binary byte-vector packing through `bytepack`, and bounds-checked `substring` construction with the same bounds-checked memory discipline as arrays;
 - effect annotations enforced across function calls, including primitive `print` requiring `console`, native filesystem syscalls requiring `fs`, pipe/fd duplication syscalls requiring `pipe`, process creation/exec/wait syscalls requiring `process`, environment vector/auxv access requiring `env`, `getrandom` requiring `entropy`, native `arg_count`/`arg` requiring `args`, and foreign calls requiring `ffi` (general operations/handlers are not implemented yet);
 - Linux syscall boundary rules in the native backends: path-carrying `str` values are scanned before use as C strings, embedded NUL bytes yield `-EINVAL`/record `errno = 22` in non-trapping syscalls (never silent truncation), legacy `read_file`/`write_file` and out-of-range `sys_envp` indexes trap, and `sys_getdents64` forwards Linux `EINVAL` for zero or too-small positive counts. The process/pipe slice exposes exact Linux x86-64 `pipe2`, `dup`, `dup3`, `fork`, `execve`, and `wait4` primitives with raw `-errno` scalar results or positive-`errno` typed records; `dup3` preserves Linux atomic replacement ownership semantics for `newfd`, `wait4` passes a null rusage pointer and preserves the raw wait-status word (including `EINTR` rather than hiding it), and `execve` validates every path/argv/envp byte string for embedded NULs before entering the kernel. `fork` duplicates only the calling thread as Linux specifies; because Heme has no fork-safe allocator/thread-runtime abstraction yet, the child side is intended to perform only direct fd syscalls and `execve` before touching higher-level runtime facilities (this invariant is documented, not yet machine-enforced);
-- explicit `foreign "C"` declarations for the LLVM backend, including scalar integers, opaque pointer pass-through, checked string marshaling, and static object/archive linking;
+- explicit `foreign "C"` declarations for the LLVM backend, including scalar integers and doubles, opaque pointer pass-through, checked string marshaling, and static object/archive linking;
 - direct WebAssembly binary emission;
-- direct static x86-64 Linux ELF machine-code emission, including direct open/read/write/close syscalls for file effects (bootstrap `read_file` reads at most 1MiB);
-- exported WASM functions validated as well-formed MVP modules;
+- direct static x86-64 Linux ELF machine-code emission, including direct open/read/write/close syscalls for file effects;
+- validated WebAssembly modules, with bulk memory for scoped reuse and memory64 for the optional 64-bit target;
 - SQLite content-addressed definition ingestion;
 - zero-copy worktree metadata;
 - semantic three-way merge at definition granularity plus simple independent statement edits;
@@ -489,9 +552,7 @@ Implemented now:
 - native frameless emission for simple functions, linear-tail-recursion reassociation and direct-mapped runtime memoization for qualifying pure integer recurrences, memoized partial evaluation of pure scalar literal calls, and unreachable-function removal;
 - a first Heme-written backend/driver that compiles scalar expressions, strings, arrays, tuples, records, recursive enums/matching, locals, loops, direct calls, and recursive functions directly into executable static ELF files end to end, with a verified stage2/stage3 compiler-generation fixed point.
 
-Not implemented yet:
-
-- full effects, laws/proofs, dependent types, metaprogramming, generalized ADT patterns, ownership/freeing, parallel runtime, GPU, full WASI, optimizer, semantic AST merge, or full compiler self-hosting.
+Remaining work includes full effects, language-level proofs, dependent types, metaprogramming, generalized ADT patterns, general ownership and freeing, asynchronous I/O, broader GPU support, full WASI, whole-program optimization, more general semantic merging and full compiler self-hosting.
 
 ## 16. Roadmap
 
@@ -507,11 +568,11 @@ Not implemented yet:
 - ownership/freeing, aliasing control, and memory import/export in WASM;
 - richer object-file/native linking: symbol renaming, more ABI types, direct-native FFI, WASM host imports, header/model binding generation, and foreign artifact provenance;
 - formatter, LSP-friendly lossless syntax tree;
-- structured error codes.
+- more precise diagnostic spans and suggested edits.
 
 ### M2 — affine/quantity system
 
-- ownership/borrow checking;
+- nonlexical lifetimes and safe disjoint indexing;
 - quantity-polymorphic types;
 - move/copy/drop semantics;
 - arena/region allocation;
@@ -521,7 +582,7 @@ Not implemented yet:
 
 - algebraic effect rows/handlers;
 - capability values;
-- structured tasks/channels;
+- effectful scoped tasks, cancellation and channels;
 - effect journaling/replay;
 - WASI/console/fs/clock/network effects.
 
@@ -536,9 +597,9 @@ Not implemented yet:
 ### M5 — parallelism and GPU
 
 - parallel purity analysis;
-- CPU scheduler;
-- SIMD lowering;
-- GPU backend for regular numeric kernels;
+- adaptive CPU scheduling;
+- additional SIMD patterns and Wasm SIMD;
+- GPU reductions, tiling and additional kernel types;
 - deterministic parallel reduction modes.
 
 ### M6 — semantic codebase

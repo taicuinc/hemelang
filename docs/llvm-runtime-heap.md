@@ -1,10 +1,10 @@
 # LLVM runtime heap: page-level costs
 
-The LLVM backend's `heme_rt_malloc` is a bump allocator over anonymous `mmap`
-chunks. It never frees or reuses memory, so every object stays valid for the
-whole process. Arrays and slices are reference-like mutable memory, so this
-lifetime rule is what makes aliasing safe. The changes described here leave it
-unchanged: no byte is ever handed out twice.
+The LLVM backend uses a bump allocator over anonymous mappings. The
+process and worker arenas retain objects across calls unless the compiler
+proves that a call can safely rewind its allocation mark. Aliases of
+mutable slices must remain valid across every reset. The page measurements
+below describe the original x86-64 Linux runtime.
 
 Two OS-level costs dominated array-heavy programs:
 
@@ -17,7 +17,7 @@ Two OS-level costs dominated array-heavy programs:
 
 - **Lazy zero init.** `heme_rt_malloc` always returns zeroed bytes (fresh
   `mmap` memory, or scoped-reset memory it re-zeroes, see below), so `array(n, v)` with a scalar `v` (`i32`, `i64`,
-  `bool`) skips its fill loop when `v == 0` at runtime. A literal `0` was
+  `bool`, `f32`, `f64`) skips its fill loop when the bit pattern of `v` is zero. Floating-point negative zero still requires a fill. A literal `0` was
   already skipped at compile time. Pages the program never touches are never
   faulted in.
 - **Transparent huge pages for large allocations.** A request larger than the
@@ -29,7 +29,7 @@ Two OS-level costs dominated array-heavy programs:
 
 ## Scoped reset for calls whose allocations die
 
-`heap_scoped_functions` in `src/llvm.rs` picks functions whose heap
+`heap_scoped_functions` in `src/compiler.rs` picks functions whose heap
 allocations provably cannot outlive the call. Heme has no globals and no field
 assignment, so a heap pointer made during a call can only escape through:
 
@@ -38,10 +38,11 @@ assignment, so a heap pointer made during a call can only escape through:
 
 A function qualifies when all of these hold:
 
-- its return type is `i32`, `i64`, `bool` or `unit`;
+- its return type is `i32`, `i64`, `f32`, `f64`, `bool` or `unit`;
 - every parameter type is free of mutable containers that can hold pointers
-  (arrays/slices of `i32`/`i64`/`bool`, strings, and tuples/records/enums
+  (arrays/slices of `i32`/`i64`/`f32`/`f64`/`bool`, strings, and tuples/records/enums
   built only from those);
+- it cannot pass a heap address to foreign code directly or through callees (the compiler conservatively excludes all foreign calls),
 - it is not `main` and not memoized;
 - it allocates, directly or through a callee that is not itself scoped.
 
@@ -60,9 +61,24 @@ Objects allocated before the call are never touched, nested scoped calls reset
 to their own, later, marks, and a reset never touches another thread's slab,
 so no lock is needed.
 
+Scalar `par_map` bodies that allocate temporary objects also get a mark
+on the thread running each element. The caller allocates the result
+buffer before dispatch. The worker stores its scalar result there before
+rewinding its local heap. Pointer-valued elements keep their storage.
+See [the memory reuse tests](../tests/region_tests.rs) for both cases.
+
 The dirty slot records the highest offset reached in the current chunk.
 `heme_rt_malloc` zeroes the part of a new allocation below it, so reused
 memory reads as zero exactly like fresh `mmap` memory.
+
+`sys_read`, `sys_getdents64` and `sys_getrandom` reserve a dirty buffer
+for the full request. After the syscall, `heme_rt_finish_read` writes the
+length, terminator and result fields. An error or EOF produces an empty
+string. If the buffer still ends at the current allocation offset in the
+same chunk, the runtime reclaims the unused tail with `heme_rt_heap_reset`.
+It retains the four-byte header, returned bytes and NUL, rounded up to 16
+bytes. The original end remains covered by the dirty mark so a later
+zero-initialized array cannot expose stale data.
 
 ### Scoped calls inside `par_map` workers
 
@@ -80,7 +96,7 @@ pre-existing object:
   (`Stmt::IndexAssign`) into an array whose element type holds a pointer.
   Borrow variables cannot be reassigned and there is no field assignment.
   `pointer_store_free` rejects every array/slice whose element is not
-  `i32`/`i64`/`bool`, mutable or not, and recurses through borrows, tuples,
+  `i32`/`i64`/`f32`/`f64`/`bool`, mutable or not, and recurses through borrows, tuples,
   records and enum payloads, so such a parameter at any nesting depth
   disqualifies the function. Strings are immutable.
 - Memo tables are static `i32` arrays, and the runtime keeps no heap pointers
@@ -99,8 +115,8 @@ Limitations:
 - The test is type-based. A function that returns a pointer type, or takes a
   parameter like `[mut [i64]]`, is never scoped, even if it doesn't actually
   leak.
-- `main` is never scoped, and neither are loop bodies or blocks inside a
-  function. Only whole calls are.
+- `main` and ordinary loop bodies keep their allocations. Eligible scalar
+  `par_map` bodies can reset after each element.
 - Memory abandoned in an old chunk when a scoped call maps a new one is not
   returned.
 - A scoped function that runs `par_map` reclaims only the calling thread's

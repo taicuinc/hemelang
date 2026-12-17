@@ -1,0 +1,22 @@
+pub type Children = { children: [Tree], label: str };
+enum Tree { Leaf(i32), Branch(Children) }
+
+fn sum(tree: Tree) -> i32 {
+  match tree {
+    Tree::Leaf(value) => { value }
+    Tree::Branch(branch) => {
+      let mut total = 0;
+      let mut i = 0;
+      while i < len(branch.children) {
+        total += sum(branch.children[i]);
+        i += 1;
+      }
+      total
+    }
+  }
+}
+
+fn main() -> i32 {
+  let a = Tree::Branch({ label: "first", children: [Tree::Leaf(3), Tree::Leaf(9)] });
+  sum(Tree::Branch({ children: [a, Tree::Leaf(30)], label: "root" }))
+}

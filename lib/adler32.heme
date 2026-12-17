@@ -1,0 +1,12 @@
+# Eight little-endian bytes. The low half is their sum, the high half
+# their sum with weights 8,7,...,1. See proofs/Adler32.lean.
+fn adler32_word(x: i64) -> i32 {
+  let even = x & 0x00ff00ff00ff00ffi64;
+  let odd = (x >>> 8i64) & 0x00ff00ff00ff00ffi64;
+  let pairs = even + odd;
+  # Each 16-bit lane holds a partial sum. The largest is 36 * 255,
+  # so no carries reach its neighbour. Bits above 63 are discarded.
+  let total = pairs * 0x0001000100010001i64;
+  let weighted = pairs * 0x0008000600040002i64 - odd * 0x0001000100010001i64;
+  (i32(weighted >>> 48i64) << 16) | i32(total >>> 48i64)
+}

@@ -1,0 +1,33 @@
+# The Wasm emitter appends these private helpers after the exported functions.
+# Byte offsets refer to the payload of a length-prefixed Heme string.
+fn str_find_byte(text: str, byte: i32, start: i32) -> i32 {
+  if start < 0 { return -1; }
+  let target = byte & 255;
+  let mut pos = start;
+  while pos < len(text) {
+    if text[pos] == target { return pos; }
+    pos += 1;
+  }
+  -1
+}
+
+fn str_find(text: str, key: str, start: i32) -> i32 {
+  let size = len(key);
+  let last = len(text) - size;
+  if start > last { return -1; }
+  if size == 0 { return start; }
+  let mut pos = start;
+  if pos < 0 { pos = 0; }
+  if size == 1 { return str_find_byte(text, key[0], pos); }
+  let first = key[0];
+  let tail = key[size - 1];
+  while pos <= last {
+    if text[pos] == first && text[pos + size - 1] == tail {
+      let mut i = 1;
+      while i < size - 1 && text[pos + i] == key[i] { i += 1; }
+      if i == size - 1 { return pos; }
+    }
+    pos += 1;
+  }
+  -1
+}

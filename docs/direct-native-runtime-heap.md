@@ -12,7 +12,7 @@ memory and aliases may observe them for the rest of the process.
 Direct-native uses the same `heap_scoped_functions` type-based escape analysis
 as the LLVM backend. A function may be scoped only when:
 
-- it returns `i32`, `i64`, `bool` or `unit`;
+- it returns `i32`, `i64`, `f32`, `f64`, `bool` or `unit`;
 - every parameter type is free of mutable containers that could store a heap
   pointer (scalar arrays/slices, strings, and immutable composites made only
   from those are accepted);
@@ -33,8 +33,21 @@ recursive synchronous calls: an inner call can reset only bytes allocated after
 its later entry mark, while the outer call's earlier objects remain below that
 point.
 
-The dirty high-water qword is metadata, not object memory. It records the
-highest bump-pointer value observed at a scoped reset. When `array(n, 0)` (or
+Direct ELF evaluates `par_map` inline. For scalar elements with private
+allocations the emitter saves `r15` after reserving the result buffer.
+After each store it updates the dirty high-water mark and restores `r15`.
+The next iteration can reuse those bytes while all previous output
+elements remain live. Pointer-valued results skip this reset.
+
+For `sys_read`, `sys_getdents64` and `sys_getrandom`, the emitter bounds-checks
+the full buffer and records its end in the dirty high-water mark before the
+syscall. No other allocation can run during the call or an interrupted retry.
+It advances `r15` by only the returned length plus a four-byte header and
+one NUL, rounded up to eight bytes. An error or EOF keeps an empty string.
+The next allocation can reuse the unused tail immediately.
+
+The dirty high-water qword records the highest address exposed to a syscall
+or observed at a scoped reset. When `array(n, 0)` (or
 the false/zero i64/bool forms) allocates memory below that mark, the emitted
 allocation code zeroes only the overlapping element bytes with `rep stosb`.
 Bytes at or above the high-water mark are first-touch static-heap bytes and are
@@ -59,24 +72,33 @@ object memory.
 
 ## Bounded streaming example
 
-After PR #60's scalar `hcat_pump(fd) -> i32` decomposition, each direct-native
-`sys_read` chunk and write-copy temporary dies before `hcat_pump` returns. The
-helper is heap-scoped on both backends. On this VM, direct-native `hcat`
-streaming either 32 MiB or 128 MiB to `/dev/null` peaked at 128 KiB RSS, and a
-32 MiB output stream matched the input SHA-256 exactly. The regression test
-`direct_native_hcat_streaming_rss_is_bounded` caps a 32 MiB stream at 8 MiB
-RSS; unscoped direct-native memory use is proportional to the input size.
+`hcat` reads a byte string of up to 512 KiB in `hcat_stream`. The scalar
+status lets the compiler rewind the heap after every chunk, including short
+reads and errors. The same space can serve the next input. Both
+`hcat_stream` and `hcat_file` qualify for reset on both native backends.
+`direct_native_hcat_streaming_rss_is_bounded` checks the Linux direct backend
+with a 32 MiB input.
+
+## Heap bounds
+
+Before using an allocation, the emitter checks that its end lies at or
+below the writable segment's exclusive end. Dynamic advances also check
+unsigned carry. [Regions.lean](../proofs/Regions.lean) proves the carry
+and limit checks accept exactly the ranges that fit. Fixed sizes and the current cursor each fit in 31 bits,
+so adding them in 64 bits cannot wrap. A failed check traps with `ud2`.
+The syscall path checks its full writable capacity before passing a
+buffer to the kernel. [Boundary tests](../tests/region_tests.rs) cover
+exact fits and overflows for both fixed and variable allocation sizes.
 
 ## Residual limitations
 
 - The analysis is type-based and conservative. Functions are rejected even when
   a human can prove their objects do not escape.
-- Only whole calls are scoped. `main`, loop bodies and smaller blocks are never
-  scoped.
+- Outside eligible `par_map` workers, only whole calls are scoped. `main`
+  and ordinary loop bodies retain their allocations.
 - Memory allocated outside scoped calls, and memory whose type may escape one,
-  is still never reclaimed. Large programs can still exhaust or pass the fixed
-  static heap; most non-syscall allocation sites do not yet have the syscall
-  buffer heap guard.
+  is still never reclaimed. Large programs can exhaust the fixed heap.
+  Raw pointers and external mappings are outside these allocator checks.
 - The high-water mark overapproximates dirty memory. Reused zero-initialized
   arrays pay re-zeroing on every scoped reuse, and the runtime does not attempt
   page-level laziness inside the static reservation.

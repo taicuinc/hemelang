@@ -71,10 +71,14 @@ fn env_lookup(env: Env, name: str) -> BindingResult {
   }
 }
 
+fn float_kind(k: i32) -> bool { k == 12 || k == 13 }
+
 fn type_kind(t: TypeNode) -> i32 {
   match t {
     TypeNode::TI32 => { 0 }
     TypeNode::TI64 => { 1 }
+    TypeNode::TF64 => { 12 }
+    TypeNode::TF32 => { 13 }
     TypeNode::TBool => { 2 }
     TypeNode::TStr => { 3 }
     TypeNode::TUnit => { 4 }
@@ -92,6 +96,8 @@ fn type_elem(t: TypeNode) -> TypeNode {
   match t {
     TypeNode::TI32 => { dummy_type() }
     TypeNode::TI64 => { dummy_type() }
+    TypeNode::TF64 => { dummy_type() }
+    TypeNode::TF32 => { dummy_type() }
     TypeNode::TBool => { dummy_type() }
     TypeNode::TStr => { dummy_type() }
     TypeNode::TUnit => { dummy_type() }
@@ -109,6 +115,8 @@ fn type_array_len(t: TypeNode) -> i32 {
   match t {
     TypeNode::TI32 => { 0 - 1 }
     TypeNode::TI64 => { 0 - 1 }
+    TypeNode::TF64 => { 0 - 1 }
+    TypeNode::TF32 => { 0 - 1 }
     TypeNode::TBool => { 0 - 1 }
     TypeNode::TStr => { 0 - 1 }
     TypeNode::TUnit => { 0 - 1 }
@@ -126,6 +134,8 @@ fn type_tuple_items(t: TypeNode) -> [mut TypeNode] {
   match t {
     TypeNode::TI32 => { empty_types() }
     TypeNode::TI64 => { empty_types() }
+    TypeNode::TF64 => { empty_types() }
+    TypeNode::TF32 => { empty_types() }
     TypeNode::TBool => { empty_types() }
     TypeNode::TStr => { empty_types() }
     TypeNode::TUnit => { empty_types() }
@@ -143,6 +153,8 @@ fn type_record_fields(t: TypeNode) -> [mut TypeFieldNode] {
   match t {
     TypeNode::TI32 => { empty_type_fields() }
     TypeNode::TI64 => { empty_type_fields() }
+    TypeNode::TF64 => { empty_type_fields() }
+    TypeNode::TF32 => { empty_type_fields() }
     TypeNode::TBool => { empty_type_fields() }
     TypeNode::TStr => { empty_type_fields() }
     TypeNode::TUnit => { empty_type_fields() }
@@ -160,6 +172,8 @@ fn type_enum_name(t: TypeNode) -> str {
   match t {
     TypeNode::TI32 => { "" }
     TypeNode::TI64 => { "" }
+    TypeNode::TF64 => { "" }
+    TypeNode::TF32 => { "" }
     TypeNode::TBool => { "" }
     TypeNode::TStr => { "" }
     TypeNode::TUnit => { "" }
@@ -227,7 +241,7 @@ fn type_eq(left: TypeNode, right: TypeNode) -> bool {
   if lk != rk {
     false
   } else {
-  if lk <= 5 {
+  if lk <= 5 || float_kind(lk) {
     true
   } else {
   if lk == 6 {
@@ -248,10 +262,35 @@ fn type_eq(left: TypeNode, right: TypeNode) -> bool {
 
 fn types_compatible(expected: TypeNode, actual: TypeNode) -> bool {
   if type_eq(expected, actual) {
-    true
-  } else {
-    type_kind(expected) == 7 && (type_kind(actual) == 6 || type_kind(actual) == 8) && type_eq(type_elem(expected), type_elem(actual))
+    return true;
   }
+  if type_kind(expected) == 9 && type_kind(actual) == 9 {
+    let left = type_tuple_items(expected);
+    let right = type_tuple_items(actual);
+    if len(left) != len(right) { return false; }
+    let mut i = 0;
+    while i < len(left) {
+      if !types_compatible(left[i], right[i]) { return false; }
+      i += 1;
+    }
+    return true;
+  }
+  if type_kind(expected) == 10 && type_kind(actual) == 10 {
+    let left = type_record_fields(expected);
+    let right = type_record_fields(actual);
+    if len(left) != len(right) { return false; }
+    let mut i = 0;
+    while i < len(left) {
+      let mut j = 0;
+      while j < len(right) && type_field_name(left[i]) != type_field_name(right[j]) { j += 1; }
+      if j == len(right) || !types_compatible(type_field_type(left[i]), type_field_type(right[j])) {
+        return false;
+      }
+      i += 1;
+    }
+    return true;
+  }
+  type_kind(expected) == 7 && (type_kind(actual) == 6 || type_kind(actual) == 8) && type_eq(type_elem(expected), type_elem(actual))
 }
 
 fn string_in(xs: [str], value: str) -> bool {
@@ -544,6 +583,15 @@ fn infer_pipe_process_builtin(name: str, types: [TypeNode], ctx: CheckCtx) -> Pi
     return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(TypeNode::TI64));
   } else {
   };
+  if name == "sys_parallelism" {
+    if len(types) != 0 {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_parallelism expects no arguments"));
+    } else {};
+    if !string_in(ctx_effects(ctx), "process") {
+      return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_parallelism requires effect process"));
+    } else {};
+    return PipeProcessInferResult::PipeProcessInferred(InferResult::Inferred(TypeNode::TI32));
+  } else {};
   if name == "sys_fork" {
     if len(types) != 0 {
       return PipeProcessInferResult::PipeProcessInferred(ctx_err(ctx, "sys_fork expects no arguments"));
@@ -625,19 +673,34 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         return InferResult::Inferred(TypeNode::TTuple(types));
       } else {
       };
+      if float_builtin(name) && !functions_contain(module_functions(ctx_module(ctx)), name) {
+        if len(types) != 1 { return ctx_err(ctx, "float conversion expects one argument"); }
+        let kind = type_kind(types[0]);
+        if name == "f32_bits" && kind == 13 { return InferResult::Inferred(TypeNode::TI32); }
+        if (name == "f32" && (kind == 0 || kind == 1 || kind == 12)) || (name == "f32_sqrt" && kind == 13) ||
+           (name == "f32_from_bits" && kind == 0) {
+          return InferResult::Inferred(TypeNode::TF32);
+        }
+        if name == "f64_bits" && kind == 12 { return InferResult::Inferred(TypeNode::TI64); }
+        if (name == "f64" && (kind == 0 || kind == 1 || kind == 13)) || (name == "f64_sqrt" && kind == 12) ||
+           (name == "f64_from_bits" && kind == 1) {
+          return InferResult::Inferred(TypeNode::TF64);
+        }
+        return ctx_err(ctx, "invalid floating-point conversion");
+      }
       if name == "i32" {
-        if len(types) == 1 && (type_kind(types[0]) == 0 || type_kind(types[0]) == 1) {
+        if len(types) == 1 && (type_kind(types[0]) == 0 || type_kind(types[0]) == 1 || float_kind(type_kind(types[0]))) {
           return InferResult::Inferred(TypeNode::TI32);
         } else {
-          return ctx_err(ctx, "i32 conversion expects one integer");
+          return ctx_err(ctx, "i32 conversion expects one number");
         };
       } else {
       };
       if name == "i64" {
-        if len(types) == 1 && (type_kind(types[0]) == 0 || type_kind(types[0]) == 1) {
+        if len(types) == 1 && (type_kind(types[0]) == 0 || type_kind(types[0]) == 1 || float_kind(type_kind(types[0]))) {
           return InferResult::Inferred(TypeNode::TI64);
         } else {
-          return ctx_err(ctx, "i64 conversion expects one integer");
+          return ctx_err(ctx, "i64 conversion expects one number");
         };
       } else {
       };
@@ -905,6 +968,15 @@ fn infer_call(name: str, args: [ExprNode], env: Env, ctx: CheckCtx) -> InferResu
         };
       } else {
       };
+      if name == "sys_read_dir" {
+        if len(types) != 3 || type_kind(types[0]) != 0 || type_kind(types[1]) != 0 || type_kind(types[2]) != 2 {
+          return ctx_err(ctx, "sys_read_dir expects (i32, i32, bool)");
+        }
+        if !string_in(ctx_effects(ctx), "fs") {
+          return ctx_err(ctx, "sys_read_dir requires effect fs");
+        }
+        return InferResult::Inferred(sys_bytes_type_node());
+      }
       if name == "sys_getdents64" {
         if len(types) == 2 && type_kind(types[0]) == 0 && type_kind(types[1]) == 0 {
           if string_in(ctx_effects(ctx), "fs") {
@@ -1054,14 +1126,15 @@ fn sys_wait_type_node() -> TypeNode {
 
 fn infer_binary(op: str, left: TypeNode, right: TypeNode, ctx: CheckCtx) -> InferResult {
   if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
-    if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1) {
+    let float_op = float_kind(type_kind(left)) && (op == "+" || op == "-" || op == "*" || op == "/");
+    if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1 || float_op) {
       InferResult::Inferred(left)
     } else {
       ctx_err(ctx, "numeric operator type mismatch")
     }
   } else {
   if op == "<" || op == "<=" || op == ">" || op == ">=" {
-    if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1) {
+    if type_eq(left, right) && (type_kind(left) == 0 || type_kind(left) == 1 || float_kind(type_kind(left))) {
       InferResult::Inferred(TypeNode::TBool)
     } else {
       ctx_err(ctx, "comparison operand type mismatch")
@@ -1071,7 +1144,7 @@ fn infer_binary(op: str, left: TypeNode, right: TypeNode, ctx: CheckCtx) -> Infe
     if !type_eq(left, right) {
       ctx_err(ctx, "equality operand type mismatch")
     } else {
-    if type_kind(left) <= 3 {
+    if type_kind(left) <= 3 || float_kind(type_kind(left)) {
       InferResult::Inferred(TypeNode::TBool)
     } else {
       ctx_err(ctx, "equality is not implemented for this type")
@@ -1220,6 +1293,8 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
   match expr {
     ExprNode::EInt(x) => { InferResult::Inferred(TypeNode::TI32) }
     ExprNode::EI64(x) => { InferResult::Inferred(TypeNode::TI64) }
+    ExprNode::EF64(x) => { InferResult::Inferred(TypeNode::TF64) }
+    ExprNode::EF32(x) => { InferResult::Inferred(TypeNode::TF32) }
     ExprNode::EBool(x) => { InferResult::Inferred(TypeNode::TBool) }
     ExprNode::EString(x) => { InferResult::Inferred(TypeNode::TStr) }
     ExprNode::EVar(name) => {
@@ -1236,7 +1311,7 @@ fn infer_expr(expr: ExprNode, env: Env, ctx: CheckCtx) -> InferResult {
           if x.op == "!" {
             if type_kind(inner) == 2 { InferResult::Inferred(TypeNode::TBool) } else { ctx_err(ectx, "not operand must be bool") }
           } else {
-            if type_kind(inner) == 0 || type_kind(inner) == 1 { InferResult::Inferred(inner) } else { ctx_err(ectx, "unary numeric operand mismatch") }
+            if type_kind(inner) == 0 || type_kind(inner) == 1 || float_kind(type_kind(inner)) { InferResult::Inferred(inner) } else { ctx_err(ectx, "unary numeric operand mismatch") }
           }
         }
       }
@@ -1941,31 +2016,87 @@ fn load_module_path_with_origins(path: str, depth: i32, visiting: PathSet, cache
       let source = read_file(path);
       match origin_table_add_file(origins, path, source) {
         AddFileResult::AddedFile(added) => {
-          match parse_module_source_in_file(source, added.file_id, added.table) {
-            ModuleResult::Error(message) => { ModuleLoadResult::ModuleLoadError(message) }
-            ModuleResult::ModuleOk(parsed) => {
-              let mut functions = module_functions(parsed.value);
-              let mut enums = module_enums(parsed.value);
-              let mut consts = module_consts(parsed.value);
-              let imports = module_imports(parsed.value);
+          match lex_source(source) {
+            LexResult::Error(message) => {
+              ModuleLoadResult::ModuleLoadError(format_diagnostic(added.table, span_make(added.file_id, 0, 0), message))
+            }
+            LexResult::Tokens(lexed) => {
+              # Resolve the leading imports before expanding types. Each cached
+              # module carries its own exports, including the public types of
+              # its imports. Private aliases never enter this environment.
+              let tokens = lexed.data;
+              let mut inherited = TypeAliases::Empty;
+              let mut imported_enums = empty_enums();
               let mut cache_now = cache;
               let mut origins_now = added.table;
-              let mut i = 0;
-              while i < len(imports) {
-                match load_module_path_with_origins(resolve_import_path(path, imports[i]), depth + 1, pathset_push(visiting, path), cache_now, origins_now) {
+              let mut pos = 0;
+              while code_at(tokens, pos) == 17 && code_at(tokens, pos + 1) == 4 && code_at(tokens, pos + 2) == 29 {
+                let child = resolve_import_path(path, text_at(tokens, pos + 1));
+                match load_module_path_with_origins(child, depth + 1, pathset_push(visiting, path), cache_now, origins_now) {
                   ModuleLoadResult::ModuleLoadError(message) => { return ModuleLoadResult::ModuleLoadError(message); }
                   ModuleLoadResult::ModuleLoadOk(loaded) => {
-                    functions = append_functions(functions, module_functions(loaded.module));
-                    enums = append_enums(enums, module_enums(loaded.module));
-                    consts = append_consts(consts, module_consts(loaded.module));
                     cache_now = loaded.cache;
                     origins_now = loaded.origins;
+                    imported_enums = append_enums(imported_enums, module_enums(loaded.module));
+                    let mut current = module_exports(loaded.module);
+                    while true {
+                      match current {
+                        TypeAliases::Empty => { break; }
+                        TypeAliases::Bind(item) => {
+                          match alias_lookup(inherited, item.name) {
+                            TypeAliases::Empty => {
+                              inherited = TypeAliases::Bind({ name: item.name, typ: item.typ, nodes: item.nodes,
+                                                             height: item.height, previous: inherited });
+                            }
+                            TypeAliases::Bind(old) => {
+                              if !type_eq(old.typ, item.typ) {
+                                return ModuleLoadResult::ModuleLoadError(concat(path, concat(": conflicting public type alias ", item.name)));
+                              }
+                            }
+                          }
+                          current = item.previous;
+                        }
+                      }
+                    }
                   }
-                };
-                i = i + 1;
+                }
+                pos += 3;
               }
-              let module = ModuleNode::Module({ consts: consts, enums: enums, functions: functions, imports: imports, origins: origins_now, span: module_span(parsed.value) });
-              ModuleLoadResult::ModuleLoadOk({ cache: module_cache_push(cache_now, path, module), module: module, origins: origins_now })
+              match parse_module_with_aliases(tokens, added.file_id, origins_now, inherited, imported_enums) {
+                ModuleResult::Error(message) => { ModuleLoadResult::ModuleLoadError(message) }
+                ModuleResult::ModuleOk(parsed) => {
+                  let mut functions = module_functions(parsed.value);
+                  let mut enums = module_enums(parsed.value);
+                  let mut consts = module_consts(parsed.value);
+                  let imports = module_imports(parsed.value);
+                  let mut i = 0;
+                  while i < len(imports) {
+                    match module_cache_lookup(cache_now, resolve_import_path(path, imports[i])) {
+                      ModuleCacheLookup::ModuleCacheMissing => {
+                        return ModuleLoadResult::ModuleLoadError(concat(path, ": import missing from module cache"));
+                      }
+                      ModuleCacheLookup::ModuleCacheFound(child) => {
+                        functions = append_functions(functions, module_functions(child));
+                        enums = append_enums(enums, module_enums(child));
+                        consts = append_consts(consts, module_consts(child));
+                      }
+                    }
+                    i += 1;
+                  }
+                  let exports = module_exports(parsed.value);
+                  let mut ei = 0;
+                  while ei < len(enums) {
+                    let name = enum_name(enums[ei]);
+                    if alias_defined(exports, name) {
+                      return ModuleLoadResult::ModuleLoadError(concat(path, concat(": enum conflicts with public type alias ", name)));
+                    }
+                    ei += 1;
+                  }
+                  let module = ModuleNode::Module({ exports: exports, consts: consts, enums: enums, functions: functions,
+                                                   imports: imports, origins: origins_now, span: module_span(parsed.value) });
+                  ModuleLoadResult::ModuleLoadOk({ cache: module_cache_push(cache_now, path, module), module: module, origins: origins_now })
+                }
+              }
             }
           }
         }

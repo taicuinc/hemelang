@@ -7,7 +7,9 @@ use heme::artifact::observe_elf_file;
 use heme::codebase::{connect, ingest_source, merge_sources};
 use heme::compiler::{canonical_module, compile_wasm, load_module, parse, typecheck, WasmTarget};
 use heme::component::compile_component_with_target;
-use heme::llvm::{compile_llvm_ir, write_llvm_executable_with_objects};
+use heme::llvm::{
+    LlvmTarget, compile_llvm_ir, compile_llvm_ir_for_target, write_llvm_executable_with_objects,
+};
 use heme::native::compile_native_elf;
 
 fn temp_path(prefix: &str) -> PathBuf {
@@ -21,7 +23,10 @@ fn temp_path(prefix: &str) -> PathBuf {
 }
 
 fn clang_available() -> bool {
-    Command::new("clang").arg("--version").output().is_ok()
+    heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
 }
 
 fn build_fixture_archive() -> PathBuf {
@@ -36,6 +41,16 @@ fn build_fixture_archive() -> PathBuf {
     let archive = root.join("libfixture.a");
     fs::write(&c_path, r#"
 int heme_add(int a, int b) { return a + b; }
+float heme_echo_float(float x) { return x; }
+float heme_mixed_float(float a, double b, int c, float d, float e, float f,
+                       float g, float h, float i, float j) {
+    return a + b + c + d + e + f + g + h + i + j;
+}
+double heme_echo_double(double x) { return x; }
+double heme_sum_double(int bias, double a, double b, double c, double d,
+                      long long n, double e, double f, double g, double h, double i) {
+    return bias + a + b + c + d + n + e + f + g + h + i;
+}
 long long heme_strlen64(const char *s) {
   long long n = 0;
   while (s[n]) n++;
@@ -60,7 +75,10 @@ int heme_memory_probe(void) {
     && dst[0] == 'a' && dst[1] == 'a' && dst[2] == 'b' && dst[3] == 'c' && dst[4] == 'd' && dst[5] == 0 ? 38 : 1;
 }
 "#).unwrap();
-    let compiled = Command::new("clang")
+    let mut clang = heme::llvm::toolchain_command("clang");
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    clang.args(["-arch", "x86_64"]);
+    let compiled = clang
         .arg("-O2")
         .arg("-ffreestanding")
         .arg("-fno-builtin")
@@ -71,7 +89,7 @@ int heme_memory_probe(void) {
         .status()
         .unwrap();
     assert!(compiled.success());
-    let archived = Command::new("ar")
+    let archived = heme::llvm::toolchain_command("ar")
         .arg("rcs")
         .arg(&archive)
         .arg(&object)
@@ -126,8 +144,52 @@ fn main() -> i32 with ffi {
     write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
     let output = exec_output_retry(&mut Command::new(&binary));
     assert_eq!(output.status.code(), Some(37));
-    let observation = observe_elf_file(&binary, None).unwrap();
-    assert!(observation.ok, "linked FFI output must remain a static non-dynamic ELF: {:?}", observation.diagnostics);
+    if cfg!(target_os = "macos") {
+        assert_eq!(&fs::read(&binary).unwrap()[..4], b"\xcf\xfa\xed\xfe");
+    } else {
+        let observation = observe_elf_file(&binary, None).unwrap();
+        assert!(
+            observation.ok,
+            "linked FFI output must remain a static non-dynamic ELF: {:?}",
+            observation.diagnostics
+        );
+    }
+    cleanup_binary(&binary);
+}
+
+#[test]
+fn c_floats_round_trip_and_stack_arguments_use_the_host_abi() {
+    let archive = build_fixture_archive();
+    let source = r#"
+foreign "C" fn heme_echo_double(x: f64) -> f64;
+foreign "C" fn heme_echo_float(x: f32) -> f32;
+foreign "C" fn heme_mixed_float(a: f32, b: f64, c: i32, d: f32, e: f32, f: f32,
+                               g: f32, h: f32, i: f32, j: f32) -> f32;
+foreign "C" fn heme_sum_double(bias: i32, a: f64, b: f64, c: f64, d: f64,
+                            n: i64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64;
+fn main() -> i32 with ffi {
+  if f64_bits(heme_echo_double(-0.0)) != f64_bits(-0.0) { return 1; }
+  if heme_echo_double(5e-324) != 5e-324 { return 2; }
+  let n = heme_sum_double(-5, 1.5, 2.5, 3.0, 4.0, 1i64, 5.0, 6.0, 7.0, 8.0, 9.0);
+  if n != 42.0 { return 3; }
+  if f32_bits(heme_echo_float(-0f32)) != 0x80000000 { return 4; }
+  if f32_bits(heme_echo_float(1.4e-45f32)) != 1 { return 5; }
+  let x = heme_mixed_float(1.5f32, 2.5, -4, 3f32, 4f32, 5f32, 6f32, 7f32, 8f32, 9f32);
+  if x != 42f32 { return 6; }
+  i32(n)
+}"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    assert!(
+        compile_llvm_ir(&module)
+            .unwrap()
+            .contains("declare double @heme_echo_double(double)")
+    );
+    assert!(compile_llvm_ir(&module).unwrap().contains("declare float @heme_echo_float(float)"));
+    let binary = temp_path("floats");
+    write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
+    let output = exec_output_retry(&mut Command::new(&binary));
+    assert_eq!(output.status.code(), Some(42));
     cleanup_binary(&binary);
 }
 
@@ -170,7 +232,7 @@ fn main() -> i32 with ffi {
 }
 
 #[test]
-fn foreign_unit_return_is_valid_in_unit_returns_but_not_storage() {
+fn foreign_unit_returns_preserve_void_abi_in_returns_and_bindings() {
     let archive = build_fixture_archive();
     let source = r#"
 foreign "C" fn heme_unit() -> unit;
@@ -187,22 +249,45 @@ fn main() -> i32 with ffi {
     let ir = compile_llvm_ir(&module).unwrap();
     assert!(!ir.contains("ret void void"), "unit return must not use a void value: {ir}");
     let binary = temp_path("unit-return");
-    write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
+    write_llvm_executable_with_objects(&module, &binary, std::slice::from_ref(&archive)).unwrap();
     let output = exec_output_retry(&mut Command::new(&binary));
     assert_eq!(output.status.code(), Some(42));
     cleanup_binary(&binary);
 
     let stored = r#"
 foreign "C" fn heme_unit() -> unit;
+fn consume(u: unit, n: i32) -> i32 { let v = u; n }
 fn main() -> i32 with ffi {
   let x = heme_unit();
-  0
+  consume(x, 42)
 }
 "#;
     let module = parse(stored).unwrap();
     typecheck(&module).unwrap();
-    let error = compile_llvm_ir(&module).unwrap_err().to_string();
-    assert!(error.contains("cannot bind unit values"), "unexpected error: {error}");
+    let ir = compile_llvm_ir(&module).unwrap();
+    // Scope this to the caller. The Linux worker runtime legitimately stores
+    // a function pointer whose LLVM type starts with "void (".
+    let main = ir
+        .split_once("@heme_user_main() nounwind {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(main.contains("call void @heme_unit()"), "{main}");
+    assert!(main.contains("store i32 0, i32*"), "{main}");
+    assert!(main.contains("call i32 @heme_consume(i32 "), "{main}");
+    assert!(
+        !main.contains("store void") && !main.contains("alloca void"),
+        "{main}"
+    );
+    let bin = temp_path("unit-binding");
+    write_llvm_executable_with_objects(&module, &bin, &[archive]).unwrap();
+    assert_eq!(
+        exec_output_retry(&mut Command::new(&bin)).status.code(),
+        Some(42)
+    );
+    cleanup_binary(&bin);
 }
 
 #[test]
@@ -235,9 +320,18 @@ fn main() -> i32 with ffi { heme_memory_probe() }
 "#;
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
-    let ir = compile_llvm_ir(&module).unwrap();
+    let linux = compile_llvm_ir_for_target(&module, LlvmTarget::LinuxX86_64).unwrap();
+    let darwin = compile_llvm_ir_for_target(&module, LlvmTarget::MacOsArm64).unwrap();
     for symbol in ["memcpy", "memset", "memmove"] {
-        assert!(ir.contains(&format!("define i8* @{symbol}")), "Heme must provide {symbol} for compiler-generated and foreign object references");
+        let definition = format!("define i8* @{symbol}");
+        assert!(
+            linux.contains(&definition),
+            "freestanding Linux must provide {symbol}"
+        );
+        assert!(
+            !darwin.contains(&definition),
+            "macOS must use libSystem's {symbol}"
+        );
     }
     let binary = temp_path("memcpy-contract");
     write_llvm_executable_with_objects(&module, &binary, &[archive]).unwrap();
@@ -341,6 +435,8 @@ fn llvm_rejects_foreign_generated_symbol_collisions_before_linking() {
     let cases = [
         ("heme_helper", "fn helper() -> i32 { 1 }\n", "collides with generated symbol"),
         ("heme_user_main", "", "reserved runtime/generated symbol"),
+        ("heme_tls", "", "reserved runtime/generated symbol"),
+        ("heme_envp", "", "reserved runtime/generated symbol"),
         ("heme_rt_malloc", "", "reserved runtime/generated symbol"),
         ("memcpy", "", "reserved runtime/generated symbol"),
         ("memset", "", "reserved runtime/generated symbol"),

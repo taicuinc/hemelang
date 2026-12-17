@@ -1,0 +1,179 @@
+fn advance(start: i32, stop: i32, seed: i32, a: i32, b: i32) -> i32 {
+  let mut x = seed;
+  let mut i = start;
+  while i < stop { x = x * a + b; i = 1 + i; }
+  x
+}
+
+fn wide(start: i32, stop: i32, seed: i64, a: i64, b: i64) -> i64 {
+  let mut x = seed;
+  for i in start..stop { x = b + a * x; }
+  x
+}
+
+fn added(start: i32, stop: i32, seed: i64, b: i64) -> i64 {
+  let mut x = seed;
+  for i in start..stop { x += b; }
+  x
+}
+
+fn plus(lo: i32, hi: i32, seed: i32, unused: i32, b: i32) -> i32 {
+  let mut i = lo;
+  let mut x = seed;
+  while i < hi { x += b; i += 1; }
+  x ^ i
+}
+
+fn sum32(start: i32, stop: i32) -> i32 {
+  let mut x = 0;
+  for i in start..stop { x = i + x; }
+  x
+}
+
+fn sum64(start: i32, stop: i32) -> i64 {
+  let mut x = 0i64;
+  for i in start..stop { x += i64(i); }
+  x
+}
+
+fn weighted32(start: i32, stop: i32, seed: i32, a: i32, b: i32) -> i32 {
+  let mut x = seed;
+  for i in start..stop { x += i * a + b; }
+  x
+}
+
+fn weighted64(start: i32, stop: i32, seed: i64, a: i64, b: i64) -> i64 {
+  let mut x = seed;
+  let mut i = start;
+  while i < stop { x -= b + a * i64(i); i += 1; }
+  if start < stop && i != stop { return 0i64; }
+  x
+}
+
+fn squares32(lo: i32, hi: i32) -> i32 {
+  let mut total = 0;
+  for i in lo..hi { total += i * i; }
+  total
+}
+
+fn squares64(lo: i32, hi: i32) -> i64 {
+  let mut total = 0i64;
+  let mut i = lo;
+  while i < hi { total += i64(i) * i64(i); i += 1; }
+  total
+}
+
+fn last(start: i32, stop: i32) -> i32 {
+  let mut x = 123;
+  let mut i = start;
+  while i < stop { x = x * -3 - 5; i += 1; }
+  i
+}
+
+fn hash(s: str, start: i32, stop: i32) -> i32 {
+  let mut x = -83;
+  let mut i = start;
+  while i < stop { x = x * 31 + s[i]; i += 1; }
+  if i < stop || (start < stop && i != stop) { return 0; }
+  x
+}
+
+fn signed(xs: [i32], start: i32, stop: i32) -> i32 {
+  let mut x = 97;
+  for i in start..stop { x = xs[i] + -17 * x; }
+  x
+}
+
+fn scan(s: str) -> i32 {
+  let mut x = 41;
+  for b in s { x = 10 * x + b; }
+  x
+}
+
+fn sum(xs: [i32]) -> i32 {
+  let mut x = -37;
+  for n in xs { x += n; }
+  x
+}
+
+fn payload(n: i32) -> str {
+  let mut bytes = array(n, 0);
+  for i in 0..n { bytes[i] = (i * 127) & 255; }
+  bytepack(bytes)
+}
+
+fn prefix(n: i32) -> i32 {
+  hash(payload(n), 0, n)
+}
+
+fn check(n: i32, start: i32) -> i32 {
+  let mut data = array(n, 0);
+  let mut h = -83;
+  let mut a = 97;
+  let mut b = 41;
+  let mut c = -37;
+  for i in 0..n {
+    data[i] = i * 123456789 - 17;
+    let byte = (i * 127) & 255;
+    if i >= start {
+      h = h * 31 + byte;
+      a = a * -17 + data[i];
+    }
+    b = 10 * b + byte;
+    c += data[i];
+  }
+  let s = payload(n);
+  if hash(s, start, n) != h { return 1; }
+  if signed(data, start, n) != a { return 2; }
+  if scan(s) != b { return 3; }
+  if sum(data) != c { return 4; }
+  0
+}
+
+fn mark(ticks: [mut i32], n: i32) -> i32 {
+  let mut p = ticks;
+  p[0] = 10 * p[0] + n;
+  n
+}
+
+fn main() -> i32 {
+  let lo = -2147483647 - 1;
+  let hi = 2147483647;
+  if advance(lo, hi, 11, 1664525, 1013904223) != 427417692 { return 5; }
+  if wide(lo, hi, 11i64, 1664525i64, 1013904223i64) != -4857417478009397156i64 { return 6; }
+  if added(lo, hi, 11i64, 7i64) != 30064771076i64 { return 7; }
+  if advance(4, -1, 5, 7, 3) != 5 || last(4, -1) != 4 || last(lo, hi) != hi { return 8; }
+
+  if sum32(lo, hi) != 1 || sum64(lo, hi) != -4294967295i64 { return 12; }
+  if sum64(lo, 0) != -2305843010287435776i64 || sum64(7, 5) != 0i64 { return 13; }
+  if weighted32(lo, hi, 1, 7, 11) != -3 { return 16; }
+  if weighted64(lo, hi, 1i64, 7i64, 11i64) != -17179869179i64 { return 17; }
+  let mut bias = 0;
+  for j in 2..7 { bias += j * 5 - 3; }
+  if bias != 85 { return 18; }
+  if squares32(lo, hi) != 2147483647 || squares64(lo, hi) != 1537228677819924479i64 { return 19; }
+
+  let ticks = array(1, 0);
+  let k = 99;
+  let mut x = 3;
+  for k in mark(ticks, 1)..mark(ticks, 4) { x *= -2; }
+  if ticks[0] != 14 || x != -24 || k != 99 { return 9; }
+  for k in 0..3 { x = x * 3 + k; }
+  if x != -643 { return 10; }
+  let mut i = 0;
+  let mut limit = 12;
+  while i < limit { limit -= 2; i += 1; }
+  if i != 4 || limit != 4 { return 11; }
+  let xs = [2, 5, 9, 100, 7];
+  if plus(xs[0], xs[1], xs[2], xs[3], xs[4]) != 27 { return 14; }
+  let calls = array(1, 0);
+  let mut y = 0;
+  for j in 0..3 { y = y * 2 + mark(calls, 1); }
+  if y != 7 || calls[0] != 111 { return 15; }
+
+  for n in 0..103 {
+    let result = check(n, (n / 32) & 3);
+    if result != 0 { return result; }
+  }
+  42
+}

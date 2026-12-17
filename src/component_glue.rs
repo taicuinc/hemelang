@@ -6,7 +6,17 @@ use wasm_encoder::{
     MemoryType, Module, TypeSection, ValType,
 };
 
-use crate::compiler::{Function as HemeFunction, HostImportSpec, Type};
+use crate::compiler::{EnumDecl, Function as HemeFunction, HostImportSpec, Result, Type};
+
+mod values;
+pub(crate) use values::MAX_FLAT_PARAMS;
+
+pub(crate) fn boxed_value(typ: &Type) -> bool {
+    !matches!(
+        typ,
+        Type::I32 | Type::Bool | Type::I64 | Type::F32 | Type::F64 | Type::Unit
+    )
+}
 
 pub(crate) const RUNTIME_MODULE: &str = "runtime";
 pub(crate) const RUNTIME_MEMORY: &str = "memory";
@@ -46,13 +56,24 @@ pub(crate) fn uses_byte_list(typ: &Type) -> bool {
 }
 
 pub(crate) fn boundary_type_supported(typ: &Type) -> bool {
-    matches!(typ, Type::I32 | Type::I64 | Type::Bool | Type::Str)
+    matches!(
+        typ,
+        Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Bool | Type::Str
+    )
 }
 
 fn heme_core_valtype(typ: &Type) -> ValType {
     match typ {
         Type::I64 => ValType::I64,
-        Type::I32 | Type::Bool | Type::Str => ValType::I32,
+        Type::F32 => ValType::F32,
+        Type::F64 => ValType::F64,
+        Type::I32
+        | Type::Bool
+        | Type::Str
+        | Type::Record(_)
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::Enum(_) => ValType::I32,
         _ => unreachable!("unsupported component boundary type {typ:?}"),
     }
 }
@@ -61,6 +82,8 @@ pub(crate) fn canonical_flat_types(typ: &Type) -> Vec<ValType> {
     match typ {
         Type::I32 | Type::Bool => vec![ValType::I32],
         Type::I64 => vec![ValType::I64],
+        Type::F32 => vec![ValType::F32],
+        Type::F64 => vec![ValType::F64],
         Type::Str => vec![ValType::I32, ValType::I32],
         _ => unreachable!("unsupported component boundary type {typ:?}"),
     }
@@ -101,27 +124,10 @@ pub(crate) fn canonical_import_core_type(spec: &HostImportSpec) -> (Vec<ValType>
     (params, results)
 }
 
-pub(crate) fn canonical_export_core_type(function: &HemeFunction) -> (Vec<ValType>, Vec<ValType>) {
-    let mut params = Vec::new();
-    for param in &function.params {
-        params.extend(canonical_flat_types(&param.typ));
-    }
-    let results = if function.return_type == Type::Unit {
-        Vec::new()
-    } else if uses_byte_list(&function.return_type) {
-        vec![ValType::I32]
-    } else {
-        vec![heme_core_valtype(&function.return_type)]
-    };
-    (params, results)
-}
-
 pub(crate) fn export_needs_wrapper(function: &HemeFunction) -> bool {
-    function
-        .params
-        .iter()
-        .any(|param| uses_byte_list(&param.typ))
-        || uses_byte_list(&function.return_type)
+    function.params.len() > MAX_FLAT_PARAMS
+        || function.params.iter().any(|p| boxed_value(&p.typ))
+        || boxed_value(&function.return_type)
 }
 
 struct TypeDedup {
@@ -146,6 +152,26 @@ impl TypeDedup {
         self.section.ty().function(key.0.clone(), key.1.clone());
         self.indices.insert(key, index);
         index
+    }
+}
+
+const POST_RETURN: [(&str, Option<ValType>); 5] = [
+    ("__heme_post_unit", None),
+    ("__heme_post_i32", Some(ValType::I32)),
+    ("__heme_post_i64", Some(ValType::I64)),
+    ("__heme_post_f64", Some(ValType::F64)),
+    ("__heme_post_f32", Some(ValType::F32)),
+];
+
+pub(crate) fn post_return_symbol(typ: &Type) -> &'static str {
+    match typ {
+        Type::Unit => POST_RETURN[0].0,
+        Type::I64 => POST_RETURN[2].0,
+        Type::F32 => POST_RETURN[4].0,
+        Type::F64 => POST_RETURN[3].0,
+        Type::Tuple(ts) if ts.len() == 1 => post_return_symbol(&ts[0]),
+        Type::Record(fs) if fs.len() == 1 => post_return_symbol(&fs[0].1),
+        _ => POST_RETURN[1].0,
     }
 }
 
@@ -174,6 +200,11 @@ pub(crate) fn runtime_module(heap_start: u32, initial_pages: u64) -> Vec<u8> {
     exports.export(RUNTIME_HEAP, ExportKind::Global, 0);
     exports.export(RUNTIME_REALLOC, ExportKind::Func, 0);
     exports.export(RUNTIME_STRING, ExportKind::Func, 1);
+    for (j, (name, result)) in POST_RETURN.into_iter().enumerate() {
+        types.ty().function(result, []);
+        functions.function(2 + j as u32);
+        exports.export(name, ExportKind::Func, 2 + j as u32);
+    }
 
     let mut realloc = Function::new_with_locals_types(vec![
         ValType::I32,
@@ -261,7 +292,7 @@ pub(crate) fn runtime_module(heap_start: u32, initial_pages: u64) -> Vec<u8> {
             .end()
             .end();
 
-        // The allocator is bump-only; old memory is never freed.
+        // The allocation stays live until the canonical post-return call.
         ins.local_get(5).global_set(0);
 
         // copy_len = min(old_byte_length, new_byte_length), interpreted unsigned.
@@ -304,6 +335,12 @@ pub(crate) fn runtime_module(heap_start: u32, initial_pages: u64) -> Vec<u8> {
     let mut string_from_parts = Function::new_with_locals_types(vec![ValType::I32, ValType::I32]);
     {
         let mut ins = string_from_parts.instructions();
+        ins.local_get(1)
+            .i32_const(i32::MAX - 5)
+            .i32_gt_u()
+            .if_(BlockType::Empty)
+            .unreachable()
+            .end();
         // Allocate len + 5 bytes: a four-byte length, the bytes, and Heme's NUL terminator.
         ins.i32_const(0)
             .i32_const(0)
@@ -353,6 +390,24 @@ pub(crate) fn runtime_module(heap_start: u32, initial_pages: u64) -> Vec<u8> {
     let mut code = CodeSection::new();
     code.function(&realloc);
     code.function(&string_from_parts);
+    // No boxed references survive a call. Once the caller has lifted the
+    // result, clear this call's arena before reuse, preserving literal data
+    // and the core compiler's guarantee of zero-filled fresh allocations.
+    for _ in POST_RETURN {
+        let mut reset = Function::new([]);
+        reset
+            .instructions()
+            .i32_const(heap_start as i32)
+            .i32_const(0)
+            .global_get(0)
+            .i32_const(heap_start as i32)
+            .i32_sub()
+            .memory_fill(0)
+            .i32_const(heap_start as i32)
+            .global_set(0)
+            .end();
+        code.function(&reset);
+    }
 
     let mut module = Module::new();
     module
@@ -484,7 +539,14 @@ pub(crate) fn import_adapter_module(specs: &[HostImportSpec]) -> Vec<u8> {
     module.finish()
 }
 
-pub(crate) fn export_wrapper_module(functions: &[HemeFunction]) -> Vec<u8> {
+pub(crate) fn export_wrapper_module(
+    functions: &[HemeFunction],
+    enums: &HashMap<String, EnumDecl>,
+) -> Result<Vec<u8>> {
+    let plans = functions
+        .iter()
+        .map(|f| values::Plan::new(f, enums))
+        .collect::<Result<Vec<_>>>()?;
     let mut types = TypeDedup::new();
     let realloc_type = types.index(
         vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
@@ -505,10 +567,10 @@ pub(crate) fn export_wrapper_module(functions: &[HemeFunction]) -> Vec<u8> {
             types.index(params, results)
         })
         .collect::<Vec<_>>();
-    let wrapper_types = functions
+    let wrapper_types = plans
         .iter()
         .map(|function| {
-            let (params, results) = canonical_export_core_type(function);
+            let (params, results) = function.signature();
             types.index(params, results)
         })
         .collect::<Vec<_>>();
@@ -535,53 +597,8 @@ pub(crate) fn export_wrapper_module(functions: &[HemeFunction]) -> Vec<u8> {
     }
 
     let mut code = CodeSection::new();
-    for (function_index, function) in functions.iter().enumerate() {
-        let (canonical_params, _) = canonical_export_core_type(function);
-        let result_is_bytes = uses_byte_list(&function.return_type);
-        let mut locals = Vec::new();
-        if result_is_bytes {
-            locals.extend([ValType::I32, ValType::I32]);
-        }
-        let mut wrapper = Function::new_with_locals_types(locals);
-        let object_local = canonical_params.len() as u32;
-        let result_ptr_local = object_local + 1;
-        {
-            let mut ins = wrapper.instructions();
-            let mut canonical_index = 0u32;
-            for param in &function.params {
-                if uses_byte_list(&param.typ) {
-                    ins.local_get(canonical_index)
-                        .local_get(canonical_index + 1)
-                        .call(1);
-                    canonical_index += 2;
-                } else {
-                    ins.local_get(canonical_index);
-                    canonical_index += 1;
-                }
-            }
-            ins.call(2 + function_index as u32);
-            if result_is_bytes {
-                ins.local_set(object_local)
-                    .i32_const(0)
-                    .i32_const(0)
-                    .i32_const(4)
-                    .i32_const(8)
-                    .call(0)
-                    .local_set(result_ptr_local)
-                    .local_get(result_ptr_local)
-                    .local_get(object_local)
-                    .i32_const(4)
-                    .i32_add()
-                    .i32_store(memarg(0))
-                    .local_get(result_ptr_local)
-                    .local_get(object_local)
-                    .i32_load(memarg(0))
-                    .i32_store(memarg(4))
-                    .local_get(result_ptr_local);
-            }
-            ins.end();
-        }
-        code.function(&wrapper);
+    for (index, plan) in plans.iter().enumerate() {
+        code.function(&plan.wrapper(2 + index as u32));
     }
 
     let mut module = Module::new();
@@ -591,7 +608,7 @@ pub(crate) fn export_wrapper_module(functions: &[HemeFunction]) -> Vec<u8> {
         .section(&function_section)
         .section(&exports)
         .section(&code);
-    module.finish()
+    Ok(module.finish())
 }
 
 #[cfg(test)]

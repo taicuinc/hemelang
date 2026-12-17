@@ -1,306 +1,146 @@
-import "lib/cli";
+import "lib/ignore";
 import "lib/regex";
+
+type HfdOutput = { buf: ptr, queue: ptr, capacity: i32 };
 
 # hfd: a parallel fd-style file finder written in Heme.
 # Current scope covers regular expressions, fixed strings, shell globs, fd-style
 # ASCII smart case, hidden-entry controls, extension filters, repeatable type
 # filters (including executable, empty, socket, pipe, block, and character types),
-# min/max/exact depth controls, NUL output, multiple roots, and parallel static
-# top-level partitioning.
+# min/max/exact depth controls, NUL output, multiple roots, nested ignore
+# files and a shared queue of independent subtrees.
 
-fn hfd_join(dir: str, name: str) -> str {
-  if dir == "/" {
-    concat("/", name)
-  } else {
-    if len(dir) == 0 {
-      name
-    } else {
-      concat(concat(dir, "/"), name)
-    }
+# Each worker fills its own buffer. Serialize complete batches, including
+# short-write retries. A pipe on macOS can split even a 4 KiB write.
+fn hfd_obuf_capacity() -> i32 with fs {
+  # Amortize ticket handoffs for bulk file output. Keep pipe and terminal
+  # batches small so downstream consumers see the first paths promptly.
+  let dest = sys_statx(1, "", 4096, 2047);
+  if dest.errno == 0 && (dest.mode & 61440) == 32768 { 262144 } else { 65536 }
+}
+
+fn hfd_obuf_flush(out: HfdOutput) -> i32 with fs, memory, process {
+  let count = sys_ptr_read_i64(out.buf, 0i64);
+  if count == 0i64 { return 0; } else {};
+  cli_output_lock(out.queue);
+  let mut pos = 0i64;
+  let mut error = 0;
+  while pos < count && error == 0 {
+    let n = sys_write_ptr(1, out.buf, pos + 8i64, count - pos);
+    if n > 0i64 { pos = pos + n; } else {
+      if n != 0i64 - 4i64 { error = if sys_is_err(n) { sys_errno(n) } else { 5 }; } else {};
+    };
   }
+  cli_output_unlock(out.queue);
+  sys_ptr_write_i64(out.buf, 0i64, 0i64);
+  error
 }
 
-fn hfd_u16le(data: str, pos: i32) -> i32 {
-  data[pos] + data[pos + 1] * 256
-}
-
-fn hfd_dirent_name_end(data: str, pos: i32, end: i32) -> i32 {
-  let mut cursor = pos;
-  while cursor < end {
-    if data[cursor] == 0 {
-      return cursor;
+fn hfd_write_entry(out: HfdOutput, path: str, name: str, isdir: bool,
+                   print0: bool) -> i32 with fs, memory, process {
+  # A relative path beginning with a dash should be safe to pass as an argument.
+  if (len(path) == 0 && name[0] == 45) || (len(path) > 0 && path[0] == 45) {
+    let safe = if len(path) == 0 { "." } else { concat("./", path) };
+    return hfd_write_entry(out, safe, name, isdir, print0);
+  } else {};
+  let base = ignore_base(path);
+  let size = base + len(name) + (if isdir { 2 } else { 1 });
+  let mut pos = sys_ptr_read_i64(out.buf, 0i64);
+  if pos + i64(size) > i64(out.capacity) {
+    let error = hfd_obuf_flush(out);
+    if error != 0 { return error; } else {};
+    pos = 0i64;
+    if size > out.capacity {
+      let child = ignore_path(path, name);
+      let suffix = if print0 { "\0" } else { "\n" };
+      let line = concat(if isdir { concat(child, "/") } else { child }, suffix);
+      cli_output_lock(out.queue);
+      let rc = cli_write_stdout(line);
+      cli_output_unlock(out.queue);
+      return rc;
     } else {};
-    cursor = cursor + 1;
-  }
-  end
-}
-
-fn hfd_obuf_capacity() -> i32 { 4096 }
-fn hfd_obuf_map_size() -> i64 { 4112i64 }
-
-fn hfd_obuf_pos(buf: ptr) -> i32 with memory {
-  i32(sys_ptr_read_i64(buf, 0i64))
-}
-
-fn hfd_obuf_errno(buf: ptr) -> i32 with memory {
-  i32(sys_ptr_read_i64(buf, 8i64))
-}
-
-fn hfd_obuf_set_errno(buf: ptr, errno: i32) -> unit with memory {
-  sys_ptr_write_i64(buf, 8i64, i64(errno))
-}
-
-fn hfd_write_ptr_all(fd: i32, buf: ptr, count: i32) -> i32 with fs {
-  let mut offset = 0i64;
-  let mut errno = 0;
-  let total = i64(count);
-  while errno == 0 && offset < total {
-    let written = sys_write_ptr(fd, buf, 16i64 + offset, total - offset);
-    if sys_is_err(written) {
-      errno = sys_errno(written);
-    } else {
-      if written <= 0i64 {
-        errno = 5;
-      } else {
-        offset = offset + written;
-      };
-    };
-  }
-  errno
-}
-
-fn hfd_obuf_flush(buf: ptr) -> i32 with fs, memory {
-  let count64 = sys_ptr_read_i64(buf, 0i64);
-  if count64 == 0i64 {
-    hfd_obuf_errno(buf)
-  } else {
-    sys_ptr_write_i64(buf, 0i64, 0i64);
-    let errno = hfd_write_ptr_all(1, buf, i32(count64));
-    if errno != 0 { hfd_obuf_set_errno(buf, errno); } else {};
-    hfd_obuf_errno(buf)
-  }
-}
-
-fn hfd_obuf_reserve(buf: ptr, bytes: i32) -> i32 with fs, memory {
-  let pos = hfd_obuf_pos(buf);
-  if hfd_obuf_capacity() - pos < bytes {
-    hfd_obuf_flush(buf)
-  } else {
-    hfd_obuf_errno(buf)
-  }
-}
-
-fn hfd_obuf_byte(buf: ptr, byte: i32) -> i32 with fs, memory {
-  let errno = hfd_obuf_reserve(buf, 1);
-  if errno == 0 {
-    let pos = hfd_obuf_pos(buf);
-    sys_ptr_write_byte(buf, 16i64 + i64(pos), byte);
-    sys_ptr_write_i64(buf, 0i64, i64(pos + 1));
   } else {};
-  errno
+  let start = pos + 8i64;
+  if len(path) > 0 { sys_ptr_write_str(out.buf, start, path); } else {};
+  if base > len(path) { sys_ptr_write_byte(out.buf, start + i64(len(path)), 47); } else {};
+  sys_ptr_write_str(out.buf, start + i64(base), name);
+  let end = start + i64(size);
+  if isdir { sys_ptr_write_byte(out.buf, end - 2i64, 47); } else {};
+  sys_ptr_write_byte(out.buf, end - 1i64, if print0 { 0 } else { 10 });
+  sys_ptr_write_i64(out.buf, 0i64, pos + i64(size));
+  0
 }
 
-fn hfd_obuf_str(buf: ptr, text: str) -> i32 with fs, memory {
-  let errno = hfd_obuf_reserve(buf, len(text));
-  if errno == 0 {
-    if len(text) <= hfd_obuf_capacity() {
-      let pos = hfd_obuf_pos(buf);
-      sys_ptr_write_str(buf, 16i64 + i64(pos), text);
-      sys_ptr_write_i64(buf, 0i64, i64(pos + len(text)));
-    } else {
-      hfd_obuf_set_errno(buf, 90);
-    };
-  } else {};
-  errno
+# An immutable list keeps worker arguments free of writable string
+# containers. The compiler can reclaim directory allocations after descent.
+enum HfdExtensions {
+  Any,
+  Filter({ ext: str, next: HfdExtensions })
 }
 
-fn hfd_write_path(buf: ptr, path: str, isdir: bool, print0: bool) -> i32 with fs, memory {
-  let needed = len(path) + (if isdir { 1 } else { 0 }) + 1;
-  if needed <= hfd_obuf_capacity() {
-    let mut errno = hfd_obuf_reserve(buf, needed);
-    if errno == 0 { errno = hfd_obuf_str(buf, path); } else {};
-    if errno == 0 && isdir { errno = hfd_obuf_byte(buf, 47); } else {};
-    if errno == 0 { errno = hfd_obuf_byte(buf, if print0 { 0 } else { 10 }); } else {};
-    errno
-  } else {
-    let suffix = if print0 { "\0" } else { "\n" };
-    let text = if isdir { concat(concat(path, "/"), suffix) } else { concat(path, suffix) };
-    cli_write_stdout(text)
-  }
-}
-
-fn hfd_write_entry(buf: ptr, path: str, name: str, isdir: bool, print0: bool) -> i32 with fs, memory {
-  let sep = if len(path) == 0 { 0 } else { 1 };
-  let needed = len(path) + sep + len(name) + (if isdir { 1 } else { 0 }) + 1;
-  if needed <= hfd_obuf_capacity() {
-    let mut errno = hfd_obuf_reserve(buf, needed);
-    if errno == 0 && len(path) > 0 { errno = hfd_obuf_str(buf, path); } else {};
-    if errno == 0 && sep == 1 { errno = hfd_obuf_byte(buf, 47); } else {};
-    if errno == 0 { errno = hfd_obuf_str(buf, name); } else {};
-    if errno == 0 && isdir { errno = hfd_obuf_byte(buf, 47); } else {};
-    if errno == 0 { errno = hfd_obuf_byte(buf, if print0 { 0 } else { 10 }); } else {};
-    errno
-  } else {
-    let child = hfd_join(path, name);
-    hfd_write_path(buf, child, isdir, print0)
-  }
-}
-
-fn hfd_glob_class_end(pattern: str, pos: i32) -> i32 {
-  if pos >= len(pattern) {
-    0 - 1
-  } else {
-    if pattern[pos] == 93 { pos } else { hfd_glob_class_end(pattern, pos + 1) }
-  }
-}
-
-fn hfd_glob_class_scan(pattern: str, pos: i32, end: i32, ch: i32) -> bool {
-  if pos >= end {
-    false
-  } else {
-    if pos + 2 < end && pattern[pos + 1] == 45 {
-      if ch >= pattern[pos] && ch <= pattern[pos + 2] {
-        true
-      } else {
-        hfd_glob_class_scan(pattern, pos + 3, end, ch)
-      }
-    } else {
-      if pattern[pos] == ch {
-        true
-      } else {
-        hfd_glob_class_scan(pattern, pos + 1, end, ch)
-      }
-    }
-  }
-}
-
-fn hfd_glob_class_contains(pattern: str, start: i32, end: i32, ch: i32) -> bool {
-  if start < end && (pattern[start] == 94 || pattern[start] == 33) {
-    !hfd_glob_class_scan(pattern, start + 1, end, ch)
-  } else {
-    hfd_glob_class_scan(pattern, start, end, ch)
-  }
-}
-
-fn hfd_glob_match_rec(pattern: str, pi: i32, text: str, ti: i32) -> bool {
-  if pi == len(pattern) {
-    ti == len(text)
-  } else {
-    let pc = pattern[pi];
-    if pc == 42 {
-      if hfd_glob_match_rec(pattern, pi + 1, text, ti) {
-        true
-      } else {
-        ti < len(text) && hfd_glob_match_rec(pattern, pi, text, ti + 1)
-      }
-    } else {
-      if pc == 91 {
-        let end = hfd_glob_class_end(pattern, pi + 1);
-        if end < 0 || ti >= len(text) {
-          false
-        } else {
-          hfd_glob_class_contains(pattern, pi + 1, end, text[ti]) && hfd_glob_match_rec(pattern, end + 1, text, ti + 1)
+fn hfd_has_extension(name: str, filters: HfdExtensions) -> bool {
+  let mut list = filters;
+  let mut any = true;
+  while true {
+    match list {
+      HfdExtensions::Any => { return any; }
+      HfdExtensions::Filter(f) => {
+        let start = len(name) - len(f.ext);
+        if start > 1 && name[start - 1] == 46 {
+          let mut j = 0;
+          while j < len(f.ext) && glob_eq(name[start + j], f.ext[j], true) { j += 1; }
+          if j == len(f.ext) { return true; }
         }
-      } else {
-        if ti >= len(text) {
-          false
-        } else {
-          (pc == 63 || pc == text[ti]) && hfd_glob_match_rec(pattern, pi + 1, text, ti + 1)
-        }
+        any = false;
+        list = f.next;
       }
     }
   }
-}
-
-fn hfd_glob_match(pattern: str, text: str) -> bool {
-  hfd_glob_match_rec(pattern, 0, text, 0)
-}
-
-fn hfd_has_extension(name: str, ext: str) -> bool {
-  if len(ext) == 0 {
-    true
-  } else {
-    if len(name) <= len(ext) + 1 {
-      false
-    } else {
-      let start = len(name) - len(ext);
-      let mut same = name[start - 1] == 46;
-      let mut index = 0;
-      while same && index < len(ext) {
-        if name[start + index] != ext[index] { same = false; } else {};
-        index = index + 1;
-      }
-      same
-    }
-  }
+  false
 }
 
 fn hfd_dir_empty(parentfd: i32, name: str) -> bool with fs {
-  let dir_rc = sys_openat(parentfd, name, 589824, 0);
-  if sys_is_err(dir_rc) {
-    false
-  } else {
-    let dirfd = i32(dir_rc);
-    let entries = sys_getdents64(dirfd, 32768);
-    let _ = sys_close(dirfd);
-    if entries.errno != 0 {
-      false
-    } else {
-      let mut empty = true;
-      let mut pos = 0;
-      while empty && pos + 19 <= len(entries.data) {
-        let reclen = hfd_u16le(entries.data, pos + 16);
-        if reclen < 19 || pos + reclen > len(entries.data) {
-          pos = len(entries.data);
-        } else {
-          let name_start = pos + 19;
-          let name_end = hfd_dirent_name_end(entries.data, name_start, pos + reclen);
-          let entryname = substring(entries.data, name_start, name_end - name_start);
-          if entryname != "." && entryname != ".." && len(entryname) > 0 { empty = false; } else {};
-          pos = pos + reclen;
-        };
-      }
-      empty
+  let fd = sys_openat(parentfd, name, 720896, 0);
+  if sys_is_err(fd) { return false; }
+  let mut empty = true;
+  while empty {
+    let entries = dir_batch(i32(fd), 8192, false);
+    if entries.errno != 0 { empty = false; break; }
+    if len(entries.data) == 0 { break; }
+    let mut pos = 0;
+    while pos < len(entries.data) {
+      let size = dir_record_size(entries.data, pos);
+      if size == 0 { empty = false; break; }
+      let start = pos + 19;
+      pos += size;
+      let end = dir_name_end(entries.data, start, pos);
+      if end <= start { empty = false; break; }
+      let entry = substring(entries.data, start, end - start);
+      if entry != "." && entry != ".." { empty = false; break; }
     }
   }
+  sys_close(i32(fd));
+  empty
 }
 
 fn hfd_kind_match(kind: i32, mode: i32, size: i64, isempty: bool, typefilter: i32) -> bool {
-  if typefilter == 0 {
-    true
-  } else {
-    let mut matches = false;
-    if (typefilter & 1) != 0 && kind == 32768 { matches = true; } else {};
-    if (typefilter & 2) != 0 && kind == 16384 { matches = true; } else {};
-    if (typefilter & 4) != 0 && kind == 40960 { matches = true; } else {};
-    if (typefilter & 8) != 0 && kind == 32768 && (mode & 73) != 0 { matches = true; } else {};
-    if (typefilter & 16) != 0 && ((kind == 32768 && size == 0i64) || (kind == 16384 && isempty)) { matches = true; } else {};
-    if (typefilter & 32) != 0 && kind == 49152 { matches = true; } else {};
-    if (typefilter & 64) != 0 && kind == 4096 { matches = true; } else {};
-    if (typefilter & 128) != 0 && kind == 24576 { matches = true; } else {};
-    if (typefilter & 256) != 0 && kind == 8192 { matches = true; } else {};
-    matches
+  if typefilter == 0 { return true; }
+  # Executable narrows the file branch, and empty narrows both files
+  # and directories. Other file types cannot be empty or executable.
+  let executable = (typefilter & 8) != 0;
+  let empty = (typefilter & 16) != 0;
+  let both = empty && (typefilter & 11) == 0;
+  if kind == 32768 {
+    return (both || executable || (typefilter & 1) != 0) &&
+           (!empty || size == 0i64) && (!executable || (mode & 73) != 0);
   }
-}
-
-fn hfd_ascii_lower(ch: i32) -> i32 {
-  if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
-}
-
-fn hfd_contains_ci(haystack: str, needle: str) -> bool {
-  let mut found = false;
-  let mut start = 0;
-  while !found && start + len(needle) <= len(haystack) {
-    let mut index = 0;
-    let mut same = true;
-    while same && index < len(needle) {
-      if hfd_ascii_lower(haystack[start + index]) != hfd_ascii_lower(needle[index]) { same = false; } else {};
-      index = index + 1;
-    }
-    if same { found = true; } else {};
-    start = start + 1;
-  }
-  found
+  if kind == 16384 { return (both || (typefilter & 2) != 0) && (!empty || isempty); }
+  if empty || executable { return false; }
+  ((typefilter & 4) != 0 && kind == 40960) ||
+  ((typefilter & 32) != 0 && kind == 49152) ||
+  ((typefilter & 64) != 0 && kind == 4096) ||
+  ((typefilter & 128) != 0 && kind == 24576) ||
+  ((typefilter & 256) != 0 && kind == 8192)
 }
 
 fn hfd_pattern_has_upper(pattern: str) -> bool {
@@ -314,383 +154,423 @@ fn hfd_pattern_has_upper(pattern: str) -> bool {
   upper
 }
 
-fn hfd_plain_pattern(pattern: str) -> bool {
-  let mut plain = true;
-  let mut index = 0;
-  while plain && index < len(pattern) {
-    let ch = pattern[index];
-    if ch == 46 || ch == 94 || ch == 36 || ch == 42 || ch == 43 || ch == 63 || ch == 40 || ch == 41 || ch == 91 || ch == 93 || ch == 124 || ch == 92 {
-      plain = false;
-    } else {};
-    index = index + 1;
-  }
-  plain
+enum HfdQuery {
+  Search({ pattern: str, extensions: HfdExtensions, types: i32, hidden: bool, print0: bool,
+           absolute: str, base: i32, glob: bool, literal: bool, compiled: [mut i32], scratch: [mut i32],
+           insensitive: bool, maxdepth: i32, mindepth: i32, exactdepth: i32 })
 }
 
-fn hfd_entry_matches(name: str, path: str, kind: i32, mode: i32, size: i64, isempty: bool, pattern: str, ext: str, typefilter: i32, fullpath: bool, glob: bool, fixed: bool, compiled: [mut i32], insensitive: bool) -> bool {
-  let haystack = if fullpath { path } else { name };
-  let patternmatches = if len(pattern) == 0 {
-    true
-  } else {
-    if glob {
-      hfd_glob_match(pattern, haystack)
-    } else {
-      if fixed || hfd_plain_pattern(pattern) {
-        if insensitive { hfd_contains_ci(haystack, pattern) } else { str_find(haystack, pattern, 0) >= 0 }
+fn hfd_pattern_matches(query: HfdQuery, path: str, name: str) -> bool {
+  match query {
+    HfdQuery::Search(q) => {
+      if len(q.pattern) == 0 { return true; } else {};
+      let full = len(q.absolute) > 0;
+      let text = if full {
+        let entry = ignore_path(path, name);
+        ignore_path(q.absolute, substring(entry, q.base, len(entry) - q.base))
+      } else { name };
+      if q.glob {
+        if full { return glob_path(q.pattern, 0, len(q.pattern), text, 0, q.insensitive); } else {};
+        return glob_match(q.pattern, text, q.insensitive);
+      } else {};
+      if q.literal {
+        if q.insensitive { regex_find_icase(text, q.pattern, 0) >= 0 } else { str_find(text, q.pattern, 0) >= 0 }
       } else {
-        if insensitive { regex_match_compiled_icase(compiled, haystack) } else { regex_match_compiled(compiled, haystack) }
+        regex_match_range(q.compiled, text, 0, len(text), q.insensitive, q.scratch)
       }
     }
-  };
-  patternmatches && hfd_has_extension(name, ext) && hfd_kind_match(kind, mode, size, isempty, typefilter)
-}
-
-fn hfd_process_entry(parentfd: i32, path: str, name: str, dtype: i32, pattern: str, ext: str, typefilter: i32, hidden: bool, print0: bool, fullpath: bool, glob: bool, fixed: bool, compiled: [mut i32], insensitive: bool, maxdepth: i32, mindepth: i32, exactdepth: i32, splitdepth: i32, buf: ptr, worker: i32, workers: i32, depth: i32, dirslot: i32, emit: bool) -> i32 with fs, memory {
-  let mut kind = 0;
-  let mut mode = 0;
-  let mut size = 0i64;
-  let mut isempty = false;
-  if dtype == 4 { kind = 16384; } else {
-    if dtype == 8 { kind = 32768; } else {
-      if dtype == 10 { kind = 40960; } else { kind = 0; };
-    };
-  };
-  if kind == 0 || typefilter >= 8 {
-    let st = sys_statx(parentfd, name, 256, 4095);
-    if st.errno == 0 {
-      kind = st.mode & 61440;
-      mode = st.mode;
-      size = st.size;
-    } else {};
-  } else {};
-  if (typefilter & 16) != 0 && kind == 16384 {
-    isempty = hfd_dir_empty(parentfd, name);
-  } else {};
-  let mut child = "";
-  if kind == 16384 || fullpath {
-    child = hfd_join(path, name);
-  } else {};
-  let entrydepth = depth + 1;
-  let withinmax = maxdepth < 0 || entrydepth <= maxdepth;
-  let depthmatches = if exactdepth >= 0 {
-    entrydepth == exactdepth
-  } else {
-    entrydepth >= mindepth && withinmax
-  };
-  let mut errno = 0;
-  if emit && depthmatches && kind != 0 && hfd_entry_matches(name, child, kind, mode, size, isempty, pattern, ext, typefilter, fullpath, glob, fixed, compiled, insensitive) {
-    errno = hfd_write_entry(buf, path, name, kind == 16384, print0);
-  } else {};
-  if errno == 0 && kind == 16384 && (maxdepth < 0 || entrydepth < maxdepth) {
-    let childdir_rc = sys_openat(parentfd, name, 589824, 0);
-    if sys_is_err(childdir_rc) {
-      errno = sys_errno(childdir_rc);
-    } else {
-      let childfd = i32(childdir_rc);
-      errno = hfd_walk_fd(childfd, child, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth, splitdepth, buf, worker, workers, depth + 1);
-      let _ = sys_close(childfd);
-    };
-  } else {};
-  errno
-}
-
-fn hfd_walk_fd(dirfd: i32, path: str, pattern: str, ext: str, typefilter: i32, hidden: bool, print0: bool, fullpath: bool, glob: bool, fixed: bool, compiled: [mut i32], insensitive: bool, maxdepth: i32, mindepth: i32, exactdepth: i32, splitdepth: i32, buf: ptr, worker: i32, workers: i32, depth: i32) -> i32 with fs, memory {
-  let mut done = false;
-  let mut status = 0;
-  let mut entry_index = 0;
-  let mut dir_index = 0;
-  while !done {
-    let entries = sys_getdents64(dirfd, 32768);
-    if entries.errno != 0 {
-      status = entries.errno;
-      done = true;
-    } else {
-      if len(entries.data) == 0 {
-        done = true;
-      } else {
-        let mut pos = 0;
-        while pos + 19 <= len(entries.data) {
-          let reclen = hfd_u16le(entries.data, pos + 16);
-          if reclen < 19 || pos + reclen > len(entries.data) {
-            pos = len(entries.data);
-          } else {
-            let dtype = entries.data[pos + 18];
-            let name_start = pos + 19;
-            let name_end = hfd_dirent_name_end(entries.data, name_start, pos + reclen);
-            let name = substring(entries.data, name_start, name_end - name_start);
-            if name != "." && name != ".." && len(name) > 0 && (hidden || name[0] != 46) {
-              let isdir = dtype == 4;
-              let slot = if isdir { dir_index } else { entry_index };
-              let emit = if depth <= splitdepth { slot % workers == worker } else { true };
-              let recurse = if depth < splitdepth { true } else {
-                if depth == splitdepth { if isdir { dir_index % workers == worker } else { true } } else { true }
-              };
-              if recurse {
-                let child_errno = hfd_process_entry(dirfd, path, name, dtype, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth, splitdepth, buf, worker, workers, depth, dir_index, emit);
-                if child_errno != 0 { status = child_errno; } else {};
-              } else {
-                if emit && !isdir {
-                  let child_errno = hfd_process_entry(dirfd, path, name, dtype, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth, splitdepth, buf, worker, workers, depth, dir_index, emit);
-                  if child_errno != 0 { status = child_errno; } else {};
-                } else {};
-              };
-              if isdir { dir_index = dir_index + 1; } else {};
-              entry_index = entry_index + 1;
-            } else {};
-            pos = pos + reclen;
-          };
-        }
-      };
-    };
-  }
-  status
-}
-
-fn hfd_walk_root(root: str, pattern: str, ext: str, typefilter: i32, hidden: bool, print0: bool, fullpath: bool, glob: bool, fixed: bool, compiled: [mut i32], insensitive: bool, maxdepth: i32, mindepth: i32, exactdepth: i32, splitdepth: i32, buf: ptr, worker: i32, workers: i32) -> i32 with fs, memory {
-  let dir_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
-  if sys_is_err(dir_rc) {
-    sys_errno(dir_rc)
-  } else {
-    let dirfd = i32(dir_rc);
-    let errno = hfd_walk_fd(dirfd, root, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth, splitdepth, buf, worker, workers, 0);
-    let _ = sys_close(dirfd);
-    errno
   }
 }
 
-fn hfd_wait_status_code(status: i32) -> i32 {
-  if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
-}
-
-fn hfd_root_dir_count(root: str) -> i32 with fs {
-  let dir_rc = sys_openat(0 - 100, if len(root) == 0 { "." } else { root }, 589824, 0);
-  if sys_is_err(dir_rc) {
-    0
-  } else {
-    let dirfd = i32(dir_rc);
-    let mut dirs = 0;
-    let mut done = false;
-    while !done {
-      let entries = sys_getdents64(dirfd, 32768);
-      if entries.errno != 0 || len(entries.data) == 0 {
-        done = true;
-      } else {
-        let mut pos = 0;
-        while pos + 19 <= len(entries.data) {
-          let reclen = hfd_u16le(entries.data, pos + 16);
-          if reclen < 19 || pos + reclen > len(entries.data) {
-            pos = len(entries.data);
-          } else {
-            if entries.data[pos + 18] == 4 {
-              let name_start = pos + 19;
-              let name_end = hfd_dirent_name_end(entries.data, name_start, pos + reclen);
-              let name = substring(entries.data, name_start, name_end - name_start);
-              if name != "." && name != ".." { dirs = dirs + 1; } else {};
-            } else {};
-            pos = pos + reclen;
-          };
-        }
-      };
-    }
-    let _ = sys_close(dirfd);
-    dirs
-  }
-}
-
-fn hfd_parallel_walk(root: str, pattern: str, ext: str, typefilter: i32, hidden: bool, print0: bool, fullpath: bool, glob: bool, fixed: bool, compiled: [mut i32], insensitive: bool, maxdepth: i32, mindepth: i32, exactdepth: i32) -> i32 with fs, memory, process {
-  let buf = sys_mmap_private(hfd_obuf_map_size());
-  let workers = 8;
-  let rootdirs = hfd_root_dir_count(root);
-  let splitdepth = if rootdirs >= workers { 0 } else { 1 };
-  let mut worker = 1;
-  let mut spawn_failed = false;
-  while worker < workers && !spawn_failed {
-    let pid = sys_fork();
-    if sys_is_err(pid) {
-      spawn_failed = true;
-    } else {
-      if pid == 0i64 {
-        let errno = hfd_walk_root(root, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth, splitdepth, buf, worker, workers);
-        let flush_errno = hfd_obuf_flush(buf);
-        sys_exit(if errno != 0 || flush_errno != 0 { 2 } else { 0 });
+# Return -1 to descend, 0 to skip, or a positive write error. A directory
+# excluded by ignore rules must be pruned even when it doesn't match the query.
+fn hfd_process_entry(parentfd: i32, path: str, name: str, dtype: i32, depth: i32,
+                     query: HfdQuery, rules: IgnoreSet, buf: HfdOutput) -> i32 with fs, memory, process {
+  match query {
+    HfdQuery::Search(q) => {
+      let mut kind = dtype << 12;
+      let mut mode = 0;
+      let mut size = 0i64;
+      if kind == 0 || (q.types & 24) != 0 {
+        let st = sys_statx(parentfd, name, 256, 4095);
+        if st.errno == 0 {
+          kind = st.mode & 61440;
+          mode = st.mode;
+          size = st.size;
+        } else {};
       } else {};
-    };
-    worker = worker + 1;
+      let isdir = kind == 16384;
+      if kind == 0 || !ignore_visible(rules, path, name, isdir, q.hidden) { return 0; } else {};
+      let at_depth = if q.exactdepth >= 0 { depth == q.exactdepth } else {
+        depth >= q.mindepth && (q.maxdepth < 0 || depth <= q.maxdepth)
+      };
+      if at_depth && hfd_has_extension(name, q.extensions) && hfd_pattern_matches(query, path, name) {
+        let empty = isdir && (q.types & 16) != 0 && hfd_dir_empty(parentfd, name);
+        if hfd_kind_match(kind, mode, size, empty, q.types) {
+          let error = hfd_write_entry(buf, path, name, isdir, q.print0);
+          if error != 0 { return error; } else {};
+        } else {};
+      } else {};
+      if isdir && (q.maxdepth < 0 || depth < q.maxdepth) && (q.exactdepth < 0 || depth < q.exactdepth) {
+        0 - 1
+      } else { 0 }
+    }
   }
-  let errno = hfd_walk_root(root, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth, splitdepth, buf, 0, workers);
-  let flush_errno = hfd_obuf_flush(buf);
-  let mut code = if errno != 0 || flush_errno != 0 { 2 } else { 0 };
-  let mut waits = 1;
-  while waits < worker {
-    let w = sys_wait4(0 - 1, 0);
-    if w.errno == 0 {
-      let child_code = hfd_wait_status_code(w.status);
-      if child_code != 0 { code = 2; } else {};
+}
+
+# Before fork we queue only the first level with enough independent
+# subtrees. The immutable chains are shared copy-on-write by the workers.
+enum HfdJobs {
+  End,
+  Job({ path: str, depth: i32, parent: IgnoreSet, next: HfdJobs })
+}
+
+fn hfd_descend(parentfd: i32, name: str, path: str, depth: i32, query: HfdQuery,
+               parent: IgnoreSet, buf: HfdOutput) -> i32 with fs, memory, process {
+  let fd = sys_openat(parentfd, name, 720896, 0);
+  if sys_is_err(fd) { return sys_errno(fd); } else {};
+  let scan = hfd_scan(i32(fd), path, depth, query, parent, buf, false, HfdJobs::End);
+  let _ = sys_close(i32(fd));
+  scan.error
+}
+
+fn hfd_scan(dirfd: i32, path: str, depth: i32, query: HfdQuery, inherited: IgnoreSet,
+            buf: HfdOutput, defer: bool, pending: HfdJobs) -> { jobs: HfdJobs, count: i32, error: i32 } with fs, memory, process {
+  let mut jobs = pending;
+  let mut count = 0;
+  let first = ignore_scan_start(dirfd, path, inherited, depth == 0);
+  let rules = first.rules;
+  let mut entries = first.entries;
+  let mut checked = first.checked;
+  let peek = first.peek;
+  let mut status = ignore_error(rules);
+  while status == 0 {
+    if entries.errno != 0 || len(entries.data) == 0 {
+      status = entries.errno;
+      break;
     } else {};
-    waits = waits + 1;
+    let mut pos = 0;
+    while status == 0 && pos < len(entries.data) {
+      let reclen = dir_record_size(entries.data, pos);
+      if reclen == 0 { status = 5; break; } else {};
+      let dtype = entries.data[pos + 18];
+      let start = pos + 19;
+      pos = pos + reclen;
+      let end = dir_name_end(entries.data, start, pos);
+      if end <= start { status = 5; break; }
+      let name = substring(entries.data, start, end - start);
+      if name == "." || name == ".." { continue; } else {};
+      let action = hfd_process_entry(dirfd, path, name, dtype, depth + 1, query, rules, buf);
+      if action < 0 {
+        let child = ignore_path(path, name);
+        if defer {
+          jobs = HfdJobs::Job({ path: child, depth: depth + 1, parent: rules, next: jobs });
+          count = count + 1;
+        } else {
+          status = hfd_descend(dirfd, name, child, depth + 1, query, rules, buf);
+        };
+      } else { status = action; };
+    }
+    if checked { entries = peek; checked = false; } else { entries = dir_batch(dirfd, 8192, false); };
+  }
+  { jobs: jobs, count: count, error: status }
+}
+
+fn hfd_worker(jobs: [mut HfdJobs], query: HfdQuery, buf: HfdOutput) -> i32 with fs, memory, process {
+  let mut status = 0;
+  while status == 0 {
+    let index = sys_atomic_add(buf.queue, 1i64);
+    if index >= i64(len(jobs)) { break; } else {};
+    match jobs[i32(index)] {
+      HfdJobs::End => { status = 5; }
+      HfdJobs::Job(job) => {
+        status = hfd_descend(0 - 100, job.path, job.path, job.depth, query, job.parent, buf);
+      }
+    };
+  }
+  let flush = hfd_obuf_flush(buf);
+  if status == 0 && flush == 0 { 0 } else { 2 }
+}
+
+fn hfd_parallel_walk(root: str, query: HfdQuery, initial: IgnoreSet, workers: i32,
+                     buf: HfdOutput) -> i32 with fs, memory, process {
+  # The previous root has reaped all its workers. Reset the buffered
+  # length, job index and both ticket counters before reusing the mappings.
+  sys_ptr_write_i64(buf.buf, 0i64, 0i64);
+  sys_ptr_write_i64(buf.queue, 0i64, 0i64);
+  sys_ptr_write_i64(buf.queue, 64i64, 0i64);
+  sys_ptr_write_i64(buf.queue, 128i64, 0i64);
+  let dir = if len(root) == 0 { "." } else { root };
+  let fd = sys_openat(0 - 100, dir, 589824, 0);
+  if sys_is_err(fd) { cli_report_error("hfd", dir, sys_errno(fd)); return 2; } else {};
+  let rules = ignore_root(initial, i32(fd), root);
+  let first = hfd_scan(i32(fd), root, 0, query, rules, buf, workers > 1, HfdJobs::End);
+  let _ = sys_close(i32(fd));
+  if first.error != 0 { return 2; } else {};
+  let mut count = first.count;
+  let mut list = first.jobs;
+  if count < workers {
+    # A repository with only a few top-level directories often has many
+    # independent subdirectories. Read each shared ignore file exactly once.
+    list = HfdJobs::End;
+    let mut todo = first.jobs;
+    let mut left = count;
+    count = 0;
+    while left > 0 {
+      match todo {
+        HfdJobs::End => { return 2; }
+        HfdJobs::Job(job) => {
+          let sub = sys_openat(0 - 100, job.path, 720896, 0);
+          if sys_is_err(sub) { return 2; } else {};
+          let scan = hfd_scan(i32(sub), job.path, job.depth, query, job.parent, buf, true, list);
+          let _ = sys_close(i32(sub));
+          if scan.error != 0 { return 2; } else {};
+          count = count + scan.count;
+          list = scan.jobs;
+          todo = job.next;
+        }
+      };
+      left = left - 1;
+    }
+  } else {};
+  if hfd_obuf_flush(buf) != 0 { return 2; } else {};
+  if count == 0 { return 0; } else {};
+
+  let mut jobs = array(count, HfdJobs::End);
+  let mut pos = 0;
+  while pos < count {
+    jobs[pos] = list;
+    match list {
+      HfdJobs::End => { return 2; }
+      HfdJobs::Job(job) => { list = job.next; }
+    };
+    pos = pos + 1;
+  }
+  let mut running = 1;
+  while running < workers && running < count {
+    let pid = sys_fork();
+    # If a fork fails, the parent and already-started workers drain the queue.
+    if sys_is_err(pid) { break; } else {};
+    if pid == 0i64 { sys_exit(hfd_worker(jobs, query, buf)); } else {};
+    running = running + 1;
+  }
+  let mut code = hfd_worker(jobs, query, buf);
+  while running > 1 {
+    let w = sys_wait4(0 - 1, 0);
+    if w.errno == 4 { continue; } else {};
+    if w.errno != 0 || w.status != 0 { code = 2; } else {};
+    running = running - 1;
   }
   code
 }
 
-fn hfd_usage() -> unit with fs {
-  let _ = cli_write_stderr("usage: hfd [OPTIONS] [PATTERN] [PATH...]\n  -H hidden  -I no-ignore(accepted)  -u unrestricted  -e EXT  -t TYPE  -d N  --min-depth N  --exact-depth N  -0  -F  -g  -p  -i  -s\n");
+fn hfd_help() -> str {
+  """usage: hfd [OPTIONS] [PATTERN] [PATH...]
+Find entries by name. The default is a byte regex with smart case.
+  -F, --fixed-strings    Match a literal substring
+  -g, --glob             Match a shell glob
+  -p, --full-path        Match the absolute path
+  -i, -s                 Ignore case or require an exact case match
+  -e EXT, -t TYPE        Filter by extension or type (f, d, l, x, e, s, p, b, c)
+  -d N                   Limit depth. Also --min-depth N and --exact-depth N
+  -H, --hidden           Include hidden entries
+  -I, --no-ignore        Skip ignore rules. Use --no-ignore-vcs for Git rules only
+  -u, --unrestricted     Combine -H and -I
+  -0, --print0           Separate paths with NUL
+  -j, --threads N        Use N workers (default: available CPUs, up to 8)
+Example  hfd -t f -e heme 'test' examples
+"""
 }
 
-fn hfd_parse_int(text: str) -> i32 {
-  let mut value = 0;
-  let mut index = 0;
-  while index < len(text) {
-    let ch = text[index];
-    if ch < 48 || ch > 57 {
-      return value;
-    } else {};
-    value = value * 10 + ch - 48;
-    index = index + 1;
-  }
-  value
+fn hfd_usage() -> i32 with fs {
+  let _ = cli_write_stderr("usage: hfd [OPTIONS] [PATTERN] [PATH...]\n  -H hidden  -I/--no-ignore  --no-ignore-vcs  -u unrestricted  -j N  -e EXT  -t TYPE  -d N  --min-depth N  --exact-depth N  -0  -F  -g  -p  -i  -s\n");
+  2
 }
 
 fn hfd_type_bits(t: str) -> i32 {
-  if t == "f" || t == "file" { 1 } else {
-    if t == "d" || t == "directory" || t == "dir" { 2 } else {
-      if t == "l" || t == "symlink" { 4 } else {
-        if t == "x" || t == "executable" { 8 } else {
-          if t == "e" || t == "empty" { 16 } else {
-            if t == "s" || t == "socket" { 32 } else {
-              if t == "p" || t == "pipe" { 64 } else {
-                if t == "b" || t == "block-device" { 128 } else {
-                  if t == "c" || t == "char-device" { 256 } else { 0 - 1 }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+  if t == "f" || t == "file" { return 1; } else {};
+  if t == "d" || t == "directory" || t == "dir" { return 2; } else {};
+  if t == "l" || t == "symlink" { return 4; } else {};
+  if t == "x" || t == "executable" { return 8; } else {};
+  if t == "e" || t == "empty" { return 16; } else {};
+  if t == "s" || t == "socket" { return 32; } else {};
+  if t == "p" || t == "pipe" { return 64; } else {};
+  if t == "b" || t == "block-device" { return 128; } else {};
+  if t == "c" || t == "char-device" { return 256; } else {};
+  0
+}
+
+# Resolve a relative search root only for full-path matches. Do not rely
+# on a possibly stale PWD, and keep the displayed path as supplied.
+fn hfd_absolute_root(root: str) -> str with fs {
+  if len(root) > 0 && root[0] == 47 { return root; } else {};
+  let dir = if len(root) == 0 { "." } else { root };
+  let opened = sys_openat(0 - 100, dir, 589824, 0);
+  if sys_is_err(opened) { return ""; } else {};
+  let mut child = i32(opened);
+  let mut path = "";
+  while true {
+    let here = sys_statx(child, ".", 256, 4095);
+    let up = sys_statx(child, "..", 256, 4095);
+    if here.errno != 0 || up.errno != 0 { break; } else {};
+    if here.ino == up.ino && here.dev_major == up.dev_major && here.dev_minor == up.dev_minor {
+      let _ = sys_close(child);
+      return concat("/", path);
+    } else {};
+    let parent = sys_openat(child, "..", 589824, 0);
+    if sys_is_err(parent) { break; } else {};
+    let name = ignore_parent_name(child, i32(parent));
+    let _ = sys_close(child);
+    child = i32(parent);
+    if len(name) == 0 { break; } else {};
+    path = if len(path) == 0 { name } else { ignore_path(name, path) };
   }
+  let _ = sys_close(child);
+  ""
 }
 
 fn main() -> i32 with args, fs, memory, process {
+  let argc = arg_count();
   let mut pattern = "";
-  let mut root = "";
-  let mut root2 = "";
-  let mut root3 = "";
-  let mut ext = "";
+  let mut got_pattern = false;
+  let mut roots = array(argc, "");
+  let mut nroots = 0;
+  let mut extensions = HfdExtensions::Any;
   let mut typefilter = 0;
   let mut hidden = false;
+  let mut ignore = true;
+  let mut vcs = true;
+  let cores = sys_parallelism();
+  let mut workers = if cores < 8 { cores } else { 8 };
   let mut print0 = false;
+  let mut prefix = 0;
   let mut fullpath = false;
   let mut glob = false;
   let mut fixed = false;
-  let mut ignorecase = false;
-  let mut sensitivecase = false;
+  let mut casemode = 0;
   let mut maxdepth = 0 - 1;
   let mut mindepth = 1;
   let mut exactdepth = 0 - 1;
+  let mut options = true;
   let mut index = 1;
-  let mut positional = 0;
-  let mut bad = false;
-  while index < arg_count() && !bad {
-    let a = arg(index);
-    let mut consumed = true;
-    if a == "-H" || a == "--hidden" {
-      hidden = true;
-    } else {
-      if a == "-u" || a == "--unrestricted" {
-        hidden = true;
-      } else {
-        if a == "-I" || a == "--no-ignore" {
-        } else {
-          if a == "-F" || a == "--fixed-strings" {
-            fixed = true;
-          } else {
-            if a == "-0" || a == "--print0" {
-              print0 = true;
-            } else {
-              if a == "-p" || a == "--full-path" {
-                fullpath = true;
-              } else {
-                if a == "-g" || a == "--glob" {
-                  glob = true;
-                } else {
-                  if a == "-i" || a == "--ignore-case" {
-                    ignorecase = true;
-                  } else {
-                    if a == "-s" || a == "--case-sensitive" {
-                      sensitivecase = true;
-                    } else {
-                      consumed = false;
-                    };
-                  };
-                };
-              };
-            };
-          };
+  let mut bundle = "";
+  let mut cursor = 0;
+  while index < argc || cursor < len(bundle) {
+    let mut a = "";
+    if cursor >= len(bundle) {
+      a = arg(index);
+      index = index + 1;
+      if options && a == "--" { options = false; continue; } else {};
+      if !options || len(a) < 2 || a[0] != 45 {
+        if !got_pattern { pattern = a; got_pattern = true; } else {
+          roots[nroots] = a;
+          nroots = nroots + 1;
         };
+        continue;
+      } else {};
+      if a[1] != 45 { bundle = a; cursor = 1; } else {};
+    } else {};
+    if cursor < len(bundle) {
+      a = concat("-", byte_string(bundle[cursor]));
+      cursor = cursor + 1;
+    } else {};
+    if a == "--help" || a == "-h" { return cli_write_stdout(hfd_help()); }
+    if a == "--version" { return cli_version("hfd"); }
+    if a == "-H" || a == "--hidden" { hidden = true; continue; } else {};
+    if a == "-u" || a == "--unrestricted" { hidden = true; ignore = false; continue; } else {};
+    if a == "-I" || a == "--no-ignore" { ignore = false; continue; } else {};
+    if a == "--no-ignore-vcs" { vcs = false; continue; } else {};
+    if a == "-F" || a == "--fixed-strings" { fixed = true; continue; } else {};
+    if a == "-0" || a == "--print0" { print0 = true; continue; } else {};
+    if a == "--strip-cwd-prefix" || a == "--strip-cwd-prefix=always" { prefix = 1; continue; } else {};
+    if a == "--strip-cwd-prefix=never" { prefix = 2; continue; } else {};
+    if a == "-p" || a == "--full-path" { fullpath = true; continue; } else {};
+    if a == "-g" || a == "--glob" { glob = true; continue; } else {};
+    if a == "-i" || a == "--ignore-case" { casemode = 1; continue; } else {};
+    if a == "-s" || a == "--case-sensitive" { casemode = 2; continue; } else {};
+
+    let mut value = "";
+    let eq = str_find_byte(a, 61, 0);
+    if eq > 2 {
+      value = substring(a, eq + 1, len(a) - eq - 1);
+      a = substring(a, 0, eq);
+    } else {
+      if cursor < len(bundle) {
+        value = substring(bundle, cursor, len(bundle) - cursor);
+        cursor = len(bundle);
+      } else {
+        if index >= argc { return hfd_usage(); } else {};
+        value = arg(index);
+        index = index + 1;
       };
     };
-    if !consumed {
-      consumed = true;
-      if a == "-e" || a == "--extension" {
-        index = index + 1;
-        if index < arg_count() { ext = arg(index); } else { bad = true; };
-      } else {
-        if a == "-t" || a == "--type" {
-          index = index + 1;
-          if index < arg_count() {
-            let bits = hfd_type_bits(arg(index));
-            if bits < 0 { bad = true; } else { typefilter = typefilter | bits; };
-          } else { bad = true; };
-        } else {
-          if a == "-d" || a == "--max-depth" {
-            index = index + 1;
-            if index < arg_count() { maxdepth = hfd_parse_int(arg(index)); } else { bad = true; };
-          } else {
-            if a == "--min-depth" {
-              index = index + 1;
-              if index < arg_count() { mindepth = hfd_parse_int(arg(index)); } else { bad = true; };
-            } else {
-              if a == "--exact-depth" {
-                index = index + 1;
-                if index < arg_count() { exactdepth = hfd_parse_int(arg(index)); } else { bad = true; };
-              } else {
-                if a == "-j" || a == "--threads" {
-                  index = index + 1;
-                  if index >= arg_count() { bad = true; } else {};
-                } else {
-                  consumed = false;
-                };
-              };
-            };
-          };
-        };
-      };
+    if a == "-e" || a == "--extension" {
+      let ext = if len(value) > 0 && value[0] == 46 { substring(value, 1, len(value) - 1) } else { value };
+      extensions = HfdExtensions::Filter({ ext: ext, next: extensions });
+      continue;
     } else {};
-    if !consumed && !bad {
-      if len(a) > 0 && a[0] == 45 {
-        bad = true;
-      } else {
-        if positional == 0 { pattern = a; } else { if positional == 1 { root = a; } else { if positional == 2 { root2 = a; } else { if positional == 3 { root3 = a; } else { bad = true; }; }; }; };
-        positional = positional + 1;
-      };
+    if a == "-t" || a == "--type" {
+      let bits = hfd_type_bits(value);
+      if bits == 0 { return hfd_usage(); } else {};
+      typefilter = typefilter | bits;
+      continue;
     } else {};
-    index = index + 1;
+    let number = cli_parse_int(value);
+    if number < 0 { return hfd_usage(); } else {};
+    if a == "-d" || a == "--max-depth" { maxdepth = number; continue; } else {};
+    if a == "--min-depth" { mindepth = number; continue; } else {};
+    if a == "--exact-depth" { exactdepth = number; continue; } else {};
+    if a == "-j" || a == "--threads" {
+      if number < 1 || number > 256 { return hfd_usage(); } else {};
+      workers = number;
+      continue;
+    } else {};
+    return hfd_usage();
   }
-  let compiled = regex_compile(pattern);
-  let insensitive = if ignorecase { true } else { if sensitivecase { false } else { !hfd_pattern_has_upper(pattern) } };
-  if len(pattern) > 0 && !fixed && !glob && !hfd_plain_pattern(pattern) && len(compiled) == 1 { bad = true; } else {};
-  if bad {
-    hfd_usage();
-    2
-  } else {
-    let searchroot = if positional >= 2 { root } else { "" };
-    let mut code = hfd_parallel_walk(searchroot, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth);
-    if code == 0 && positional >= 3 {
-      code = hfd_parallel_walk(root2, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth);
-    } else {};
-    if code == 0 && positional >= 4 {
-      code = hfd_parallel_walk(root3, pattern, ext, typefilter, hidden, print0, fullpath, glob, fixed, compiled, insensitive, maxdepth, mindepth, exactdepth);
-    } else {};
-    code
+  if fixed && glob { return hfd_usage(); } else {};
+  if !fullpath && str_find_byte(pattern, 47, 0) >= 0 {
+    let _ = cli_write_stderr("hfd: use --full-path to match a slash\n");
+    return 1;
+  } else {};
+  let literal = fixed || regex_is_literal(pattern);
+  let compiled = if !glob && !literal { regex_compile_search(pattern) } else { array(0, 0) };
+  if len(compiled) == 1 {
+    let _ = cli_write_stderr("hfd: invalid or unsupported regular expression\n");
+    return 2;
+  } else {};
+  if nroots == 0 {
+    if prefix == 2 || (prefix == 0 && print0) { roots[0] = "."; } else {};
+    nroots = 1;
+  } else {};
+  let insensitive = casemode == 1 || (casemode == 0 && !hfd_pattern_has_upper(pattern));
+  let scratch = regex_scratch(compiled);
+  let initial = ignore_empty(ignore, vcs, "hfd", ".fdignore");
+  let capacity = hfd_obuf_capacity();
+  let bytes = i64(capacity) + 8i64;
+  let buf = { buf: sys_mmap_private(bytes), queue: sys_mmap_shared(136i64), capacity: capacity };
+  if sys_ptr_is_null(buf.buf) || sys_ptr_is_null(buf.queue) {
+    if !sys_ptr_is_null(buf.buf) { sys_munmap(buf.buf, bytes); }
+    if !sys_ptr_is_null(buf.queue) { sys_munmap(buf.queue, 136i64); }
+    cli_report_error("hfd", "search buffers", 12);
+    return 2;
   }
+  let mut r = 0;
+  let mut code = 0;
+  while r < nroots {
+    let root = roots[r];
+    let absolute = if fullpath { hfd_absolute_root(root) } else { "" };
+    if fullpath && len(absolute) == 0 {
+      let _ = cli_write_stderr("hfd: cannot resolve search root\n");
+      code = 2;
+      break;
+    } else {};
+    let query = HfdQuery::Search({ pattern: pattern, extensions: extensions, types: typefilter, hidden: hidden,
+      print0: print0, absolute: absolute, base: ignore_base(root), glob: glob, literal: literal, compiled: compiled,
+      scratch: scratch, insensitive: insensitive, maxdepth: maxdepth, mindepth: mindepth, exactdepth: exactdepth });
+    if hfd_parallel_walk(root, query, initial, workers, buf) != 0 { code = 2; } else {};
+    r = r + 1;
+  }
+  sys_munmap(buf.buf, bytes);
+  sys_munmap(buf.queue, 136i64);
+  code
 }

@@ -1,0 +1,84 @@
+# Operations over borrowed one-dimensional data. Validation precedes writes.
+# Scalar reductions preserve the order of operations in the source.
+
+enum Dot32 { Value(f32), LengthMismatch }
+
+fn dot32(a: [f32], b: [f32]) -> Dot32 {
+  if len(a) != len(b) { return Dot32::LengthMismatch; }
+  let mut sum = 0f32;
+  for i in 0..len(a) { sum += a[i] * b[i]; }
+  Dot32::Value(sum)
+}
+
+fn axpy32(y: &mut [mut f32], a: f32, x: [f32]) -> bool {
+  if len(y) != len(x) { return false; }
+  let mut i = 0;
+  while i < len(y) {
+    y[i] = y[i] + a * x[i];
+    i += 1;
+  }
+  true
+}
+
+# Scaling before squaring avoids overflow for large, finite coordinates.
+# Return positive infinity in preference to a NaN in the same vector.
+fn norm32(x: [f32]) -> f32 {
+  let mut scale = 0f32;
+  let mut squares = 1f32;
+  let mut special = 0f32;
+  for v in x {
+    let m = f32_from_bits(f32_bits(v) & 0x7fffffff);
+    if m != m { special = m; continue; }
+    if m == f32_from_bits(0x7f800000) { return m; }
+    if m > scale {
+      let r = scale / m;
+      squares = 1f32 + squares * r * r;
+      scale = m;
+    } else if m > 0f32 {
+      let r = m / scale;
+      squares += r * r;
+    }
+  }
+  if special != special { special } else { scale * f32_sqrt(squares) }
+}
+
+enum Dot64 { Value(f64), LengthMismatch }
+
+fn dot64(a: [f64], b: [f64]) -> Dot64 {
+  if len(a) != len(b) { return Dot64::LengthMismatch; }
+  let mut sum = 0.0;
+  for i in 0..len(a) { sum += a[i] * b[i]; }
+  Dot64::Value(sum)
+}
+
+fn axpy64(y: &mut [mut f64], a: f64, x: [f64]) -> bool {
+  if len(y) != len(x) { return false; }
+  let mut i = 0;
+  while i < len(y) {
+    y[i] = y[i] + a * x[i];
+    i += 1;
+  }
+  true
+}
+
+# Scaling before squaring avoids overflow for large, finite coordinates.
+# Return positive infinity in preference to a NaN in the same vector.
+fn norm64(x: [f64]) -> f64 {
+  let mut scale = 0.0;
+  let mut squares = 1.0;
+  let mut special = 0.0;
+  for v in x {
+    let m = f64_from_bits(f64_bits(v) & 0x7fffffffffffffffi64);
+    if m != m { special = m; continue; }
+    if m == f64_from_bits(0x7ff0000000000000i64) { return m; }
+    if m > scale {
+      let r = scale / m;
+      squares = 1.0 + squares * r * r;
+      scale = m;
+    } else if m > 0.0 {
+      let r = m / scale;
+      squares += r * r;
+    }
+  }
+  if special != special { special } else { scale * f64_sqrt(squares) }
+}

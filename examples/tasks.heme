@@ -1,0 +1,57 @@
+# A named task can overlap pure work in the caller. It must be joined
+# before control leaves this block. Await groups also accept shared arrays.
+fn work(seed: i32, n: i32) -> i32 {
+  let mut x = seed;
+  for i in 0..n { x = (x ^ i) * 16777619; }
+  x
+}
+
+fn score(n: i32) -> i32 {
+  let left = async { work(17, n) };
+  let right = async { work(29, n) };
+  let center = work(41, n);
+  let b = await right;
+  let a = await left;
+  a ^ b ^ center
+}
+
+fn test_order() -> bool {
+  let values = [11, 21, 10];
+  let jobs = await [
+    async { values[1] },
+    async { values[0] + values[2] },
+    async { score(50) },
+  ];
+  jobs[0] + jobs[1] == 42 && jobs[2] == score(50)
+}
+
+fn test_snapshot() -> bool {
+  let mut value = 17;
+  let earlier = async { value + 1 };
+  value += 7;
+  let before = await earlier;
+  before + value == 42
+}
+
+fn test_loan() -> bool {
+  let mut values = array(9, 7);
+  let head = async { values[0] };
+  let tail = async {
+    let mut doubled = array(len(values), 0);
+    for i in 0..len(values) { doubled[i] = 2 * values[i]; }
+    doubled
+  };
+  let mut output = await tail;
+  let first = await head;
+  # Both tasks have joined. Each array has a single writable owner.
+  values[0] = 21;
+  output[0] = output[0] + first;
+  output[0] + values[0] == 42 && output[8] == 14
+}
+
+fn main() -> i32 {
+  if !test_order() || !test_snapshot() || !test_loan() { return 1; }
+  let n = 1000000;
+  if score(n) != (work(17, n) ^ work(29, n) ^ work(41, n)) { return 2; }
+  0
+}

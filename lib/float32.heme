@@ -1,0 +1,41 @@
+# Portable binary32 helpers. min and max keep the numeric argument when
+# only one input is NaN. Opposite signed zeroes choose -0 for min, +0 for max.
+fn f32_abs(x: f32) -> f32 { f32_from_bits(f32_bits(x) & 0x7fffffff) }
+
+fn f32_min(x: f32, y: f32) -> f32 {
+  if x < y || y != y { x }
+  else if x == y { f32_from_bits(f32_bits(x) | f32_bits(y)) }
+  else { y }
+}
+
+fn f32_max(x: f32, y: f32) -> f32 {
+  if x > y || y != y { x }
+  else if x == y { f32_from_bits(f32_bits(x) & f32_bits(y)) }
+  else { y }
+}
+
+fn f32_clamp(x: f32, low: f32, high: f32) -> f32 {
+  if x < low { low } else if x > high { high } else { x }
+}
+
+fn f32_trunc(x: f32) -> f32 {
+  let bits = f32_bits(x);
+  let exponent = (bits >>> 23) & 255;
+  if exponent >= 150 { return x; }
+  if exponent < 127 { return f32_from_bits(bits & 0x80000000); }
+  f32_from_bits(bits & (-1 << (150 - exponent)))
+}
+
+fn f32_floor(x: f32) -> f32 {
+  let t = f32_trunc(x);
+  if x < t { t - 1f32 } else { t }
+}
+
+fn f32_ceil(x: f32) -> f32 { -f32_floor(-x) }
+
+fn f32_round(x: f32) -> f32 {
+  let t = f32_trunc(x);
+  if f32_abs(x - t) >= 0.5f32 {
+    if x < 0f32 { t - 1f32 } else { t + 1f32 }
+  } else { t }
+}

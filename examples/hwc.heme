@@ -1,116 +1,127 @@
 import "lib/cli";
 
-fn hwc_is_space(byte: i32) -> bool {
-  byte == 32 || (byte >= 9 && byte <= 13)
-}
-
-fn hwc_count_fd(fd: i32) -> { bytes: i32, errno: i32, lines: i32, status: i32, words: i32 } with fs {
-  let mut done = false;
-  let mut bytes = 0;
-  let mut lines = 0;
-  let mut words = 0;
-  let mut errno = 0;
-  let mut in_word = false;
-  while !done {
-    let chunk = sys_read(fd, 8192);
-    if chunk.errno != 0 {
-      errno = chunk.errno;
-      done = true;
-    } else {
-      if len(chunk.data) == 0 {
-        done = true;
-      } else {
-        bytes = bytes + len(chunk.data);
-        let mut index = 0;
-        while index < len(chunk.data) {
-          let byte = chunk.data[index];
-          if byte == 10 {
-            lines = lines + 1;
-          } else {};
-          if hwc_is_space(byte) {
-            in_word = false;
-          } else {
-            if !in_word {
-              words = words + 1;
-              in_word = true;
-            } else {};
-          };
-          index = index + 1;
-        }
-      };
-    };
-  }
-  { bytes: bytes, errno: errno, lines: lines, status: if errno == 0 { 0 } else { 1 }, words: words }
-}
-
-fn hwc_print(counts: { bytes: i32, errno: i32, lines: i32, status: i32, words: i32 }, path: str) -> i32 with fs {
-  let mut line = concat(cli_int_to_string(counts.lines), " ");
-  line = concat(line, cli_int_to_string(counts.words));
-  line = concat(line, " ");
-  line = concat(line, cli_int_to_string(counts.bytes));
-  if len(path) > 0 {
-    line = concat(concat(line, " "), path);
-  } else {};
-  line = concat(line, "\n");
-  let write_errno = cli_write_stdout(line);
-  if write_errno != 0 {
-    let _ = cli_write_stderr(concat(concat("hwc: write failed: errno ", cli_int_to_string(write_errno)), "\n"));
-    1
-  } else {
-    0
-  }
-}
-
-fn hwc_file(path: str) -> { bytes: i32, errno: i32, lines: i32, status: i32, words: i32 } with fs {
-  let fd_result = cli_open_input(path);
-  if sys_is_err(fd_result) {
-    cli_report_error("hwc", path, sys_errno(fd_result));
-    { bytes: 0, errno: sys_errno(fd_result), lines: 0, status: 1, words: 0 }
-  } else {
-    let fd = i32(fd_result);
-    let counts = hwc_count_fd(fd);
-    cli_close_input(fd);
-    if counts.errno != 0 {
-      cli_report_error("hwc", path, counts.errno);
-    } else {};
-    counts
-  }
-}
-
-fn main() -> i32 with args, fs {
-  if arg_count() < 2 {
-    let counts = hwc_file("-");
-    if counts.status == 0 {
-      hwc_print(counts, "")
-    } else {
-      counts.status
+# Count bytes, ASCII whitespace-delimited words and LF characters. Keep
+# the word-boundary state across chunks, but never across files.
+fn hwc_count_chunk(fd: i32, mode: i32, state: [mut i64]) -> i32 with fs, memory {
+  let chunk = sys_read(fd, 131072);
+  if chunk.errno == 4 { return -1; }
+  let n = len(chunk.data);
+  if chunk.errno != 0 || n == 0 { return chunk.errno; }
+  let mut counts = state;
+  counts[2] = counts[2] + i64(n);
+  if (mode & 2) != 0 {
+    let mut inside = counts[3] != 0i64;
+    let mut lines = 0;
+    let mut words = 0;
+    let mut i = 0;
+    while i < n {
+      let ch = chunk.data[i];
+      if ch == 10 { lines += 1; }
+      let space = ch == 32 || (ch >= 9 && ch <= 13);
+      if !space && !inside { words += 1; }
+      inside = !space;
+      i += 1;
     }
-  } else {
-    let mut status = 0;
-    let mut total_bytes = 0;
-    let mut total_lines = 0;
-    let mut total_words = 0;
-    let mut index = 1;
-    while index < arg_count() {
-      let path = arg(index);
-      let counts = hwc_file(path);
-      if counts.status != 0 {
-        status = 1;
-      } else {
-        if hwc_print(counts, path) != 0 {
-          status = 1;
-        } else {};
-        total_bytes = total_bytes + counts.bytes;
-        total_lines = total_lines + counts.lines;
-        total_words = total_words + counts.words;
-      };
-      index = index + 1;
-    }
-    if arg_count() > 2 {
-      if hwc_print({ bytes: total_bytes, errno: 0, lines: total_lines, status: 0, words: total_words }, "total") != 0 {
-        status = 1;
-      } else {};
-    } else {};
-    status
+    counts[0] = counts[0] + i64(lines);
+    counts[1] = counts[1] + i64(words);
+    counts[3] = if inside { 1i64 } else { 0i64 };
+  } else if (mode & 1) != 0 {
+    counts[0] = counts[0] + sys_ptr_count_byte(sys_str_ptr(chunk.data, 0), 0i64, i64(n), 10);
   }
+  return -1;
+}
+
+fn hwc_count(fd: i32, named: bool, mode: i32, state: [mut i64]) -> i32 with fs, memory {
+  # For an opened regular file larger than one block, byte-only mode can
+  # handle sparse files without reading holes. Pipes, stdin and zero-size
+  # virtual files must be consumed to EOF.
+  if named && (mode & 2) == 0 {
+    let st = sys_statx(fd, "", 4096, 515);
+    if st.errno == 0 && (st.mode & 61440) == 32768 && st.size > 4096i64 {
+      let mut counts = state;
+      if mode == 4 { counts[2] = st.size; return 0; }
+      let data = sys_mmap_file(fd, 0i64, st.size);
+      if !sys_ptr_is_null(data) {
+        counts[0] = sys_ptr_count_byte(data, 0i64, st.size, 10);
+        counts[2] = st.size;
+        sys_munmap(data, st.size);
+        return 0;
+      }
+    }
+  }
+  let mut result = -1;
+  while result < 0 { result = hwc_count_chunk(fd, mode, state); }
+  result
+}
+
+fn hwc_print(mode: i32, counts: [i64], path: str) -> i32 with fs {
+  let mut line = "";
+  let mut i = 0;
+  while i < 3 {
+    if (mode & (1 << i)) != 0 {
+      if len(line) > 0 { line = concat(line, " "); }
+      line = concat(line, cli_count_to_string(counts[i]));
+    }
+    i += 1;
+  }
+  if len(path) > 0 { line = concat(concat(line, " "), path); }
+  let error = cli_write_stdout(concat(line, "\n"));
+  if error == 0 { return 0; }
+  let _ = cli_write_stderr(concat("hwc: write failed: errno ", concat(cli_int_to_string(error), "\n")));
+  1
+}
+
+fn hwc_file(path: str, named: bool, mode: i32, totals0: [mut i64]) -> i32 with fs, memory {
+  let input = cli_open_input(path);
+  if sys_is_err(input) {
+    cli_report_error("hwc", path, sys_errno(input));
+    return 1;
+  }
+  let counts = array(4, 0i64);
+  let error = hwc_count(i32(input), path != "-", mode, counts);
+  cli_close_input(i32(input));
+  if error != 0 { cli_report_error("hwc", path, error); return 1; }
+  let mut totals = totals0;
+  let mut i = 0;
+  while i < 3 {
+    totals[i] = totals[i] + counts[i];
+    i += 1;
+  }
+  hwc_print(mode, counts, if named { path } else { "" })
+}
+
+fn main() -> i32 with args, fs, memory {
+  let usage = "usage: hwc [-lwc] [--] [FILE...]\n";
+  let mut mode = 0;
+  let mut index = 1;
+  while index < arg_count() {
+    let a = arg(index);
+    if len(a) < 2 || a[0] != 45 { break; }
+    index += 1;
+    if a == "--" { break; }
+    if a == "--help" { return cli_write_stdout(concat(usage, "Count newlines (-l), words (-w) and bytes (-c). Read stdin for - or no files.\n")); }
+    if a == "--version" { return cli_version("hwc"); }
+    if a == "--lines" { mode |= 1; continue; }
+    if a == "--words" { mode |= 2; continue; }
+    if a == "--bytes" { mode |= 4; continue; }
+    let mut i = 1;
+    while i < len(a) {
+      if a[i] == 108 { mode |= 1; }
+      else if a[i] == 119 { mode |= 2; }
+      else if a[i] == 99 { mode |= 4; }
+      else { cli_write_stderr(usage); return 2; }
+      i += 1;
+    }
+  }
+  if mode == 0 { mode = 7; }
+  let totals = array(3, 0i64);
+  let files = arg_count() - index;
+  if files == 0 { return hwc_file("-", false, mode, totals); }
+  let mut status = 0;
+  while index < arg_count() {
+    if hwc_file(arg(index), true, mode, totals) != 0 { status = 1; }
+    index += 1;
+  }
+  if files > 1 && hwc_print(mode, totals, "total") != 0 { status = 1; }
+  status
 }

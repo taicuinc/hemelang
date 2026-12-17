@@ -7,6 +7,23 @@ use heme::llvm::{compile_llvm_ir, write_llvm_executable};
 use heme::compiler::{canonical_module, compile_source_wasm, compile_wasm, lex, load_module, parse, typecheck};
 use heme::native::{compile_native_elf, compile_native_elf_with_metadata, write_native_executable};
 
+// Language and self-hosting tests need a runnable program. Keep the
+// direct-ELF compilation check on Darwin and use LLVM to run the fixture.
+// Tests of ELF execution itself stay on Linux.
+fn write_host_fixture(
+    module: &heme::compiler::ModuleAst,
+    path: &std::path::Path,
+) -> heme::llvm::Result<()> {
+    if cfg!(target_os = "macos") {
+        assert!(compile_native_elf(module)?.starts_with(b"\x7fELF"));
+        let result = write_llvm_executable(module, path);
+        let _ = fs::remove_file(path.with_extension("ll"));
+        result
+    } else {
+        write_native_executable(module, path)
+    }
+}
+
 fn run_executable(path: &PathBuf) -> ExitStatus {
     run_executable_with_args(path, &[])
 }
@@ -45,14 +62,26 @@ fn main() -> i32 { fib(10) }
     assert!(ir.contains("define internal i32 @heme_impl_fib"));
     assert!(ir.contains("icmp slt i32"));
     assert!(ir.contains("call i32 @heme_fib"));
-    assert!(ir.contains("define void @heme_start"));
+    let linux =
+        heme::llvm::compile_llvm_ir_for_target(&module, heme::llvm::LlvmTarget::LinuxX86_64)
+            .unwrap();
+    assert!(linux.contains("define void @heme_start"));
+    if cfg!(target_os = "macos") {
+        assert!(ir.contains("define i32 @main("));
+    } else {
+        assert_eq!(ir, linux);
+    }
 }
 
 
 
 #[test]
 fn llvm_backend_executes_memoized_recursive_fib() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -71,7 +100,11 @@ fn main() -> i32 { fib(10) }
 
 #[test]
 fn llvm_backend_executes_scalar_arrays_and_slices() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -106,7 +139,11 @@ fn main() -> i32 {
 
 #[test]
 fn llvm_backend_executes_records_tuples_and_composite_arrays() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -131,7 +168,11 @@ fn main() -> i32 {
 
 #[test]
 fn llvm_backend_executes_recursive_enums_and_matches() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -162,7 +203,11 @@ fn main() -> i32 {
 
 #[test]
 fn llvm_backend_executes_args_strings_and_console_output() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -195,7 +240,11 @@ fn main() -> i32 with console, args {
 
 #[test]
 fn llvm_backend_executes_file_and_byte_builtins() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -234,7 +283,11 @@ fn main() -> i32 with console, fs {
 
 #[test]
 fn llvm_backend_preserves_short_circuit_function_results() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -259,7 +312,11 @@ fn main() -> i32 {
 
 #[test]
 fn llvm_file_errors_trap_instead_of_silent_empty_results() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse("fn main() -> i32 with fs { len(read_file(\"/definitely/missing/heme-file\")) }\n").unwrap();
@@ -274,7 +331,11 @@ fn llvm_file_errors_trap_instead_of_silent_empty_results() {
 
 #[test]
 fn native_and_llvm_print_complete_large_strings() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = parse(r#"
@@ -293,9 +354,11 @@ fn main() -> i32 with console {
 
     let native = temp_path("large-print-native");
     write_native_executable(&module, &native).unwrap();
-    let native_output = Command::new(&native).output().unwrap();
-    assert_eq!(native_output.status.code(), Some(10_000 % 256));
-    assert_eq!(native_output.stdout, vec![b'a'; 10_000]);
+    if cfg!(target_os = "linux") {
+        let native_output = Command::new(&native).output().unwrap();
+        assert_eq!(native_output.status.code(), Some(10_000 % 256));
+        assert_eq!(native_output.stdout, vec![b'a'; 10_000]);
+    }
     let _ = fs::remove_file(&native);
 
     let llvm = temp_path("large-print-llvm");
@@ -309,7 +372,11 @@ fn main() -> i32 with console {
 
 #[test]
 fn llvm_read_and_write_file_handle_large_regular_files() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let input = temp_path("llvm-large-read-input");
@@ -335,7 +402,11 @@ fn llvm_read_and_write_file_handle_large_regular_files() {
 
 #[test]
 fn llvm_backend_compiles_selfhosted_wasm_driver() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
@@ -370,8 +441,84 @@ fn run_executable_with_args(path: &std::path::Path, args: &[&std::ffi::OsStr]) -
     unreachable!()
 }
 
+// Keep the Heme-written ELF compiler exercised on every host. On Darwin
+// also compile the same input with the Heme-written LLVM driver, then run
+// that Mach-O in the same assertions that execute the ELF on Linux.
+fn compile_selfhosted_fixture(
+    driver: &PathBuf,
+    input: impl AsRef<std::path::Path>,
+    output: &PathBuf,
+) -> Output {
+    let input = input.as_ref();
+    let elf = run_command_output(driver, &[input.to_str().unwrap(), output.to_str().unwrap()]);
+    if elf.status.success() {
+        let bytes = fs::read(output).unwrap();
+        assert!(
+            bytes.starts_with(b"\x7fELF\x02\x01"),
+            "expected 64-bit little-endian ELF"
+        );
+        assert_eq!(&bytes[18..20], &62u16.to_le_bytes(), "expected x86-64");
+        #[cfg(target_os = "macos")]
+        {
+            let ir = temp_path("selfhost-fixture.ll");
+            let llvm = Command::new(env!("CARGO_BIN_EXE_heme"))
+                .args(["run", "selfhost/llvm_driver.heme", "--"])
+                .arg(input)
+                .arg(&ir)
+                .args(["--target", host_llvm_target()])
+                .output()
+                .unwrap();
+            assert!(llvm.status.success(), "{}: {llvm:?}", input.display());
+            compile_selfhosted_host(&ir, output);
+            fs::remove_file(ir).unwrap();
+            assert_host_executable(output);
+        }
+    }
+    elf
+}
+
+fn assert_host_executable(path: &std::path::Path) {
+    if cfg!(target_os = "macos") {
+        assert!(
+            fs::read(path).unwrap().starts_with(b"\xcf\xfa\xed\xfe"),
+            "expected Mach-O"
+        );
+    } else {
+        assert_static_nolibc_elf(path);
+    }
+}
+
+fn host_llvm_target() -> &'static str {
+    match heme::llvm::LlvmTarget::host() {
+        heme::llvm::LlvmTarget::MacOsArm64 => "macos-arm64",
+        heme::llvm::LlvmTarget::MacOsX86_64 => "macos-x86_64",
+        heme::llvm::LlvmTarget::LinuxX86_64 => "linux-x86_64",
+        heme::llvm::LlvmTarget::LinuxX86_64Libc => "linux-x86_64-libc",
+    }
+}
+
+fn compile_selfhosted_host(ir: &std::path::Path, binary: &std::path::Path) {
+    if cfg!(target_os = "macos") {
+        let arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
+        let status = heme::llvm::toolchain_command("clang")
+            .args(["-arch", arch, "-O3", "-Wno-override-module"])
+            .arg(ir)
+            .arg("-o")
+            .arg(binary)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    } else {
+        compile_selfhosted_llvm_nolibc(ir, binary);
+    }
+}
+
 fn compile_selfhosted_llvm_nolibc(ir: &std::path::Path, binary: &std::path::Path) {
-    let status = Command::new("clang")
+    let status = heme::llvm::toolchain_command("clang")
         .arg("-O3")
         .arg("-nostdlib")
         .arg("-static")
@@ -424,7 +571,11 @@ fn assert_static_nolibc_elf(binary: &std::path::Path) {
 
 #[test]
 fn self_hosted_llvm_backend_emits_scalar_control_flow() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let module = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
@@ -468,12 +619,12 @@ fn main() -> i32 with console { say(); 42 }
         let ir = temp_path("selfhost-llvm-output.ll");
         let binary = temp_path("selfhost-llvm-output-bin");
         fs::write(&input, source).unwrap();
-        let status = Command::new(&stage).arg(&input).arg(&ir).status().unwrap();
+        let status = Command::new(&stage).arg(&input).arg(&ir).args(["--target", host_llvm_target()]).status().unwrap();
         assert_eq!(status.code(), Some(0));
         let ir_text = fs::read_to_string(&ir).unwrap();
         assert!(ir_text.contains("target triple"));
-        compile_selfhosted_llvm_nolibc(&ir, &binary);
-        assert_static_nolibc_elf(&binary);
+        compile_selfhosted_host(&ir, &binary);
+        assert_host_executable(&binary);
         assert_eq!(run_executable(&binary).code(), Some(expected));
         let _ = fs::remove_file(&input);
         let _ = fs::remove_file(&ir);
@@ -488,9 +639,18 @@ fn main() -> i32 with console { say(); 42 }
     let ir = temp_path("selfhost-llvm-io.ll");
     let binary = temp_path("selfhost-llvm-io-bin");
     fs::write(&input, io_source).unwrap();
-    assert_eq!(Command::new(&stage).arg(&input).arg(&ir).status().unwrap().code(), Some(0));
-    compile_selfhosted_llvm_nolibc(&ir, &binary);
-    assert_static_nolibc_elf(&binary);
+    assert_eq!(
+        Command::new(&stage)
+            .arg(&input)
+            .arg(&ir)
+            .args(["--target", host_llvm_target()])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    compile_selfhosted_host(&ir, &binary);
+    assert_host_executable(&binary);
     let output = Command::new(&binary).arg(&io_input).output().unwrap();
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(output.stdout, b"abc\n");
@@ -508,9 +668,18 @@ fn main() -> i32 with console { say(); 42 }
     ] {
         let ir = temp_path("selfhost-llvm-compiler-scale.ll");
         let binary = temp_path("selfhost-llvm-compiler-scale-bin");
-        assert_eq!(Command::new(&stage).arg(input).arg(&ir).status().unwrap().code(), Some(0));
-        compile_selfhosted_llvm_nolibc(&ir, &binary);
-        assert_static_nolibc_elf(&binary);
+        assert_eq!(
+            Command::new(&stage)
+                .arg(input)
+                .arg(&ir)
+                .args(["--target", host_llvm_target()])
+                .status()
+                .unwrap()
+                .code(),
+            Some(0)
+        );
+        compile_selfhosted_host(&ir, &binary);
+        assert_host_executable(&binary);
         assert_eq!(run_executable(&binary).code(), Some(expected));
         let _ = fs::remove_file(&ir);
         let _ = fs::remove_file(&binary);
@@ -522,9 +691,18 @@ fn main() -> i32 with console { say(); 42 }
     let wasm_ir = temp_path("selfhost-llvm-wasm-driver.ll");
     let wasm_stage = temp_path("selfhost-llvm-wasm-driver-bin");
     let wasm_output = temp_path("selfhost-llvm-simple.wasm");
-    assert_eq!(Command::new(&stage).arg("selfhost/wasm_driver.heme").arg(&wasm_ir).status().unwrap().code(), Some(0));
-    compile_selfhosted_llvm_nolibc(&wasm_ir, &wasm_stage);
-    assert_static_nolibc_elf(&wasm_stage);
+    assert_eq!(
+        Command::new(&stage)
+            .arg("selfhost/wasm_driver.heme")
+            .arg(&wasm_ir)
+            .args(["--target", host_llvm_target()])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    compile_selfhosted_host(&wasm_ir, &wasm_stage);
+    assert_host_executable(&wasm_stage);
     assert_eq!(Command::new(&wasm_stage).arg(&simple_input).arg(&wasm_output).status().unwrap().code(), Some(0));
     let wasm = fs::read(&wasm_output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
@@ -533,10 +711,24 @@ fn main() -> i32 with console { say(); 42 }
     let native_ir = temp_path("selfhost-llvm-native-driver.ll");
     let native_stage = temp_path("selfhost-llvm-native-driver-bin");
     let native_output = temp_path("selfhost-llvm-simple-native");
-    assert_eq!(Command::new(&stage).arg("selfhost/compiler_driver.heme").arg(&native_ir).status().unwrap().code(), Some(0));
-    compile_selfhosted_llvm_nolibc(&native_ir, &native_stage);
-    assert_static_nolibc_elf(&native_stage);
-    assert_eq!(Command::new(&native_stage).arg(&simple_input).arg(&native_output).status().unwrap().code(), Some(0));
+    assert_eq!(
+        Command::new(&stage)
+            .arg("selfhost/compiler_driver.heme")
+            .arg(&native_ir)
+            .args(["--target", host_llvm_target()])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    compile_selfhosted_host(&native_ir, &native_stage);
+    assert_host_executable(&native_stage);
+    assert_eq!(
+        compile_selfhosted_fixture(&native_stage, &simple_input, &native_output)
+            .status
+            .code(),
+        Some(0)
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -555,6 +747,10 @@ fn main() -> i32 with console { say(); 42 }
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the self-hosted Linux toolchain"
+)]
 fn self_hosted_llvm_backend_uses_nolibc_mmap_allocator() {
     let module = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     typecheck(&module).unwrap();
@@ -580,6 +776,10 @@ fn self_hosted_llvm_backend_uses_nolibc_mmap_allocator() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the self-hosted Linux toolchain"
+)]
 fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_point() {
     let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     typecheck(&llvm_driver).unwrap();
@@ -678,6 +878,7 @@ fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_poi
         "define i32 @memcmp(",
         "define internal void @heme_rt_memcpy(",
         "define internal i64 @heme_rt_strlen(",
+        "%byte = load volatile i8, i8* %ptr",
         "define internal i32 @heme_rt_memcmp(",
         "call i64 @heme_rt_syscall(i64 231,",
         "call i64 @heme_rt_syscall(i64 9,",
@@ -693,7 +894,11 @@ fn self_hosted_llvm_backend_emits_nolibc_syscall_runtime_and_preserves_fixed_poi
         );
     }
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let bin = temp_path("selfhost-llvm-nolibc-variants-bin");
         compile_selfhosted_llvm_nolibc(&ir1, &bin);
         assert_static_nolibc_elf(&bin);
@@ -776,7 +981,7 @@ fn assert_all_allocas_in_entry_blocks(ir_text: &str, label: &str) {
             in_entry = true;
         } else if trimmed.ends_with(':') && !trimmed.starts_with(';') {
             in_entry = false;
-        } else if trimmed.contains("= alloca ") {
+        } else if trimmed.starts_with('%') && trimmed.contains("= alloca ") {
             assert!(
                 in_entry,
                 "{label}: non-entry alloca at line {} in `{current_fn}`: `{trimmed}`",
@@ -792,6 +997,10 @@ fn assert_all_allocas_in_entry_blocks(ir_text: &str, label: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the self-hosted Linux toolchain"
+)]
 fn self_hosted_llvm_backend_hoists_allocas_and_reaches_compiler_scale_fixed_point() {
     let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     typecheck(&llvm_driver).unwrap();
@@ -838,11 +1047,15 @@ fn self_hosted_llvm_backend_hoists_allocas_and_reaches_compiler_scale_fixed_poin
 
     let mut cleanup = vec![stage1.clone(), tc_ir.clone(), driver_ir.clone()];
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         // Compile selfhost/llvm_driver.heme at -O0: non-entry allocas inside loops (e.g. sb_finish)
         // previously overflowed the 8 MiB stack with SIGSEGV on compiler-scale inputs.
         let stage2_o0 = temp_path("selfhost-llvm-alloca-stage2-o0");
-        let status = Command::new("clang")
+        let status = heme::llvm::toolchain_command("clang")
             .args([
                 "-O0",
                 "-nostdlib",
@@ -919,7 +1132,7 @@ fn self_hosted_llvm_backend_hoists_allocas_and_reaches_compiler_scale_fixed_poin
             &fs::read_to_string(&loop_ir).unwrap(),
             "loop-alloca-stress",
         );
-        let loop_clang = Command::new("clang")
+        let loop_clang = heme::llvm::toolchain_command("clang")
             .args([
                 "-O0",
                 "-nostdlib",
@@ -973,7 +1186,7 @@ fn main() -> i32 { square(4) + 5 }
     assert_eq!(module.functions.len(), 2);
     typecheck(&module).unwrap();
     let native = temp_path("module-native");
-    write_native_executable(&module, &native).unwrap();
+    write_host_fixture(&module, &native).unwrap();
     let status = run_executable(&native);
     let _ = fs::remove_file(&native);
     let _ = fs::remove_dir_all(&dir);
@@ -1111,15 +1324,32 @@ fn main() -> i32 with console, args, fs {
         );
     }
 
-    let exec_out = Command::new(&rodata_path).arg("ok").output().unwrap();
+    if cfg!(target_os = "linux") {
+        let exec_out = Command::new(&rodata_path).arg("ok").output().unwrap();
+        assert_eq!(exec_out.status.code(), Some(42));
+        let stdout = String::from_utf8_lossy(&exec_out.stdout);
+        assert!(
+            stdout.starts_with("heme-rodata-ok\n"),
+            "unexpected stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("00400000-") && stdout.contains(" r-xp "),
+            "expected r-xp text VMA:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(" r--p "),
+            "expected r--p rodata VMA:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("00500000-") && stdout.contains(" rw-p "),
+            "expected rw-p heap VMA:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("rwxp"),
+            "process had an rwxp VMA:\n{stdout}"
+        );
+    }
     let _ = fs::remove_file(&rodata_path);
-    assert_eq!(exec_out.status.code(), Some(42));
-    let stdout = String::from_utf8_lossy(&exec_out.stdout);
-    assert!(stdout.starts_with("heme-rodata-ok\n"), "unexpected stdout: {stdout}");
-    assert!(stdout.contains("00400000-") && stdout.contains(" r-xp "), "expected r-xp text VMA:\n{stdout}");
-    assert!(stdout.contains(" r--p "), "expected r--p rodata VMA:\n{stdout}");
-    assert!(stdout.contains("00500000-") && stdout.contains(" rw-p "), "expected rw-p heap VMA:\n{stdout}");
-    assert!(!stdout.contains("rwxp"), "process had an rwxp VMA:\n{stdout}");
 
     let pure_module = parse("fn main() -> i32 { 40 + 2 }\n").unwrap();
     typecheck(&pure_module).unwrap();
@@ -1132,11 +1362,17 @@ fn main() -> i32 with console, args, fs {
 
     let pure_path = temp_path("hardened-pure");
     write_native_executable(&pure_module, &pure_path).unwrap();
-    assert_eq!(run_executable(&pure_path).code(), Some(42));
+    if cfg!(target_os = "linux") {
+        assert_eq!(run_executable(&pure_path).code(), Some(42));
+    }
     let _ = fs::remove_file(&pure_path);
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_backend_executes_static_elf() {
     let source = r#"
 fn fib(n: i32) -> i32 {
@@ -1181,7 +1417,7 @@ fn main() -> i32 {
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
     let path = temp_path("bits-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(15));
@@ -1199,7 +1435,7 @@ fn main() -> i32 {
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
     let path = temp_path("short-circuit-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(7));
@@ -1225,7 +1461,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("loop-control-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(25));
@@ -1246,7 +1482,7 @@ fn native_read_file_reads_regular_files_larger_than_one_mib() {
     let module = parse(&source).unwrap();
     typecheck(&module).unwrap();
     let path = temp_path("large-read-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let written_len = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
     let _ = fs::remove_file(&input);
@@ -1278,7 +1514,7 @@ fn main() -> i32 with console {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("print-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let output = run_executable_output(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(7));
@@ -1302,7 +1538,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("arrays-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(14));
@@ -1324,7 +1560,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("string-index-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(198));
@@ -1333,7 +1569,7 @@ fn main() -> i32 {
     let print_module = parse(print_source).unwrap();
     typecheck(&print_module).unwrap();
     let print_path = temp_path("print-nul-native");
-    write_native_executable(&print_module, &print_path).unwrap();
+    write_host_fixture(&print_module, &print_path).unwrap();
     let output = run_executable_output(&print_path);
     let _ = fs::remove_file(&print_path);
     assert_eq!(output.stdout, b"a\0b");
@@ -1350,7 +1586,7 @@ fn main() -> i32 {
     let equality_wasm = compile_source_wasm(equality_source).unwrap();
     wasmparser::Validator::new().validate_all(&equality_wasm).unwrap();
     let equality_path = temp_path("string-equality-native");
-    write_native_executable(&equality_module, &equality_path).unwrap();
+    write_host_fixture(&equality_module, &equality_path).unwrap();
     let equality_status = run_executable(&equality_path);
     let _ = fs::remove_file(&equality_path);
     assert_eq!(equality_status.code(), Some(6));
@@ -1373,7 +1609,7 @@ fn main() -> i32 with console {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("concat-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let output = run_executable_output(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(126));
@@ -1387,7 +1623,7 @@ fn main() -> i32 {
     let equality_module = parse(equality_source).unwrap();
     typecheck(&equality_module).unwrap();
     let equality_path = temp_path("concat-equality-native");
-    write_native_executable(&equality_module, &equality_path).unwrap();
+    write_host_fixture(&equality_module, &equality_path).unwrap();
     let status = run_executable(&equality_path);
     let _ = fs::remove_file(&equality_path);
     assert_eq!(status.code(), Some(7));
@@ -1406,7 +1642,7 @@ fn main() -> i32 {
     typecheck(&module).unwrap();
     wasmparser::Validator::new().validate_all(&compile_source_wasm(source).unwrap()).unwrap();
     let path = temp_path("i32-wrap-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(7));
@@ -1430,7 +1666,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("tuple-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(49));
@@ -1454,7 +1690,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("record-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(66));
@@ -1484,7 +1720,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("enum-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(30));
@@ -1518,7 +1754,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("i64-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(60));
@@ -1538,7 +1774,7 @@ fn main() -> i32 with console {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("substring-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let output = run_executable_output(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(224));
@@ -1569,7 +1805,7 @@ fn main() -> i32 with console {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("int-to-string-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let output = run_executable_output(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(4));
@@ -1599,7 +1835,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("allocated-slices-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(15));
@@ -1631,7 +1867,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("slices-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(28));
@@ -1655,7 +1891,7 @@ fn main() -> i32 with fs {{
     let wasm = compile_source_wasm(&source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("read-file-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(&input);
@@ -1673,7 +1909,7 @@ fn main() -> i32 with fs {{
     let wasm = compile_source_wasm(&write_source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let write_exe = temp_path("write-file-native");
-    write_native_executable(&write_module, &write_exe).unwrap();
+    write_host_fixture(&write_module, &write_exe).unwrap();
     let status = run_executable(&write_exe);
     assert_eq!(fs::read_to_string(&output).unwrap(), "abc123");
     let _ = fs::remove_file(&output);
@@ -1719,7 +1955,7 @@ fn main() -> i32 {
     let wasm = compile_source_wasm(source).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("typed-arrays-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(39));
@@ -1732,7 +1968,7 @@ fn self_hosted_lexer_lexes_fibonacci_fixture() {
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("selfhost-lexer-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     let expected = lex(&fs::read_to_string("examples/fib.heme").unwrap())
@@ -1748,7 +1984,7 @@ fn self_hosted_parser_builds_fibonacci_ast() {
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("selfhost-parser-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(status.code(), Some(16));
@@ -1761,7 +1997,7 @@ fn self_hosted_parser_parses_examples_and_itself() {
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("selfhost-parser-examples-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let output = run_executable_output(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(0));
@@ -1777,7 +2013,7 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("selfhost-typecheck-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let output = run_executable_output(&path);
     let _ = fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(0));
@@ -1787,12 +2023,14 @@ fn self_hosted_typechecker_accepts_examples_and_rejects_errors() {
     let negative = load_module(&PathBuf::from("selfhost/typecheck_negative_test.heme")).unwrap();
     typecheck(&negative).unwrap();
     let negative_path = temp_path("selfhost-typecheck-negative-native");
-    write_native_executable(&negative, &negative_path).unwrap();
+    write_host_fixture(&negative, &negative_path).unwrap();
     let output = run_executable_output(&negative_path);
     let _ = fs::remove_file(&negative_path);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.matches("EXPECTED ").count(), 13);
+    assert_eq!(stdout.matches("EXPECTED ").count(), 15);
+    assert!(stdout.contains("sys_parallelism requires effect process"));
+    assert!(stdout.contains("sys_parallelism expects no arguments"));
     assert!(stdout.contains("print requires effect console"));
     assert!(stdout.contains("non-exhaustive match"));
     assert!(stdout.contains("foreign declarations are not yet supported by the self-hosted parser"));
@@ -1817,7 +2055,7 @@ fn main() -> i32 with fs {{
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let path = temp_path("bytepack-native");
-    write_native_executable(&module, &path).unwrap();
+    write_host_fixture(&module, &path).unwrap();
     let status = run_executable(&path);
     assert_eq!(fs::read(&output).unwrap(), vec![72, 0, 255]);
     let _ = fs::remove_file(&output);
@@ -1830,7 +2068,7 @@ fn main() -> i32 with fs {{
     let wasm = compile_wasm(&args_module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let args_path = temp_path("args-native");
-    write_native_executable(&args_module, &args_path).unwrap();
+    write_host_fixture(&args_module, &args_path).unwrap();
     let output = Command::new(&args_path)
         .arg("A")
         .output()
@@ -1853,9 +2091,9 @@ fn main() -> i32 { fib(10) }
 ").unwrap();
     typecheck(&static_module).unwrap();
     let static_path = temp_path("folded-fib-native");
-    write_native_executable(&static_module, &static_path).unwrap();
+    write_host_fixture(&static_module, &static_path).unwrap();
     assert_eq!(run_executable(&static_path).code(), Some(55));
-    assert_eq!(fs::metadata(&static_path).unwrap().len(), 291);
+    assert_eq!(compile_native_elf(&static_module).unwrap().len(), 291);
     let _ = fs::remove_file(&static_path);
 
     let dynamic_module = parse(r#"
@@ -1877,7 +2115,7 @@ fn main() -> i32 with args {
 "#).unwrap();
     typecheck(&dynamic_module).unwrap();
     let dynamic_path = temp_path("dynamic-fib-native");
-    write_native_executable(&dynamic_module, &dynamic_path).unwrap();
+    write_host_fixture(&dynamic_module, &dynamic_path).unwrap();
     for (input, expected) in [("0", 0), ("1", 1), ("10", 55)] {
         let mut attempt = 0;
         let output = loop {
@@ -1901,7 +2139,7 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     let module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&module).unwrap();
     let stage = temp_path("heme-wasm-stage");
-    write_native_executable(&module, &stage).unwrap();
+    write_host_fixture(&module, &stage).unwrap();
 
     let input = temp_path("wasm-input.heme");
     let output = temp_path("wasm-output.wasm");
@@ -1911,6 +2149,35 @@ fn self_hosted_wasm_backend_emits_valid_integer_main() {
     let wasm = fs::read(&output).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     assert_eq!(wasm.len(), 354);
+    let control_flow = r#"
+        enum Action { Add, Skip, Stop }
+        fn main() -> i32 {
+            let mut i = 0;
+            let mut sum = 0;
+            while i < 6 {
+                i += 1;
+                let step = if i == 2 { Action::Skip } else if i == 4 { Action::Stop } else { Action::Add };
+                match step {
+                    Action::Skip => { if true { continue; } }
+                    Action::Add => { sum += i; }
+                    Action::Stop => { if i > 0 { break; } }
+                }
+                sum += 10;
+            }
+            sum
+        }
+    "#;
+    fs::write(&input, control_flow).unwrap();
+    assert!(run_with_args(&stage, &input, &output).success());
+    let control = fs::read(&output).unwrap();
+    wasmparser::Validator::new().validate_all(&control).unwrap();
+    assert_eq!(run_wasm_main(&control), WasmRun::Value(24));
+    assert_eq!(
+        run_wasm_main(&compile_source_wasm(control_flow).unwrap()),
+        WasmRun::Value(24)
+    );
+
+
 
     fs::write(&input, "fn main() -> i32 { let mut x = 40; x = x + 2; if x == 42 { x } else { 1 } }\n").unwrap();
     let status = Command::new(&stage).arg(&input).arg(&output).status().unwrap();
@@ -2028,12 +2295,12 @@ fn self_hosted_wasm_backend_validates_deeply_nested_concat() {
     let wasm_module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&wasm_module).unwrap();
     let wasm_stage = temp_path("heme-wasm-nested-concat-stage");
-    write_native_executable(&wasm_module, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_module, &wasm_stage).unwrap();
 
     let native_module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&native_module).unwrap();
     let native_stage = temp_path("heme-native-nested-concat-stage");
-    write_native_executable(&native_module, &native_stage).unwrap();
+    write_host_fixture(&native_module, &native_stage).unwrap();
 
     let input = temp_path("nested-concat-input.heme");
     let wasm_output = temp_path("nested-concat-output.wasm");
@@ -2064,14 +2331,19 @@ fn self_hosted_wasm_backend_validates_deeply_nested_concat() {
         let wasm = fs::read(&wasm_output).unwrap();
         wasmparser::Validator::new().validate_all(&wasm).unwrap();
 
-        let status = Command::new(&native_stage).arg(&input).arg(&native_output).status().unwrap();
+        let status = compile_selfhosted_fixture(&native_stage, &input, &native_output).status;
         assert_eq!(status.code(), Some(0));
         assert_eq!(run_executable(&native_output).code(), Some(expected_exit));
     }
 
     // Verify self-hosted native-compiled wasm_driver matches Rust-compiled wasm_driver byte-for-byte
     let wasm_stage_selfhosted = temp_path("heme-wasm-nested-concat-selfhosted");
-    let status = Command::new(&native_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_stage_selfhosted).status().unwrap();
+    let status = compile_selfhosted_fixture(
+        &native_stage,
+        "selfhost/wasm_driver.heme",
+        &wasm_stage_selfhosted,
+    )
+    .status;
     assert_eq!(status.code(), Some(0));
 
     let wasm_output_selfhosted = temp_path("nested-concat-output-selfhosted.wasm");
@@ -2156,12 +2428,12 @@ fn wasm_backends_grow_linear_memory_past_two_mib_and_trap_on_oom() {
     let wasm_module = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&wasm_module).unwrap();
     let wasm_stage = temp_path("heme-wasm-grow-stage");
-    write_native_executable(&wasm_module, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_module, &wasm_stage).unwrap();
 
     let native_module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&native_module).unwrap();
     let native_stage = temp_path("heme-native-grow-stage");
-    write_native_executable(&native_module, &native_stage).unwrap();
+    write_host_fixture(&native_module, &native_stage).unwrap();
 
     let input = temp_path("wasm-grow-input.heme");
     let wasm_output = temp_path("wasm-grow-output.wasm");
@@ -2190,14 +2462,19 @@ fn wasm_backends_grow_linear_memory_past_two_mib_and_trap_on_oom() {
         assert_eq!(max, None);
         assert!(has_size && has_grow && has_oom_trap);
 
-        let status = Command::new(&native_stage).arg(&input).arg(&native_output).status().unwrap();
+        let status = compile_selfhosted_fixture(&native_stage, &input, &native_output).status;
         assert_eq!(status.code(), Some(0));
         assert_eq!(run_executable(&native_output).code(), Some(42));
     }
 
     // Compiler-scale WASM fixed point with updated bump allocator
     let wasm_stage_selfhosted = temp_path("heme-wasm-grow-selfhosted");
-    let status = Command::new(&native_stage).arg("selfhost/wasm_driver.heme").arg(&wasm_stage_selfhosted).status().unwrap();
+    let status = compile_selfhosted_fixture(
+        &native_stage,
+        "selfhost/wasm_driver.heme",
+        &wasm_stage_selfhosted,
+    )
+    .status;
     assert_eq!(status.code(), Some(0));
 
     let wasm_output_selfhosted = temp_path("wasm-grow-compiler-selfhosted.wasm");
@@ -2222,6 +2499,10 @@ fn wasm_backends_grow_linear_memory_past_two_mib_and_trap_on_oom() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the self-hosted Linux toolchain"
+)]
 fn self_hosted_backend_compiles_integer_literal_programs() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&module).unwrap();
@@ -2340,6 +2621,10 @@ fn self_hosted_backend_compiles_integer_literal_programs() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the self-hosted Linux toolchain"
+)]
 fn self_hosted_native_backend_emits_wx_elf_segments_and_fixed_point() {
     const PT_LOAD: u32 = 1;
     const PT_GNU_STACK: u32 = 0x6474_e551;
@@ -2550,15 +2835,16 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let bootstrap_binary = temp_path("selfhost-tir-native");
-    write_native_executable(&module, &bootstrap_binary).unwrap();
+    write_host_fixture(&module, &bootstrap_binary).unwrap();
     assert_tir_output(&run_executable_output(&bootstrap_binary));
     let _ = fs::remove_file(&bootstrap_binary);
 
     let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     let stage1 = temp_path("selfhost-tir-stage1");
-    write_native_executable(&driver, &stage1).unwrap();
+    write_host_fixture(&driver, &stage1).unwrap();
     let stage1_binary = temp_path("selfhost-tir-stage1-output");
-    let status = Command::new(&stage1).arg("selfhost/tir_test.heme").arg(&stage1_binary).status().unwrap();
+    let status =
+        compile_selfhosted_fixture(&stage1, "selfhost/tir_test.heme", &stage1_binary).status;
     assert_eq!(status.code(), Some(0));
     assert_tir_output(&run_executable_output(&stage1_binary));
     let _ = fs::remove_file(&stage1);
@@ -2566,7 +2852,7 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
 
     let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     let wasm_stage = temp_path("selfhost-tir-wasm-stage");
-    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_driver, &wasm_stage).unwrap();
     let wasm_output = temp_path("selfhost-tir-output.wasm");
     let status = Command::new(&wasm_stage).arg("selfhost/tir_test.heme").arg(&wasm_output).status().unwrap();
     assert_eq!(status.code(), Some(0));
@@ -2574,17 +2860,30 @@ fn self_hosted_tir_skeleton_interns_types_and_matches_layout_goldens() {
     let _ = fs::remove_file(&wasm_stage);
     let _ = fs::remove_file(&wasm_output);
 
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     let llvm_stage = temp_path("selfhost-tir-llvm-stage");
-    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    write_host_fixture(&llvm_driver, &llvm_stage).unwrap();
     let ir = temp_path("selfhost-tir.ll");
     let llvm_binary = temp_path("selfhost-tir-llvm-bin");
-    assert_eq!(Command::new(&llvm_stage).arg("selfhost/tir_test.heme").arg(&ir).status().unwrap().code(), Some(0));
-    compile_selfhosted_llvm_nolibc(&ir, &llvm_binary);
-    assert_static_nolibc_elf(&llvm_binary);
+    assert_eq!(
+        Command::new(&llvm_stage)
+            .arg("selfhost/tir_test.heme")
+            .arg(&ir)
+            .args(["--target", host_llvm_target()])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    compile_selfhosted_host(&ir, &llvm_binary);
+    assert_host_executable(&llvm_binary);
     assert_tir_output(&run_executable_output(&llvm_binary));
     let _ = fs::remove_file(&llvm_stage);
     let _ = fs::remove_file(&ir);
@@ -2607,7 +2906,7 @@ fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
     let wasm = compile_wasm(&module).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let binary = temp_path("selfhost-elab-native");
-    write_native_executable(&module, &binary).unwrap();
+    write_host_fixture(&module, &binary).unwrap();
     assert_elab_output(&run_executable_output(&binary));
 
     let mut sources: Vec<PathBuf> = fs::read_dir("selfhost")
@@ -2627,9 +2926,10 @@ fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
 
     let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     let stage1 = temp_path("selfhost-elab-stage1");
-    write_native_executable(&driver, &stage1).unwrap();
+    write_host_fixture(&driver, &stage1).unwrap();
     let stage1_binary = temp_path("selfhost-elab-stage1-output");
-    let status = Command::new(&stage1).arg("selfhost/elab_test.heme").arg(&stage1_binary).status().unwrap();
+    let status =
+        compile_selfhosted_fixture(&stage1, "selfhost/elab_test.heme", &stage1_binary).status;
     assert_eq!(status.code(), Some(0));
     assert_elab_output(&run_executable_output(&stage1_binary));
     let _ = fs::remove_file(&stage1);
@@ -2637,7 +2937,7 @@ fn self_hosted_elaborator_lowers_examples_and_selfhost_sources_to_tir() {
 
     let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     let wasm_stage = temp_path("selfhost-elab-wasm-stage");
-    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_driver, &wasm_stage).unwrap();
     let wasm_output = temp_path("selfhost-elab-output.wasm");
     let status = Command::new(&wasm_stage).arg("selfhost/elab_test.heme").arg(&wasm_output).status().unwrap();
     assert_eq!(status.code(), Some(0));
@@ -2715,9 +3015,13 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
     typecheck(&tir_driver).unwrap();
     let tir_stage = temp_path("tir-wasm-stage");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
     let old_stage = temp_path("tir-wasm-old-stage");
-    write_native_executable(&load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(), &old_stage).unwrap();
+    write_host_fixture(
+        &load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(),
+        &old_stage,
+    )
+    .unwrap();
 
     let mut programs: Vec<PathBuf> = ["fib", "loop-control", "iterative", "integers", "bitwise", "imports"]
         .iter()
@@ -2736,7 +3040,6 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     let old_out = temp_path("tir-wasm-old.wasm");
     let native = temp_path("tir-wasm-native");
     let mut traps = 0;
-    let mut old_rejected = Vec::new();
     for program in &programs {
         let name = program.display();
         let output = Command::new(&tir_stage).arg(program).arg(&tir_out).output().unwrap();
@@ -2752,32 +3055,43 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
         assert_eq!(run_wasm_main(&tir), expected, "{name}: TIR-WASM vs bootstrap WASM");
 
         let output = Command::new(&old_stage).arg(program).arg(&old_out).output().unwrap();
-        if output.status.code() == Some(0) {
-            let old = fs::read(&old_out).unwrap();
-            wasmparser::Validator::new().validate_all(&old).unwrap();
-            assert_eq!(run_wasm_main(&old), expected, "{name}: self-hosted WASM vs bootstrap WASM");
-            assert_eq!(wasm_memories(&tir), wasm_memories(&old), "{name}: linear memory limits");
-        } else {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("no final value"), "{name}");
-            old_rejected.push(program.file_name().unwrap().to_string_lossy().into_owned());
-        }
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        let old = fs::read(&old_out).unwrap();
+        wasmparser::Validator::new().validate_all(&old).unwrap();
+        assert_eq!(
+            run_wasm_main(&old),
+            expected,
+            "{name}: self-hosted WASM vs bootstrap WASM"
+        );
+        assert_eq!(
+            wasm_memories(&tir),
+            wasm_memories(&old),
+            "{name}: linear memory limits"
+        );
 
         println!("{name}: {expected:?}");
-        write_native_executable(&module, &native).unwrap();
+        write_host_fixture(&module, &native).unwrap();
         let status = run_executable(&native);
         match expected {
             WasmRun::Value(v) => assert_eq!(status.code(), Some((v & 255) as i32), "{name}: native"),
             WasmRun::Trap => {
                 traps += 1;
-                assert_eq!(status.code(), None, "{name}: native");
+                assert_eq!(
+                    status.code(),
+                    if cfg!(target_os = "macos") {
+                        Some(134)
+                    } else {
+                        None
+                    },
+                    "{name}: native"
+                );
             }
         }
     }
     assert_eq!(traps, 1);
-    assert_eq!(old_rejected, ["unit-fn.heme"]);
 
     let input = temp_path("tir-wasm-input.heme");
-    // A unit-typed `let` (the bootstrap WASM backend emits an invalid module for it) and a unit parameter.
+    // Unit values bind no WebAssembly operand but still evaluate their initializer.
     fs::write(
         &input,
         "fn touch(x: i32) -> unit { let y = x; }\nfn twice(u: unit, x: i32) -> i32 { let v = u; x * 2 }\nfn main() -> i32 { let u = touch(3); twice(u, 21) }\n",
@@ -2788,7 +3102,22 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
     let tir = fs::read(&tir_out).unwrap();
     wasmparser::Validator::new().validate_all(&tir).unwrap();
     assert_eq!(run_wasm_main(&tir), WasmRun::Value(42));
-    write_native_executable(&load_module(&input).unwrap(), &native).unwrap();
+    let unit_module = load_module(&input).unwrap();
+    assert_eq!(
+        run_wasm_main(&compile_wasm(&unit_module).unwrap()),
+        WasmRun::Value(42)
+    );
+    let legacy = Command::new(&old_stage)
+        .arg(&input)
+        .arg(&old_out)
+        .output()
+        .unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert_eq!(
+        run_wasm_main(&fs::read(&old_out).unwrap()),
+        WasmRun::Value(42)
+    );
+    write_host_fixture(&unit_module, &native).unwrap();
     assert_eq!(run_executable(&native).code(), Some(42));
 
     fs::write(&input, "fn main() -> i32 { let r = { v: 2 }; r.v }\n").unwrap();
@@ -2810,9 +3139,14 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
 
     // The Heme-written compiler builds a TIR-WASM driver that emits the same bytes.
     let stage1 = temp_path("tir-wasm-stage1");
-    write_native_executable(&load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(), &stage1).unwrap();
+    write_host_fixture(
+        &load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(),
+        &stage1,
+    )
+    .unwrap();
     let stage1_tir = temp_path("tir-wasm-stage1-driver");
-    let status = Command::new(&stage1).arg("selfhost/wasm_tir_driver.heme").arg(&stage1_tir).status().unwrap();
+    let status =
+        compile_selfhosted_fixture(&stage1, "selfhost/wasm_tir_driver.heme", &stage1_tir).status;
     assert_eq!(status.code(), Some(0));
 
     // `const`/`comptime` are expanded only by the self-hosted frontend, so these are
@@ -2839,7 +3173,7 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
         wasmparser::Validator::new().validate_all(&old).unwrap();
         assert_eq!(run_wasm_main(&old), WasmRun::Value(value), "{name}: self-hosted WASM");
         assert_eq!(wasm_memories(&tir), wasm_memories(&old), "{name}: linear memory limits");
-        let status = run_with_args(&stage1, program, &native);
+        let status = compile_selfhosted_fixture(&stage1, program, &native).status;
         assert_eq!(status.code(), Some(0), "{name}: heme-stage1");
         assert_eq!(run_executable(&native).code(), Some((value & 255) as i32), "{name}: heme-stage1 native");
         println!("{name}: Value({value})");
@@ -2862,9 +3196,13 @@ fn tir_wasm_backend_matches_existing_wasm_backend_on_scalar_programs() {
 fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
     let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
     let tir_stage = temp_path("tir-wasm-data-stage");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
     let old_stage = temp_path("tir-wasm-data-old-stage");
-    write_native_executable(&load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(), &old_stage).unwrap();
+    write_host_fixture(
+        &load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap(),
+        &old_stage,
+    )
+    .unwrap();
 
     let examples = [
         "allocated-array",
@@ -2924,13 +3262,21 @@ fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
         assert_eq!(imports, if wasm_import_count(&bootstrap) > 0 { 5 } else { 0 }, "{name}: host imports");
 
         println!("{name}: {expected:?}");
-        write_native_executable(&module, &native).unwrap();
+        write_host_fixture(&module, &native).unwrap();
         let status = run_executable(&native);
         match expected {
             WasmRun::Value(v) => assert_eq!(status.code(), Some((v & 255) as i32), "{name}: native"),
             WasmRun::Trap => {
                 traps.push(file);
-                assert_eq!(status.code(), None, "{name}: native");
+                assert_eq!(
+                    status.code(),
+                    if cfg!(target_os = "macos") {
+                        Some(134)
+                    } else {
+                        None
+                    },
+                    "{name}: native"
+                );
             }
         }
     }
@@ -2988,9 +3334,14 @@ fn tir_wasm_backend_matches_existing_backends_on_string_and_array_programs() {
 
     // The Heme-written compiler builds a TIR-WASM driver that emits the same bytes.
     let stage1 = temp_path("tir-wasm-data-stage1");
-    write_native_executable(&load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(), &stage1).unwrap();
+    write_host_fixture(
+        &load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap(),
+        &stage1,
+    )
+    .unwrap();
     let stage1_tir = temp_path("tir-wasm-data-stage1-driver");
-    let status = Command::new(&stage1).arg("selfhost/wasm_tir_driver.heme").arg(&stage1_tir).status().unwrap();
+    let status =
+        compile_selfhosted_fixture(&stage1, "selfhost/wasm_tir_driver.heme", &stage1_tir).status;
     assert_eq!(status.code(), Some(0));
     for program in &programs {
         let status = Command::new(&tir_stage).arg(program).arg(&tir_out).status().unwrap();
@@ -3121,7 +3472,7 @@ fn tir_wasm_w3_composites_enums_match_and_clock_parity() {
     let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
     typecheck(&tir_driver).unwrap();
     let tir_stage = temp_path("tir-wasm-w3-stage");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
     let tir_out = temp_path("tir-wasm-w3.wasm");
     let input = temp_path("tir-wasm-w3-input.heme");
 
@@ -3227,7 +3578,7 @@ fn wasm32_real_host_syscalls_execute_end_to_end() {
     let tir_stage = temp_path("tir-wasm-host-stage");
     let input = temp_path("tir-wasm-host-input.heme");
     let tir_out = temp_path("tir-wasm-host.wasm");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
     fs::write(&input, source).unwrap();
     let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).status().unwrap();
     assert_eq!(status.code(), Some(0));
@@ -3351,7 +3702,7 @@ fn wasm64_bootstrap_and_tir_wasm_full_feature_parity() {
     let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
     typecheck(&tir_driver).unwrap();
     let tir_stage = temp_path("tir-wasm64-stage");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
     let tir_out = temp_path("tir-wasm64.wasm");
     let input = temp_path("tir-wasm64-input.heme");
 
@@ -3524,7 +3875,7 @@ fn tir_wasm64_large_memory_sparse_regressions() {
     let tir_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
     typecheck(&tir_driver).unwrap();
     let tir_stage = temp_path("tir-wasm64-bigmem-stage");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
 
     let mut config = wasmtime::Config::new();
     config.wasm_memory64(true);
@@ -3596,7 +3947,7 @@ fn wasm64_real_host_syscalls_and_cli_target() {
     let input = temp_path("tir-wasm64-host-input.heme");
     let tir_out = temp_path("tir-wasm64-host.wasm");
     let cli_out = temp_path("cli-wasm64-host.wasm");
-    write_native_executable(&tir_driver, &tir_stage).unwrap();
+    write_host_fixture(&tir_driver, &tir_stage).unwrap();
     fs::write(&input, source).unwrap();
 
     let status = Command::new(&tir_stage).arg(&input).arg(&tir_out).arg("--wasm64").status().unwrap();
@@ -4262,16 +4613,22 @@ fn main() -> i32 {
     // Native x86-64 execution smoke test
     let native_path = temp_path("borrows-native");
     write_native_executable(&module, &native_path).unwrap();
-    let native_status = run_executable(&native_path);
+    if cfg!(target_os = "linux") {
+        let native_status = run_executable(&native_path);
+        assert_eq!(native_status.code(), Some(42));
+    }
     let _ = fs::remove_file(&native_path);
-    assert_eq!(native_status.code(), Some(42));
 
     // LLVM IR emission smoke test (and native execution when clang is installed)
     let llvm_ir = compile_llvm_ir(&module).unwrap();
     assert!(llvm_ir.contains("define internal i32 @heme_add_into(i8*"));
     assert!(llvm_ir.contains("define internal i32 @heme_sum_slice(i8*"));
     assert!(llvm_ir.contains("define internal i32 @heme_read_record(i8*"));
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let llvm_path = temp_path("borrows-llvm");
         write_llvm_executable(&module, &llvm_path).unwrap();
         let llvm_status = run_executable(&llvm_path);
@@ -4303,7 +4660,7 @@ fn main() -> i32 {
     let module = parse(source).unwrap();
     typecheck(&module).unwrap();
     let native_path = temp_path("borrows-native-frame-memo");
-    write_native_executable(&module, &native_path).unwrap();
+    write_host_fixture(&module, &native_path).unwrap();
     let status = run_executable(&native_path);
     let _ = fs::remove_file(&native_path);
     assert_eq!(status.code(), Some(42));
@@ -4316,7 +4673,7 @@ fn self_hosted_pipeline_and_canonical_parity() {
 
     // 1. Run selfhost/canonical_test.heme compiled by the Rust bootstrap native backend.
     let bootstrap_bin = temp_path("canonical-test-bootstrap");
-    write_native_executable(&canonical_mod, &bootstrap_bin).unwrap();
+    write_host_fixture(&canonical_mod, &bootstrap_bin).unwrap();
     let bootstrap_out = run_executable_output(&bootstrap_bin);
     assert_eq!(bootstrap_out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&bootstrap_out.stdout));
     assert!(String::from_utf8_lossy(&bootstrap_out.stdout).contains("OK canonical_test"));
@@ -4325,13 +4682,10 @@ fn self_hosted_pipeline_and_canonical_parity() {
     let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&native_driver).unwrap();
     let stage1 = temp_path("canonical-stage1");
-    write_native_executable(&native_driver, &stage1).unwrap();
+    write_host_fixture(&native_driver, &stage1).unwrap();
     let selfhost_bin = temp_path("canonical-test-selfhost");
-    let status = Command::new(&stage1)
-        .arg("selfhost/canonical_test.heme")
-        .arg(&selfhost_bin)
-        .status()
-        .unwrap();
+    let status =
+        compile_selfhosted_fixture(&stage1, "selfhost/canonical_test.heme", &selfhost_bin).status;
     assert_eq!(status.code(), Some(0));
     let selfhost_out = run_executable_output(&selfhost_bin);
     assert_eq!(selfhost_out.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&selfhost_out.stdout));
@@ -4341,7 +4695,7 @@ fn self_hosted_pipeline_and_canonical_parity() {
     let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&wasm_driver).unwrap();
     let wasm_stage = temp_path("canonical-wasm-stage");
-    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_driver, &wasm_stage).unwrap();
     let wasm_out = temp_path("canonical-test.wasm");
     let status = Command::new(&wasm_stage)
         .arg("selfhost/canonical_test.heme")
@@ -4355,7 +4709,7 @@ fn self_hosted_pipeline_and_canonical_parity() {
     let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     typecheck(&llvm_driver).unwrap();
     let llvm_stage = temp_path("canonical-llvm-stage");
-    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    write_host_fixture(&llvm_driver, &llvm_stage).unwrap();
     let llvm_out = temp_path("canonical-fib.ll");
     let status = Command::new(&llvm_stage)
         .arg("examples/fib.heme")
@@ -4373,6 +4727,8 @@ fn self_hosted_pipeline_and_canonical_parity() {
 enum Maybe { None, Some(i32) }
 fn helper(xs: [mut i32], r: { b: str, a: i64 }, p: (i32, bool)) -> i32 with fs, console, fs {
   let mut buf = array(4, 0);
+  for k in 0..len(buf) { buf[k] = k; }
+  for v in buf { if v == 3 { break; } }
   let mut i: i32 = 0;
   let mut acc = 0;
   while i < len(xs) && i < len(buf) {
@@ -4444,7 +4800,7 @@ fn main() -> i32 with args, fs, console {
     let parity_mod = load_module(&parity_driver_path).unwrap();
     let _ = fs::remove_file(&parity_driver_path);
     typecheck(&parity_mod).unwrap();
-    write_native_executable(&parity_mod, &parity_bin).unwrap();
+    write_host_fixture(&parity_mod, &parity_bin).unwrap();
 
     let parity_out = Command::new(&parity_bin).arg(&fixture_path).output().unwrap();
     assert_eq!(parity_out.status.code(), Some(0));
@@ -4504,13 +4860,15 @@ fn main() -> i32 {
 
     let native_bin = temp_path("zero-init-array-native");
     write_native_executable(&module, &native_bin).unwrap();
-    let native_status = run_executable(&native_bin);
-    assert_eq!(native_status.code(), Some(0));
+    if cfg!(target_os = "linux") {
+        let native_status = run_executable(&native_bin);
+        assert_eq!(native_status.code(), Some(0));
+    }
     let _ = fs::remove_file(&native_bin);
 
     let ir = compile_llvm_ir(&module).unwrap();
     assert!(!ir.contains("array.init.cond0"), "zero-literal arrays should skip init loop");
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang").arg("--version").output().is_ok() {
         let llvm_bin = temp_path("zero-init-array-llvm");
         write_llvm_executable(&module, &llvm_bin).unwrap();
         let llvm_status = run_executable(&llvm_bin);
@@ -4526,11 +4884,17 @@ fn main() -> i32 {
 
     let neg_native = temp_path("zero-init-neg-native");
     write_native_executable(&neg_mod, &neg_native).unwrap();
-    let neg_native_status = run_executable(&neg_native);
-    assert!(!neg_native_status.success());
+    if cfg!(target_os = "linux") {
+        let neg_native_status = run_executable(&neg_native);
+        assert!(!neg_native_status.success());
+    }
     let _ = fs::remove_file(&neg_native);
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let neg_llvm = temp_path("zero-init-neg-llvm");
         write_llvm_executable(&neg_mod, &neg_llvm).unwrap();
         let neg_llvm_status = run_executable(&neg_llvm);
@@ -4586,7 +4950,11 @@ fn main() -> i32 with args {
     let ir = compile_llvm_ir(&module).unwrap();
     assert!(ir.contains("while.unroll.body"));
 
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let llvm_bin = temp_path("affine-unroll-llvm");
@@ -4663,6 +5031,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_arithmetic_progression_reduction_preserves_wrapping_semantics() {
     let source = "\
 fn parse_i32(s: str) -> i32 {
@@ -4781,6 +5153,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_affine_recurrence_unrolling_preserves_wrapping_semantics() {
     let source = "\
 fn parse_i32(s: str) -> i32 {
@@ -4884,6 +5260,10 @@ fn main() -> i32 with args {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_masked_shift_and_bitwise_identities_preserve_semantics() {
     let source = "\
 fn main() -> i32 {
@@ -4910,6 +5290,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_array_operand_addition_avoiding_stack_preserves_semantics() {
     let source = r#"
 fn main() -> i32 {
@@ -4961,6 +5345,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_proper_tail_calls_preserve_multi_param_semantics() {
     let source = r#"
 fn down(x: i32, y: i32, z: i32) -> i32 {
@@ -5000,6 +5388,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_recursive_inlining_preserves_unary_and_nested_call_semantics() {
     let source = r#"
 fn incdeep(n: i32) -> i32 {
@@ -5040,6 +5432,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_recursive_multi_param_register_allocation_preserves_semantics() {
     let source = r#"
 fn branchy(x: i32, y: i32, z: i32) -> i32 {
@@ -5071,6 +5467,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_immediate_indexed_stores_preserve_semantics_and_bounds() {
     let source = r#"
 fn main() -> i32 {
@@ -5109,6 +5509,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_inplace_variable_arithmetic_preserves_wrapping_semantics() {
     let source = "\
 fn parse_i32(s: str) -> i32 {
@@ -5183,6 +5587,10 @@ fn main() -> i32 with args {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_bitwise_zero_identity_preserves_strict_evaluation() {
     for (idx, source) in [
         r#"
@@ -5212,6 +5620,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_multiply_strength_reduction_preserves_wrapping_semantics() {
     let source = "\
 fn parse_i32(s: str) -> i32 {
@@ -5261,6 +5673,10 @@ fn main() -> i32 with args {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the self-hosted Linux toolchain"
+)]
 fn self_hosted_native_memoization_handles_nested_and_colliding_calls() {
     let module = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&module).unwrap();
@@ -5436,7 +5852,7 @@ fn self_hosted_spans_and_origin_table_diagnostics() {
 
     // 1. Run selfhost/span_test.heme compiled by the Rust bootstrap native backend.
     let bootstrap_bin = temp_path("span-test-bootstrap");
-    write_native_executable(&span_mod, &bootstrap_bin).unwrap();
+    write_host_fixture(&span_mod, &bootstrap_bin).unwrap();
     let bootstrap_out = run_executable_output(&bootstrap_bin);
     assert_eq!(
         bootstrap_out.status.code(),
@@ -5450,12 +5866,9 @@ fn self_hosted_spans_and_origin_table_diagnostics() {
     let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&native_driver).unwrap();
     let stage1 = temp_path("span-stage1");
-    write_native_executable(&native_driver, &stage1).unwrap();
+    write_host_fixture(&native_driver, &stage1).unwrap();
     let selfhost_bin = temp_path("span-test-selfhost");
-    let compile_out = run_command_output(
-        &stage1,
-        &["selfhost/span_test.heme", selfhost_bin.to_str().unwrap()],
-    );
+    let compile_out = compile_selfhosted_fixture(&stage1, "selfhost/span_test.heme", &selfhost_bin);
     assert_eq!(
         compile_out.status.code(),
         Some(0),
@@ -5498,7 +5911,7 @@ fn self_hosted_spans_and_origin_table_diagnostics() {
     let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&wasm_driver).unwrap();
     let wasm_stage = temp_path("span-wasm-stage");
-    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_driver, &wasm_stage).unwrap();
     let wasm_out = temp_path("span-test.wasm");
     let wasm_compile = run_command_output(
         &wasm_stage,
@@ -5529,7 +5942,7 @@ fn self_hosted_comptime_and_module_const() {
     let comptime_test = load_module(&PathBuf::from("selfhost/comptime_test.heme")).unwrap();
     typecheck(&comptime_test).unwrap();
     let bootstrap_bin = temp_path("comptime-test-bootstrap");
-    write_native_executable(&comptime_test, &bootstrap_bin).unwrap();
+    write_host_fixture(&comptime_test, &bootstrap_bin).unwrap();
     let boot_out = run_command_output(&bootstrap_bin, &[]);
     assert_eq!(
         boot_out.status.code(),
@@ -5542,12 +5955,10 @@ fn self_hosted_comptime_and_module_const() {
     let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&driver).unwrap();
     let stage1 = temp_path("comptime-driver-stage1");
-    write_native_executable(&driver, &stage1).unwrap();
+    write_host_fixture(&driver, &stage1).unwrap();
     let selfhost_bin = temp_path("comptime-test-selfhost");
-    let compile_out = run_command_output(
-        &stage1,
-        &["selfhost/comptime_test.heme", selfhost_bin.to_str().unwrap()],
-    );
+    let compile_out =
+        compile_selfhosted_fixture(&stage1, "selfhost/comptime_test.heme", &selfhost_bin);
     assert_eq!(
         compile_out.status.code(),
         Some(0),
@@ -5605,10 +6016,7 @@ fn main() -> i32 {
 
     // 3a. Self-hosted native backend -> execute -> expect exit code 57.
     let e2e_bin = temp_path("comptime-e2e-bin");
-    let e2e_native = run_command_output(
-        &stage1,
-        &[e2e_path.to_str().unwrap(), e2e_bin.to_str().unwrap()],
-    );
+    let e2e_native = compile_selfhosted_fixture(&stage1, &e2e_path, &e2e_bin);
     assert_eq!(
         e2e_native.status.code(),
         Some(0),
@@ -5621,7 +6029,7 @@ fn main() -> i32 {
     let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&wasm_driver).unwrap();
     let wasm_stage = temp_path("comptime-wasm-stage");
-    write_native_executable(&wasm_driver, &wasm_stage).unwrap();
+    write_host_fixture(&wasm_driver, &wasm_stage).unwrap();
     let e2e_wasm = temp_path("comptime-e2e.wasm");
     let wasm_compile = run_command_output(
         &wasm_stage,
@@ -5641,7 +6049,7 @@ fn main() -> i32 {
     let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     typecheck(&llvm_driver).unwrap();
     let llvm_stage = temp_path("comptime-llvm-stage");
-    write_native_executable(&llvm_driver, &llvm_stage).unwrap();
+    write_host_fixture(&llvm_driver, &llvm_stage).unwrap();
     let e2e_ll = temp_path("comptime-e2e.ll");
     let llvm_compile = run_command_output(
         &llvm_stage,
@@ -5673,7 +6081,7 @@ fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
     let driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&driver).unwrap();
     let stage1 = temp_path("comptime-alias-driver-stage1");
-    write_native_executable(&driver, &stage1).unwrap();
+    write_host_fixture(&driver, &stage1).unwrap();
 
     // 1. Exact repro: runtime and comptime must both exit 7.
     let repro_rt_src = r#"fn main() -> i32 {
@@ -5699,20 +6107,14 @@ fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
     fs::write(&repro_rt_path, repro_rt_src).unwrap();
     fs::write(&repro_ct_path, repro_ct_src).unwrap();
 
-    let out_rt = run_command_output(
-        &stage1,
-        &[repro_rt_path.to_str().unwrap(), repro_rt_bin.to_str().unwrap()],
-    );
+    let out_rt = compile_selfhosted_fixture(&stage1, &repro_rt_path, &repro_rt_bin);
     assert_eq!(
         out_rt.status.code(),
         Some(0),
         "rt compile: {}",
         String::from_utf8_lossy(&out_rt.stdout)
     );
-    let out_ct = run_command_output(
-        &stage1,
-        &[repro_ct_path.to_str().unwrap(), repro_ct_bin.to_str().unwrap()],
-    );
+    let out_ct = compile_selfhosted_fixture(&stage1, &repro_ct_path, &repro_ct_bin);
     assert_eq!(
         out_ct.status.code(),
         Some(0),
@@ -5746,20 +6148,14 @@ fn self_hosted_comptime_array_aliasing_parity_and_rejection() {
     fs::write(&parity_rt_path, &parity_rt_src).unwrap();
     fs::write(&parity_ct_path, &parity_ct_src).unwrap();
 
-    let p_rt_out = run_command_output(
-        &stage1,
-        &[parity_rt_path.to_str().unwrap(), parity_rt_bin.to_str().unwrap()],
-    );
+    let p_rt_out = compile_selfhosted_fixture(&stage1, &parity_rt_path, &parity_rt_bin);
     assert_eq!(
         p_rt_out.status.code(),
         Some(0),
         "parity rt compile: {}",
         String::from_utf8_lossy(&p_rt_out.stdout)
     );
-    let p_ct_out = run_command_output(
-        &stage1,
-        &[parity_ct_path.to_str().unwrap(), parity_ct_bin.to_str().unwrap()],
-    );
+    let p_ct_out = compile_selfhosted_fixture(&stage1, &parity_ct_path, &parity_ct_bin);
     assert_eq!(
         p_ct_out.status.code(),
         Some(0),
@@ -5888,7 +6284,11 @@ fn main() -> i32 {
         "gcd_swap should only be called from main, not recursively"
     );
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let bin = temp_path("llvm-tre-test");
         write_llvm_executable(&module, &bin).unwrap();
         let status = run_executable(&bin);
@@ -5978,7 +6378,11 @@ fn main() -> i32 {
         "expected alwaysinline nounwind on recursive inline helpers"
     );
 
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let bin = temp_path("llvm-rec-inline-test");
         write_llvm_executable(&module, &bin).unwrap();
         let status = run_executable(&bin);
@@ -6107,7 +6511,7 @@ fn main() -> i32 with console {{
     fs::write(&probe_path, probe_src).unwrap();
     let probe_mod = load_module(&probe_path).unwrap();
     typecheck(&probe_mod).unwrap();
-    write_native_executable(&probe_mod, &probe_bin).unwrap();
+    write_host_fixture(&probe_mod, &probe_bin).unwrap();
     let out = run_executable_output(&probe_bin);
     let _ = fs::remove_file(&probe_path);
     let _ = fs::remove_file(&probe_bin);
@@ -6161,7 +6565,7 @@ fn main() -> i32 {
 
     // 1. Bootstrap native x86-64
     let boot_native = temp_path("ushr-boot-native");
-    write_native_executable(&module, &boot_native).unwrap();
+    write_host_fixture(&module, &boot_native).unwrap();
     assert_eq!(run_executable(&boot_native).code(), Some(expected));
     let _ = fs::remove_file(&boot_native);
 
@@ -6175,7 +6579,7 @@ fn main() -> i32 {
     assert!(boot_ir.contains("lshr i64"), "bootstrap LLVM IR missing lshr i64");
     assert!(boot_ir.contains("and i32") && boot_ir.contains(", 31"), "bootstrap LLVM IR missing i32 shift mask");
     assert!(boot_ir.contains("and i64") && boot_ir.contains(", 63"), "bootstrap LLVM IR missing i64 shift mask");
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang").arg("--version").output().is_ok() {
         let boot_llvm = temp_path("ushr-boot-llvm");
         write_llvm_executable(&module, &boot_llvm).unwrap();
         assert_eq!(run_executable(&boot_llvm).code(), Some(expected));
@@ -6190,9 +6594,9 @@ fn main() -> i32 {
     let native_driver = load_module(&PathBuf::from("selfhost/compiler_driver.heme")).unwrap();
     typecheck(&native_driver).unwrap();
     let stage1_native = temp_path("ushr-stage1-native");
-    write_native_executable(&native_driver, &stage1_native).unwrap();
+    write_host_fixture(&native_driver, &stage1_native).unwrap();
     let sh_native_out = temp_path("ushr-sh-native-bin");
-    let st = run_command_output(&stage1_native, &[src_path.to_str().unwrap(), sh_native_out.to_str().unwrap()]);
+    let st = compile_selfhosted_fixture(&stage1_native, &src_path, &sh_native_out);
     assert_eq!(st.status.code(), Some(0), "selfhost native compile: {}", String::from_utf8_lossy(&st.stdout));
     assert_eq!(run_executable(&sh_native_out).code(), Some(expected));
     let _ = fs::remove_file(&sh_native_out);
@@ -6221,7 +6625,7 @@ fn main() -> i32 {
     let ct_path = temp_path("ushr-comptime.heme");
     let ct_bin = temp_path("ushr-comptime-bin");
     fs::write(&ct_path, comptime_src).unwrap();
-    let ct_compile = run_command_output(&stage1_native, &[ct_path.to_str().unwrap(), ct_bin.to_str().unwrap()]);
+    let ct_compile = compile_selfhosted_fixture(&stage1_native, &ct_path, &ct_bin);
     assert_eq!(ct_compile.status.code(), Some(0), "selfhost comptime compile: {}", String::from_utf8_lossy(&ct_compile.stdout));
     assert_eq!(run_executable(&ct_bin).code(), Some(42));
     let _ = fs::remove_file(&ct_path);
@@ -6232,7 +6636,7 @@ fn main() -> i32 {
     let wasm_driver = load_module(&PathBuf::from("selfhost/wasm_driver.heme")).unwrap();
     typecheck(&wasm_driver).unwrap();
     let stage1_wasm = temp_path("ushr-stage1-wasm");
-    write_native_executable(&wasm_driver, &stage1_wasm).unwrap();
+    write_host_fixture(&wasm_driver, &stage1_wasm).unwrap();
     let sh_wasm_out = temp_path("ushr-sh-wasm.wasm");
     let st = run_command_output(&stage1_wasm, &[src_path.to_str().unwrap(), sh_wasm_out.to_str().unwrap()]);
     assert_eq!(st.status.code(), Some(0), "selfhost wasm compile: {}", String::from_utf8_lossy(&st.stdout));
@@ -6245,7 +6649,7 @@ fn main() -> i32 {
     let tir_wasm_driver = load_module(&PathBuf::from("selfhost/wasm_tir_driver.heme")).unwrap();
     typecheck(&tir_wasm_driver).unwrap();
     let stage1_tir_wasm = temp_path("ushr-stage1-tir-wasm");
-    write_native_executable(&tir_wasm_driver, &stage1_tir_wasm).unwrap();
+    write_host_fixture(&tir_wasm_driver, &stage1_tir_wasm).unwrap();
     let sh_tir_wasm_out = temp_path("ushr-sh-tir-wasm.wasm");
     let st = run_command_output(&stage1_tir_wasm, &[src_path.to_str().unwrap(), sh_tir_wasm_out.to_str().unwrap()]);
     assert_eq!(st.status.code(), Some(0), "selfhost tir-wasm compile: {}", String::from_utf8_lossy(&st.stdout));
@@ -6258,9 +6662,9 @@ fn main() -> i32 {
     let llvm_driver = load_module(&PathBuf::from("selfhost/llvm_driver.heme")).unwrap();
     typecheck(&llvm_driver).unwrap();
     let stage1_llvm = temp_path("ushr-stage1-llvm");
-    write_native_executable(&llvm_driver, &stage1_llvm).unwrap();
+    write_host_fixture(&llvm_driver, &stage1_llvm).unwrap();
     let sh_ir_path = temp_path("ushr-sh-llvm.ll");
-    let st = run_command_output(&stage1_llvm, &[src_path.to_str().unwrap(), sh_ir_path.to_str().unwrap()]);
+    let st = run_command_output(&stage1_llvm, &[src_path.to_str().unwrap(), sh_ir_path.to_str().unwrap(), "--target", host_llvm_target()]);
     assert_eq!(st.status.code(), Some(0), "selfhost llvm compile: {}", String::from_utf8_lossy(&st.stdout));
     let sh_ir = fs::read_to_string(&sh_ir_path).unwrap();
     assert!(sh_ir.contains("lshr i32"), "selfhost LLVM IR missing lshr i32");
@@ -6268,9 +6672,9 @@ fn main() -> i32 {
     assert!(sh_ir.contains("and i32") && sh_ir.contains(", 31"), "selfhost LLVM IR missing i32 shift mask");
     assert!(sh_ir.contains("and i64") && sh_ir.contains(", 63"), "selfhost LLVM IR missing i64 shift mask");
     assert!(sh_ir.contains("sub i64 0, 1"), "selfhost LLVM IR must lower negated i64 operands as i64: {sh_ir}");
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang").arg("--version").output().is_ok() {
         let sh_llvm_bin = temp_path("ushr-sh-llvm-bin");
-        compile_selfhosted_llvm_nolibc(&sh_ir_path, &sh_llvm_bin);
+        compile_selfhosted_host(&sh_ir_path, &sh_llvm_bin);
         assert_eq!(run_executable(&sh_llvm_bin).code(), Some(expected));
         let _ = fs::remove_file(&sh_llvm_bin);
     }
@@ -6281,7 +6685,11 @@ fn main() -> i32 {
 
 #[test]
 fn llvm_heap_lazy_zero_and_large_allocations_keep_values() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     // Runtime-zero initial values skip the fill loop; a large (hugepage-advised)
@@ -6327,7 +6735,11 @@ fn main() -> i32 {
 
 
 fn llvm_range_versioned_loops_keep_results_and_traps() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let run = |name: &str, source: &str| {
@@ -6523,12 +6935,23 @@ fn main() -> i32 with clock {
     // Direct-native x86-64 ELF backend
     let native_path = temp_path("native-clock-monotonic-ns");
     write_native_executable(&module, &native_path).unwrap();
-    let native_status = run_executable(&native_path);
-    assert_eq!(native_status.code(), Some(0), "direct-native clock_monotonic_ns failed with code {:?}", native_status.code());
+    if cfg!(target_os = "linux") {
+        let native_status = run_executable(&native_path);
+        assert_eq!(
+            native_status.code(),
+            Some(0),
+            "direct-native clock_monotonic_ns failed with code {:?}",
+            native_status.code()
+        );
+    }
     let _ = fs::remove_file(&native_path);
 
     // LLVM backend
-    if Command::new("clang").arg("--version").output().is_ok() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let llvm_path = temp_path("llvm-clock-monotonic-ns");
         write_llvm_executable(&module, &llvm_path).unwrap();
         let llvm_status = run_executable(&llvm_path);
@@ -6539,6 +6962,10 @@ fn main() -> i32 with clock {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_regalloc_bce_not_and_shifts_preserve_exact_semantics() {
     // Verify bitwise NOT lowering, variable & immediate shifts, wrapping i32/i64 arithmetic,
     // array aliasing inside BCE-versioned loops, and break/continue inside versioned loops.
@@ -6742,7 +7169,11 @@ fn main() -> i32 {
     for escaping in ["make", "wrap", "stash", "unwrap_first", "user_main"] {
         assert!(!ir.contains(&format!("@heme.scoped.{escaping}(")), "{escaping} must not be heap-scoped");
     }
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let path = temp_path("llvm-heap-scoped");
@@ -6755,6 +7186,10 @@ fn main() -> i32 {
 
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_heap_scoped_functions_reset_and_rezero_without_breaking_aliases() {
     let source = r#"
 enum Box { Wrap([i64]) }
@@ -6863,6 +7298,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_heap_scoped_reset_rezeroes_straddled_array_reuse_and_early_returns() {
     let source = r#"
 fn dirty() -> i32 {
@@ -6917,6 +7356,10 @@ fn main() -> i32 {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "executes the direct x86-64 Linux backend"
+)]
 fn native_heap_scoping_excludes_linear_recursion_memo_cache() {
     let source = r#"
 fn fib_alloc(n: i32) -> i32 {
@@ -6948,7 +7391,11 @@ fn main() -> i32 { fib_alloc(8) }
 
 #[test]
 fn llvm_array_noalias_preserves_aliasing_and_promotes_recurrences() {
-    if Command::new("clang").arg("--version").output().is_err() {
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         return;
     }
     let run = |name: &str, source: &str| {
@@ -7071,7 +7518,7 @@ fn main() -> i32 with args {
     let ir_path = temp_path("llvm-noalias-opt-in").with_extension("ll");
     let opt_path = temp_path("llvm-noalias-opt-out").with_extension("ll");
     fs::write(&ir_path, &ir).unwrap();
-    let status = Command::new("clang")
+    let status = heme::llvm::toolchain_command("clang")
         .args(["-O3", "-S", "-emit-llvm"])
         .arg(&ir_path)
         .arg("-o")
@@ -7090,7 +7537,9 @@ fn main() -> i32 with args {
         let i32_phis = block.matches("= phi i32").count();
         let i32_loads = block.matches("= load i32,").count();
         let i32_stores = block.matches("store i32 ").count();
-        if i32_phis >= 2 && i32_loads == 1 && i32_stores == 1 && block.contains("select i1") {
+        // Clang can canonicalize the conditional minimum to llvm.smin.
+        let has_minimum = block.contains("select i1") || block.contains("@llvm.smin.i32(");
+        if i32_phis >= 2 && i32_loads == 1 && i32_stores == 1 && has_minimum {
             found_promoted_loop = true;
             break;
         }
@@ -7153,4 +7602,993 @@ fn wasm_zero_init_elision_isolated_per_allocation() {
         };
         assert_eq!(run, WasmRun::Value(0), "fresh zero-init arrays must not observe dirty memory on {target:?}");
     }
+}
+
+#[test]
+fn concise_control_flow_and_assignments_preserve_semantics() {
+    let short = r#"
+type Score = i32;
+type Row = { bonus: [Score; 2], score: Score };
+fn skip() -> unit { return; }
+fn after(x: Score) -> Score { if x < 0 { return 0; } (x + 1) }
+fn value(row: Row) -> Score { row.score + row.bonus[1] }
+fn pick(x: Score) -> Score {
+  if x < 0 { return 0; }
+  let mut n = x;
+  n += 1 + 2;
+  n -= 3;
+  n *= 6;
+  n /= 3;
+  n %= 64;
+  n |= 1;
+  n ^= 1;
+  n &= 63;
+  if n < 10 { 3 } else if n == 42 { n } else { 10 }
+}
+
+fn main() -> i32 {
+  skip();
+  if len("é\n東京") != 9 { return 1; }
+  value({ score: pick(after(20)), bonus: [9, pick(-1)] })
+}
+"#;
+    let long = r#"
+fn skip() -> unit { return if true {} else {}; }
+fn after(x: i32) -> i32 { if x < 0 { return 0; } else {}; (x + 1) }
+fn value(row: { bonus: [i32; 2], score: i32 }) -> i32 { row.score + row.bonus[1] }
+fn pick(x: i32) -> i32 {
+  if x < 0 { return 0; } else {};
+  let mut n = x;
+  n = n + (1 + 2);
+  n = n - 3;
+  n = n * 6;
+  n = n / 3;
+  n = n % 64;
+  n = n | 1;
+  n = n ^ 1;
+  n = n & 63;
+  if n < 10 { 3 } else { if n == 42 { n } else { 10 } }
+}
+
+fn main() -> i32 {
+  skip();
+  if len("é\n東京") != 9 { return 1; } else {};
+  value({ score: pick(after(20)), bonus: [9, pick(-1)] })
+}
+"#;
+    let module = parse(short).unwrap();
+    typecheck(&module).unwrap();
+    let canonical = canonical_module(&module);
+    assert_eq!(canonical, canonical_module(&parse(long).unwrap()));
+    assert_eq!(
+        run_wasm_main(&compile_wasm(&module).unwrap()),
+        WasmRun::Value(42)
+    );
+    let native = temp_path("control-flow-elf");
+    write_native_executable(&module, &native).unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(run_executable(&native).code(), Some(42));
+    }
+    fs::remove_file(native).unwrap();
+
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let binary = temp_path("control-flow-llvm");
+    write_llvm_executable(&module, &binary).unwrap();
+    assert_eq!(run_executable(&binary).code(), Some(42));
+
+    // Compare both ASTs again with the compiler implemented in Heme.
+    let probe = temp_path("control-flow-canonical.heme");
+    let root = std::env::current_dir().unwrap().join("selfhost");
+    fs::write(
+        &probe,
+        format!(
+            r#"import {:?};
+import {:?};
+fn main() -> i32 with console {{
+  let short = match compile_frontend_source({short:?}) {{
+    FrontendResult::FrontendError(e) => {{ print(e); return 1; }}
+    FrontendResult::FrontendOk(m) => {{ m }}
+  }};
+  let long = match compile_frontend_source({long:?}) {{
+    FrontendResult::FrontendError(e) => {{ print(e); return 2; }}
+    FrontendResult::FrontendOk(m) => {{ m }}
+  }};
+  match parse_module_source("type Bad = Bad; fn main() -> i32 {{ 1 }}") {{
+    ModuleResult::Error(e) => {{}}
+    ModuleResult::ModuleOk(m) => {{ return 4; }}
+  }}
+  print(canonical_module(short));
+  if semantic_hash_module(short) == semantic_hash_module(long) {{ 0 }} else {{ 3 }}
+}}
+"#,
+            root.join("pipeline"),
+            root.join("canonical")
+        ),
+    )
+    .unwrap();
+    let driver = load_module(&probe).unwrap();
+    typecheck(&driver).unwrap();
+    write_llvm_executable(&driver, &binary).unwrap();
+    let out = run_executable_output(&binary);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), canonical);
+    for path in [&probe, &binary, &binary.with_extension("ll")] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn concise_syntax_keeps_type_mutability_and_effect_checks() {
+    assert_eq!(lex(r#""कafé\n☃""#).unwrap()[0].value, "कafé\n☃");
+    for source in ["f(東京)", "+é", "☃"] {
+        assert!(
+            lex(source)
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected character")
+        );
+    }
+    for source in [
+        "fn main() -> i32 { if true { 1 } }",
+        "fn main() -> i32 { return; }",
+        "fn main() -> i32 { let n = 0; n += 1; n }",
+        "fn main() -> i32 { let mut n = 0; n += false; n }",
+        "fn main() -> i32 { let mut n = 0; n += arg_count(); n }",
+        "fn main() -> i32 { if false { print(\"oops\"); } 0 }",
+    ] {
+        assert!(typecheck(&parse(source).unwrap()).is_err(), "{source}");
+    }
+    assert!(parse("fn main() -> i32 { let mut a = [1]; a[0] += 1; a[0] }").is_err());
+}
+
+#[test]
+fn loop_backedges_and_mapped_addresses_survive_composite_storage() {
+    let source = r#"
+enum Buffer { Mapping(ptr) }
+fn fold(data: [i32]) -> i32 {
+  let mut total = 0;
+  let mut index = 0;
+  let limit = len(data);
+  while index < limit {
+    let value = data[index];
+    index += 1;
+    if value == 1 { continue; }
+    total += value;
+  }
+  total
+}
+fn main() -> i32 with memory {
+  if fold([1, 2, 40]) != 42 { return 1; }
+  let page = sys_mmap_private(4096i64);
+  let another = sys_mmap_private(4096i64);
+  let rec = { a: 1, buffer: page, z: 2 };
+  let pair = tuple(8i64, rec.buffer, 30);
+  let mut pointers = array(2, another);
+  pointers[1] = pair.1;
+  let literal = [pointers[0], pointers[1]];
+  let payload = Buffer::Mapping(literal[1]);
+  match payload {
+    Buffer::Mapping(p) => {
+      sys_ptr_write_i64(p, 0i64, 4i64);
+      sys_ptr_write_str(p, 4i64, "Heme");
+    }
+  }
+  let view = sys_memory_str(page, 0i64);
+  let views = [view, "x"];
+  let text = { data: views[0], errno: 0 };
+  if text.data != "Heme" || sys_ptr_read_i64(another, 0i64) != 0i64 { return 2; }
+  rec.a + rec.z + i32(pair.0) + pair.2 + 1
+}
+"#;
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let native = temp_path("loop-and-pointers-elf");
+    write_native_executable(&module, &native).unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(run_executable(&native).code(), Some(42));
+    }
+    fs::remove_file(native).unwrap();
+    if heme::llvm::toolchain_command("clang")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let path = temp_path("loop-and-pointers-llvm");
+        write_llvm_executable(&module, &path).unwrap();
+        assert_eq!(run_executable(&path).code(), Some(42));
+        fs::remove_file(&path).unwrap();
+        let _ = fs::remove_file(path.with_extension("ll"));
+    }
+}
+
+#[test]
+fn structural_aliases_have_file_scope_and_bounded_expansion() {
+    for prefix in [
+        "type i32 = str;",
+        "type A = str; type A = i32;",
+        "type A = i32; enum A { B }",
+        "type A = [A];",
+        "type A = B; type B = i32;",
+        "type A = { n: Unknown };",
+        "type A = i32",
+    ] {
+        assert!(
+            parse(&format!("{prefix} fn main() -> i32 {{ 0 }}")).is_err(),
+            "{prefix}"
+        );
+    }
+    let mut wide = String::from("type T0 = i32;\n");
+    for i in 0..12 {
+        wide.push_str(&format!("type T{} = (T{i}, T{i});\n", i + 1));
+    }
+    let mut deep = String::from("type A0 = i32;\n");
+    for n in 1..=128 {
+        deep.push_str(&format!("type A{n} = [A{}];\n", n - 1));
+    }
+    assert!(parse(&deep).unwrap_err().to_string().contains("128 levels"));
+    assert!(parse(&wide).unwrap_err().to_string().contains("4096 nodes"));
+    let borrowed = parse("type View = &i32; fn f(x: View) -> View { x }").unwrap();
+    assert!(typecheck(&borrowed).is_err());
+    let binding = parse("fn main() -> i32 { let type = 42; type }").unwrap();
+    typecheck(&binding).unwrap();
+
+    let dir = temp_path("type-alias-imports");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("child.heme"),
+        "type T = bool; fn flag(x: T) -> T { x }",
+    )
+    .unwrap();
+    let main = dir.join("main.heme");
+    fs::write(
+        &main,
+        r#"import "child"; type T = i32; fn main() -> T { if flag(true) { 42 } else { 0 } }"#,
+    )
+    .unwrap();
+    let module = load_module(&main).unwrap();
+    typecheck(&module).unwrap();
+    assert_eq!(
+        run_wasm_main(&compile_wasm(&module).unwrap()),
+        WasmRun::Value(42)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn loop_control_is_validated_in_conditions_indices_and_array_items() {
+    for body in [
+        "if (if true { break; } else { true }) { 1 } else { 0 }",
+        "[if true { continue; } else { 2 }][0]",
+        "[42][if true { break; } else { 0 }]",
+    ] {
+        let module = parse(&format!("fn main() -> i32 {{ {body} }}")).unwrap();
+        let error = typecheck(&module).unwrap_err().to_string();
+        assert!(error.contains("outside a loop"), "{body}: {error}");
+    }
+}
+
+#[test]
+fn f64_operators_casts_and_composite_storage_agree_across_backends() {
+    use heme::compiler::{WasmTarget, compile_wasm_with_target};
+    for source in [
+        include_str!("fixtures/floats.heme"),
+        include_str!("fixtures/arguments.heme"),
+        include_str!("fixtures/layout.heme"),
+        include_str!("fixtures/tree.heme"),
+        include_str!("fixtures/raw.heme"),
+        include_str!("fixtures/iteration.heme"),
+        include_str!("fixtures/affine.heme"),
+        include_str!("fixtures/division.heme"),
+        include_str!("fixtures/unit.heme"),
+        include_str!("fixtures/byte_search.heme"),
+        r#"
+        fn main() -> i32 {
+            let xs = [1.0, 2.0, -4.5];
+            let ys = par_map i in 0..30 { f64(i) * xs[1] };
+            let mut t = 0.25;
+            let mut i = 0;
+            while i < 7 { t += ys[i]; i += 1; }
+            if t == 42.25 && f64_bits(5e-324) == 1i64 { i32(t) } else { 1 }
+        }"#,
+    ] {
+        let module = parse(source).unwrap();
+        typecheck(&module).unwrap();
+        for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+            let wasm = compile_wasm_with_target(&module, target).unwrap();
+            let result = match target {
+                WasmTarget::Wasm32 => run_wasm_main(&wasm),
+                WasmTarget::Wasm64 => run_wasm64_with_host(&wasm, &[], &[], 1_000_000_000).0,
+            };
+            assert_eq!(result, WasmRun::Value(42), "{target:?}");
+        }
+        let native = temp_path("floats-direct");
+        write_native_executable(&module, &native).unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(run_executable(&native).code(), Some(42));
+        }
+        fs::remove_file(native).unwrap();
+        if heme::llvm::toolchain_command("clang")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let llvm = temp_path("floats-llvm");
+            write_llvm_executable(&module, &llvm).unwrap();
+            assert_eq!(run_executable(&llvm).code(), Some(42));
+            fs::remove_file(&llvm).unwrap();
+            let _ = fs::remove_file(llvm.with_extension("ll"));
+        }
+    }
+}
+
+#[test]
+fn all_seven_tools_compile_to_both_wasm_widths_without_search_imports() {
+    use heme::compiler::{WasmTarget, compile_wasm_with_target};
+    for name in ["hcat", "hwc", "hgrep", "hfd", "hdu", "hawk", "hjq"] {
+        let module = load_module(&PathBuf::from(format!("examples/{name}.heme"))).unwrap();
+        typecheck(&module).unwrap();
+        for target in [WasmTarget::Wasm32, WasmTarget::Wasm64] {
+            let wasm = compile_wasm_with_target(&module, target).unwrap();
+            wasmparser::Validator::new()
+                .validate_all(&wasm)
+                .unwrap_or_else(|e| panic!("{name} {target:?}: {e}"));
+            // Intrinsic names must never appear in an import or export. The
+            // helper functions have no names in the module's binary encoding.
+            for payload in wasmparser::Parser::new(0).parse_all(&wasm) {
+                match payload.unwrap() {
+                    wasmparser::Payload::ImportSection(section) => {
+                        for import in section.into_imports() {
+                            assert!(!matches!(import.unwrap().name, "str_find" | "str_find_byte"));
+                        }
+                    }
+                    wasmparser::Payload::ExportSection(section) => {
+                        for export in section {
+                            assert!(!matches!(export.unwrap().name, "str_find" | "str_find_byte"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn discarded_integer_divisions_still_trap_at_runtime() {
+    for (ty, one, zero) in [("i32", "1", "0"), ("i64", "1i64", "0i64")] {
+        for op in ["/", "%"] {
+            let source = format!(
+                r#"
+                fn unused(d: {ty}) -> i32 {{
+                    let ignored = {one} {op} d;
+                    42
+                }}
+                fn main() -> i32 {{ let values = [{zero}]; unused(values[0]) }}
+            "#
+            );
+            let module = parse(&source).unwrap();
+            typecheck(&module).unwrap();
+            assert_eq!(
+                run_wasm_main(&compile_wasm(&module).unwrap()),
+                WasmRun::Trap
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let native = temp_path("integer-trap");
+                write_native_executable(&module, &native).unwrap();
+                assert_eq!(run_executable(&native).code(), None, "{source}");
+                fs::remove_file(native).unwrap();
+            }
+            if heme::llvm::toolchain_command("clang")
+                .arg("--version")
+                .output()
+                .is_ok()
+            {
+                let llvm = temp_path("integer-trap-llvm");
+                write_llvm_executable(&module, &llvm).unwrap();
+                assert_eq!(run_executable(&llvm).code(), Some(134), "{source}");
+                fs::remove_file(llvm.with_extension("ll")).unwrap();
+                fs::remove_file(llvm).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn f64_requires_explicit_conversions_and_rejects_invalid_literals() {
+    for expr in [
+        "1.5 + 1",
+        "1.0 % 1.0",
+        "1.0 & 1.0",
+        "1.0 << 2.0",
+        "f64_bits(1)",
+        "f64_from_bits(1.0)",
+        "f64(true)",
+        "f64_sqrt(1)",
+    ] {
+        let module = parse(&format!("fn main() -> i32 {{ let bad = {expr}; 0 }}")).unwrap();
+        assert!(typecheck(&module).is_err(), "{expr}");
+    }
+    for bad in ["1e+", "1.0e-", "1e9999", "1.2i64"] {
+        assert!(
+            parse(&format!("fn main() -> f64 {{ {bad} }}")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn float_selfhosted_backends_agree_on_the_same_program() {
+    for driver in ["compiler", "llvm", "wasm", "wasm_tir"] {
+        let module = load_module(&PathBuf::from(format!("selfhost/{driver}_driver.heme"))).unwrap();
+        typecheck(&module).unwrap();
+        let stage = temp_path(driver);
+        write_host_fixture(&module, &stage).unwrap();
+        for (fixture, memory64) in [
+            ("tests/fixtures/floats.heme", false),
+            ("tests/fixtures/float32.heme", false),
+            ("tests/fixtures/float32.heme", true),
+            ("tests/fixtures/arguments.heme", false),
+            ("tests/fixtures/layout.heme", false),
+            ("tests/fixtures/layout.heme", true),
+            ("tests/fixtures/tree.heme", false),
+            ("tests/fixtures/raw.heme", false),
+            ("tests/fixtures/raw.heme", true),
+            ("tests/fixtures/iteration.heme", false),
+            ("tests/fixtures/iteration.heme", true),
+            ("tests/fixtures/division.heme", false),
+            ("tests/fixtures/division.heme", true),
+            ("tests/fixtures/unit.heme", false),
+            ("tests/fixtures/unit.heme", true),
+            ("tests/fixtures/parallelism.heme", false),
+            ("tests/fixtures/remainder_zero.heme", false),
+            ("tests/fixtures/remainder_zero.heme", true),
+            ("selfhost/testdata/tir-wasm/div-zero.heme", false),
+            ("tests/fixtures/tree.heme", true),
+            ("tests/fixtures/floats.heme", true),
+        ] {
+            if fixture.ends_with("parallelism.heme") && driver != "llvm" {
+                continue;
+            }
+            if memory64 && driver != "wasm_tir" {
+                continue;
+            }
+            let result = temp_path(if driver == "llvm" {
+                "output.ll"
+            } else {
+                "output"
+            });
+            let mut cmd = Command::new(&stage);
+            cmd.arg(fixture).arg(&result);
+            if driver == "llvm" && cfg!(target_os = "macos") {
+                cmd.args(["--target", host_llvm_target()]);
+            }
+            if memory64 {
+                cmd.arg("--wasm64");
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{driver} {out:?}");
+            let bytes = fs::read(&result).unwrap();
+            let trap =
+                fixture.ends_with("remainder_zero.heme") || fixture.ends_with("div-zero.heme");
+            match driver {
+                "compiler" => {
+                    assert!(bytes.starts_with(b"\x7fELF"));
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&result, fs::Permissions::from_mode(0o700)).unwrap();
+                        assert_eq!(
+                            run_executable(&result).code(),
+                            if trap { None } else { Some(42) },
+                            "{fixture}"
+                        );
+                    }
+                }
+                "llvm" => {
+                    let ir = std::str::from_utf8(&bytes).unwrap();
+                    if fixture.ends_with("floats.heme") {
+                        assert!(ir.contains("llvm.sqrt.f64") && ir.contains("fcmp une double"));
+                    } else if fixture.ends_with("float32.heme") {
+                        assert!(ir.contains("llvm.sqrt.f32") && ir.contains("fcmp une float"));
+                    } else if fixture.ends_with("arguments.heme") {
+                        assert!(ir.contains("@heme_fn_f64") && !ir.contains("llvm.sqrt.f64"));
+                    }
+                    if fixture.ends_with("raw.heme") {
+                        assert!(ir.contains("private unnamed_addr constant"));
+                        assert!(ir.contains(r#"c"A\00B\00""#));
+                    }
+                    if heme::llvm::toolchain_command("clang")
+                        .arg("--version")
+                        .output()
+                        .is_ok()
+                    {
+                        let binary = temp_path("output-llvm");
+                        compile_selfhosted_host(&result, &binary);
+                        assert_eq!(
+                            run_executable(&binary).code(),
+                            Some(if trap { 134 } else { 42 }),
+                            "{fixture}"
+                        );
+                        fs::remove_file(binary).unwrap();
+                    }
+                }
+                _ => {
+                    let run = if memory64 {
+                        run_wasm64_with_host(&bytes, &[], &[], 0).0
+                    } else {
+                        run_wasm_main(&bytes)
+                    };
+                    assert_eq!(
+                        run,
+                        if trap {
+                            WasmRun::Trap
+                        } else {
+                            WasmRun::Value(42)
+                        },
+                        "{fixture}: {driver}, memory64={memory64}"
+                    );
+                }
+            }
+            fs::remove_file(result).unwrap();
+        }
+        fs::remove_file(stage).unwrap();
+    }
+}
+
+#[test]
+fn f64_decimal_reader_rounds_to_nearest_even() {
+    // Exercise the source parser shared by the self-hosted compiler and CLI tools.
+    let source = concat!(
+        include_str!("../lib/decimal.heme"),
+        r#"
+fn main() -> i32 with args, fs, memory {
+  let data = read_file(arg(1));
+  let p = sys_str_ptr(data, 0);
+  let mut pos = 0;
+  while pos < len(data) {
+    let end = str_find_byte(data, 10, pos);
+    if decimal_bits(data, pos, end) != sys_ptr_read_i64(p, i64(end + 1)) {
+      sys_write(1, substring(data, pos, end - pos));
+      return 1;
+    }
+    pos = end + 9;
+  }
+  0
+}
+"#
+    );
+    let mut cases = Vec::new();
+    let mut add = |token: &str| {
+        cases.extend_from_slice(token.as_bytes());
+        cases.push(b'\n');
+        cases.extend_from_slice(&token.parse::<f64>().unwrap().to_le_bytes());
+    };
+    for token in [
+        "0",
+        "-0.00e8",
+        "1e9999999",
+        "-1e-9999999",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "1.7976931348623157e308",
+        "1.7976931348623159e308",
+        "9007199254740993",
+        "9007199254740995",
+        "0.12345678901234567890123456789",
+    ] {
+        add(token);
+    }
+    let halfway = "1.00000000000000011102230246251565404236316680908203125";
+    add(halfway);
+    add(&format!("{halfway}{}1", "0".repeat(900)));
+    add(&format!("1{}e-1000", "0".repeat(1000)));
+    let mut bits = 0x7c391d28b2429091_u64;
+    for _ in 0..1024 {
+        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let x = f64::from_bits(bits);
+        if x.is_finite() {
+            add(&format!("{x:e}"));
+        }
+    }
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let data = temp_path("decimal-input");
+    let binary = temp_path("decimal-reader");
+    fs::write(&data, cases).unwrap();
+    write_host_fixture(&module, &binary).unwrap();
+    let out = Command::new(&binary).arg(&data).output().unwrap();
+    assert!(out.status.success(), "decimal mismatch {out:?}");
+    fs::remove_file(data).unwrap();
+    fs::remove_file(binary).unwrap();
+}
+
+#[test]
+fn public_type_aliases_cross_diamond_imports_and_preserve_private_names() {
+    let dir = temp_path("export-aliases");
+    fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.heme");
+    fs::write(
+        dir.join("root.heme"),
+        "type T = f64; pub type Vec = { y: T, x: T };",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a.heme"),
+        r#"import "root"; pub type List = [Vec];"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.heme"),
+        r#"import "root"; type T = str; fn val(v: Vec) -> i32 { i32(v.x + v.y) }"#,
+    )
+    .unwrap();
+    fs::write(
+        &main,
+        r#"import "a"; import "b";
+        type T = i32;
+        fn main() -> T { let xs: List = [{ x: 40.5, y: 1.5 }]; val(xs[0]) }"#,
+    )
+    .unwrap();
+    let module = load_module(&main).unwrap();
+    typecheck(&module).unwrap();
+    assert_eq!(
+        run_wasm_main(&compile_wasm(&module).unwrap()),
+        WasmRun::Value(42)
+    );
+    let canonical = canonical_module(&module);
+    assert!(
+        canonical
+            .contains(r#""types":[["List","[{ x: f64, y: f64 }]"],["Vec","{ x: f64, y: f64 }"]]"#)
+    );
+
+    let root = PathBuf::from("selfhost").canonicalize().unwrap();
+    let probe = dir.join("export-check.heme");
+    fs::write(
+        &probe,
+        format!(
+            r#"import {:?}; import {:?};
+fn main() -> i32 with args, console, fs {{
+  match compile_frontend_file(arg(1)) {{
+    FrontendResult::FrontendError(e) => {{ print(e); 1 }}
+    FrontendResult::FrontendOk(m) => {{ print(canonical_module(m)); 0 }}
+  }}
+}}"#,
+            root.join("pipeline"),
+            root.join("canonical")
+        ),
+    )
+    .unwrap();
+    let driver = load_module(&probe).unwrap();
+    typecheck(&driver).unwrap();
+    let binary = dir.join("driver");
+    write_host_fixture(&driver, &binary).unwrap();
+    let run = || Command::new(&binary).arg(&main).output().unwrap();
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    // The two loaders have different historical function-order conventions.
+    assert_eq!(
+        text.split_once("\"types\":").unwrap().1.trim(),
+        canonical.split_once("\"types\":").unwrap().1
+    );
+    fs::write(dir.join("b.heme"), "pub type Vec = f64;").unwrap();
+    assert!(
+        load_module(&main)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting public type alias Vec")
+    );
+    let bad = run();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("conflicting public type alias Vec"));
+    fs::write(&main, r#"import "root"; fn main() -> T { 1 }"#).unwrap();
+    assert!(typecheck(&load_module(&main).unwrap()).is_err());
+    assert_eq!(run().status.code(), Some(1));
+    fs::write(dir.join("node.heme"), "enum Value { Empty, Leaf(i32) }").unwrap();
+    fs::write(
+        dir.join("nodes.heme"),
+        r#"import "node"; pub type List = {items: [Value]};"#,
+    )
+    .unwrap();
+    fs::write(
+        &main,
+        r#"import "nodes";
+        type Wrapped = (Value, List);
+        fn unpack(v: Wrapped) -> i32 {
+            match v.1.items[0] { Value::Empty => {0} Value::Leaf(n) => {n} }
+        }
+        fn main() -> i32 { unpack(tuple(Value::Empty, { items: [Value::Leaf(42)] })) }"#,
+    )
+    .unwrap();
+    let imported = load_module(&main).unwrap();
+    typecheck(&imported).unwrap();
+    assert_eq!(
+        run_wasm_main(&compile_wasm(&imported).unwrap()),
+        WasmRun::Value(42)
+    );
+    let parsed = run();
+    assert!(parsed.status.success(), "{parsed:?}");
+    fs::write(
+        &main,
+        r#"import "node"; type Value = i32; fn main() -> i32 { 0 }"#,
+    )
+    .unwrap();
+    assert!(load_module(&main).is_err());
+    assert_eq!(run().status.code(), Some(1));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn public_and_local_aliases_survive_merge_and_ingestion() {
+    let base = "pub type X = i32; type Y = X; fn main() -> Y { 1 }";
+    let ours = base.replace("i32", "i64");
+    let theirs = base.replace("1 }", "2 }");
+    let (text, conflicts) = merge_sources(base, &ours, &theirs).unwrap();
+    // Each branch changes the same function after expanding the alias.
+    assert!(!text.contains("type X = i32"));
+    assert!(text.contains("pub type X = i64;") && text.contains("type Y = i64;"));
+    assert_eq!(conflicts, ["main"]);
+    let (text, conflicts) = merge_sources(base, base, &theirs).unwrap();
+    assert!(conflicts.is_empty());
+    typecheck(&parse(&text).unwrap()).unwrap();
+    assert_eq!(
+        canonical_module(&parse(&text).unwrap()),
+        canonical_module(&parse(&theirs).unwrap())
+    );
+    let (_, conflicts) = merge_sources(
+        "pub type X = i32;",
+        "pub type X = f64;",
+        "pub type X = str;",
+    )
+    .unwrap();
+    assert_eq!(conflicts, ["X"]);
+    let db = temp_path("alias-codebase.db");
+    let conn = connect(&db).unwrap();
+    let hashes = ingest_source(&conn, std::path::Path::new("aliases.heme"), base).unwrap();
+    assert_eq!(hashes.len(), 3);
+    let stored: String = conn
+        .query_row(
+            "SELECT source FROM defs WHERE kind='type' AND name='X'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "pub type X = i32;");
+    drop(conn);
+    fs::remove_file(db).unwrap();
+}
+
+#[test]
+fn portable_math_handles_extreme_ranges_and_special_values() {
+    let source = concat!(
+        include_str!("../lib/math.heme"),
+        r#"
+fn close(x: f64, expected: f64) -> bool {
+  let delta = f64_bits(x) - f64_bits(expected);
+  x == expected || (delta >= -4i64 && delta <= 4i64)
+}
+fn main() -> i32 {
+  let nan = 0.0 / 0.0;
+  let inf = math_inf();
+  if math_remainder(nan, inf) == 0.0 { return 1; }
+  if f64_bits(math_remainder(-12.0, 3.0)) != f64_bits(-0.0) { return 2; }
+  if math_remainder(1e300, 5e-324) != 0.0 { return 3; }
+  if math_exp(-1000.0) != 0.0 || math_exp(1000.0) != inf { return 4; }
+  if f64_bits(math_exp(-744.5)) != 1i64 { return 5; }
+  if !close(math_exp(-1.0), 0.36787944117144233) { return 6; }
+  if !close(math_log(5e-324), -744.4400719213812) { return 7; }
+  if !close(math_log(1.7976931348623157e308), 709.782712893384) { return 8; }
+  if !close(math_pow(1e50, 3.141592653589793), 1.2012480052127405e157) { return 9; }
+  if !close(math_pow(1.0000000000000002, 4503599627370496.0), 2.718281828459045) { return 10; }
+  if math_pow(-2.0, -3.0) != -0.125 || math_pow(-1.0, inf) != 1.0 { return 11; }
+  if !close(math_atan2(-0.0, -1.0), -3.141592653589793) { return 12; }
+  if !close(math_trig(1e100, false), -0.3806377310050287) { return 13; }
+  if !close(math_trig(1e100, true), 0.9247242387519338) { return 14; }
+  let result = math_trig(nan, false);
+  if result == result { return 15; }
+  0
+}
+"#
+    );
+    let module = parse(source).unwrap();
+    typecheck(&module).unwrap();
+    let wasm = compile_wasm(&module).unwrap();
+    assert_eq!(run_wasm_main(&wasm), WasmRun::Value(0));
+    let path = temp_path("portable-math");
+    write_host_fixture(&module, &path).unwrap();
+    assert_eq!(run_executable(&path).code(), Some(0));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn vector_i32_loops_preserve_bounds_order_remainders_and_wrapping() {
+    let bin = temp_path("vectors");
+    for fixture in [
+        include_str!("fixtures/vectors.heme"),
+        include_str!("fixtures/for_vectors.heme"),
+    ] {
+        let module = parse(fixture).unwrap();
+        typecheck(&module).unwrap();
+        let elf = compile_native_elf(&module).unwrap();
+        // Both directions of the unaligned vector accesses, plus the horizontal fold.
+        for prefix in [
+            &[0xf3, 0x41, 0x0f, 0x6f][..],
+            &[0xf3, 0x41, 0x0f, 0x7f],
+            &[0x66, 0x0f, 0x70, 0xc8, 0x4e],
+        ] {
+            assert!(elf.windows(prefix.len()).any(|w| w == prefix));
+        }
+        let wasm = compile_wasm(&module).unwrap();
+        assert_eq!(run_wasm_main(&wasm), WasmRun::Value(42));
+        write_host_fixture(&module, &bin).unwrap();
+        assert_eq!(run_executable(&bin).code(), Some(42));
+        fs::remove_file(&bin).unwrap();
+    }
+
+    for (from, to) in [(-1, 32), (0, 33), (0, 2147483647)] {
+        for body in [
+            format!("let mut i = {from}; while i < {to} {{ xs[i] = i + 1; i += 1; }}"),
+            format!("let mut i = {from}; while i < {to} {{ acc += xs[i]; i += 1; }}"),
+            format!("for i in {from}..{to} {{ xs[i] = i + 1; }}"),
+            format!("for i in {from}..{to} {{ acc += xs[i]; }}"),
+            format!("for i in {from}..{to} {{ acc = acc * -17 + xs[i]; }}"),
+        ] {
+            let source = format!(
+                r#"
+fn main() -> i32 {{
+    let mut xs = array(32, 1);
+    let mut acc = 0;
+    {body}
+    acc
+}}"#
+            );
+            let module = parse(&source).unwrap();
+            typecheck(&module).unwrap();
+            write_host_fixture(&module, &bin).unwrap();
+            let code = run_executable(&bin).code();
+            assert!(
+                code.is_none() || cfg!(target_os = "macos") && code == Some(134),
+                "expected bounds trap, got {code:?} for {source}"
+            );
+            fs::remove_file(&bin).unwrap();
+        }
+    }
+}
+
+#[test]
+fn recursion_cache_isolates_functions_and_nested_slot_collisions() {
+    // stride(1) calls stride(-1023) while the parent is still computing.
+    // Both map to slot 1. fib and series also share keys but differ in value.
+    let module = parse(include_str!("fixtures/memo.heme")).unwrap();
+    typecheck(&module).unwrap();
+    for llvm in [false, true] {
+        let bin = temp_path("recursion-cache");
+        if llvm {
+            write_llvm_executable(&module, &bin).unwrap();
+            let _ = fs::remove_file(bin.with_extension("ll"));
+        } else {
+            write_native_executable(&module, &bin).unwrap();
+        }
+        if llvm || cfg!(target_os = "linux") {
+            assert_eq!(run_executable(&bin).code(), Some(42));
+        }
+        fs::remove_file(bin).unwrap();
+    }
+}
+
+#[test]
+fn raw_literals_preserve_bytes_locations_and_canonical_identity() {
+    let source = "\"\"\"é\\n\r\n  \"#\"\"\" x";
+    let tokens = lex(source).unwrap();
+    assert_eq!(tokens[0].value, "é\\n\r\n  \"#");
+    assert_eq!((tokens[1].line, tokens[1].col), (2, 9));
+    assert_eq!(tokens[0].end + 1, tokens[1].pos);
+    assert!(
+        lex("\n  \"\"\"bad\n")
+            .unwrap_err()
+            .to_string()
+            .contains("2:3: unterminated raw")
+    );
+    assert!(lex("\"normal\nline\"").is_err());
+    assert!(lex(r#""\q""#).is_err());
+    let raw = parse("fn s() -> str { \"\"\"a\n\\b\"\"\" }").unwrap();
+    let escaped = parse(r#"fn s() -> str { "a\n\\b" }"#).unwrap();
+    assert_eq!(canonical_module(&raw), canonical_module(&escaped));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn self_hosted_llvm_rebuilds_the_driver_on_darwin() {
+    let driver = "selfhost/llvm_driver.heme";
+    let module = load_module(std::path::Path::new(driver)).unwrap();
+    typecheck(&module).unwrap();
+    let stage1 = temp_path("llvm-darwin-1");
+    let stage2 = temp_path("llvm-darwin-2");
+    let ir = temp_path("llvm-darwin-2.ll");
+    let copy = temp_path("llvm-darwin-3.ll");
+    write_host_fixture(&module, &stage1).unwrap();
+    let emit = |compiler: &PathBuf, output: &PathBuf, target: &str| {
+        let result = Command::new(compiler)
+            .arg(driver)
+            .arg(output)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    emit(&stage1, &ir, host_llvm_target());
+    let first = fs::read_to_string(&ir).unwrap();
+    assert!(first.lines().next().unwrap().contains("apple-macosx"));
+    assert!(first.lines().any(|l| l.starts_with("define i32 @main(")));
+    assert!(!first.lines().any(|l| l.starts_with("module asm ")));
+    assert_all_allocas_in_entry_blocks(&first, driver);
+    compile_selfhosted_host(&ir, &stage2);
+    emit(&stage2, &copy, host_llvm_target());
+    assert!(
+        first.as_bytes() == fs::read(&copy).unwrap(),
+        "Darwin compiler did not reach a fixed point"
+    );
+    emit(&stage1, &ir, "linux-x86_64");
+    emit(&stage2, &copy, "linux-x86_64");
+    assert!(
+        fs::read(&ir).unwrap() == fs::read(&copy).unwrap(),
+        "Linux output changed across stages"
+    );
+    let result = Command::new(&stage2)
+        .arg(driver)
+        .arg(&copy)
+        .args(["--target", "unknown"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    for f in [stage1, stage2, ir, copy] {
+        fs::remove_file(f).unwrap();
+    }
+}
+
+#[test]
+fn for_loops_scope_bindings_and_reject_invalid_operands() {
+    for (stmt, message) in [
+        ("for i in 0..1 { i = 2; }", "immutable"),
+        ("for i in 0..1 { } let leak = i;", "i"),
+        ("for i in 0i64..1 { }", "for range start"),
+        ("for i in 0..false { }", "for range end"),
+        ("for i in 1 { }", "len"),
+        ("for i in 0..2 { let i = 3; }", "duplicate local"),
+    ] {
+        let module = parse(&format!("fn main() -> i32 {{ {stmt} 42 }}")).unwrap();
+        let error = typecheck(&module).unwrap_err().to_string();
+        assert!(error.contains(message), "{stmt}: {error}");
+    }
+    for stmt in ["for v of xs {}", "for i in 0.. {}", "for x in {}"] {
+        assert!(parse(&format!("fn main() -> i32 {{ {stmt} 42 }}")).is_err());
+    }
+}
+
+#[test]
+fn for_loops_survive_semantic_merge() {
+    let base =
+        "fn main() -> i32 { let mut sum = 1; for i in 0..3 { for x in [5, 6] { sum += x; } } sum }";
+    let ours = base.replace("sum = 1", "sum = 6");
+    let theirs = base.replace("[5, 6]", "[6, 6]");
+    let (merged, conflicts) = merge_sources(base, &ours, &theirs).unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert!(!merged.contains(".for."), "{merged}");
+    assert!(
+        merged.contains("for i in") && merged.contains("for x in"),
+        "{merged}"
+    );
+    let module = parse(&merged).unwrap();
+    typecheck(&module).unwrap();
+    assert_eq!(
+        run_wasm_main(&compile_wasm(&module).unwrap()),
+        WasmRun::Value(42)
+    );
 }

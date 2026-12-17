@@ -1,141 +1,203 @@
 # Heme
 
-Heme is a greenfield agent-native systems programming language inspired by [Blood](https://blood-lang.org/) and [Bend](https://bend-lang.org/).
+Heme is an experimental systems language inspired by [Blood](https://blood-lang.org/) and [Bend](https://bend-lang.org/). It combines checked effects, content-addressed definitions and semantic merges with native and WebAssembly compilation.
 
-Heme is a **real compiled language**, not a wrapper, macro layer, DSL, or transpiler. The compiler has its own lexer, parser, type checker, intermediate representation decisions, direct WebAssembly bytecode emitter, and direct x86-64 machine-code/ELF emitter.
-
-The current compiler is a temporary Rust bootstrap. It exists only because a first compiler must execute before Heme can compile itself; it is not the language definition and does not translate Heme into Rust. The roadmap is explicit: replace the bootstrap with a self-hosted Heme compiler as soon as the core language can express it. See [SELF_HOSTING.md](SELF_HOSTING.md).
-
-## Current executable prototype
-
-Implemented in `src/`:
-
-- handwritten bootstrap lexer/parser/type checker plus the first self-hosted lexer written in Heme;
-- `i32`, `i64`, `bool`, static `str`, arrays/slices, tuples, records, recursive enums, opaque foreign `ptr`, `unit`;
-- functions, recursion, mutable locals, assignment, `while`, `break`, `continue`, `if/else`, arithmetic/comparison/logical/bitwise/shift operators;
-- canonical sorted/deduplicated effect annotations checked as part of function signatures, including primitive `console`/`fs`/`args`/`env`/`entropy`/`pipe`/`process` capabilities and the foreign-boundary `ffi` effect;
-- explicit C foreign-function declarations with scalar integer, opaque pointer, and string-argument interop through the LLVM backend;
-- direct WebAssembly binary emission, WIT capability-interface generation, and a validated component-model encoder for scalar and wasm32 byte-list canonical-ABI boundaries;
-- direct static x86-64 Linux ELF machine-code emission without libc, assembler text, C, or another language intermediate;
-- SQLite content-addressed definition store;
-- zero-copy worktree metadata;
-- semantic three-way merge across imports, enums (including independent variant additions), functions, and simple independent statement edits.
-
-Read [LANGUAGE_SPEC.md](LANGUAGE_SPEC.md) for the target design: effects, proofs, quantities, metaprogramming, semantic merging, zero-cost worktrees, WASM components, parallelism, and benchmark discipline. Read [BENCHMARKS.md](BENCHMARKS.md) for the current honest Rust comparison baseline.
-
-## Build and run
-
-```sh
-cd heme-lang
-cargo build
-
-# Type-check
-./target/debug/heme check examples/fib.heme
-
-# Compile directly to WebAssembly bytecode (wasm32 is the default; wasm64 is opt-in memory64)
-./target/debug/heme compile examples/fib.heme -o fib.wasm
-./target/debug/heme compile examples/fib.heme -o fib64.wasm --target wasm64
-
-# Emit WIT and a WebAssembly component for supported canonical-ABI boundaries
-./target/debug/heme wit examples/fib.heme -o fib.wit
-./target/debug/heme component examples/fib.heme -o fib.component.wasm
-
-# Compile directly to a native static x86-64 Linux ELF executable
-./target/debug/heme native examples/fib.heme -o fib-native
-./fib-native
-echo $?
-# => 55
-
-# Run tests
-cargo test
-```
-
-The resulting native executable is not a Heme bytecode interpreter or wrapper binary. It contains x86-64 machine code emitted by the Heme compiler and exits through the Linux syscall interface directly.
-
-## Pure-Heme CLI tools
-
-The `examples/` directory contains command-line tools implemented in Heme itself, not host-language wrappers: `hgrep` (parallel fixed-string grep), `hfd` (parallel find with a pure-Heme regex/glob matcher), `hdu` (parallel disk usage), `hawk` (integer-field awk benchmark subset), and `hjq` (select/projection jq benchmark subset). Install them with:
-
-```sh
-scripts/install_cli_tools.sh
-# or install elsewhere / choose the direct-native backend
-PREFIX=/opt/heme-tools HEME_BACKEND=native scripts/install_cli_tools.sh
-```
-
-The installer builds the temporary Rust bootstrap compiler, compiles each `.heme` tool to a standalone executable, and installs `hgrep`, `hfd`, `hdu`, `hawk`, and `hjq` atomically in `$PREFIX` (default `~/.local/bin`). The default `best` mode uses the fastest validated Heme backend per tool; `HEME_BACKEND=llvm` or `HEME_BACKEND=native` forces one backend for all tools. The tools are useful benchmark implementations with explicit feature subsets; they are not yet drop-in replacements for the complete POSIX/GNU, jq, or awk surfaces. Reproduce correctness-gated comparisons against Blood and system tools with:
-
-```sh
-python3 scripts/bench_cli_tools.py --rounds 5
-```
-
-### Machine-artifact slot layout v1
-
-Direct-native emission places each function body in a fixed-capacity executable slot after `_start`, in final lowered module order. The first slot starts immediately after the fixed 43-byte `_start` trampoline; slots are contiguous, are never reordered, and have capacity `max(16, align_up(used_bytes + 8, 16))`; every unused slack byte is deterministic `0xCC` (`int3`) trap padding. This guarantees 8–23 slack bytes per function while keeping padding overhead below 24 bytes per function. Equal-length machine-code patches therefore preserve every function offset, capacity boundary, relative-call target, digest input, and observer range identity. Byte editing is intentionally not implemented yet.
-
-`heme artifact observe` reports `slotted`, `capacity_bytes`, `used_bytes`, `slack_bytes`, trap-padding statistics, source spans, effects, and source/backend provenance from embedded metadata or the sidecar manifest. For a slotted function, the range digest covers the exact fixed-capacity slot including trap padding; `def_hash` remains the source-level function identity.
-
-## C FFI slice (LLVM backend)
-
-Foreign functions are explicit declarations, not inferred imports:
+**Developer preview** · [Lean proofs](proofs/) · [Agent guide](docs/agents.md) · [Numerics](docs/numerics.md) · [Seven CLI tools](docs/cli-tools.md) · [Measurements](docs/preview-measurements.md)
 
 ```heme
-foreign "C" fn heme_add(a: i32, b: i32) -> i32;
-foreign "C" fn heme_strlen64(text: str) -> i64;
-foreign "C" fn heme_cell_ptr() -> ptr;
-foreign "C" fn heme_read_cell(p: ptr) -> i32;
+fn sum(values: [i32]) -> i32 {
+  let mut result = 0;
+  for n in values { result += n; }
+  result
+}
 
-fn main() -> i32 with ffi {
-  let cell = heme_cell_ptr();
-  heme_add(heme_read_cell(cell), i32(heme_strlen64("abcd")))
+fn main() -> i32 with console {
+  if sum([12, 14, 16]) == 42 { print("hello from Heme\n"); }
+  0
 }
 ```
 
-Compile and link explicit objects or archives with the LLVM backend:
+The effect on `main` allows it to print. Adding the same call to `sum` makes the checker reject the program. See the [language guide and design draft](LANGUAGE_SPEC.md) for the distinction between working features and future guarantees about ownership and proofs.
+
+## Get started
+
+Use a current stable Rust toolchain with Cargo and a C compiler for bundled SQLite. LLVM builds require Clang. On macOS, install the Xcode Command Line Tools. Run these commands from a checkout with an unused directory name for your first project.
 
 ```sh
-clang -O2 -ffreestanding -fno-builtin -c fixture.c -o fixture.o
-ar rcs libfixture.a fixture.o
-./target/debug/heme llvm program.heme -o program --link libfixture.a
-./program
+cargo install --locked --path . --bin heme
+heme --version
+heme new hello
+heme check hello --locked --symbols
+heme test hello --locked --json
+heme run hello/main.heme
+heme build hello/main.heme -o hello/app
+./hello/app
 ```
 
-Current constraints, deliberately small and explicit:
-
-- only the x86-64 System V C ABI through `heme llvm`; direct-native, core WASM, and component emission reject foreign declarations with explicit unsupported-backend errors, and opaque `ptr` values cannot cross WIT/component boundaries;
-- the foreign symbol is exactly the Heme declaration name; symbol renaming is not implemented;
-- parameter types are `i32` (`int32_t`/32-bit `int` ABI), `i64` (`int64_t`/64-bit integer ABI), `ptr` (opaque `void*`), and `str` (marshaled to a temporary NUL-terminated `char*`);
-- return types are `i32`, `i64`, `ptr`, and `unit` (`void`); bool, floats, structs, varargs, arrays/slices, and foreign string returns are not yet supported;
-- calling any foreign function requires the caller to declare `with ffi`; `ffi` is an audit/capability boundary, not a sandbox or proof that foreign code is safe;
-- Heme strings containing embedded NUL bytes trap before the call rather than being silently truncated;
-- foreign code must not free Heme memory and must not retain a `str` pointer after the call returns; the allocator may reuse temporary memory after heap-scoped functions. Until foreign memory/no-capture contracts exist, functions that directly or indirectly call foreign code are conservatively excluded from heap-scope reset;
-- foreign `unit`/`void` returns are supported as expression statements and as returns from `unit` Heme functions; binding or otherwise storing a unit value is rejected explicitly because the LLVM backend does not yet have a first-class unit representation;
-- `ptr` is opaque in Heme: no arithmetic, comparison, dereference, provenance, lifetime, or null literal is currently exposed;
-- foreign declarations may not capture intrinsic/host names such as `i32`, `i64`, `len`, `array`, `concat`, `substring`, `byte_string`, `bytepack`, `tuple`, `print`, or the `sys_*` primitives, and the LLVM backend rejects foreign symbols colliding with generated/runtime names such as `heme_user_main`, `heme_rt_malloc`, `heme_<user-function>`, `_start`, `abort`, `memcpy`, `memset`, or `memmove` before invoking clang;
-- Heme provides global freestanding `memcpy`/`memset`/`memmove` implementations in every LLVM-generated object because LLVM lowering can introduce references to them even when source code never names them. Foreign objects may reference these symbols, but must not define strong symbols with those names; duplicate foreign definitions are outside Heme's declaration-time collision detection and will be rejected by the linker. Other standard or compiler-runtime symbols must still be supplied by the foreign objects/archives;
-- linking stays `-nostdlib -static`; foreign objects must be freestanding or bring compatible object/archive implementations of any symbols they need. Heme is not linking libc for the foreign code;
-- SQLite codebase ingestion and semantic merge currently reject whole modules containing foreign declarations rather than silently dropping them or omitting them from content identity;
-- the self-hosted parser/typechecker do not yet implement FFI parity and explicitly reject `foreign` declarations, `ptr` types, and `ffi` effects instead of accidentally diverging.
-
-## Codebase database prototype
+The starter prints `hello from Heme` and exits successfully. `heme new` leaves existing projects untouched. The same program is in [examples/start.heme](examples/start.heme). Cargo installs into its bin directory, typically `$HOME/.cargo/bin`. To work directly from the checkout, use the following commands.
 
 ```sh
-./target/debug/heme ingest examples/fib.heme --db .heme/codebase.db
-./target/debug/heme worktree create experiment --parent main --db .heme/codebase.db
-./target/debug/heme worktree list --db .heme/codebase.db
+cargo build --release --locked --bin heme
+export PATH="$PWD/target/release:$PATH"
+heme run examples/start.heme
+heme run examples/hjq.heme -- -nc '[1,2,3] | map(. * .)'
+heme check selfhost/llvm_driver.heme --json --symbols
+printf 'fn twice(x: i32) -> i32 { x + x }\n' | heme check - --symbols
 ```
 
-## Repository layout
+Use `heme check -` to check a single UTF-8 source buffer without writing a file or running it. Embedded `std:` imports work on stdin. Relative imports and packages require a path. The `--symbols` option includes parameter and result types, effects and 1-based source positions. Columns count UTF-8 bytes.
 
-- `src/compiler.rs` — lexer, parser, type checker, canonical AST, direct WASM emitter
-- `src/native.rs` — direct x86-64 Linux ELF machine-code emitter
-- `src/codebase.rs` — SQLite content-addressed definitions with typed dependency/effect edges, worktrees, semantic merge prototype
-- `src/component.rs` — WIT generation and component-model/canonical-ABI encoding
-- `src/main.rs` — command-line interface
-- `examples/` — Heme examples
-- `selfhost/` — compiler components being rewritten in Heme: lexer, parser, type/effect checker, initial native/LLVM backends, and stage1 drivers
-- `tests/` — Rust integration tests for WASM/native/codebase/self-hosting behavior
-- `LANGUAGE_SPEC.md` — target language specification
+## Agents, safety and libraries
 
-## Honest status
+```sh
+heme capabilities --json
+heme std --find matmul --json
+heme test examples/tasks.heme --json
+printf 'import "std:vector"; fn main() -> f64 { norm64([3.0, 4.0]) }\n' | heme eval - --json
+```
 
-This is an early compiler seed, not the full language. The component-model slice is real but intentionally scoped: WIT generation covers scalar, byte-string (`list<u8>`), list, tuple, record, and nonrecursive variant boundaries plus the host capability interfaces, while binary component encoding currently lifts/exports and lowers/imports scalar `i32`/`i64`/`bool` signatures plus Heme `str` as raw `list<u8>` bytes on wasm32. Composite canonical-ABI glue, memory-passed parameter tuples beyond the flat-parameter limit, and byte-list glue for memory64/wasm64 remain explicit unsupported errors rather than emitted approximations; the wasm32 byte-list runtime uses canonical linear memory and `realloc` with a bump-only allocator; memory is never reclaimed and no canonical post-return cleanup is emitted. The direct compilation pipeline is real and tested. Exact-width wrapping `i32` arithmetic, signed `i64` values and conversions, homogeneous fixed-size arrays of any value type, allocated mutable `[mut T]` slices via `array(len, initial)`, read-only `[T]` slices, `len`, length-prefixed strings with byte indexing, deep equality, `concat`, `byte_string`, and bounds-checked `substring`, heterogeneous nested structural tuples, order-normalized structural records, recursive nominal enums with exhaustive pattern matching, relative file imports with cycle detection, direct WASM memory, direct native heap memory, and typed native `fs` file read/write capabilities with trapping legacy error behavior, typed `args` process-argument access, binary packing through `bytepack`, and a non-trapping typed Linux syscall layer covering `statx`, `openat2`, directory mutation/enumeration, file synchronization/truncation, `getrandom`, `envp`, `auxv`, pipe/fd duplication, and exact `fork`/`execve`/`wait4` process primitives now work. The first self-hosted compiler components are underway: `selfhost/lexer.heme` tokenizes Heme source, and `selfhost/parser.heme` builds a recursive typed AST for modules, imports, enum declarations, composite types, functions, statements, expressions, arrays, records, tuples, enum construction, indexing/fields, and pattern matching. `selfhost/typecheck.heme` implements structural type equality/compatibility, lexical environments, function signatures, primitive `console`/`fs`/`pipe`/`process`/`env`/`entropy` capabilities, recursive module loading, arrays/records/tuples/enums, exhaustive matching, loops, returns, and mutation checks. The parser already parses all checked-in examples plus the self-hosted compiler sources; the type checker accepts those same inputs and rejects negative type/effect fixtures. `selfhost/backend.heme` and `selfhost/compiler_driver.heme` form the first end-to-end Heme-written backend path: the bootstrap compiles the driver once, then that native `heme-stage1` binary parses, type-checks, and emits static x86-64 ELFs for scalar expressions, strings, arrays, tuples, records, recursive enums/matching, process/file primitives, short-circuiting, forward/mutual calls, loop control, variables, loops, multi-argument calls, and recursive functions. These components compile to validating WASM and executable native ELFs through the bootstrap compiler. The native backend now also performs frameless leaf/simple-function emission, linear-tail-recursion reassociation and direct-mapped runtime memoization for qualifying pure integer recurrences, memoized partial evaluation of pure scalar calls with literal arguments, and unreachable-function removal. A separate Heme-written LLVM emitter now compiles scalar/string/composite-array/tuple/record/enum control-flow, byte packing, and primitive I/O programs to textual LLVM IR validated through clang; every checked-in example compiles through it, and compiler-scale lexer/parser/typechecker smoke binaries execute correctly; it can also compile the complete Heme-written native/WASM compiler drivers, which then compile a simple program to working native and WASM outputs. Full effects, proofs, dependent/refinement types, ownership/freeing, generalized patterns, string formatting utilities, metaprogramming, parallel runtime, GPU, full WASI, deeper optimization, complete semantic merge, and full compiler self-hosting are still ahead.
+New projects check ownership and effects and pin local dependencies in `heme.lock`. On standalone files use `--strict` to check moves and loans and exclude raw pointers, memory effects and FFI. Add `--allow pure` to prohibit all declared effects. These checks are a preview. Heme still lacks general lifetime inference and destructors.
+
+For an agent running pure functions, `heme test` and `heme eval` use fresh Wasm instances with no host imports and per-call memory and fuel limits. Native programs run with host privileges. See the [agent guide](docs/agents.md) for diagnostics, local packages, task lifetimes and execution limits. The [numerics guide](docs/numerics.md) covers vectors, matrix operations, SIMD, GPU kernels and pure PNG encoding.
+
+## Run a native program
+
+`heme run` passes arguments after `--` to a fresh child process and returns its exit status. `heme build` writes a standalone executable. The default name is the source path without its extension. The executable entry point takes no parameters. An `i32` or `i64` yields the process status, `true` yields 1, and `false` and `unit` yield 0. Use `arg_count()` and `arg(i)` with the `args` effect for command-line arguments.
+
+| Host | Default for `build` and `run` | Other outputs |
+| --- | --- | --- |
+| Apple Silicon macOS | LLVM and Clang, arm64 Mach-O | x86‑64 Mach-O with the Apple SDK, Linux ELF, Wasm |
+| Intel macOS | LLVM and Clang, x86‑64 Mach-O | arm64 Mach-O with the Apple SDK, Linux ELF, Wasm |
+| x86‑64 Linux | Direct static ELF | LLVM and Clang, Wasm |
+
+Choose `--backend llvm` explicitly on Linux to use LLVM. Foreign calls and linked objects require LLVM. Standalone LLVM runs can reuse a verified executable for unchanged inputs. The cache is private to the user under the temporary directory, with limits of 64 entries and 128 MiB. Projects, explicit policy checks, linked objects and foreign declarations bypass it. Use `--no-cache` to force a rebuild.
+
+`heme check --json` reports diagnostics with file names, 1-based line numbers and UTF-8 byte columns when available. Add `--symbols` to get function signatures, effects and source locations on success.
+
+## Choose a target
+
+```sh
+heme llvm examples/fib.heme -o fib-host
+heme llvm-ir examples/fib.heme --target macos-arm64 -o fib-arm.ll
+heme llvm-ir examples/fib.heme --target macos-x86_64 -o fib-intel.ll
+heme native examples/fib.heme -o fib-linux
+heme compile examples/fib.heme -o fib.wasm
+heme compile examples/fib.heme --target wasm64 -o fib64.wasm
+heme wit examples/fib.heme -o fib.wit
+heme component examples/fib.heme -o fib.component.wasm
+heme gpu examples/gpu.heme --fn gpu_matmul32 --js -o product.mjs
+```
+
+`heme native` always emits x86‑64 Linux ELF with a manifest. `heme llvm` keeps the sibling `.ll` file. Linux LLVM builds are freestanding static executables. Linking one from macOS also needs an x86‑64 Linux-capable Clang and LLD. Mac executables link to libSystem. Linux-flavored syscall primitives on Darwin use a platform adapter. [Platform notes](docs/syscall-roadmap.md) describe the limits.
+
+Wasm defaults to wasm32. Use memory64 for address space. The component encoder supports scalar boundaries and wasm32 exports with byte strings, read-only slices, tuples, records and nonrecursive enums. Heme strings are bytes, so WIT uses `list<u8>`. Composite capability imports beyond byte strings, fixed arrays at component boundaries and composite wasm64 glue remain open.
+
+## Tools written in Heme
+
+| Program | Example |
+| --- | --- |
+| `hfd` | `hfd -e heme '' examples` |
+| `hgrep` | `hgrep -F -l 'fn main' examples` |
+| `hdu` | `hdu -s -k examples` |
+| `hawk` | `hawk -F, '{ s += $2 } END { print s }' data.csv` |
+| `hjq` | `hjq -c 'select(.status >= 400)' access.ndjson` |
+| `hwc` | `hwc -lwc examples/fib.heme` |
+| `hcat` | `hcat examples/fib.heme` |
+
+```sh
+PREFIX="$HOME/.local/bin" scripts/install_cli_tools.sh
+```
+
+The installer stages all seven programs before installation. `HEME_BACKEND=best` selects LLVM on macOS. On x86‑64 Linux it chooses direct ELF for `hdu` and LLVM for the other tools. See [CLI features and limits](docs/cli-tools.md) for compatible options and differential tests.
+
+## Benchmarks and verification
+
+The [preview measurements](docs/preview-measurements.md) compare matrix
+multiplication with Rust, show the cost of integer loops before and after
+optimization, and report the memory used for streaming and temporary arrays.
+
+The bootstrap compiler speeds up counted integer updates, weighted range sums, sums of squares and rolling hashes. See [Lean proofs, compiler checks and paired timings](docs/affine-loops.md) for the exact loop shapes and limits. A [separate proof](proofs/Simd.lean) covers the partition of independent updates into vector batches and a scalar tail. Lean is optional for building and using Heme.
+
+See [earlier native benchmarks](BENCHMARKS.md) for the original workload definitions. [WebAssembly measurements](BENCHMARKS_WASM.md) have a separate methodology.
+
+```sh
+cargo test --release --locked -- --test-threads=1
+scripts/bootstrap_selfhost.sh
+```
+
+The six [Lean files](proofs/) cover affine loops, SIMD batches, ownership,
+memory regions, CRC-32 and Adler-32. To check the proofs and compare
+Lean-generated cases against compiled Heme, install the [pinned Lean
+version](proofs/lean-toolchain) and run
+
+```sh
+cargo test --release --locked --test affine_tests --test matrix_tests \
+  --test graphics_tests --test region_tests --test ownership_tests \
+  -- --include-ignored --test-threads=1
+```
+
+These proofs cover specific arithmetic, batching, checksums, ownership and
+memory reuse rules. The compiler's choice of when to apply each rule still needs
+independent testing.
+
+The [Heme-written compiler](SELF_HOSTING.md) includes its own lexer, parser, checker, typed IR and code generators. The LLVM driver can rebuild itself on the host. The Rust bootstrap remains the reference CLI and implements additional runtime, codebase and FFI features.
+
+## Verifiable Linux artifacts
+
+The direct emitter puts functions after a 43-byte startup routine in deterministic slots of `max(16, align_up(used_bytes + 8, 16))` bytes. A slot has 8–23 spare bytes filled with `0xCC` trap instructions. The slot digest includes those bytes. `def_hash` identifies the source definition.
+
+```sh
+heme native old.heme -o app
+heme artifact observe app --range fn:add --pretty
+heme artifact verify app --source old.heme
+receipt=$(heme artifact apply app --base old.heme --source new.heme --range fn:add -o update)
+heme artifact verify update/program --source new.heme
+heme artifact rollback update --expect "$receipt" -o restored
+```
+
+The edit must change only the named function and preserve its machine-code length and all other slots. The verifier rebuilds from source. Use a project directory or an explicit source file with `--source` and `--base`. Add `--locked` to require valid package locks for each input. Apply and rollback each publish a new directory containing the program, its predecessor, both manifests and a receipt. The input stays intact. Keep the printed SHA-256 digest separately for rollback. A digest checks integrity and provides no author authentication.
+
+## C interop
+
+```heme
+foreign "C" fn scale(x: f64, factor: f64) -> f64;
+
+fn main() -> i32 with ffi {
+  i32(scale(10.5, 4.0))
+}
+```
+
+Save this as `program.heme`, then build it with a C object.
+
+```sh
+printf '%s\n' 'double scale(double x, double k) { return x * k; }' > scale.c
+clang -O2 -ffreestanding -fno-builtin -c scale.c -o scale.o
+heme build program.heme --link scale.o -o program
+./program                               # exits 42
+```
+
+- The bootstrap LLVM backend uses the target C ABI. Use matching-architecture objects or archives. `linux-x86_64` uses `-nostdlib -static`, so supply any required dependencies. On a Linux host, select `--target linux-x86_64-libc` to link libc, pthreads and libm. The Linux runtime supplies `memcpy`, `memmove` and `memset`.
+- Parameters accept `i32`, `i64`, `f32` (C `float`), `f64` (C `double`), `ptr` and `str`. Results accept the four numeric types, `ptr` and `unit` (C `void`). A Heme unit value can be bound after the call. Booleans, structs, variadic calls, slices and foreign string results remain unsupported.
+- The linker symbol equals the declared name. Reserved intrinsic names cannot be redeclared. `ffi` marks an explicit trust boundary. Foreign code runs with the permissions of the program.
+- `str` arguments are temporary NUL-terminated byte buffers. Embedded NULs trap. Never retain these pointers or free Heme-owned storage. Raw pointer operations require the caller to establish lifetime, bounds and access rights.
+- Direct ELF, Wasm and the self-hosted frontend reject foreign declarations. Codebase ingestion and semantic merge also reject modules with foreign declarations.
+
+## Definition history
+
+```sh
+heme ingest examples/fib.heme --db .heme/codebase.db
+heme worktree create experiment --parent main --db .heme/codebase.db
+heme worktree list --db .heme/codebase.db
+heme merge base.heme ours.heme theirs.heme --dry-run --json
+heme merge base.heme ours.heme theirs.heme -o merged.heme
+```
+
+The SQLite prototype stores definitions and dependency edges by content hash. Worktrees share unchanged data. Three-way merge can reconcile independent changes to expressions, statements and enums. Duplicate declarations are rejected. Check the result with `heme check merged.heme` before using it.
+
+`--dry-run` prints the merged source without opening a database or writing the output. Add `--json` to receive `ok`, `source`, `conflicts` and `error`. A conflict or invalid input returns status 1 and a null source. Invalid command options return status 2.
+
+## Explore the project
+
+- [Progress](PROGRESS.md) and [next steps](CONTINUATION.md)
+- [Bootstrap frontend and Wasm](src/compiler.rs), [LLVM](src/llvm.rs), [direct ELF](src/native.rs) and [component encoder](src/component.rs)
+- [Self-hosted source](selfhost/), [libraries](lib/), [examples](examples/) and [tests](tests/)

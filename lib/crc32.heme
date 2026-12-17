@@ -1,0 +1,30 @@
+# Reflected IEEE CRC-32. Start with -1 and xor the final state with -1.
+# Build the table once for a stream, including streams split across chunks.
+
+fn crc32_byte(table: [i32], state: i32, b: i32) -> i32 {
+  (state >>> 8) ^ table[(state ^ b) & 255]
+}
+
+fn crc32_table() -> [i32] {
+  let mut table = array(2048, 0);
+  for n in 0..256 {
+    let mut c = n;
+    for bit in 0..8 {
+      c = (c >>> 1) ^ (if (c & 1) != 0 { 0xedb88320 } else { 0 });
+    }
+    table[n] = c;
+  }
+  for i in 256..2048 { table[i] = crc32_byte(table, table[i - 256], 0); }
+  table
+}
+
+# Each row accounts for one more trailing zero byte. The proof in
+# proofs/Crc32.lean shows why eight independent lookups can be xor'ed.
+fn crc32_word(table: [i32], state: i32, little_endian: i64) -> i32 {
+  let lo = state ^ i32(little_endian);
+  let hi = i32(little_endian >>> 32i64);
+  table[hi >>> 24] ^ table[256 + ((hi >>> 16) & 255)] ^
+  table[512 + ((hi >>> 8) & 255)] ^ table[768 + (hi & 255)] ^
+  table[1024 + (lo >>> 24)] ^ table[1280 + ((lo >>> 16) & 255)] ^
+  table[1536 + ((lo >>> 8) & 255)] ^ table[1792 + (lo & 255)]
+}

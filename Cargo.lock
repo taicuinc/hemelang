@@ -549,6 +549,9 @@ name = "heme"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "wasm-encoder 0.264.0",
  "wasmi",

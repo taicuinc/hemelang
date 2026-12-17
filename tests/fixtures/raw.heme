@@ -1,0 +1,12 @@
+fn literal() -> str {
+  """<root key="a">
+    # literal \n ☃
+</root>"""
+}
+
+fn main() -> i32 {
+  let expected = "<root key=\"a\">\n    # literal \\n ☃\n</root>";
+  let binary = "A\0B";
+  if literal() == expected && len(binary) == 3 && binary[1] == 0 &&
+     """""" == "" && """\d+\s""" == "\\d+\\s" { 42 } else { 1 }
+}

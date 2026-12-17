@@ -1,0 +1,44 @@
+fn parse_count(text: str) -> i32 {
+  let mut n = 0;
+  for digit in text { n = n * 10 + digit - 48; }
+  n
+}
+
+fn advance(steps: i32, rounds: i32) -> i32 {
+  let mut x = 1234;
+  for r in 0..rounds {
+    let mut i = 0;
+    while i < steps {
+      x = x * 1664525 + 1013904223;
+      i += 1;
+    }
+    x ^= r;
+  }
+  x
+}
+
+fn range_sum(n: i32) -> i32 {
+  let mut total = 0;
+  for i in 0..n { total += i; }
+  total
+}
+
+fn weighted_sum(n: i32, a: i32, b: i32) -> i32 {
+  let mut total = 0;
+  for i in 0..n { total += a * i + b; }
+  total
+}
+
+fn sum_squares(lo: i32, hi: i32) -> i32 {
+  let mut total = 0;
+  for i in lo..hi { total += i * i; }
+  total
+}
+
+fn main() -> i32 with args {
+  let n = parse_count(arg(1));
+  if arg_count() == 4 && arg(3) == "squares" { return sum_squares(n, parse_count(arg(2))) & 127; }
+  if arg_count() == 4 { return weighted_sum(n, parse_count(arg(2)), parse_count(arg(3))) & 127; }
+  if arg_count() == 2 { range_sum(n) & 127 }
+  else { advance(n, parse_count(arg(2))) & 127 }
+}

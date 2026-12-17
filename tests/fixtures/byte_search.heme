@@ -1,0 +1,25 @@
+fn fail_once(calls: [mut i32]) -> i64 {
+  let mut counter = calls;
+  counter[0] = counter[0] + 1;
+  -i64(counter[0])
+}
+
+fn main() -> i32 {
+  let text = bytepack([255, 128, 0, 255, 128, 255]);
+  if text[0] != 255 || text[1] != 128 { return 1; }
+  if str_find_byte(text, -1, 1) != 3 { return 2; }
+  if str_find_byte(text, 256, 0) != 2 { return 3; }
+  if str_find_byte(text, 255, -1) != -1 { return 4; }
+  if str_find_byte(text, 255, len(text)) != -1 { return 5; }
+  let key = substring(text, 0, 2);
+  if str_find(text, key, -3) != 0 || str_find(text, key, 1) != 3 { return 6; }
+  if str_find(text, byte_string(128), 2) != 4 { return 7; }
+  if str_find(text, "", len(text)) != 6 || str_find(text, "", 7) != -1 { return 8; }
+  if str_find("aaaabab", "aab", 0) != 2 { return 9; }
+  if str_find("aba", "abc", 0) != -1 || str_find("abc", "abcd", 0) != -1 { return 10; }
+  if str_find("a\0b", "\0b", 0) != 1 { return 11; }
+  if str_find("ab", "b", 2147483647) != -1 { return 12; }
+  let mut calls = array(1, 0);
+  if sys_errno(fail_once(calls)) != 1 || calls[0] != 1 { return 13; }
+  42
+}

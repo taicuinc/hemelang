@@ -1,0 +1,55 @@
+import "std:matrix";
+import "std:vector";
+
+fn test_multiply() -> bool {
+  let a: Matrix32 = { rows: 2, cols: 3, data: [1f32, 2f32, 3f32, 4f32, 5f32, 6f32] };
+  let b: Matrix32 = { rows: 3, cols: 2, data: [1f32, 4f32, 2f32, 5f32, 3f32, 6f32] };
+  match matmul32(a, b) {
+    Matrix32Result::Ok(c) => {
+      c.rows == 2 && c.cols == 2 && c.data[0] == 14f32 && c.data[1] == 32f32 &&
+      c.data[2] == 32f32 && c.data[3] == 77f32
+    }
+    Matrix32Result::Err(e) => { false }
+  }
+}
+
+fn test_pivot() -> bool {
+  let a: Matrix64 = { rows: 2, cols: 2, data: [0.0, 2.0, 1.0, 1.0] };
+  let b: Matrix64 = { rows: 2, cols: 1, data: [4.0, 5.0] };
+  match solve64(a, b) {
+    Matrix64Result::Ok(x) => { x.data[0] == 3.0 && x.data[1] == 2.0 && b.data[0] == 4.0 }
+    Matrix64Result::Err(e) => { false }
+  }
+}
+
+fn test_singular() -> bool {
+  let a: Matrix64 = { rows: 2, cols: 2, data: [2.0, 3.0, 4.0, 6.0] };
+  match solve64(a, a) {
+    Matrix64Result::Ok(x) => { false }
+    Matrix64Result::Err(e) => {
+      match e {
+        MatrixError::InvalidShape => { false }
+        MatrixError::Incompatible => { false }
+        MatrixError::TooLarge => { false }
+        MatrixError::Singular => { true }
+        MatrixError::NonFinite => { false }
+      }
+    }
+  }
+}
+
+fn test_vectors() -> bool {
+  let mut y = [1.0, 2.0, 3.0, 4.0, 5.0];
+  let x = [5.0, 4.0, 3.0, 2.0, 1.0];
+  if axpy64(&mut y, 2.0, [0.0]) || y[0] != 1.0 { return false; }
+  if !axpy64(&mut y, 2.0, x) || y[4] != 7.0 { return false; }
+  if norm32([3f32, 4f32]) != 5f32 || norm64([1e300, 0.0]) != 1e300 { return false; }
+  match dot64(y, x) {
+    Dot64::Value(sum) => { sum == 145.0 }
+    Dot64::LengthMismatch => { false }
+  }
+}
+
+fn main() -> i32 {
+  if test_multiply() && test_vectors() && test_pivot() && test_singular() { 0 } else { 1 }
+}

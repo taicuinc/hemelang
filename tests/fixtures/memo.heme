@@ -1,0 +1,18 @@
+fn fib(n: i32) -> i32 {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn series(n: i32) -> i32 {
+  if n < 2 { n + 3 } else { series(n - 1) + series(n - 2) }
+}
+fn stride(n: i32) -> i32 {
+  if n <= 0 { 7 } else { stride(n - 1024) + stride(n - 2048) }
+}
+fn main() -> i32 with args {
+  let n = arg_count();
+  if stride(n) != 14 { return 1; }
+  if stride(n - 1024) != 7 { return 2; }
+  if fib(n + 5) != 8 { return 3; }
+  if series(n + 5) != 47 { return 4; }
+  if fib(n + 5) != 8 { return 5; }
+  42
+}

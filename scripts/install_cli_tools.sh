@@ -2,35 +2,79 @@
 # Build and install the pure-Heme command-line tools.
 set -eu
 
+case "${1-}" in
+  -h|--help)
+    cat <<'USAGE'
+usage: [PREFIX=dir] [HEME_BACKEND=best|llvm|native] [HEME_BIN=path] scripts/install_cli_tools.sh
+Install hcat, hwc, hgrep, hfd, hdu, hawk and hjq in PREFIX (default $HOME/.local/bin).
+The default uses LLVM on macOS. On Linux x86-64 it uses direct ELF for hdu and LLVM for the rest.
+Set HEME_BIN to use an existing compiler and skip the Cargo build.
+USAGE
+    exit 0 ;;
+esac
+if [ "$#" -ne 0 ]; then
+  echo "unexpected argument $1. Run scripts/install_cli_tools.sh --help" >&2
+  exit 2
+fi
+
 backend=${HEME_BACKEND:-best}
 prefix=${PREFIX:-$HOME/.local/bin}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+tools="hcat hwc hgrep hfd hdu hawk hjq"
 
 case "$backend" in
   best|llvm|native) ;;
   *) echo "HEME_BACKEND must be best, llvm, or native" >&2; exit 2 ;;
 esac
 
-mkdir -p "$prefix"
-cd "$root"
-cargo build --release --quiet
+if [ "$(uname -s)" = Darwin ]; then
+  if [ "$backend" = native ]; then
+    echo "HEME_BACKEND=native emits Linux ELF. Use llvm to install on macOS." >&2
+    exit 2
+  fi
+  backend=llvm
+fi
 
-for spec in \
-  hgrep:examples/hgrep.heme:llvm \
-  hfd:examples/hfd.heme:llvm \
-  hdu:examples/hdu.heme:native \
-  hawk:examples/hawk.heme:llvm \
-  hjq:examples/hjq.heme:llvm
+mkdir -p -- "$prefix"
+# Resolve paths before switching to the source tree, including a relative
+# prefix supplied from another working directory.
+prefix=$(CDPATH= cd -- "$prefix" && pwd -P)
+for name in $tools; do
+  if [ -d "$prefix/$name" ]; then
+    echo "cannot install over directory $prefix/$name" >&2
+    exit 1
+  fi
+done
+if [ -n "${HEME_BIN:-}" ]; then
+  compiler=$(command -v "$HEME_BIN") || { echo "cannot find compiler $HEME_BIN" >&2; exit 1; }
+  case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
+else
+  compiler="$root/target/release/heme"
+fi
+cd "$root"
+if [ -z "${HEME_BIN:-}" ]; then cargo build --release --locked --quiet; fi
+stage=$(mktemp -d "$prefix/.heme-install.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+for name in $tools
 do
-  name=${spec%%:*}
-  rest=${spec#*:}
-  source=${rest%%:*}
-  best_backend=${rest#*:}
+  source="examples/$name.heme"
   compile_backend=$backend
-  if [ "$backend" = best ]; then compile_backend=$best_backend; fi
-  tmp="$prefix/.$name.tmp.$$"
-  target/release/heme "$compile_backend" "$source" -o "$tmp"
+  if [ "$backend" = best ]; then
+    case "$name" in hdu) compile_backend=native ;; *) compile_backend=llvm ;; esac
+  fi
+  tmp="$stage/$name"
+  set -- "$compile_backend" "$source" -o "$tmp"
+  if [ "$name" = hcat ]; then set -- "$@" --strict --allow args,fs; fi
+  "$compiler" "$@"
   chmod 755 "$tmp"
-  mv "$tmp" "$prefix/$name"
-  echo "installed $prefix/$name ($compile_backend)"
+  "$tmp" --version
+  echo "built $name ($compile_backend)"
+done
+
+# Do not replace any installed tools if compilation fails midway.
+for name in $tools
+do
+  mv "$stage/$name" "$prefix/$name"
+  echo "installed $prefix/$name"
 done

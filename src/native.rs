@@ -8,7 +8,15 @@ use crate::artifact::{
     canonical_slot_capacity, serialize_embedded_metadata, sha256_prefixed, sidecar_manifest_path,
     EmbeddedArtifactMetadata, EmbeddedEnvelopeMeta, EmbeddedFunctionMeta, EMBEDDED_META_SCHEMA,
 };
-use crate::compiler::{array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls, heap_scoped_functions, remove_unreachable_functions, record_layout, signatures, sys_bytes_result_type, sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, tuple_layout, type_width, wasm_expr_reads_var, wasm_match_affine_i32_step, wasm_match_increment_by_one, Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type};
+use crate::compiler::{
+    Block, CompileError, EnumDecl, Expr, Function, ModuleAst, Signature, Stmt, Type,
+    array_element_type, canonical_function, collect_string_literals, enum_map, fold_constant_calls,
+    heap_scoped_functions, remove_unreachable_functions, signatures, sys_bytes_result_type,
+    sys_pipe_result_type, sys_statx_result_type, sys_wait_result_type, wasm_expr_reads_var,
+    affine::{match_affine_i32_step, match_increment_by_one},
+};
+
+mod vector;
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -84,6 +92,7 @@ impl ConstVal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BufferSyscallKind {
+    Read,
     Getdents64,
     Getrandom,
 }
@@ -128,8 +137,39 @@ struct VarPlan {
     used_array_clobbered: Vec<Reg>,
 }
 
+// The static heap and literal pool fit in 32 bits. Raw pointers and
+// sys_memory_str views can point anywhere in the process address space.
+// Keep compressed references to other heap objects, including enums.
+fn type_width(typ: &Type) -> u32 {
+    match crate::compiler::peel_borrow(typ) {
+        Type::I64 | Type::F64 | Type::Ptr | Type::Str => 8,
+        _ => 4,
+    }
+}
+
+fn native_layout<'a>(fields: impl Iterator<Item = &'a Type>) -> (Vec<u32>, u32) {
+    // Packed x86-64 layout, with a 32-bit length or field count header.
+    let mut offset = 4;
+    let offsets = fields
+        .map(|field| {
+            let start = offset;
+            offset += type_width(field);
+            start
+        })
+        .collect();
+    (offsets, offset)
+}
+
+fn record_layout(fields: &[(String, Type)]) -> (Vec<u32>, u32) {
+    native_layout(fields.iter().map(|(_, field)| field))
+}
+
+fn tuple_layout(items: &[Type]) -> (Vec<u32>, u32) {
+    native_layout(items.iter())
+}
+
 fn is_wide_type(typ: &Type) -> bool {
-    !matches!(crate::compiler::peel_borrow(typ), Type::I32 | Type::Bool | Type::Unit)
+    !matches!(crate::compiler::peel_borrow(typ), Type::I32 | Type::F32 | Type::Bool | Type::Unit)
 }
 
 fn rex_byte(w: bool, r: bool, x: bool, b: bool) -> u8 {
@@ -336,7 +376,13 @@ fn block_has_str_eq_candidate(block: &Block) -> bool {
 
 fn expr_is_pure_no_assign(expr: &Expr) -> bool {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => true,
+        Expr::IntLit(_)
+        | Expr::I64Lit(_)
+        | Expr::F32Lit(_)
+        | Expr::F64Lit(_)
+        | Expr::BoolLit(_)
+        | Expr::StringLit(_)
+        | Expr::Var(_) => true,
         Expr::Unary(_, inner) => expr_is_pure_no_assign(inner),
         Expr::Binary(_, l, r) => expr_is_pure_no_assign(l) && expr_is_pure_no_assign(r),
         Expr::Index(a, i) => expr_is_pure_no_assign(a) && expr_is_pure_no_assign(i),
@@ -380,21 +426,21 @@ fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
     let mut let_consts: HashMap<usize, ConstVal> = HashMap::new();
     let mut id_scopes: Vec<HashMap<String, Option<usize>>> = vec![HashMap::new()];
     let mut const_scopes: Vec<HashMap<String, Option<ConstVal>>> = vec![HashMap::new()];
-    let mut pos: usize = 0;
-
+    // All parameters arrive together. Even an unused parameter participates
+    // in the prologue moves and must not overwrite another incoming value.
     for (idx, param) in f.params.iter().enumerate() {
         let id = vars.len();
         vars.push(VarAnalysisEntry {
-            def_pos: pos,
-            last_use_pos: pos,
+            def_pos: 0,
+            last_use_pos: 0,
             weight: 1,
             is_param: Some(idx),
             let_ptr: None,
         });
         id_scopes[0].insert(param.name.clone(), Some(id));
         const_scopes[0].insert(param.name.clone(), None);
-        pos += 1;
     }
+    let mut pos = 1;
 
     fn loop_weight(depth: u32) -> u64 {
         match depth {
@@ -486,7 +532,7 @@ fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
                     const_scopes.pop();
                 }
             }
-            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) => {}
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) => {}
             Expr::ParMap { var, start, end, body } => {
                 visit_expr(start, depth, pos, id_scopes, const_scopes, vars, let_consts);
                 visit_expr(end, depth, pos, id_scopes, const_scopes, vars, let_consts);
@@ -567,6 +613,11 @@ fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
                     *pos += 1;
                 }
                 Stmt::While { cond, body } => {
+                    // The preceding let ends at *pos. Give the loop header
+                    // its own position so that a value defined immediately
+                    // before the loop and read inside it stays live across
+                    // the backedge, including a continue in a nested branch.
+                    *pos += 1;
                     let loop_start_pos = *pos;
                     visit_expr(cond, depth + 1, pos, id_scopes, const_scopes, vars, let_consts);
                     *pos += 1;
@@ -658,6 +709,25 @@ fn analyze_function_vars(f: &Function, frameless: bool) -> VarPlan {
     }
 }
 
+#[test]
+fn incoming_parameters_have_distinct_registers_even_if_unused() {
+    let module = crate::compiler::parse(
+        "fn plus(lo: i32, hi: i32, seed: i32, unused: i32, b: i32) -> i32 {
+            let mut i = lo;
+            let mut x = seed;
+            while i < hi { x += b; i += 1; }
+            x ^ i
+        }",
+    ).unwrap();
+    let plan = analyze_function_vars(&module.functions[0], false);
+    let mut incoming = HashSet::new();
+    for loc in plan.param_locs {
+        if let PlanLoc::Reg(reg) = loc {
+            assert!(incoming.insert(reg), "duplicate parameter destination {reg:?}");
+        }
+    }
+}
+
 struct LoopContext {
     continue_target: Option<usize>,
     continue_patches: Vec<usize>,
@@ -684,8 +754,11 @@ struct FunctionEmitter<'a> {
     temp_counter: usize,
     checked_bounds: HashSet<(String, CheckedIndex)>,
     unchecked_loop_bounds: Vec<(String, BceCandidate)>,
+    proven_index_exprs: HashSet<usize>,
     inline_body: Option<&'a Expr>,
     inline_depth_remaining: usize,
+    inline_free_slots: Vec<usize>,
+    parameter_entry: usize,
 }
 
 fn inline_scalar_type(typ: &Type) -> bool {
@@ -699,7 +772,9 @@ fn simple_inline_block<'x>(block: &'x Block, fn_name: &str) -> Option<&'x Expr> 
 
 fn simple_inline_expr(expr: &Expr, fn_name: &str) -> bool {
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => true,
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {
+            true
+        }
         Expr::Unary(_, inner) => simple_inline_expr(inner, fn_name),
         Expr::Binary(_, left, right) => simple_inline_expr(left, fn_name) && simple_inline_expr(right, fn_name),
         Expr::Call(name, args) => name == fn_name && args.iter().all(|arg| simple_inline_expr(arg, fn_name)),
@@ -721,7 +796,7 @@ struct InlineRecursionStats {
 fn scan_inline_expr(expr: &Expr, fn_name: &str, arity: usize, in_tail: bool, stats: &mut InlineRecursionStats) {
     stats.nodes += 1;
     match expr {
-        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
+        Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) | Expr::Var(_) => {}
         Expr::Unary(_, inner) => scan_inline_expr(inner, fn_name, arity, false, stats),
         Expr::Binary(_, left, right) => {
             scan_inline_expr(left, fn_name, arity, false, stats);
@@ -855,7 +930,10 @@ fn linear_recursion_shape(f: &Function) -> Option<LinearRecursionShape> {
     {
         return None;
     }
-    if !expr_is_frameless(cond) || !expr_is_frameless(base) || !expr_is_frameless(first_step) || !expr_is_frameless(second_step) {
+    if ![cond.as_ref(), base, first_step, second_step]
+        .into_iter()
+        .all(expr_is_frameless)
+    {
         return None;
     }
     Some(LinearRecursionShape {
@@ -870,7 +948,7 @@ fn expr_is_frameless(expr: &Expr) -> bool {
     match expr {
         Expr::Unary(_, inner) => expr_is_frameless(inner),
         Expr::Binary(_, left, right) => expr_is_frameless(left) && expr_is_frameless(right),
-        Expr::Call(_, args) => args.iter().all(expr_is_frameless),
+        Expr::Call(_, args) => args.len() <= ARG_REGS.len() && args.iter().all(expr_is_frameless),
         Expr::If(cond, then_block, else_block) => expr_is_frameless(cond) && block_is_frameless(then_block) && block_is_frameless(else_block),
         Expr::ArrayLit(items) => items.iter().all(expr_is_frameless),
         Expr::Index(target, index) => expr_is_frameless(target) && expr_is_frameless(index),
@@ -951,7 +1029,10 @@ impl<'a> FunctionEmitter<'a> {
             temp_counter: 0,
             checked_bounds: HashSet::new(),
             unchecked_loop_bounds: Vec::new(),
+            proven_index_exprs: HashSet::new(),
             inline_body: inline_candidate.map(|(body, _)| body),
+            inline_free_slots: Vec::new(),
+            parameter_entry: 0,
             inline_depth_remaining: inline_candidate.map(|(_, depth)| depth).unwrap_or(0),
         }
     }
@@ -1498,7 +1579,7 @@ impl<'a> FunctionEmitter<'a> {
             self.buf.push(modrm(1, dst.low3(), 4));
             self.buf.push(sib(0, idx.low3(), base.low3()));
             self.buf.push(4);
-        } else if *elem_type == Type::I64 {
+        } else if type_width(elem_type) == 8 {
             self.emit_rex(true, dst.is_ext(), idx.is_ext(), base.is_ext());
             self.buf.push(0x8b);
             self.buf.push(modrm(1, dst.low3(), 4));
@@ -1511,7 +1592,7 @@ impl<'a> FunctionEmitter<'a> {
             self.buf.push(sib(2, idx.low3(), base.low3()));
             self.buf.push(4);
         } else {
-            let scale_bits = if type_width(elem_type) == 8 { 3 } else { 2 };
+            let scale_bits = 2;
             self.emit_rex(false, dst.is_ext(), idx.is_ext(), base.is_ext());
             self.buf.push(0x8b);
             self.buf.push(modrm(1, dst.low3(), 4));
@@ -1522,8 +1603,8 @@ impl<'a> FunctionEmitter<'a> {
 
     fn emit_sib_store(&mut self, base: Reg, idx: Reg, src: Reg, elem_type: &Type) {
         debug_assert!(idx != Reg::Rsp);
-        let wide = *elem_type == Type::I64;
-        let scale_bits = if type_width(elem_type) == 8 { 3 } else { 2 };
+        let wide = type_width(elem_type) == 8;
+        let scale_bits = if wide { 3 } else { 2 };
         self.emit_rex(wide, src.is_ext(), idx.is_ext(), base.is_ext());
         self.buf.push(0x89);
         self.buf.push(modrm(1, src.low3(), 4));
@@ -1542,8 +1623,8 @@ impl<'a> FunctionEmitter<'a> {
 
     fn emit_sib_store_imm32(&mut self, base: Reg, idx: Reg, imm: i32, elem_type: &Type) {
         debug_assert!(idx != Reg::Rsp);
-        let wide = *elem_type == Type::I64;
-        let scale_bits = if type_width(elem_type) == 8 { 3 } else { 2 };
+        let wide = type_width(elem_type) == 8;
+        let scale_bits = if wide { 3 } else { 2 };
         self.emit_rex(wide, false, idx.is_ext(), base.is_ext());
         self.buf.push(0xc7);
         self.buf.push(modrm(1, 0, 4));
@@ -1589,7 +1670,7 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn load_typed_from_rax(&mut self, typ: &Type, offset: i32) {
-        if *typ == Type::I64 {
+        if type_width(typ) == 8 {
             self.emit(b"\x48\x8b\x80"); // mov rax,[rax+disp32]
         } else if *typ == Type::I32 {
             self.emit(b"\x48\x63\x80"); // movsxd rax,dword [rax+disp32]
@@ -1610,23 +1691,31 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::R15, true);
     }
 
-    /// Updates the arena dirty high-water mark and rolls the bump pointer back
-    /// to the scoped call's entry mark. Clobbers only r10 and flags; rax (the
-    /// scalar result) is preserved.
-    fn emit_heap_scope_epilogue(&mut self) {
-        let slot = self.heap_mark_slot.expect("scoped functions emit a heap mark slot");
+    /// Reused zero-initialized arrays must clear any previously exposed
+    /// bytes up to this address. Clobbers r10 and flags.
+    fn emit_dirty_high_water(&mut self, end: Reg) {
+        debug_assert!(end != Reg::R10);
         self.emit(b"\x4c\x8b\x14\x25"); // mov r10,[ABS dirty_highwater]
         self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
-        self.emit_alu_rr(AluOp::Cmp, Reg::R15, Reg::R10, true);
+        self.emit_alu_rr(AluOp::Cmp, end, Reg::R10, true);
         let skip_store = self.emit_jcc32(0x86); // jbe: existing high-water is higher
-        self.emit(b"\x4c\x89\x3c\x25"); // mov [ABS dirty_highwater],r15
+        self.emit_rex(true, end.is_ext(), false, false);
+        self.emit(&[0x89, 0x04 | (end.low3() << 3), 0x25]); // mov [ABS dirty_highwater],end
         self.emit(&(DIRECT_NATIVE_HEAP_HIGHWATER_ADDR as u32).to_le_bytes());
         let store_done = self.buf.len();
         self.patch_rel32(skip_store, store_done);
+    }
+
+    fn emit_heap_scope_epilogue(&mut self) {
+        let slot = self.heap_mark_slot.expect("scoped functions emit a heap mark slot");
+        self.emit_dirty_high_water(Reg::R15);
         self.emit_mov_r_rbp(Reg::R15, Self::slot_disp(slot), true);
     }
 
     fn emit_epilogue(&mut self) {
+        if self.f.name == "main" && self.f.return_type == Type::Unit {
+            self.emit(b"\x31\xc0"); // unit main exits successfully
+        }
         if self.frameless {
             if self.f.params.first().is_some() {
                 self.emit_pop_reg(Reg::R12);
@@ -1644,14 +1733,11 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn infer_block_type(&self, block: &Block) -> Type {
-        for stmt in block.iter().rev() {
-            return match stmt {
-                Stmt::FinalExpr(expr) => self.infer_expr_type(expr),
-                Stmt::Return(_) | Stmt::Break | Stmt::Continue => Type::Never,
-                _ => Type::Unit,
-            };
+        match block.last() {
+            Some(Stmt::FinalExpr(expr)) => self.infer_expr_type(expr),
+            Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue) => Type::Never,
+            _ => Type::Unit,
         }
-        Type::Unit
     }
 
     fn infer_block_type_with_locals(&mut self, block: &Block) -> Type {
@@ -1687,6 +1773,8 @@ impl<'a> FunctionEmitter<'a> {
         match expr {
             Expr::IntLit(_) => Type::I32,
             Expr::I64Lit(_) => Type::I64,
+            Expr::F32Lit(_) => Type::F32,
+            Expr::F64Lit(_) => Type::F64,
             Expr::BoolLit(_) => Type::Bool,
             Expr::StringLit(_) => Type::Str,
             Expr::ArrayLit(items) => {
@@ -1727,12 +1815,13 @@ impl<'a> FunctionEmitter<'a> {
                 Type::Tuple(args.iter().map(|arg| self.infer_expr_type(arg)).collect())
             } else if name == "len" || name == "i32" || name == "sys_errno" || name == "str_find" || name == "str_find_byte" {
                 Type::I32
-            } else if name == "sys_is_err" {
+            } else if name == "sys_is_err" || name == "sys_ptr_is_null" {
                 Type::Bool
             } else if name == "array" {
                 Type::MutSlice(Box::new(self.infer_expr_type(&args[1])))
-            } else if name == "i64"
-                || name == "clock_monotonic_ns"
+            } else if let Some(typ) = crate::compiler::numeric_result(name).filter(|_| !self.signatures.contains_key(name)) {
+                typ
+            } else if name == "clock_monotonic_ns"
                 || name == "sys_openat"
                 || name == "sys_close"
                 || name == "sys_write"
@@ -1754,17 +1843,20 @@ impl<'a> FunctionEmitter<'a> {
                 || name == "sys_execve"
                 || name == "sys_atomic_add"
                 || name == "sys_atomic_add_at"
-                || name == "sys_write_ptr"
+                || name == "sys_write_ptr" || name == "sys_read_ptr"
                 || name == "sys_ptr_read_i64"
+                || name == "sys_munmap"
+                || name == "sys_ptr_count_byte"
+                || name == "sys_ptr_find_byte"
             {
                 Type::I64
             } else if name == "sys_mmap_shared" || name == "sys_mmap_private" || name == "sys_mmap_file" || name == "sys_str_ptr" {
                 Type::Ptr
             } else if name == "sys_exit" || name == "sys_sched_yield" || name == "sys_ptr_write_byte" || name == "sys_ptr_write_str" || name == "sys_ptr_write_str_range" || name == "sys_ptr_write_i64" {
                 Type::Unit
-            } else if name == "sys_envp_count" || name == "sys_ptr_read_byte" {
+            } else if name == "sys_envp_count" || name == "sys_ptr_read_byte" || name == "sys_parallelism" {
                 Type::I32
-            } else if name == "sys_read" || name == "sys_getdents64" || name == "sys_getrandom" {
+            } else if name == "sys_read" || name == "sys_getdents64" || name == "sys_read_dir" || name == "sys_getrandom" {
                 sys_bytes_result_type()
             } else if name == "sys_statx" || name == "sys_statx_ptr" {
                 sys_statx_result_type()
@@ -1808,18 +1900,6 @@ impl<'a> FunctionEmitter<'a> {
             self.emit(b"\x41\x8d\x84\x24"); // lea eax,[r12d+disp32]
             self.emit(&i32bytes(value));
         }
-    }
-
-    fn inverse_jcc(op: &str) -> Result<u8> {
-        Ok(match op {
-            "==" => 0x85, // jne
-            "!=" => 0x84, // je
-            "<" => 0x8d,  // jge
-            "<=" => 0x8f, // jg
-            ">" => 0x8e,  // jle
-            ">=" => 0x8c, // jl
-            _ => return err(format!("internal native backend error: cannot invert {op}")),
-        })
     }
 
     fn direct_jcc(op: &str) -> Result<u8> {
@@ -1908,56 +1988,66 @@ impl<'a> FunctionEmitter<'a> {
         Ok(())
     }
 
-    fn encode_false_jump(&mut self, cond: &Expr) -> Result<usize> {
+    // Set flags for both forward and back edges. Signed integer compare
+    // cannot be used for float bits (negative values, signed zero, NaNs).
+    fn encode_condition(&mut self, cond: &Expr) -> Result<u8> {
         if let Expr::Binary(op, left, right) = cond {
-            let string_equality = matches!(op.as_str(), "==" | "!=")
-                && self.infer_expr_type(left) == Type::Str
-                && self.infer_expr_type(right) == Type::Str;
-            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") && !string_equality {
-                self.encode_compare_operands(left, right)?;
-                self.emit(&[0x0f, Self::inverse_jcc(op)?]);
-                let patch = self.buf.len();
-                self.emit(b"\x00\x00\x00\x00");
-                return Ok(patch);
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                let ty = self.infer_expr_type(left);
+                match crate::compiler::peel_borrow(&ty) {
+                    float @ (Type::F32 | Type::F64) if !matches!(op.as_str(), "==" | "!=") => {
+                        self.encode_float_operands(left, right)?;
+                        self.emit_float_compare(op, *float == Type::F64);
+                        // Unordered sets CF and ZF. JA and JAE both exclude it.
+                        return Ok(if matches!(op.as_str(), "<" | ">") {
+                            0x87
+                        } else {
+                            0x83
+                        });
+                    }
+                    // Float equality also needs the parity flag. Reuse the
+                    // value-producing comparison for this and string equality.
+                    Type::F32 | Type::F64 | Type::Str => {}
+                    _ => {
+                        self.encode_compare_operands(left, right)?;
+                        return Self::direct_jcc(op);
+                    }
+                }
             }
         }
         self.encode_expr(cond)?;
         self.cmp_rax_zero();
-        self.emit(b"\x0f\x84");
+        Ok(0x85) // jne
+    }
+
+    fn encode_false_jump(&mut self, cond: &Expr) -> Result<usize> {
+        let opcode = self.encode_condition(cond)?;
+        self.emit(&[0x0f, opcode ^ 1]); // low bit inverts an x86 condition
         let patch = self.buf.len();
         self.emit(b"\x00\x00\x00\x00");
         Ok(patch)
     }
 
     fn encode_true_jump(&mut self, cond: &Expr, target: usize) -> Result<()> {
-        if let Expr::Binary(op, left, right) = cond {
-            let string_equality = matches!(op.as_str(), "==" | "!=")
-                && self.infer_expr_type(left) == Type::Str
-                && self.infer_expr_type(right) == Type::Str;
-            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") && !string_equality {
-                self.encode_compare_operands(left, right)?;
-                self.emit(&[0x0f, Self::direct_jcc(op)?]);
-                let rel = target as i32 - (self.buf.len() as i32 + 4);
-                self.emit(&i32bytes(rel));
-                return Ok(());
-            }
-        }
-        self.encode_expr(cond)?;
-        self.cmp_rax_zero();
-        self.emit(b"\x0f\x85");
+        let opcode = self.encode_condition(cond)?;
+        self.emit(&[0x0f, opcode]);
         let rel = target as i32 - (self.buf.len() as i32 + 4);
         self.emit(&i32bytes(rel));
         Ok(())
     }
 
-    fn compile(mut self) -> Result<(Vec<u8>, Vec<(usize, String)>, Vec<(usize, String)>)> {
+    fn compile(
+        mut self,
+        function_id: u32,
+    ) -> Result<(Vec<u8>, Vec<(usize, String)>, Vec<(usize, String)>)> {
         if let Some(shape) = linear_recursion_shape(self.f) {
-            self.compile_linearized_recursion(&shape)?;
+            self.compile_linearized_recursion(&shape, function_id)?;
             return Ok((self.buf, self.call_patches, self.string_patches));
         }
         if self.frameless {
             if let Some(param) = self.f.params.first() {
                 self.emit_push_reg(Reg::R12);
+                self.parameter_entry = self.buf.len();
                 self.emit_mov_rr(Reg::R12, Reg::Rdi, is_wide_type(&param.typ));
                 self.bind_var(&param.name, VarLoc::Reg(Reg::R12), param.typ.clone(), false);
             }
@@ -1979,6 +2069,7 @@ impl<'a> FunctionEmitter<'a> {
                 self.emit_mov_rbp_r(Self::slot_disp(slot), reg, true);
             }
 
+            self.parameter_entry = self.buf.len();
             // Resolve parameter locations and move incoming ARG_REG_ENUMS cycle-safely.
             let mut resolved_params: Vec<(Reg, VarLoc, Type, String)> = Vec::new();
             let mut stack_params: Vec<(VarLoc, Type, String)> = Vec::new();
@@ -2051,7 +2142,11 @@ impl<'a> FunctionEmitter<'a> {
         Ok((self.buf, self.call_patches, self.string_patches))
     }
 
-    fn compile_linearized_recursion(&mut self, shape: &LinearRecursionShape) -> Result<()> {
+    fn compile_linearized_recursion(
+        &mut self,
+        shape: &LinearRecursionShape,
+        function_id: u32,
+    ) -> Result<()> {
         let param = self.f.params[0].clone();
         self.bind_var(&param.name, VarLoc::Reg(Reg::R12), param.typ, false);
 
@@ -2064,10 +2159,10 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xba"); // mov edx,memo_base
         self.emit(&(0x500010u32).to_le_bytes());
         self.emit(b"\x48\x01\xc2"); // add rdx,rax
-        self.emit(b"\x83\x3a\x00"); // cmp dword [rdx],0
-        self.emit(b"\x0f\x84");
-        let empty_patch = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
+        // The table is shared by all recurrences. Zero is the unused tag.
+        self.emit(b"\x81\x3a"); // cmp dword [rdx],function_id
+        self.emit(&function_id.to_le_bytes());
+        let function_miss = self.emit_jcc32(0x85);
         self.emit(b"\x39\x7a\x04"); // cmp [rdx+4],edi
         self.emit(b"\x0f\x85");
         let collision_patch = self.buf.len();
@@ -2076,14 +2171,15 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xc3"); // ret
 
         let miss_target = self.buf.len();
-        self.patch_rel32(empty_patch, miss_target);
+        self.patch_rel32(function_miss, miss_target);
         self.patch_rel32(collision_patch, miss_target);
         self.emit(b"\x41\x54"); // push r12 (current value)
         self.emit(b"\x41\x55"); // push r13 (accumulator)
         self.emit(b"\x41\x56"); // push r14 (memo slot)
         self.emit(b"\x49\x89\xd6"); // mov r14,rdx
-        self.emit(b"\x41\xc7\x06\x00\x00\x00\x00"); // mov dword [r14],0
-        self.emit(b"\x41\x89\x7e\x04"); // mov [r14+4],edi
+        // A nested miss may map to the same slot. Keep the original key
+        // in this invocation's frame and publish only the completed tuple.
+        self.emit_push_reg(Reg::Rdi);
         self.emit(b"\x49\x89\xfc"); // mov r12,rdi
         self.emit(b"\x45\x31\xed"); // xor r13d,r13d
         self.emit(b"\xe9");
@@ -2106,8 +2202,11 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(repeat_patch, loop_start);
         self.encode_expr(&shape.base)?;
         self.emit(b"\x44\x01\xe8"); // add eax,r13d
+        self.emit_pop_reg(Reg::Rcx);
+        self.emit(b"\x41\x89\x4e\x04"); // mov [r14+4],ecx
         self.emit(b"\x41\x89\x46\x08"); // mov [r14+8],eax
-        self.emit(b"\x41\xc7\x06\x01\x00\x00\x00"); // mov dword [r14],1
+        self.emit(b"\x41\xc7\x06"); // mov dword [r14],function_id
+        self.emit(&function_id.to_le_bytes());
         self.emit(b"\x41\x5e"); // pop r14
         self.emit(b"\x41\x5d"); // pop r13
         self.emit(b"\x41\x5c"); // pop r12
@@ -2175,48 +2274,59 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
-    // Inline one depth level of a small scalar self-recursive call. Arguments
-    // are evaluated strictly left-to-right into fresh frame slots before the
-    // parameter names are bound in a new scope, preserving evaluation order and
-    // preventing capture. Remaining depth is a per-call recursion budget; once
-    // it reaches zero the ordinary call path below is used.
+    // The candidate has only immutable scalar parameters and no assignments.
+    // Read all bindings from the caller before introducing any callee names.
+    // Slots and nonvolatile registers can be reused directly, even when a
+    // later argument contains another call. Evaluate the rest left-to-right.
     fn encode_inline_self_call(&mut self, args: &[Expr], body: &Expr) -> Result<()> {
         if args.len() != self.f.params.len() || self.inline_depth_remaining == 0 {
             return err("invalid recursive inline call shape");
         }
         self.inline_depth_remaining -= 1;
-        let mut bindings = Vec::with_capacity(args.len());
+        let mut bindings = HashMap::with_capacity(args.len());
+        let mut temporaries = Vec::new();
         for (arg, param) in args.iter().zip(self.f.params.iter()) {
-            self.encode_expr(arg)?;
-            let slot = self.alloc_raw_slot();
-            self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::Rax, true);
-            bindings.push((
+            let stable = match arg {
+                Expr::Var(name) => {
+                    let info = self.lookup(name)?;
+                    match info.loc {
+                        VarLoc::Reg(r) if !TIER1_REGS.contains(&r) => None,
+                        loc if !info.mutable => Some(loc),
+                        _ => None,
+                    }
+                }
+                Expr::IntLit(n) => Some(VarLoc::Const(ConstVal::I32(*n))),
+                Expr::I64Lit(n) => Some(VarLoc::Const(ConstVal::I64(*n))),
+                Expr::BoolLit(b) => Some(VarLoc::Const(ConstVal::Bool(*b))),
+                _ => None,
+            };
+            let loc = if let Some(loc) = stable {
+                loc
+            } else {
+                self.encode_expr(arg)?;
+                let slot = self
+                    .inline_free_slots
+                    .pop()
+                    .unwrap_or_else(|| self.alloc_raw_slot());
+                self.store_slot(slot);
+                temporaries.push(slot);
+                VarLoc::Slot(slot)
+            };
+            bindings.insert(
                 param.name.clone(),
                 VarInfo {
-                    loc: VarLoc::Slot(slot),
+                    loc,
                     mutable: false,
                     typ: param.typ.clone(),
                 },
-            ));
+            );
         }
-        self.scopes.push(bindings.into_iter().collect());
+        self.scopes.push(bindings);
         let result = self.encode_expr(body);
         self.scopes.pop();
+        self.inline_free_slots.extend(temporaries.into_iter().rev());
         self.inline_depth_remaining += 1;
         result
-    }
-
-    fn emit_tail_call_frame_teardown(&mut self) {
-        if self.frameless {
-            if self.f.params.first().is_some() {
-                self.emit_pop_reg(Reg::R12);
-            }
-            return;
-        }
-        for &(reg, slot) in &self.saved_callee_slots.clone() {
-            self.emit_mov_r_rbp(reg, Self::slot_disp(slot), true);
-        }
-        self.emit(b"\xc9"); // leave, without the ret emitted by a normal epilogue
     }
 
     fn encode_call_arguments(&mut self, args: &[Expr]) -> Result<usize> {
@@ -2227,7 +2337,7 @@ impl<'a> FunctionEmitter<'a> {
             } else {
                 const CALL_REGS: &[Reg] = &[Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
                 let tail_direct = args.len() >= 2 && args[1..].iter().all(|arg| match arg {
-                    Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+                    Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) => true,
                     Expr::Var(vname) => self.lookup(vname).map(|info| match info.loc {
                         VarLoc::Const(_) | VarLoc::Slot(_) => true,
                         VarLoc::Reg(r) => TIER1_REGS.contains(&r),
@@ -2242,6 +2352,8 @@ impl<'a> FunctionEmitter<'a> {
                         match arg {
                             Expr::IntLit(v) => self.emit_mov_r_imm(dst, *v as i64, true),
                             Expr::I64Lit(v) => self.emit_mov_r_imm(dst, *v, true),
+                            Expr::F32Lit(bits) => self.emit_mov_r_imm(dst, i64::from(*bits), false),
+                            Expr::F64Lit(bits) => self.emit_mov_r_imm(dst, *bits as i64, true),
                             Expr::BoolLit(b) => self.emit_mov_r_imm(dst, if *b { 1 } else { 0 }, true),
                             Expr::Var(vname) => {
                                 let info = self.lookup(vname)?;
@@ -2250,13 +2362,15 @@ impl<'a> FunctionEmitter<'a> {
                             _ => unreachable!(),
                         }
                     }
-                } else {
-                    for arg in args {
+                } else if let Some((last, preceding)) = args.split_last() {
+                    for arg in preceding {
                         self.encode_expr(arg)?;
-                        self.emit(b"\x50");
+                        self.emit_push_reg(Reg::Rax);
                     }
-                    for reg in ARG_REGS[..args.len()].iter().rev() {
-                        self.emit(pop_reg(reg));
+                    self.encode_expr(last)?;
+                    self.emit_mov_rr(CALL_REGS[preceding.len()], Reg::Rax, true);
+                    for reg in CALL_REGS[..preceding.len()].iter().rev() {
+                        self.emit_pop_reg(*reg);
                     }
                 }
             }
@@ -2285,10 +2399,9 @@ impl<'a> FunctionEmitter<'a> {
     }
 
 
-    // Encodes an expression that is itself in tail position. Self-calls become
-    // proper tail calls (`jmp` after frame teardown); if-expressions propagate
-    // that position into both arms. Returns false when the expression is not a
-    // tail-position candidate and still needs ordinary encoding by the caller.
+    // Self-calls in tail position reuse the saved registers and frame.
+    // Enter just before the incoming parameter moves, so permutations
+    // take the same cycle-safe path as the initial call.
     fn encode_tail_expr(&mut self, expr: &Expr) -> Result<bool> {
         if self.heap_scoped {
             return Ok(false);
@@ -2299,10 +2412,7 @@ impl<'a> FunctionEmitter<'a> {
         match expr {
             Expr::Call(name, args) if name == &self.f.name => {
                 self.encode_call_arguments(args)?;
-                self.emit_tail_call_frame_teardown();
-                self.emit(b"\xe9");
-                self.call_patches.push((self.buf.len(), self.f.name.clone()));
-                self.emit(b"\x00\x00\x00\x00");
+                self.emit_jmp_back32(self.parameter_entry);
                 Ok(true)
             }
             Expr::If(cond, then_block, else_block) => {
@@ -2467,17 +2577,13 @@ impl<'a> FunctionEmitter<'a> {
                 if let (Expr::Var(arr_name), true) = (array, expr_is_pure_no_assign(index) && expr_is_pure_no_assign(expr)) {
                     let arr_info = self.lookup(arr_name)?;
                     let imm = self.eval_const(expr).and_then(|value| value.as_i32_exact());
-                    if imm.is_none() {
-                        self.encode_expr(expr)?;
-                    }
-                    let base_reg = match arr_info.loc {
-                        VarLoc::Reg(r) => r,
-                        _ => {
-                            self.load_var_to_reg(&arr_info, Reg::R11);
-                            Reg::R11
-                        }
-                    };
+                    // Nested loads in either operand can use both scratch
+                    // registers. Materialize the base only after evaluating
+                    // the operands, keeping a computed index across the RHS.
                     let idx_reg = if let Expr::Var(idx_name) = index {
+                        if imm.is_none() {
+                            self.encode_expr(expr)?;
+                        }
                         let idx_info = self.lookup(idx_name)?;
                         match idx_info.loc {
                             VarLoc::Reg(r) => r,
@@ -2487,11 +2593,22 @@ impl<'a> FunctionEmitter<'a> {
                             }
                         }
                     } else {
-                        self.emit_push_reg(Reg::Rax);
                         self.encode_expr(index)?;
-                        self.emit_mov_rr(Reg::Rcx, Reg::Rax, false);
-                        self.emit_pop_reg(Reg::Rax);
+                        if imm.is_none() {
+                            self.emit_push_reg(Reg::Rax);
+                            self.encode_expr(expr)?;
+                            self.emit_pop_reg(Reg::Rcx);
+                        } else {
+                            self.emit_mov_rr(Reg::Rcx, Reg::Rax, false);
+                        }
                         Reg::Rcx
+                    };
+                    let base_reg = match arr_info.loc {
+                        VarLoc::Reg(r) => r,
+                        _ => {
+                            self.load_var_to_reg(&arr_info, Reg::R11);
+                            Reg::R11
+                        }
                     };
                     if !unchecked {
                         self.emit_bounds_check_reg(idx_reg, base_reg);
@@ -2520,15 +2637,32 @@ impl<'a> FunctionEmitter<'a> {
             }
             Stmt::While { cond, body } => {
                 self.checked_bounds.clear();
-                if self.try_emit_arithmetic_progression_while(cond, body)? {
-                    self.checked_bounds.clear();
-                    return Ok(());
+                use crate::compiler::affine::{lower, Plan};
+                let casts = !self.signatures.contains_key("i32") && !self.signatures.contains_key("i64");
+                match lower(cond, body, casts, |name| self.lookup(name).ok().map(|info| info.typ)) {
+                    Some(Plan::Complete(fast)) => {
+                        self.encode_block(&fast)?;
+                        self.checked_bounds.clear();
+                        return Ok(());
+                    }
+                    // Keep unit multipliers on the existing SSE2 reduction path.
+                    Some(Plan::Batches(batch)) if batch.factor != 1 => {
+                        let (code, proven) = batch.unrolled();
+                        let saved = std::mem::replace(&mut self.proven_index_exprs, proven);
+                        let result = self.encode_block(&code);
+                        self.proven_index_exprs = saved;
+                        result?;
+                        return self.encode_normal_while_loop(cond, body);
+                    }
+                    _ => {}
                 }
                 if self.try_emit_unrolled_affine_while(cond, body)? {
                     self.checked_bounds.clear();
                     return Ok(());
                 }
-                if self.try_emit_bce_versioned_while(cond, body)? {
+                if self.try_emit_vector_while(cond, body)?
+                    || self.try_emit_bce_versioned_while(cond, body)?
+                {
                     self.checked_bounds.clear();
                     return Ok(());
                 }
@@ -2588,7 +2722,7 @@ impl<'a> FunctionEmitter<'a> {
 
     fn native_expr_is_pure_scalar_no_trap(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) => true,
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) => true,
             Expr::Var(name) => self
                 .lookup(name)
                 .map(|info| matches!(info.typ, Type::I32 | Type::I64 | Type::Bool))
@@ -2654,7 +2788,7 @@ impl<'a> FunctionEmitter<'a> {
         let Stmt::Assign { name: last_name, expr: last_expr } = &body[body.len() - 1] else {
             return Ok(false);
         };
-        if last_name != counter || !wasm_match_increment_by_one(last_expr, counter) {
+        if last_name != counter || !match_increment_by_one(last_expr, counter) {
             return Ok(false);
         }
 
@@ -2705,7 +2839,7 @@ impl<'a> FunctionEmitter<'a> {
             if info.typ != Type::I32 {
                 continue;
             }
-            let Some((a, b)) = wasm_match_affine_i32_step(expr, name) else {
+            let Some((a, b)) = match_affine_i32_step(expr, name) else {
                 continue;
             };
             let used_before = inner[..idx].iter().any(|prev| {
@@ -3360,138 +3494,6 @@ impl<'a> FunctionEmitter<'a> {
         Ok(true)
     }
 
-    fn try_emit_arithmetic_progression_while(&mut self, cond: &Expr, body: &Block) -> Result<bool> {
-        if self.frameless || body.len() != 2 {
-            return Ok(false);
-        }
-        let Expr::Binary(op, left, right) = cond else {
-            return Ok(false);
-        };
-        if op != "<" {
-            return Ok(false);
-        }
-        let Expr::Var(counter) = left.as_ref() else {
-            return Ok(false);
-        };
-        let i_info = self.lookup(counter)?;
-        if i_info.typ != Type::I32 {
-            return Ok(false);
-        }
-        enum Limit {
-            Var(String, VarInfo),
-            Const(i32),
-        }
-        let limit = match right.as_ref() {
-            Expr::Var(limit_name) => {
-                if limit_name == counter {
-                    return Ok(false);
-                }
-                let info = self.lookup(limit_name)?;
-                if info.typ != Type::I32 {
-                    return Ok(false);
-                }
-                Limit::Var(limit_name.clone(), info)
-            }
-            Expr::IntLit(value) => Limit::Const(*value),
-            _ => return Ok(false),
-        };
-
-        let Stmt::Assign {
-            name: acc_name,
-            expr: acc_expr,
-        } = &body[0]
-        else {
-            return Ok(false);
-        };
-        let Stmt::Assign {
-            name: inc_name,
-            expr: inc_expr,
-        } = &body[1]
-        else {
-            return Ok(false);
-        };
-        if inc_name != counter || acc_name == counter {
-            return Ok(false);
-        }
-        if let Limit::Var(limit_name, _) = &limit {
-            if acc_name == limit_name {
-                return Ok(false);
-            }
-        }
-        let acc_info = self.lookup(acc_name)?;
-        if acc_info.typ != Type::I32 {
-            return Ok(false);
-        }
-
-        let acc_matches = matches!(
-            acc_expr,
-            Expr::Binary(op, lhs, rhs)
-                if op == "+"
-                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == acc_name)
-                        && matches!(rhs.as_ref(), Expr::Var(b) if b == counter))
-                        || (matches!(lhs.as_ref(), Expr::Var(b) if b == counter)
-                            && matches!(rhs.as_ref(), Expr::Var(a) if a == acc_name)))
-        );
-        let inc_matches = matches!(
-            inc_expr,
-            Expr::Binary(op, lhs, rhs)
-                if op == "+"
-                    && ((matches!(lhs.as_ref(), Expr::Var(a) if a == counter)
-                        && matches!(rhs.as_ref(), Expr::IntLit(1)))
-                        || (matches!(lhs.as_ref(), Expr::IntLit(1))
-                            && matches!(rhs.as_ref(), Expr::Var(a) if a == counter)))
-        );
-        if !acc_matches || !inc_matches {
-            return Ok(false);
-        }
-
-        // Exact wrapping i32 closed-form sum for i..limit:
-        // count = limit - i; sum = count * i + count * (count - 1) / 2 (mod 2^32)
-        self.load_var_to_reg(&i_info, Reg::Rax);
-        self.emit(b"\x48\x63\xc8"); // movsxd rcx,eax (i)
-        match &limit {
-            Limit::Var(_, info) => self.load_var_to_reg(info, Reg::Rax),
-            Limit::Const(value) => self.mov_rax_imm(*value),
-        }
-        self.emit(b"\x48\x63\xd0"); // movsxd rdx,eax (limit)
-        self.emit(b"\x48\x39\xd1"); // cmp rcx,rdx
-        self.emit(b"\x0f\x8d"); // jge done
-        let done_patch = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-
-        let save_regs = self.plan.used_array_clobbered.clone();
-        for &r in &save_regs {
-            self.emit_push_reg(r);
-        }
-        self.emit(b"\x49\x89\xd0"); // mov r8,rdx
-        self.emit(b"\x49\x29\xc8"); // sub r8,rcx (count = limit - i)
-        self.emit(b"\x4d\x89\xc1"); // mov r9,r8
-        self.emit(b"\x4c\x0f\xaf\xc9"); // imul r9,rcx (count * i)
-        self.emit(b"\x4d\x8d\x50\xff"); // lea r10,[r8-1] (count - 1)
-        self.emit(b"\x41\xf6\xc0\x01"); // test r8b,1
-        self.emit(b"\x75\x05"); // jnz odd (+5 bytes)
-        self.emit(b"\x49\xd1\xe8"); // shr r8,1
-        self.emit(b"\xeb\x03"); // jmp mul (+3 bytes)
-        self.emit(b"\x49\xd1\xea"); // shr r10,1
-        self.emit(b"\x4d\x0f\xaf\xd0"); // imul r10,r8 (count*(count-1)/2 mod 2^32)
-        self.emit(b"\x4d\x01\xd1"); // add r9,r10 (sum mod 2^32)
-        self.emit(b"\x45\x89\xcb"); // mov r11d,r9d
-        for &r in save_regs.iter().rev() {
-            self.emit_pop_reg(r);
-        }
-
-        self.load_var_to_reg(&acc_info, Reg::Rax);
-        self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::R11, false);
-        self.store_reg_to_var(&acc_info, Reg::Rax);
-
-        self.emit_mov_rr(Reg::Rax, Reg::Rdx, false);
-        self.store_reg_to_var(&i_info, Reg::Rax);
-
-        let done_target = self.buf.len();
-        self.patch_rel32(done_patch, done_target);
-        Ok(true)
-    }
-
     fn emit_print_console(&mut self) {
         self.emit_push_reg(Reg::R14);
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (string object)
@@ -3583,12 +3585,12 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x48\xc7\xc2"); // mov rdx,MIN_CAPACITY
         self.emit(&i32bytes(MIN_CAPACITY));
         self.emit(b"\x48\x85\xc0"); // test rax,rax
+        self.emit(b"\x79\x02\x0f\x0b"); // jns +2, otherwise trap
         self.emit(b"\x48\x0f\x44\xc2"); // cmove rax,rdx
         self.emit(b"\x49\x89\xc6"); // mov r14,rax (capacity)
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15 (output string)
         self.emit(b"\x48\x83\xc0\x05"); // add rax,5 (header + NUL)
-        self.emit_static_heap_allocation_guard();
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_reserve_rax();
         self.emit(b"\x41\x54"); // push r12 (preserve cached first parameter)
         self.emit(b"\x45\x31\xe4"); // xor r12d,r12d (bytes read)
 
@@ -3682,16 +3684,39 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_bump_alloc(&mut self, bytes: usize) {
-        self.emit(b"\x4c\x89\xf8"); // mov rax,r15
-        if bytes > 0 {
-            if bytes <= 127 {
-                self.emit(b"\x49\x83\xc7"); // add r15,imm8
-                self.emit(&[bytes as u8]);
-            } else {
-                self.emit(b"\x49\x81\xc7"); // add r15,imm32
-                self.emit(&i32bytes(bytes as i32));
-            }
+        self.emit_mov_rr(Reg::Rax, Reg::R15, true);
+        self.emit_reserve_fixed(bytes);
+    }
+
+    // Only cursor advances go through these helpers. No load or store may
+    // use a newly reserved object until the end has passed both checks.
+    fn emit_reserve_fixed(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
         }
+        if bytes as u64 > DIRECT_NATIVE_HEAP_MEMSZ {
+            self.emit(b"\x0f\x0b"); // cannot fit, even in an empty heap
+            return;
+        }
+        self.emit_alu_r_imm(AluOp::Add, Reg::R15, bytes as i32, true);
+        // Both operands fit in 31 bits. The fixed-size add cannot wrap.
+        self.emit_heap_limit(Reg::R15);
+    }
+
+    fn emit_reserve_rax(&mut self) {
+        self.emit_alu_rr(AluOp::Add, Reg::R15, Reg::Rax, true);
+        self.emit_checked_heap_end(Reg::R15);
+    }
+
+    fn emit_checked_heap_end(&mut self, end: Reg) {
+        self.emit(b"\x73\x02\x0f\x0b"); // jnc +2, trap on unsigned wrap
+        self.emit_heap_limit(end);
+    }
+
+    fn emit_heap_limit(&mut self, end: Reg) {
+        const { assert!(DIRECT_NATIVE_HEAP_END <= i32::MAX as u64) }
+        self.emit_alu_r_imm(AluOp::Cmp, end, DIRECT_NATIVE_HEAP_END as i32, true);
+        self.emit(b"\x76\x02\x0f\x0b"); // jbe +2, allow an exact fit
     }
 
     fn patch_rel32(&mut self, pos: usize, target: usize) {
@@ -3742,11 +3767,11 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (left length)
         self.emit(b"\x8b\x16"); // mov edx,[rsi] (right length)
         self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
-        self.emit(b"\x41\x01\xd0"); // add r8d,edx (total length)
-        self.emit(b"\x44\x89\xc0"); // mov eax,r8d
-        self.emit(b"\x83\xc0\x05"); // add eax,5 (header + NUL)
+        self.emit_alu_rr(AluOp::Add, Reg::R8, Reg::Rdx, true);
+        self.emit_mov_rr(Reg::Rax, Reg::R8, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 5, true); // header + NUL
         self.emit(b"\x4d\x89\xf9"); // mov r9,r15
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_reserve_rax();
         self.emit(b"\x45\x89\x01"); // mov [r9],r8d
         self.emit(b"\x49\x8d\x7c\x09\x04"); // lea rdi,[r9+rcx+4] (right destination)
 
@@ -3800,9 +3825,9 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x0f\x0b"); // ud2
 
         self.emit(b"\x41\x89\xc0"); // mov r8d,eax (substring length)
-        self.emit(b"\x83\xc0\x05"); // add eax,5 (header + NUL)
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 5, true); // header + NUL
         self.emit(b"\x4d\x89\xf9"); // mov r9,r15
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_reserve_rax();
         self.emit(b"\x45\x89\x01"); // mov [r9],r8d
         self.emit(b"\x48\x8d\x74\x13\x04"); // lea rsi,[rbx+rdx+4]
 
@@ -4223,13 +4248,11 @@ impl<'a> FunctionEmitter<'a> {
 
     /// Trap before a caller-controlled syscall buffer allocation can run past
     /// the direct-native backend's fixed static heap reservation.
-    /// Input: rax = allocation size. Clobbers r8 and flags only.
+    /// Input: rax = allocation size. Leaves the end in r8, clobbers flags.
     fn emit_static_heap_allocation_guard(&mut self) {
         self.emit(b"\x4d\x89\xf8"); // mov r8,r15
         self.emit_alu_rr(AluOp::Add, Reg::R8, Reg::Rax, true);
-        self.emit_alu_r_imm(AluOp::Cmp, Reg::R8, DIRECT_NATIVE_HEAP_END as i32, true);
-        self.emit(b"\x76\x02"); // jbe +2 (in bounds)
-        self.emit(b"\x0f\x0b"); // ud2
+        self.emit_checked_heap_end(Reg::R8);
     }
 
     fn emit_sys_openat(&mut self) {
@@ -4447,7 +4470,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_syscall_once(293); // pipe2
 
         self.emit_mov_rr(Reg::Rbx, Reg::R15, true);
-        self.emit_alu_r_imm(AluOp::Add, Reg::R15, 16, true);
+        self.emit_reserve_fixed(16);
         self.emit_store_imm32_mem(Reg::Rbx, 0, 3);
         self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, -4095, true);
         let err_patch = self.emit_jcc32(0x83); // jae error
@@ -4517,9 +4540,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x41\x8b\x12"); // mov edx,[r10] (len)
         self.emit(b"\x83\xea\x01"); // sub edx,1 (last valid index)
         self.emit(b"\x85\xc9"); // test ecx,ecx
-        let nonnegative = self.emit_jcc32(0x85); // jns clamped
-        self.emit(b"\x31\xc9"); // xor ecx,ecx
-        self.patch_rel32(nonnegative, self.buf.len());
+        let negative = self.emit_jcc32(0x88); // js miss
         let loop_start = self.buf.len();
         self.emit(b"\x39\xd1"); // cmp ecx,edx
         let miss_patch = self.emit_jcc32(0x8f); // jg miss
@@ -4530,6 +4551,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xff\xc1"); // inc ecx
         self.emit_jmp_back32(loop_start);
         let miss = self.buf.len();
+        self.patch_rel32(negative, miss);
         self.patch_rel32(miss_patch, miss);
         self.emit(b"\xb8\xff\xff\xff\xff"); // mov eax,-1
         let done_patch = self.emit_jmp32();
@@ -4563,7 +4585,7 @@ impl<'a> FunctionEmitter<'a> {
         let nonempty = self.buf.len();
         self.patch_rel32(nonempty_patch, nonempty);
         self.emit(b"\x85\xc9"); // test ecx,ecx
-        let startok_patch = self.emit_jcc32(0x85); // jns startok
+        let startok_patch = self.emit_jcc32(0x89); // jns startok
         self.emit(b"\x31\xc9"); // xor ecx,ecx
         self.patch_rel32(startok_patch, self.buf.len());
         self.emit(b"\x44\x29\xca"); // sub edx,r9d (last valid start)
@@ -4601,6 +4623,96 @@ impl<'a> FunctionEmitter<'a> {
         self.patch_rel32(empty_done_patch, done);
         self.patch_rel32(empty_done2_patch, done);
         self.patch_rel32(hit_done_patch, done);
+    }
+
+    fn emit_byte_scan(&mut self, count: bool) {
+        // SSE2 is part of baseline x86-64. Compare full vectors followed
+        // by a scalar tail, without reading beyond caller-owned storage.
+        self.emit_pop_reg(Reg::Rdx); // remaining bytes
+        self.emit_pop_reg(Reg::Rcx); // current offset
+        self.emit_pop_reg(Reg::R11); // address
+        self.emit_push_reg(Reg::R10);
+        self.emit(b"\x3d\xff\x00\x00\x00"); // cmp eax,255
+        let bad_byte = self.emit_jcc32(0x87); // ja
+        self.emit_test_rr(Reg::Rcx, Reg::Rcx, true);
+        let bad_start = self.emit_jcc32(0x88); // js
+        self.emit_test_rr(Reg::Rdx, Reg::Rdx, true);
+        let empty = self.emit_jcc32(0x8e); // jle
+        self.emit_mov_rr(Reg::R10, Reg::Rcx, true);
+        self.emit_alu_rr(AluOp::Add, Reg::R10, Reg::Rdx, true);
+        let overflow = self.emit_jcc32(0x80); // jo
+        self.emit_mov_rr(Reg::R10, Reg::Rax, false); // r10b = needle
+        self.emit(b"\x69\xc0\x01\x01\x01\x01"); // imul eax,eax,0x01010101
+        self.emit(b"\x66\x0f\x6e\xc8"); // movd xmm1,eax
+        self.emit(b"\x66\x0f\x70\xc9\x00"); // pshufd xmm1,xmm1,0
+        if count {
+            self.emit(b"\x66\x0f\xef\xd2"); // pxor xmm2,xmm2 (zero)
+            self.emit(b"\x66\x0f\xef\xdb"); // pxor xmm3,xmm3 (sum)
+        }
+        let check = self.buf.len();
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rdx, 16, true);
+        let tail = self.emit_jcc32(0x82); // jb
+        self.emit(b"\xf3\x41\x0f\x6f\x04\x0b"); // movdqu xmm0,[r11+rcx]
+        self.emit(b"\x66\x0f\x74\xc1"); // pcmpeqb xmm0,xmm1
+        let mut vector_hit = None;
+        if count {
+            self.emit(b"\x66\x0f\x6f\xe2"); // movdqa xmm4,xmm2
+            self.emit(b"\x66\x0f\xf8\xe0"); // psubb xmm4,xmm0 (0 or 1 per byte)
+            self.emit(b"\x66\x0f\xf6\xe2"); // psadbw xmm4,xmm2
+            self.emit(b"\x66\x0f\xd4\xdc"); // paddq xmm3,xmm4
+        } else {
+            self.emit(b"\x66\x0f\xd7\xc0"); // pmovmskb eax,xmm0
+            self.emit_test_rr(Reg::Rax, Reg::Rax, false);
+            vector_hit = Some(self.emit_jcc32(0x85)); // jnz
+        }
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rcx, 16, true);
+        self.emit_alu_r_imm(AluOp::Sub, Reg::Rdx, 16, true);
+        self.emit_jmp_back32(check);
+        self.patch_rel32(tail, self.buf.len());
+        if count {
+            self.emit(b"\x66\x0f\x70\xc3\x4e"); // swap 64-bit halves
+            self.emit(b"\x66\x0f\xd4\xd8"); // paddq xmm3,xmm0
+            self.emit(b"\x66\x48\x0f\x7e\xd8"); // movq rax,xmm3
+        }
+        self.emit_test_rr(Reg::Rdx, Reg::Rdx, true);
+        let no_tail = self.emit_jcc32(0x84);
+        let scalar = self.buf.len();
+        self.emit(b"\x45\x38\x14\x0b"); // cmp [r11+rcx],r10b
+        let mut scalar_hit = None;
+        if count {
+            let skip = self.emit_jcc32(0x85);
+            self.emit(b"\x48\xff\xc0"); // inc rax
+            self.patch_rel32(skip, self.buf.len());
+        } else {
+            scalar_hit = Some(self.emit_jcc32(0x84));
+        }
+        self.emit(b"\x48\xff\xc1\x48\xff\xca"); // inc rcx / dec rdx
+        self.emit_jcc_back32(0x85, scalar);
+        let mut done = vec![];
+        if count {
+            self.patch_rel32(no_tail, self.buf.len());
+            done.push(self.emit_jmp32());
+        } else {
+            self.patch_rel32(no_tail, self.buf.len());
+        }
+        for j in [bad_byte, bad_start, empty, overflow] {
+            self.patch_rel32(j, self.buf.len());
+        }
+        if count {
+            self.emit(b"\x31\xc0");
+        } else {
+            self.emit(b"\x48\xc7\xc0\xff\xff\xff\xff"); // miss = -1
+            done.push(self.emit_jmp32());
+            self.patch_rel32(vector_hit.unwrap(), self.buf.len());
+            self.emit(b"\x0f\xbc\xc0"); // bsf eax,eax
+            self.emit_alu_rr(AluOp::Add, Reg::Rcx, Reg::Rax, true);
+            self.patch_rel32(scalar_hit.unwrap(), self.buf.len());
+            self.emit_mov_rr(Reg::Rax, Reg::Rcx, true);
+        }
+        for j in done {
+            self.patch_rel32(j, self.buf.len());
+        }
+        self.emit_pop_reg(Reg::R10);
     }
 
     fn emit_sys_ptr_read_byte(&mut self) {
@@ -4661,13 +4773,13 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x31\xc0"); // xor eax,eax (unit)
     }
 
-    fn emit_sys_write_ptr(&mut self) {
+    fn emit_sys_io_ptr(&mut self, syscall: i32) {
         self.emit_pop_reg(Reg::R8); // offset
         self.emit_pop_reg(Reg::R9); // address
         self.emit_pop_reg(Reg::Rdi); // fd
         self.emit(b"\x4b\x8d\x34\x08"); // lea rsi,[r8+r9]
         self.emit(b"\x48\x89\xc2"); // mov rdx,rax (count)
-        self.emit_syscall_once(1);
+        self.emit_syscall_once(syscall);
     }
 
     fn emit_sys_mmap_file(&mut self) {
@@ -4679,6 +4791,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\xba\x03\x00\x00\x00"); // mov edx,3 (PROT_READ|PROT_WRITE)
         self.emit(b"\x41\xba\x02\x00\x00\x00"); // mov r10d,2 (MAP_PRIVATE)
         self.emit_syscall_once(9);
+        self.emit_map_result();
     }
 
     fn emit_sys_str_ptr(&mut self) {
@@ -4701,6 +4814,10 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x41\xb8\xff\xff\xff\xff"); // mov r8d,-1
         self.emit(b"\x45\x31\xc9"); // xor r9d,r9d
         self.emit_syscall_once(9);
+        self.emit_map_result();
+    }
+
+    fn emit_map_result(&mut self) {
         self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
         let ok_patch = self.emit_jcc32(0x82); // jb ok
         self.emit(b"\x31\xc0"); // xor eax,eax
@@ -4717,6 +4834,43 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_pop_reg(Reg::Rcx); // address
         self.emit(b"\x48\x01\xd1"); // add rcx,rdx
         self.emit(b"\xf0\x48\x0f\xc1\x01"); // lock xadd [rcx],rax
+    }
+
+    fn emit_sys_parallelism(&mut self) {
+        // Match the LLVM worker pool's sched_getaffinity mask, fallback and
+        // upper bound. Read only the complete words returned by the kernel.
+        // Counting with x &= x - 1 keeps the direct path usable without POPCNT.
+        self.emit_alu_r_imm(AluOp::Sub, Reg::Rsp, 128, true);
+        self.emit_mov_r_imm(Reg::Rdi, 0, false);
+        self.emit_mov_r_imm(Reg::Rsi, 128, false);
+        self.emit_mov_rr(Reg::Rdx, Reg::Rsp, true);
+        self.emit_syscall_once(204);
+        self.emit_mov_rr(Reg::Rsi, Reg::Rax, true);
+        self.emit_mov_r_imm(Reg::Rax, 0, false);
+        let next_word = self.buf.len();
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rsi, 8, true);
+        let end_mask = self.emit_jcc32(0x8c); // jl (also covers -errno)
+        self.emit_load_mem(Reg::Rcx, Reg::Rdx, 0, true);
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rdx, 8, true);
+        self.emit_alu_r_imm(AluOp::Sub, Reg::Rsi, 8, true);
+        self.emit_test_rr(Reg::Rcx, Reg::Rcx, true);
+        self.emit_jcc_back32(0x84, next_word);
+        let next_bit = self.buf.len();
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 1, false);
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, 32, false);
+        let capped = self.emit_jcc32(0x84);
+        self.emit_mov_rr(Reg::Rdi, Reg::Rcx, true);
+        self.emit_alu_r_imm(AluOp::Sub, Reg::Rdi, 1, true);
+        self.emit_alu_rr(AluOp::And, Reg::Rcx, Reg::Rdi, true);
+        self.emit_jcc_back32(0x85, next_bit);
+        self.emit_jmp_back32(next_word);
+        self.patch_rel32(end_mask, self.buf.len());
+        self.cmp_rax_zero();
+        let counted = self.emit_jcc32(0x85);
+        self.emit_mov_r_imm(Reg::Rax, 1, false);
+        self.patch_rel32(capped, self.buf.len());
+        self.patch_rel32(counted, self.buf.len());
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rsp, 128, true);
     }
 
     fn emit_sys_exit(&mut self) {
@@ -4739,7 +4893,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_syscall_once(61); // wait4
 
         self.emit_mov_rr(Reg::Rbx, Reg::R15, true);
-        self.emit_alu_r_imm(AluOp::Add, Reg::R15, 16, true);
+        self.emit_reserve_fixed(16);
         self.emit_store_imm32_mem(Reg::Rbx, 0, 3);
         self.emit_alu_r_imm(AluOp::Cmp, Reg::Rax, -4095, true);
         let err_patch = self.emit_jcc32(0x83); // jae error
@@ -4791,9 +4945,8 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_alu_rr(AluOp::Add, Reg::Rax, Reg::R9, true);
         self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 2, true);
         self.emit_shift_r_imm(ShiftOp::Shl, Reg::Rax, 3, true);
-        self.emit_static_heap_allocation_guard();
         self.emit_mov_rr(Reg::Rbx, Reg::R15, true);
-        self.emit_alu_rr(AluOp::Add, Reg::R15, Reg::Rax, true);
+        self.emit_reserve_rax();
 
         // argv vector at rbx[0..argc], followed by NULL.
         self.emit_alu_rr(AluOp::Xor, Reg::R8, Reg::R8, false);
@@ -4905,7 +5058,7 @@ impl<'a> FunctionEmitter<'a> {
         let have_result = self.buf.len();
         self.patch_rel32(have_result_patch, have_result);
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15
-        self.emit(b"\x49\x83\xc7"); self.emit(&[total_bytes as u8]); // add r15,total_bytes
+        self.emit_reserve_fixed(total_bytes as usize);
         self.emit_store_imm32_mem(Reg::Rbx, 0, fields.len() as i32);
 
         self.emit_alu_r_imm(AluOp::Cmp, Reg::R13, -4095, true);
@@ -4962,45 +5115,47 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn emit_sys_buffer_record(&mut self, kind: BufferSyscallKind) {
-        // getdents64: stack [fd], rax = max_bytes. getrandom: rax = max_bytes.
-        if kind == BufferSyscallKind::Getdents64 {
+        // read and getdents64 take an fd from the stack. All take max_bytes in rax.
+        let has_fd = kind != BufferSyscallKind::Getrandom;
+        if has_fd {
             self.emit_pop_reg(Reg::Rdx);
         }
         self.emit_push_reg(Reg::Rbx);
         self.emit_push_reg(Reg::R13);
         self.emit_push_reg(Reg::R14);
         self.emit(b"\x41\x54"); // push r12
-        if kind == BufferSyscallKind::Getdents64 {
+        if has_fd {
             self.emit_movsxd_rr(Reg::R13, Reg::Rdx);
         }
         self.emit_movsxd_rr(Reg::R14, Reg::Rax);
 
         self.emit(b"\x4c\x89\xfb"); // mov rbx,r15
-        self.emit(b"\x49\x83\xc7\x10"); // add r15,16
+        self.emit_reserve_fixed(16);
         self.emit_store_imm32_mem(Reg::Rbx, 0, 2);
 
         self.emit_test_rr(Reg::R14, Reg::R14, true);
         let check_zero_patch = self.emit_jcc32(0x89); // jns check_zero
         self.emit(b"\x4d\x89\xfc"); // mov r12,r15
-        self.emit(b"\x49\x83\xc7\x08"); // add r15,8
+        self.emit_reserve_fixed(8);
         self.emit_store_imm32_mem(Reg::R12, 0, 0);
         self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
-        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, false);
-        self.emit_store_imm32_mem(Reg::Rbx, 8, 22);
+        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, true);
+        self.emit_store_imm32_mem(Reg::Rbx, 12, 22);
         let inv_done = self.emit_jmp32();
 
         let check_zero = self.buf.len();
         self.patch_rel32(check_zero_patch, check_zero);
         let mut zero_done = None;
-        if kind == BufferSyscallKind::Getrandom {
+        // A zero-size getdents64 must reach the kernel to report EINVAL.
+        if kind != BufferSyscallKind::Getdents64 {
             self.emit_test_rr(Reg::R14, Reg::R14, true);
             let alloc_buf_patch = self.emit_jcc32(0x85); // jne alloc_buf
             self.emit(b"\x4d\x89\xfc"); // mov r12,r15
-            self.emit(b"\x49\x83\xc7\x08"); // add r15,8
+            self.emit_reserve_fixed(8);
             self.emit_store_imm32_mem(Reg::R12, 0, 0);
             self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
-            self.emit_store_mem(Reg::Rbx, 4, Reg::R12, false);
-            self.emit_store_imm32_mem(Reg::Rbx, 8, 0);
+            self.emit_store_mem(Reg::Rbx, 4, Reg::R12, true);
+            self.emit_store_imm32_mem(Reg::Rbx, 12, 0);
             zero_done = Some((self.emit_jmp32(), alloc_buf_patch));
         }
 
@@ -5011,11 +5166,14 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x4d\x89\xfc"); // mov r12,r15
         self.emit(b"\x49\x8d\x46\x0c"); // lea rax,[r14+12]
         self.emit(b"\x48\x83\xe0\xf8"); // and rax,-8
+        // Check the entire writable span before entering the kernel. Nothing
+        // allocates during the syscall or EINTR retries, so we can advance r15
+        // by the final string size only after the result is known.
         self.emit_static_heap_allocation_guard();
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_dirty_high_water(Reg::R8);
 
         let loop_start = self.buf.len();
-        if kind == BufferSyscallKind::Getdents64 {
+        if has_fd {
             self.emit_mov_rr(Reg::Rdi, Reg::R13, true);
             self.emit(b"\x49\x8d\x74\x24\x04"); // lea rsi,[r12+4]
             self.emit_mov_rr(Reg::Rdx, Reg::R14, true);
@@ -5024,7 +5182,11 @@ impl<'a> FunctionEmitter<'a> {
             self.emit_mov_rr(Reg::Rsi, Reg::R14, true);
             self.emit_mov_r_imm(Reg::Rdx, 0, false);
         }
-        self.emit_syscall_once(if kind == BufferSyscallKind::Getdents64 { 217 } else { 318 });
+        self.emit_syscall_once(match kind {
+            BufferSyscallKind::Read => 0,
+            BufferSyscallKind::Getdents64 => 217,
+            BufferSyscallKind::Getrandom => 318,
+        });
         self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
         let eintr_back = loop_start as i32 - (self.buf.len() as i32 + 2);
         self.emit(b"\x74");
@@ -5035,17 +5197,21 @@ impl<'a> FunctionEmitter<'a> {
 
         self.emit_store_mem(Reg::R12, 0, Reg::Rax, false); // string length
         self.emit(b"\x41\xc6\x44\x04\x04\x00"); // mov byte [r12+rax+4],0
-        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, false);
-        self.emit_store_imm32_mem(Reg::Rbx, 8, 0);
+        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, true);
+        self.emit_store_imm32_mem(Reg::Rbx, 12, 0);
+        self.emit(b"\x48\x83\xc0\x0c"); // add rax,12 (length + NUL + alignment)
+        self.emit(b"\x48\x83\xe0\xf8"); // and rax,-8
+        self.emit_reserve_rax();
         let ok_done = self.emit_jmp32();
 
         let err_path = self.buf.len();
         self.patch_rel32(err_patch, err_path);
+        self.emit_reserve_fixed(8); // empty string
         self.emit_store_imm32_mem(Reg::R12, 0, 0);
         self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
         self.emit_neg_r(Reg::Rax, false);
-        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, false);
-        self.emit_store_mem(Reg::Rbx, 8, Reg::Rax, false);
+        self.emit_store_mem(Reg::Rbx, 4, Reg::R12, true);
+        self.emit_store_mem(Reg::Rbx, 12, Reg::Rax, false);
 
         let done = self.buf.len();
         self.patch_rel32(inv_done, done);
@@ -5113,105 +5279,6 @@ impl<'a> FunctionEmitter<'a> {
         self.emit_pop_reg(Reg::R13);
     }
 
-    fn emit_sys_read(&mut self) {
-        // Stack: [fd]; rax = max_bytes (i32). Returns ptr to { data: str, errno: i32 }.
-        self.emit(b"\x5a"); // pop rdx (fd)
-        self.emit_push_reg(Reg::Rbx);
-        self.emit_push_reg(Reg::R13);
-        self.emit_push_reg(Reg::R14);
-        self.emit(b"\x41\x54"); // push r12
-        self.emit(b"\x4c\x63\xea"); // movsxd r13,edx (fd)
-        self.emit(b"\x4c\x63\xf0"); // movsxd r14,eax (max_bytes)
-
-        // Allocate 16-byte record in rbx: [0]=2 (field count header), [4]=data (u32), [8]=errno (i32)
-        self.emit(b"\x4c\x89\xfb"); // mov rbx,r15
-        self.emit(b"\x49\x83\xc7\x10"); // add r15,16
-        self.emit(b"\xc7\x03\x02\x00\x00\x00"); // mov dword [rbx],2
-
-        // Check max_bytes < 0 -> EINVAL (22)
-        self.emit(b"\x4d\x85\xf6"); // test r14,r14
-        self.emit(b"\x0f\x89"); // jns check_zero
-        let check_zero_patch = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
-        self.emit(b"\x49\x83\xc7\x08"); // add r15,8
-        self.emit(b"\x41\xc7\x04\x24\x00\x00\x00\x00"); // mov dword [r12],0
-        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
-        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
-        self.emit(b"\xc7\x43\x08\x16\x00\x00\x00"); // mov dword [rbx+8],22 (EINVAL)
-        self.emit(b"\xe9"); // jmp done
-        let inv_done = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-
-        let check_zero = self.buf.len();
-        self.patch_rel32(check_zero_patch, check_zero);
-        self.emit(b"\x4d\x85\xf6"); // test r14,r14
-        self.emit(b"\x0f\x85"); // jne alloc_buf
-        let alloc_buf_patch = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
-        self.emit(b"\x49\x83\xc7\x08"); // add r15,8
-        self.emit(b"\x41\xc7\x04\x24\x00\x00\x00\x00"); // mov dword [r12],0
-        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
-        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
-        self.emit(b"\xc7\x43\x08\x00\x00\x00\x00"); // mov dword [rbx+8],0
-        self.emit(b"\xe9"); // jmp done
-        let zero_done = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-
-        let alloc_buf = self.buf.len();
-        self.patch_rel32(alloc_buf_patch, alloc_buf);
-        // Allocate string buffer of max_bytes + 5 (rounded up to 8) in r12
-        self.emit(b"\x4d\x89\xfc"); // mov r12,r15
-        self.emit(b"\x49\x8d\x46\x0c"); // lea rax,[r14+12]
-        self.emit(b"\x48\x83\xe0\xf8"); // and rax,-8
-        self.emit_static_heap_allocation_guard();
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
-
-        let read_loop = self.buf.len();
-        self.emit(b"\x4c\x89\xef"); // mov rdi,r13
-        self.emit(b"\x49\x8d\x74\x24\x04"); // lea rsi,[r12+4]
-        self.emit(b"\x4c\x89\xf2"); // mov rdx,r14
-        self.emit(b"\x31\xc0"); // xor eax,eax (SYS_read)
-        self.emit(b"\x0f\x05"); // syscall
-        self.emit(b"\x48\x83\xf8\xfc"); // cmp rax,-4 (-EINTR)
-        let eintr_back = read_loop as i32 - (self.buf.len() as i32 + 2);
-        self.emit(b"\x74"); // je read_loop
-        self.emit(&[eintr_back as u8]);
-
-        self.emit(b"\x48\x3d\x01\xf0\xff\xff"); // cmp rax,-4095
-        self.emit(b"\x0f\x83"); // jae err_path
-        let err_patch = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-
-        // Success path
-        self.emit(b"\x41\x89\x04\x24"); // mov [r12],eax (length)
-        self.emit(b"\x41\xc6\x44\x04\x04\x00"); // mov byte [r12+rax+4],0
-        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
-        self.emit(b"\xc7\x43\x08\x00\x00\x00\x00"); // mov dword [rbx+8],0
-        self.emit(b"\xe9"); // jmp done
-        let ok_done = self.buf.len();
-        self.emit(b"\x00\x00\x00\x00");
-
-        let err_path = self.buf.len();
-        self.patch_rel32(err_patch, err_path);
-        self.emit(b"\x41\xc7\x04\x24\x00\x00\x00\x00"); // mov dword [r12],0
-        self.emit(b"\x41\xc6\x44\x24\x04\x00"); // mov byte [r12+4],0
-        self.emit(b"\xf7\xd8"); // neg eax (errno)
-        self.emit(b"\x44\x89\x63\x04"); // mov [rbx+4],r12d
-        self.emit(b"\x89\x43\x08"); // mov [rbx+8],eax
-
-        let done = self.buf.len();
-        self.patch_rel32(inv_done, done);
-        self.patch_rel32(zero_done, done);
-        self.patch_rel32(ok_done, done);
-        self.emit(b"\x48\x89\xd8"); // mov rax,rbx
-        self.emit(b"\x41\x5c"); // pop r12
-        self.emit_pop_reg(Reg::R14);
-        self.emit_pop_reg(Reg::R13);
-        self.emit_pop_reg(Reg::Rbx);
-    }
-
     fn emit_envp_base_in_rdx(&mut self) {
         self.emit(b"\x8b\x04\x25"); // mov eax,[ABS argc]
         self.emit(&(0x500000u32).to_le_bytes());
@@ -5256,9 +5323,9 @@ impl<'a> FunctionEmitter<'a> {
 
         self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
         self.emit(b"\x89\xc8"); // mov eax,ecx
-        self.emit(b"\x83\xc0\x05"); // add eax,5
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 5, true);
         self.emit(b"\x4d\x89\xf9"); // mov r9,r15
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_reserve_rax();
         self.emit(b"\x45\x89\x01"); // mov [r9],r8d
         self.emit(b"\x49\x8d\x79\x04"); // lea rdi,[r9+4]
         self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
@@ -5360,9 +5427,9 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(b"\x8b\x0b"); // mov ecx,[rbx] (byte count)
         self.emit(b"\x41\x89\xc8"); // mov r8d,ecx
         self.emit(b"\x89\xc8"); // mov eax,ecx
-        self.emit(b"\x83\xc0\x05"); // add eax,5 (header + NUL)
+        self.emit_alu_r_imm(AluOp::Add, Reg::Rax, 5, true); // header + NUL
         self.emit(b"\x4d\x89\xf9"); // mov r9,r15
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_reserve_rax();
         self.emit(b"\x45\x89\x01"); // mov [r9],r8d
         self.emit(b"\x49\x8d\x79\x04"); // lea rdi,[r9+4]
         self.emit(b"\x45\x31\xd2"); // xor r10d,r10d
@@ -5426,7 +5493,7 @@ impl<'a> FunctionEmitter<'a> {
         self.emit(if type_width(element_type) == 8 { b"\x48\xc1\xe0\x03" } else { b"\x48\xc1\xe0\x02" }); // shl rax,log2(element width)
         self.emit(b"\x48\x83\xc0\x04"); // add rax,4
         self.emit(b"\x4d\x89\xf8"); // mov r8,r15
-        self.emit(b"\x49\x01\xc7"); // add r15,rax
+        self.emit_reserve_rax();
         self.emit(b"\x41\x89\x08"); // mov [r8],ecx
         if !zero_initialized {
             self.emit(b"\x4d\x8d\x48\x04"); // lea r9,[r8+4]
@@ -5459,7 +5526,7 @@ impl<'a> FunctionEmitter<'a> {
 
     fn expr_is_pure_no_assign(expr: &Expr) -> bool {
         match expr {
-            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => true,
+            Expr::IntLit(_) | Expr::I64Lit(_) | Expr::F32Lit(_) | Expr::F64Lit(_) | Expr::BoolLit(_) | Expr::StringLit(_) | Expr::Var(_) => true,
             Expr::Unary(_, inner) | Expr::Borrow { target: inner, .. } => Self::expr_is_pure_no_assign(inner),
             Expr::Binary(_, l, r) | Expr::Index(l, r) => {
                 Self::expr_is_pure_no_assign(l) && Self::expr_is_pure_no_assign(r)
@@ -5472,10 +5539,124 @@ impl<'a> FunctionEmitter<'a> {
         }
     }
 
+    // Heme's internal calling convention passes binary64 bits in the same
+    // register/stack slots as i64. Use baseline SSE2 only within an operation.
+    fn encode_float_operands(&mut self, left: &Expr, right: &Expr) -> Result<()> {
+        self.encode_expr(left)?;
+        self.emit_push_reg(Reg::Rax);
+        self.encode_expr(right)?;
+        self.emit(b"\x66\x48\x0f\x6e\xc8"); // movq xmm1,rax (right)
+        self.emit_pop_reg(Reg::Rax);
+        self.emit(b"\x66\x48\x0f\x6e\xc0"); // movq xmm0,rax (left)
+        Ok(())
+    }
+
+    fn emit_float_compare(&mut self, op: &str, double: bool) {
+        // Flip < and <= so that all ordered tests exclude NaN.
+        if double { self.buf.push(0x66); }
+        self.emit(&[
+            0x0f,
+            0x2e,
+            if matches!(op, "<" | "<=") { 0xc8 } else { 0xc1 },
+        ]);
+    }
+
+    fn emit_float_binary(&mut self, op: &str, double: bool) -> Result<()> {
+        let arithmetic = match op {
+            "+" => Some(0x58),
+            "-" => Some(0x5c),
+            "*" => Some(0x59),
+            "/" => Some(0x5e),
+            _ => None,
+        };
+        if let Some(opcode) = arithmetic {
+            self.emit(&[if double { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
+            if double {
+                self.emit(b"\x66\x48\x0f\x7e\xc0"); // movq rax,xmm0
+            } else {
+                self.emit(b"\x66\x0f\x7e\xc0"); // movd eax,xmm0
+            }
+        } else {
+            // UCOMISS/UCOMISD raise ZF, PF and CF together for unordered operands.
+            self.emit_float_compare(op, double);
+            match op {
+                "==" => self.emit(b"\x0f\x94\xc0\x0f\x9b\xc1\x20\xc8"), // eq & ordered
+                "!=" => self.emit(b"\x0f\x95\xc0\x0f\x9a\xc1\x08\xc8"), // ne | unordered
+                ">" | "<" => self.emit(b"\x0f\x97\xc0"),                // seta al
+                ">=" | "<=" => self.emit(b"\x0f\x93\xc0"),              // setae al
+                _ => return err(format!("invalid native float operator {op}")),
+            }
+            self.emit(b"\x0f\xb6\xc0"); // movzx eax,al
+        }
+        Ok(())
+    }
+
+    fn emit_f64_to_int(&mut self, wide: bool) {
+        self.emit(b"\x66\x48\x0f\x6e\xc0"); // movq xmm0,rax
+        let max = if wide { i64::MAX } else { i32::MAX as i64 };
+        let limit = if wide {
+            0x43e0000000000000
+        } else {
+            0x41e0000000000000
+        }; // 2^63 / 2^31
+        self.emit_mov_r_imm(Reg::Rcx, limit, true);
+        self.emit(b"\x66\x48\x0f\x6e\xc9\x66\x0f\x2e\xc1"); // ucomisd xmm0,xmm1
+        let nan = self.emit_jcc32(0x8a);
+        let high = self.emit_jcc32(0x83);
+        // Clamp the low end before converting. Neither a CPU-specific
+        // indefinite result nor the FP invalid-operation flag is needed.
+        self.emit(b"\x48\x0f\xba\xf9\x3f"); // btc rcx,63
+        self.emit(b"\x66\x48\x0f\x6e\xc9\xf2\x0f\x5f\xc1"); // movq / maxsd
+        if wide {
+            self.emit(b"\xf2\x48\x0f\x2c\xc0");
+        } else {
+            self.emit(b"\xf2\x0f\x2c\xc0\x48\x63\xc0");
+        }
+        let finish = self.emit_jmp32();
+        self.patch_rel32(high, self.buf.len());
+        self.emit_mov_r_imm(Reg::Rax, max, true);
+        let saturated = self.emit_jmp32();
+        self.patch_rel32(nan, self.buf.len());
+        self.emit(b"\x31\xc0");
+        self.patch_rel32(finish, self.buf.len());
+        self.patch_rel32(saturated, self.buf.len());
+    }
+
+    // Input RAX / RCX, result in RAX. IDIV raises #DE for MIN/-1 as
+    // well as zero, so handle every divisor of -1 with wrapping negation
+    // or a zero remainder. Leave divide-by-zero to the processor.
+    fn emit_signed_division(&mut self, wide: bool, remainder: bool) {
+        self.emit_alu_r_imm(AluOp::Cmp, Reg::Rcx, -1, wide);
+        self.emit(b"\x75\x00"); // jne idiv
+        let guard_end = self.buf.len();
+        if remainder {
+            self.emit(b"\x31\xc0"); // xor eax,eax
+        } else {
+            self.emit_neg_r(Reg::Rax, wide);
+        }
+        self.emit(b"\xeb\x00"); // jmp done
+        let idiv = self.buf.len();
+        self.buf[guard_end - 1] = (idiv - guard_end) as u8;
+        if wide {
+            self.emit(b"\x48\x99\x48\xf7\xf9"); // cqo; idiv rcx
+            if remainder {
+                self.emit(b"\x48\x89\xd0");
+            }
+        } else {
+            self.emit(b"\x99\xf7\xf9"); // cdq; idiv ecx
+            if remainder {
+                self.emit(b"\x89\xd0");
+            }
+        }
+        self.buf[idiv - 1] = (self.buf.len() - idiv) as u8;
+    }
+
     fn encode_expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
             Expr::IntLit(value) => self.mov_rax_imm(*value),
             Expr::I64Lit(value) => self.emit_mov_r_imm(Reg::Rax, *value, true),
+            Expr::F32Lit(bits) => self.emit_mov_r_imm(Reg::Rax, i64::from(*bits), false),
+            Expr::F64Lit(bits) => self.emit_mov_r_imm(Reg::Rax, *bits as i64, true),
             Expr::BoolLit(value) => self.mov_rax_imm(if *value { 1 } else { 0 }),
             Expr::StringLit(value) => {
                 self.emit(b"\xb8"); // mov eax,imm32 (zero-extended string address)
@@ -5495,7 +5676,7 @@ impl<'a> FunctionEmitter<'a> {
                 for (index, item) in items.iter().enumerate() {
                     self.encode_expr(item)?;
                     self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
-                    if element_type == Type::I64 {
+                    if width == 8 {
                         self.emit(b"\x49\x89\x83"); // mov [r11+disp32],rax
                     } else {
                         self.emit(b"\x41\x89\x83"); // mov [r11+disp32],eax
@@ -5510,7 +5691,8 @@ impl<'a> FunctionEmitter<'a> {
                 let element_type = if target_is_string { Type::I32 } else { array_element_type(&array_type).unwrap_or(Type::I32) };
                 if let Expr::Var(aname) = array.as_ref() {
                     let ainfo = self.lookup(aname)?;
-                    let unchecked = self.is_bounds_unchecked(array, index);
+                    let unchecked = self.proven_index_exprs.contains(&(expr as *const Expr as usize))
+                        || self.is_bounds_unchecked(array, index);
                     if let Expr::Var(iname) = index.as_ref() {
                         let iinfo = self.lookup(iname)?;
                         if let VarLoc::Reg(ireg) = iinfo.loc {
@@ -5567,7 +5749,7 @@ impl<'a> FunctionEmitter<'a> {
                     let (_, typ) = &typed[index];
                     self.encode_expr(value)?;
                     self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
-                    if *typ == Type::I64 {
+                    if type_width(typ) == 8 {
                         self.emit(b"\x49\x89\x83"); // mov [r11+disp32],rax
                     } else {
                         self.emit(b"\x41\x89\x83"); // mov [r11+disp32],eax
@@ -5586,7 +5768,7 @@ impl<'a> FunctionEmitter<'a> {
                 self.encode_expr(record)?;
                 let offset = offsets[index] as i32;
                 let field_type = &fields[index].1;
-                if *field_type == Type::I64 {
+                if type_width(field_type) == 8 {
                     self.emit(b"\x48\x8b\x80"); // mov rax,[rax+disp32]
                     self.emit(&i32bytes(offset));
                 } else if *field_type == Type::I32 {
@@ -5606,7 +5788,7 @@ impl<'a> FunctionEmitter<'a> {
                 self.encode_expr(tuple)?;
                 let offset = offsets[*field] as i32;
                 let field_type = &items[*field];
-                if *field_type == Type::I64 {
+                if type_width(field_type) == 8 {
                     self.emit(b"\x48\x8b\x80"); // mov rax,[rax+disp32]
                     self.emit(&i32bytes(offset));
                 } else if *field_type == Type::I32 {
@@ -5633,7 +5815,16 @@ impl<'a> FunctionEmitter<'a> {
                 self.encode_expr(inner)?;
                 match op.as_str() {
                     "-" => {
-                        let wide = self.infer_expr_type(inner) == Type::I64;
+                        let ty = self.infer_expr_type(inner);
+                        if *crate::compiler::peel_borrow(&ty) == Type::F32 {
+                            self.emit(b"\x0f\xba\xf8\x1f"); // btc eax,31
+                            return Ok(());
+                        }
+                        if *crate::compiler::peel_borrow(&ty) == Type::F64 {
+                            self.emit(b"\x48\x0f\xba\xf8\x3f"); // btc rax,63
+                            return Ok(());
+                        }
+                        let wide = ty == Type::I64;
                         self.emit_neg_r(Reg::Rax, wide);
                     }
                     "!" => {
@@ -5700,6 +5891,11 @@ impl<'a> FunctionEmitter<'a> {
                 }
 
                 let operand_type = self.infer_expr_type(left);
+                let operand = crate::compiler::peel_borrow(&operand_type);
+                if matches!(operand, Type::F32 | Type::F64) {
+                    self.encode_float_operands(left, right)?;
+                    return self.emit_float_binary(op, *operand == Type::F64);
+                }
                 let wide = operand_type == Type::I64;
 
                 // Direct bitwise NOT lowering: `x ^ -1` or `-1 ^ x` -> `not eax`/`not rax`.
@@ -5966,15 +6162,7 @@ impl<'a> FunctionEmitter<'a> {
                     if matches!(op.as_str(), "/" | "%") {
                         self.encode_expr(left)?;
                         self.load_var_to_reg(&rinfo, Reg::Rcx);
-                        if wide {
-                            self.emit(b"\x48\x99"); // cqo
-                            self.emit(b"\x48\xf7\xf9"); // idiv rcx
-                            if op == "%" { self.emit(b"\x48\x89\xd0"); }
-                        } else {
-                            self.emit(b"\x99"); // cdq
-                            self.emit(b"\xf7\xf9"); // idiv ecx
-                            if op == "%" { self.emit(b"\x89\xd0"); }
-                        }
+                        self.emit_signed_division(wide, op == "%");
                         return Ok(());
                     }
                     if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
@@ -6051,15 +6239,7 @@ impl<'a> FunctionEmitter<'a> {
                     "/" | "%" => {
                         self.emit_mov_rr(Reg::Rcx, Reg::Rax, true);
                         self.emit_mov_rr(Reg::Rax, Reg::R11, wide);
-                        if wide {
-                            self.emit(b"\x48\x99"); // cqo
-                            self.emit(b"\x48\xf7\xf9"); // idiv rcx
-                            if op == "%" { self.emit(b"\x48\x89\xd0"); }
-                        } else {
-                            self.emit(b"\x99"); // cdq
-                            self.emit(b"\xf7\xf9"); // idiv ecx
-                            if op == "%" { self.emit(b"\x89\xd0"); }
-                        }
+                        self.emit_signed_division(wide, op == "%");
                     }
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                         self.emit_alu_rr(AluOp::Cmp, Reg::R11, Reg::Rax, wide);
@@ -6083,7 +6263,7 @@ impl<'a> FunctionEmitter<'a> {
                     for ((arg, typ), offset) in args.iter().zip(&types).zip(&offsets) {
                         self.encode_expr(arg)?;
                         self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
-                        if *typ == Type::I64 {
+                        if type_width(typ) == 8 {
                             self.emit(b"\x49\x89\x83"); // mov [r11+disp32],rax
                         } else {
                             self.emit(b"\x41\x89\x83"); // mov [r11+disp32],eax
@@ -6093,8 +6273,53 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\x58"); // pop rax (tuple base)
                     return Ok(());
                 }
-                if name == "i64" || name == "i32" {
+                if crate::compiler::numeric_result(name).is_some() && !self.signatures.contains_key(name)
+                {
+                    let ty = self.infer_expr_type(&args[0]);
+                    let from = crate::compiler::peel_borrow(&ty);
                     self.encode_expr(&args[0])?;
+                    match name.as_str() {
+                        "f64_bits" | "f64_from_bits" | "f32_from_bits" => return Ok(()),
+                        "f32_bits" => {
+                            self.emit(b"\x48\x63\xc0"); // sign-extend the i32 result
+                            return Ok(());
+                        }
+                        "f32" | "f32_sqrt" => {
+                            if name == "f32_sqrt" {
+                                self.emit(b"\x66\x0f\x6e\xc0\xf3\x0f\x51\xc0"); // movd / sqrtss
+                            } else if *from == Type::F64 {
+                                self.emit(b"\x66\x48\x0f\x6e\xc0\xf2\x0f\x5a\xc0"); // cvtsd2ss
+                            } else if *from == Type::I64 {
+                                self.emit(b"\xf3\x48\x0f\x2a\xc0"); // cvtsi2ss xmm0,rax
+                            } else {
+                                self.emit(b"\xf3\x0f\x2a\xc0"); // cvtsi2ss xmm0,eax
+                            }
+                            self.emit(b"\x66\x0f\x7e\xc0"); // movd eax,xmm0
+                            return Ok(());
+                        }
+                        "f64" | "f64_sqrt" => {
+                            if name == "f64_sqrt" {
+                                self.emit(b"\x66\x48\x0f\x6e\xc0\xf2\x0f\x51\xc0"); // movq / sqrtsd
+                            } else if *from == Type::F32 {
+                                self.emit(b"\x66\x0f\x6e\xc0\xf3\x0f\x5a\xc0"); // cvtss2sd
+                            } else if *from == Type::I64 {
+                                self.emit(b"\xf2\x48\x0f\x2a\xc0"); // cvtsi2sd xmm0,rax
+                            } else {
+                                self.emit(b"\xf2\x0f\x2a\xc0"); // cvtsi2sd xmm0,eax
+                            }
+                            self.emit(b"\x66\x48\x0f\x7e\xc0"); // movq rax,xmm0
+                            return Ok(());
+                        }
+                        _ if matches!(from, Type::F32 | Type::F64) => {
+                            if *from == Type::F32 {
+                                // Widen exactly before using the common saturation path.
+                                self.emit(b"\x66\x0f\x6e\xc0\xf3\x0f\x5a\xc0\x66\x48\x0f\x7e\xc0");
+                            }
+                            self.emit_f64_to_int(name == "i64");
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                     self.emit(b"\x48\x63\xc0"); // movsxd rax,eax: sign-extend the low 32 bits
                     return Ok(());
                 }
@@ -6188,7 +6413,7 @@ impl<'a> FunctionEmitter<'a> {
                     self.encode_expr(&args[0])?;
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
-                    self.emit_sys_read();
+                    self.emit_sys_buffer_record(BufferSyscallKind::Read);
                     return Ok(());
                 }
                 if name == "sys_write" {
@@ -6337,13 +6562,20 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_sys_renameat2();
                     return Ok(());
                 }
-                if name == "sys_getdents64" {
-                    if args.len() != 2 {
-                        return err("native sys_getdents64 expects 2 arguments");
+                if name == "sys_getdents64" || name == "sys_read_dir" {
+                    if args.len() != if name == "sys_read_dir" { 3 } else { 2 } {
+                        return err(format!("native {name}: wrong argument count"));
                     }
                     self.encode_expr(&args[0])?;
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
+                    if name == "sys_read_dir" {
+                        // Linux has no bulk metadata in getdents64. Evaluate
+                        // the hint in order even though it has no native flag.
+                        self.emit_push_reg(Reg::Rax);
+                        self.encode_expr(&args[2])?;
+                        self.emit_pop_reg(Reg::Rax);
+                    }
                     self.emit_sys_buffer_record(BufferSyscallKind::Getdents64);
                     return Ok(());
                 }
@@ -6391,6 +6623,13 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[2])?;
                     self.emit_sys_dup3();
+                    return Ok(());
+                }
+                if name == "sys_parallelism" {
+                    if !args.is_empty() {
+                        return err("native sys_parallelism expects no arguments");
+                    }
+                    self.emit_sys_parallelism();
                     return Ok(());
                 }
                 if name == "sys_sched_yield" {
@@ -6549,6 +6788,27 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_read_file_at();
                     return Ok(());
                 }
+                if name == "sys_ptr_is_null" {
+                    if args.len() != 1 {
+                        return err("native sys_ptr_is_null expects one argument");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_test_rr(Reg::Rax, Reg::Rax, true);
+                    self.emit(b"\x0f\x94\xc0\x0f\xb6\xc0"); // sete al / movzx eax,al
+                    return Ok(());
+                }
+                if name == "sys_munmap" {
+                    if args.len() != 2 {
+                        return err("native sys_munmap expects 2 arguments");
+                    }
+                    self.encode_expr(&args[0])?;
+                    self.emit_push_reg(Reg::Rax);
+                    self.encode_expr(&args[1])?;
+                    self.emit_mov_rr(Reg::Rsi, Reg::Rax, true);
+                    self.emit_pop_reg(Reg::Rdi);
+                    self.emit_syscall_once(11);
+                    return Ok(());
+                }
                 if name == "sys_mmap_file" {
                     if args.len() != 3 { return err("native sys_mmap_file expects 3 arguments"); }
                     self.encode_expr(&args[0])?;
@@ -6597,6 +6857,18 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[2])?;
                     self.emit_sys_atomic_add_at();
+                    return Ok(());
+                }
+                if name == "sys_ptr_count_byte" || name == "sys_ptr_find_byte" {
+                    if args.len() != 4 {
+                        return err(format!("native {name} expects 4 arguments"));
+                    }
+                    for arg in &args[..3] {
+                        self.encode_expr(arg)?;
+                        self.emit_push_reg(Reg::Rax);
+                    }
+                    self.encode_expr(&args[3])?;
+                    self.emit_byte_scan(name == "sys_ptr_count_byte");
                     return Ok(());
                 }
                 if name == "sys_ptr_read_byte" {
@@ -6659,8 +6931,10 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit_sys_ptr_write_str();
                     return Ok(());
                 }
-                if name == "sys_write_ptr" {
-                    if args.len() != 4 { return err("native sys_write_ptr expects 4 arguments"); }
+                if name == "sys_write_ptr" || name == "sys_read_ptr" {
+                    if args.len() != 4 {
+                        return err(format!("native {name} expects 4 arguments"));
+                    }
                     self.encode_expr(&args[0])?;
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[1])?;
@@ -6668,7 +6942,7 @@ impl<'a> FunctionEmitter<'a> {
                     self.encode_expr(&args[2])?;
                     self.emit_push_reg(Reg::Rax);
                     self.encode_expr(&args[3])?;
-                    self.emit_sys_write_ptr();
+                    self.emit_sys_io_ptr(i32::from(name == "sys_write_ptr"));
                     return Ok(());
                 }
                 if name == "read_file" {
@@ -6712,7 +6986,10 @@ impl<'a> FunctionEmitter<'a> {
                 let declaration = self.enums.get(enum_name).expect("typechecked enum").clone();
                 let variant_index = declaration.variants.iter().position(|item| item.name == *variant).unwrap();
                 let payload_type = declaration.variants[variant_index].payload.clone();
-                let total_bytes = 4 + payload_type.as_ref().map(|typ| crate::compiler::type_width(typ)).unwrap_or(0) as usize;
+                let total_bytes = 4 + payload_type
+                    .as_ref()
+                    .map(|typ| type_width(typ))
+                    .unwrap_or(0) as usize;
                 self.emit_bump_alloc(total_bytes);
                 self.emit(b"\x50"); // push enum base
                 self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
@@ -6721,7 +6998,7 @@ impl<'a> FunctionEmitter<'a> {
                 if let (Some(typ), Some(value)) = (payload_type, payload) {
                     self.encode_expr(value)?;
                     self.emit(b"\x4c\x8b\x1c\x24"); // mov r11,[rsp]
-                    if typ == Type::I64 {
+                    if type_width(&typ) == 8 {
                         self.emit(b"\x49\x89\x43\x04"); // mov [r11+4],rax
                     } else {
                         self.emit(b"\x41\x89\x43\x04"); // mov [r11+4],eax
@@ -6794,19 +7071,20 @@ impl<'a> FunctionEmitter<'a> {
                 self.encode_expr(target)?;
             }
             Expr::ParMap { var, start, end, body } => {
-                self.scopes.push(HashMap::new());
                 let start_slot = self.alloc_raw_slot();
                 let len_slot = self.alloc_raw_slot();
                 let out_slot = self.alloc_raw_slot();
                 let idx_slot = self.alloc_raw_slot();
                 let var_slot = self.alloc_raw_slot();
-                self.bind_var(var, VarLoc::Slot(var_slot), Type::I32, false);
 
-                let element_type = self.infer_block_type_with_locals(body);
-
+                // Only the body sees the new binder. Both bounds may read
+                // an identically named local in the enclosing scope.
                 self.encode_expr(start)?;
                 self.store_slot(start_slot);
                 self.encode_expr(end)?;
+                self.scopes.push(HashMap::new());
+                self.bind_var(var, VarLoc::Slot(var_slot), Type::I32, false);
+                let element_type = self.infer_block_type_with_locals(body);
                 self.emit(b"\x48\x89\xc2"); // mov rdx, rax (end)
                 self.load_slot(start_slot); // rax = start
                 // if edx <= eax { ecx = 0 } else { ecx = edx - eax }
@@ -6822,6 +7100,16 @@ impl<'a> FunctionEmitter<'a> {
                 // allocate out array of length rcx
                 self.emit_dynamic_array_alloc(&element_type, true);
                 self.store_slot(out_slot);
+
+                // Direct ELF executes each task inline. Save the end of the
+                // output once and restore it after each scalar element.
+                let scratch = crate::compiler::worker_needs_scratch(body, &element_type, |name| {
+                    self.signatures.get(name).is_some_and(|s| crate::compiler::type_is_pointer(&s.result))
+                }).then(|| {
+                    let slot = self.alloc_raw_slot();
+                    self.emit_mov_rbp_r(Self::slot_disp(slot), Reg::R15, true);
+                    slot
+                });
 
                 // idx = 0
                 self.emit(b"\x31\xc0"); // xor eax, eax
@@ -6860,6 +7148,11 @@ impl<'a> FunctionEmitter<'a> {
                     self.emit(b"\x48\x89\x41\x04"); // mov [rcx+4], rax
                 } else {
                     self.emit(b"\x89\x41\x04"); // mov [rcx+4], eax
+                }
+
+                if let Some(slot) = scratch {
+                    self.emit_dirty_high_water(Reg::R15);
+                    self.emit_mov_r_rbp(Reg::R15, Self::slot_disp(slot), true);
                 }
 
                 // idx = idx + 1
@@ -7004,8 +7297,13 @@ pub fn compile_native_elf_with_metadata(
     }
     let folded_module = remove_unreachable_functions(&fold_constant_calls(source_module));
     let module = &folded_module;
-    if !module.functions.iter().any(|f| f.name == "main") {
+    let Some(main) = module.functions.iter().find(|f| f.name == "main") else {
         return err("native executable requires a main function");
+    };
+    if !main.params.is_empty() {
+        return err(
+            "native executable requires main to take no parameters; use arg_count() and arg(i) with args",
+        );
     }
 
     let sigs = signatures(module);
@@ -7022,10 +7320,11 @@ pub fn compile_native_elf_with_metadata(
     let heap_scoped = heap_scoped_functions(module, &native_memoized);
     let mut bodies = Vec::new();
     let mut patches = Vec::new();
-    for f in &module.functions {
-        let enums = enum_map(module);
+    let enums = enum_map(module);
+    for (index, f) in module.functions.iter().enumerate() {
         let emitter = FunctionEmitter::new(f, &sigs, &enums, heap_scoped.contains(&f.name));
-        let (body, fn_patches, string_patches) = emitter.compile()?;
+        let id = u32::try_from(index + 1).map_err(|_| CompileError("too many functions".into()))?;
+        let (body, fn_patches, string_patches) = emitter.compile(id)?;
         patches.push((f.name.clone(), fn_patches, string_patches));
         bodies.push((f.name.clone(), body));
     }
@@ -7133,7 +7432,7 @@ pub fn compile_native_elf_with_metadata(
         ));
     }
     image[entry_heap_patch_pos..entry_heap_patch_pos + 4]
-        .copy_from_slice(&((heap_base + 16 + 65536) as u32).to_le_bytes());
+        .copy_from_slice(&((heap_base + DIRECT_NATIVE_HEAP_METADATA_BYTES) as u32).to_le_bytes());
 
     let mut ident = b"\x7fELF".to_vec();
     ident.extend([2, 1, 1, 0]);
@@ -7203,6 +7502,9 @@ pub fn compile_native_elf_with_metadata(
         provenance: "compiled".to_string(),
         profile_hint: "P2-candidate".to_string(),
         source_path: source_path.map(str::to_string),
+        module_digest: Some(sha256_prefixed(
+            crate::compiler::canonical_module(source_module).as_bytes(),
+        )),
         base_vaddr,
         envelope: EmbeddedEnvelopeMeta {
             file_offset: 0,

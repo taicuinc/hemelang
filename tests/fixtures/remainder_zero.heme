@@ -1,0 +1,10 @@
+# Discarding a remainder must preserve the trap in optimized builds.
+fn compute(n: i64) -> i32 {
+  let unused = 10i64 % n;
+  42
+}
+
+fn main() -> i32 {
+  let xs = [0i64];
+  compute(xs[0])
+}

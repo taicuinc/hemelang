@@ -1,0 +1,190 @@
+import "jq_value";
+
+fn jq_key_at(v: Json, i: i32) -> Json {
+  if json_kind(v) == 6 { Json::Text(json_keys(v)[i]) } else { jq_integer(i) }
+}
+
+fn jq_path_add(path: Json, key: Json) -> Json {
+  let parts = json_items(path);
+  let out = json_extend(json_list(len(parts) + 1), parts);
+  Json::List(json_finish(json_push(out, key)))
+}
+
+fn jq_getpath(c: JCtx, v: Json, path: Json) -> Json {
+  if json_kind(path) != 5 { return jq_error(c, "expected a path array"); }
+  let parts = json_items(path);
+  let mut item = v;
+  let mut i = 0;
+  while i < len(parts) && c.error[0] == "" {
+    item = jq_get(c, item, parts[i]);
+    i += 1;
+  }
+  item
+}
+
+# Copy only the containers along the changed path. Other values and
+# variable bindings can keep their original slices.
+fn jq_replace(c: JCtx, v: Json, parts: [Json], pos: i32, value: Json, remove: bool) -> Json {
+  if pos == len(parts) { return if remove { Json::Null } else { value }; }
+  if pos >= 256 { return jq_error(c, "path nesting limit exceeded"); }
+  let key = parts[pos];
+  let kind = json_kind(v);
+  if kind == 0 && remove { return v; }
+  let drop = remove && pos + 1 == len(parts);
+  let items = json_items(v);
+  if (kind == 0 || kind == 6) && json_kind(key) == 4 {
+    let name = json_text(key);
+    let keys = json_keys(v);
+    let mut out = json_map(len(keys) + 1);
+    let mut seen = false;
+    let mut i = 0;
+    while i < len(keys) {
+      if keys[i] == name {
+        seen = true;
+        if !drop {
+          let child = jq_replace(c, items[i], parts, pos + 1, value, remove);
+          out = json_put(out, name, child);
+        }
+      } else { out = json_put(out, keys[i], items[i]); }
+      i += 1;
+    }
+    if !seen {
+      if remove { return v; }
+      out = json_put(out, name, jq_replace(c, Json::Null, parts, pos + 1, value, false));
+    }
+    return json_object(out);
+  }
+  if (kind == 0 || kind == 5) && json_kind(key) == 3 {
+    let mut index = i32(json_as_num(key));
+    if index < 0 { index += len(items); }
+    if remove && (index < 0 || index >= len(items)) { return v; }
+    if index < 0 || index >= 16777216 { return jq_error(c, "array index out of range"); }
+    let n = if drop { len(items) - 1 } else if index >= len(items) { index + 1 } else { len(items) };
+    let mut xs = array(n, Json::Null);
+    let mut i = 0;
+    while i < len(items) {
+      if drop && i >= index {
+        if i > index { xs[i - 1] = items[i]; }
+      } else { xs[i] = items[i]; }
+      i += 1;
+    }
+    if !drop { xs[index] = jq_replace(c, xs[index], parts, pos + 1, value, remove); }
+    return Json::List(xs);
+  }
+  jq_error(c, "invalid update path")
+}
+
+fn jq_delpaths(c: JCtx, input: Json, paths: [Json]) -> Json {
+  # Delete high indices first. Removing an array member must not move a
+  # lower pending index. Identical paths remove a member only once.
+  let order = json_order(array(0, ""), paths);
+  let mut out = input;
+  let mut i = len(order);
+  while i > 0 && c.error[0] == "" {
+    i -= 1;
+    let path = paths[order[i]];
+    if json_kind(path) != 5 { return jq_error(c, "expected path arrays"); }
+    if i + 1 == len(order) || json_compare(path, paths[order[i + 1]]) != 0 {
+      out = jq_replace(c, out, json_items(path), 0, Json::Null, true);
+    }
+  }
+  out
+}
+
+fn jq_path_expr(c: JCtx, id: i32, v: Json, prefix: Json, depth: i32) -> [Json] {
+  if depth >= 256 { return jq_fail(c, "path nesting limit exceeded"); }
+  let node = c.nodes[id];
+  let op = node.op;
+  if op == "id" { return json_one(prefix); }
+  if op == "try" || op == "optional" {
+    let paths = jq_path_expr(c, node.x, v, prefix, depth + 1);
+    let mut error = c.error;
+    error[0] = "";
+    return paths;
+  }
+  if op == "call" && node.text == "select" {
+    let keep = jq_eval(c, node.x, v);
+    let mut i = 0;
+    while i < len(keep) {
+      if json_truth(keep[i]) { return json_one(prefix); }
+      i += 1;
+    }
+    return json_empty();
+  }
+  if op != "field" && op != "index" && op != "each" && op != "|" && op != "," {
+    return jq_fail(c, "expected a path expression");
+  }
+  let paths = jq_path_expr(c, node.x, v, prefix, depth + 1);
+  if c.error[0] != "" { return json_empty(); }
+  let mut out = json_list(len(paths));
+  if op == "," {
+    out = json_extend(out, paths);
+    return json_finish(json_extend(out, jq_path_expr(c, node.y, v, prefix, depth + 1)));
+  }
+  let keys = if op == "index" { jq_eval(c, node.y, v) } else { json_empty() };
+  let mut i = 0;
+  while i < len(paths) && c.error[0] == "" {
+    let path = paths[i];
+    if op == "field" {
+      out = json_push(out, jq_path_add(path, Json::Text(node.text)));
+    } else if op == "index" {
+      let mut j = 0;
+      while j < len(keys) { out = json_push(out, jq_path_add(path, keys[j])); j += 1; }
+    } else {
+      let parts = json_items(path);
+      let suffix = Json::List(json_part(parts, len(json_items(prefix)), len(parts)));
+      let base = jq_getpath(c, v, suffix);
+      if op == "|" {
+        out = json_extend(out, jq_path_expr(c, node.y, base, path, depth + 1));
+      } else {
+        if json_kind(base) < 5 { return jq_fail(c, "cannot iterate over this value"); }
+        let mut j = 0;
+        while j < len(json_items(base)) {
+          out = json_push(out, jq_path_add(path, jq_key_at(base, j)));
+          j += 1;
+        }
+      }
+    }
+    i += 1;
+  }
+  json_finish(out)
+}
+
+fn jq_paths(c: JCtx, id: i32, v: Json) -> [Json] {
+  jq_path_expr(c, id, v, Json::List(json_empty()), 0)
+}
+
+fn jq_update(c: JCtx, n: JNode, v: Json) -> [Json] {
+  let paths = jq_paths(c, n.x, v);
+  let modify = n.op == "|=";
+  let choices = if modify { json_one(Json::Null) } else { jq_eval(c, n.y, v) };
+  let mut results = json_list(len(choices));
+  let mut k = 0;
+  while k < len(choices) && c.error[0] == "" {
+    let mut out = v;
+    let mut deleted = json_list(0);
+    let mut i = 0;
+    while i < len(paths) && c.error[0] == "" {
+      let path = paths[i];
+      let mut new = choices[k];
+      let mut drop = false;
+      if n.op != "=" {
+        let old = jq_getpath(c, out, path);
+        if modify {
+          let updates = jq_eval(c, n.y, old);
+          drop = len(updates) == 0;
+          new = jq_first(updates);
+        } else if n.op == "//=" {
+          if json_truth(old) { new = old; }
+        } else { new = jq_binary(c, byte_string(n.op[0]), old, new); }
+      }
+      if drop { deleted = json_push(deleted, path); }
+      else { out = jq_replace(c, out, json_items(path), 0, new, false); }
+      i += 1;
+    }
+    if deleted.size > 0 { out = jq_delpaths(c, out, json_finish(deleted)); }
+    results = json_push(results, out);
+    k += 1;
+  }
+  json_finish(results)
+}

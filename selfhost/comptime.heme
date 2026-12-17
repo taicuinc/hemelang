@@ -10,6 +10,8 @@ enum ComptimeField {
 enum ComptimeVal {
   CVInt(i32),
   CVI64(i64),
+  CVF64(f64),
+  CVF32(f32),
   CVBool(bool),
   CVString(str),
   CVUnit,
@@ -266,7 +268,7 @@ fn ct_str_in_list(xs: [mut str], name: str) -> bool {
 }
 
 fn ct_is_effectful_builtin(name: str) -> bool {
-  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count" || name == "clock_monotonic_ns" || name == "sys_openat" || name == "sys_close" || name == "sys_read" || name == "sys_write" || name == "sys_lseek" || name == "sys_fstat_size" || name == "sys_clock_gettime_ns" || name == "sys_statx" || name == "sys_openat2" || name == "sys_mkdirat" || name == "sys_unlinkat" || name == "sys_renameat2" || name == "sys_getdents64" || name == "sys_ftruncate" || name == "sys_fsync" || name == "sys_getrandom" || name == "sys_envp_count" || name == "sys_envp" || name == "sys_auxv" || name == "sys_pipe2" || name == "sys_dup" || name == "sys_dup3" || name == "sys_fork" || name == "sys_execve" || name == "sys_wait4"
+  name == "print" || name == "read_file" || name == "write_file" || name == "arg" || name == "arg_count" || name == "clock_monotonic_ns" || name == "sys_openat" || name == "sys_close" || name == "sys_read" || name == "sys_write" || name == "sys_lseek" || name == "sys_fstat_size" || name == "sys_clock_gettime_ns" || name == "sys_statx" || name == "sys_openat2" || name == "sys_mkdirat" || name == "sys_unlinkat" || name == "sys_renameat2" || name == "sys_getdents64" || name == "sys_read_dir" || name == "sys_ftruncate" || name == "sys_fsync" || name == "sys_getrandom" || name == "sys_envp_count" || name == "sys_envp" || name == "sys_auxv" || name == "sys_pipe2" || name == "sys_dup" || name == "sys_dup3" || name == "sys_parallelism" || name == "sys_fork" || name == "sys_execve" || name == "sys_wait4"
 }
 
 fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
@@ -275,6 +277,38 @@ fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
       match b {
         ComptimeVal::CVInt(y) => { x == y }
         ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVF64(y) => { false }
+        ComptimeVal::CVF32(y) => { false }
+        ComptimeVal::CVBool(y) => { false }
+        ComptimeVal::CVString(y) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVF64(x) => {
+      match b {
+        ComptimeVal::CVInt(y) => { false }
+        ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVF32(y) => { false }
+        ComptimeVal::CVF64(y) => { x == y }
+        ComptimeVal::CVBool(y) => { false }
+        ComptimeVal::CVString(y) => { false }
+        ComptimeVal::CVUnit => { false }
+        ComptimeVal::CVArray(y) => { false }
+        ComptimeVal::CVTuple(y) => { false }
+        ComptimeVal::CVRecord(y) => { false }
+        ComptimeVal::CVEnum(y) => { false }
+      }
+    }
+    ComptimeVal::CVF32(x) => {
+      match b {
+        ComptimeVal::CVInt(y) => { false }
+        ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVF64(y) => { false }
+        ComptimeVal::CVF32(y) => { x == y }
         ComptimeVal::CVBool(y) => { false }
         ComptimeVal::CVString(y) => { false }
         ComptimeVal::CVUnit => { false }
@@ -288,6 +322,8 @@ fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
       match b {
         ComptimeVal::CVInt(y) => { false }
         ComptimeVal::CVI64(y) => { x == y }
+        ComptimeVal::CVF64(y) => { false }
+        ComptimeVal::CVF32(y) => { false }
         ComptimeVal::CVBool(y) => { false }
         ComptimeVal::CVString(y) => { false }
         ComptimeVal::CVUnit => { false }
@@ -301,6 +337,8 @@ fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
       match b {
         ComptimeVal::CVInt(y) => { false }
         ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVF64(y) => { false }
+        ComptimeVal::CVF32(y) => { false }
         ComptimeVal::CVBool(y) => { x == y }
         ComptimeVal::CVString(y) => { false }
         ComptimeVal::CVUnit => { false }
@@ -314,6 +352,8 @@ fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
       match b {
         ComptimeVal::CVInt(y) => { false }
         ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVF64(y) => { false }
+        ComptimeVal::CVF32(y) => { false }
         ComptimeVal::CVBool(y) => { false }
         ComptimeVal::CVString(y) => { x == y }
         ComptimeVal::CVUnit => { false }
@@ -327,6 +367,8 @@ fn ct_val_equal(a: ComptimeVal, b: ComptimeVal) -> bool {
       match b {
         ComptimeVal::CVInt(y) => { false }
         ComptimeVal::CVI64(y) => { false }
+        ComptimeVal::CVF64(y) => { false }
+        ComptimeVal::CVF32(y) => { false }
         ComptimeVal::CVBool(y) => { false }
         ComptimeVal::CVString(y) => { false }
         ComptimeVal::CVUnit => { true }
@@ -375,6 +417,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
       match val {
         ComptimeVal::CVInt(x) => { true }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -384,10 +428,14 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         ComptimeVal::CVEnum(x) => { false }
       }
     }
+    TypeNode::TF64 => { ct_val_tag(val) == 9 }
+    TypeNode::TF32 => { ct_val_tag(val) == 10 }
     TypeNode::TI64 => {
       match val {
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { true }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -401,6 +449,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
       match val {
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { true }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -414,6 +464,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
       match val {
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { true }
         ComptimeVal::CVUnit => { false }
@@ -427,6 +479,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
       match val {
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { true }
@@ -458,6 +512,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
                 }
                 ComptimeVal::CVInt(x) => { }
                 ComptimeVal::CVI64(x) => { }
+                ComptimeVal::CVF64(x) => { }
+                ComptimeVal::CVF32(x) => { }
                 ComptimeVal::CVBool(x) => { }
                 ComptimeVal::CVString(x) => { }
                 ComptimeVal::CVUnit => { }
@@ -475,6 +531,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -501,6 +559,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
               }
               ComptimeVal::CVInt(x) => { }
               ComptimeVal::CVI64(x) => { }
+              ComptimeVal::CVF64(x) => { }
+              ComptimeVal::CVF32(x) => { }
               ComptimeVal::CVBool(x) => { }
               ComptimeVal::CVString(x) => { }
               ComptimeVal::CVUnit => { }
@@ -517,6 +577,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -543,6 +605,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
               }
               ComptimeVal::CVInt(x) => { }
               ComptimeVal::CVI64(x) => { }
+              ComptimeVal::CVF64(x) => { }
+              ComptimeVal::CVF32(x) => { }
               ComptimeVal::CVBool(x) => { }
               ComptimeVal::CVString(x) => { }
               ComptimeVal::CVUnit => { }
@@ -559,6 +623,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -585,6 +651,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -624,6 +692,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -665,6 +735,8 @@ fn ct_val_matches_type_budgeted(val: ComptimeVal, typ: TypeNode, module: ModuleN
         }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -684,6 +756,8 @@ fn ct_root_var_name(expr: ExprNode) -> str {
     ExprNode::ETupleIndex(ti) => { ct_root_var_name(ti.target) }
     ExprNode::EInt(x) => { "" }
     ExprNode::EI64(x) => { "" }
+    ExprNode::EF64(x) => { "" }
+    ExprNode::EF32(x) => { "" }
     ExprNode::EBool(x) => { "" }
     ExprNode::EString(x) => { "" }
     ExprNode::EUnary(x) => { "" }
@@ -702,6 +776,8 @@ fn ct_val_tag(v: ComptimeVal) -> i32 {
   match v {
     ComptimeVal::CVInt(x) => { 0 }
     ComptimeVal::CVI64(x) => { 1 }
+    ComptimeVal::CVF64(x) => { 9 }
+    ComptimeVal::CVF32(x) => { 10 }
     ComptimeVal::CVBool(x) => { 2 }
     ComptimeVal::CVString(x) => { 3 }
     ComptimeVal::CVUnit => { 4 }
@@ -722,6 +798,8 @@ fn ct_same_val_kind(a: ComptimeVal, b: ComptimeVal) -> bool {
         ComptimeVal::CVEnum(eb) => { ea.enum_name == eb.enum_name }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -735,6 +813,8 @@ fn ct_same_val_kind(a: ComptimeVal, b: ComptimeVal) -> bool {
         ComptimeVal::CVTuple(tb) => { len(ta) == len(tb) }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -748,6 +828,8 @@ fn ct_same_val_kind(a: ComptimeVal, b: ComptimeVal) -> bool {
         ComptimeVal::CVRecord(rb) => { len(ra) == len(rb) }
         ComptimeVal::CVInt(x) => { false }
         ComptimeVal::CVI64(x) => { false }
+        ComptimeVal::CVF64(x) => { false }
+        ComptimeVal::CVF32(x) => { false }
         ComptimeVal::CVBool(x) => { false }
         ComptimeVal::CVString(x) => { false }
         ComptimeVal::CVUnit => { false }
@@ -758,6 +840,8 @@ fn ct_same_val_kind(a: ComptimeVal, b: ComptimeVal) -> bool {
     }
     ComptimeVal::CVInt(x) => { true }
     ComptimeVal::CVI64(x) => { true }
+    ComptimeVal::CVF64(x) => { true }
+    ComptimeVal::CVF32(x) => { true }
     ComptimeVal::CVBool(x) => { true }
     ComptimeVal::CVString(x) => { true }
     ComptimeVal::CVUnit => { true }
@@ -809,6 +893,8 @@ fn ct_val_has_cycle(
   match val {
     ComptimeVal::CVInt(x) => { { active: active, cycle: false, done: done } }
     ComptimeVal::CVI64(x) => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVF64(x) => { { active: active, cycle: false, done: done } }
+    ComptimeVal::CVF32(x) => { { active: active, cycle: false, done: done } }
     ComptimeVal::CVBool(x) => { { active: active, cycle: false, done: done } }
     ComptimeVal::CVString(x) => { { active: active, cycle: false, done: done } }
     ComptimeVal::CVUnit => { { active: active, cycle: false, done: done } }
@@ -872,6 +958,8 @@ fn ct_clone_val(val: ComptimeVal, ctx: CtEvalCtx) -> ComptimeVal {
   match val {
     ComptimeVal::CVInt(x) => { val }
     ComptimeVal::CVI64(x) => { val }
+    ComptimeVal::CVF64(x) => { val }
+    ComptimeVal::CVF32(x) => { val }
     ComptimeVal::CVBool(x) => { val }
     ComptimeVal::CVString(x) => { val }
     ComptimeVal::CVUnit => { val }
@@ -926,6 +1014,8 @@ fn ct_check_lowerable(val: ComptimeVal, seen: { data: [mut i32], len: i32 }, bud
   match val {
     ComptimeVal::CVInt(x) => { { budget: rem, seen: seen, shared: false } }
     ComptimeVal::CVI64(x) => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVF64(x) => { { budget: rem, seen: seen, shared: false } }
+    ComptimeVal::CVF32(x) => { { budget: rem, seen: seen, shared: false } }
     ComptimeVal::CVBool(x) => { { budget: rem, seen: seen, shared: false } }
     ComptimeVal::CVString(x) => { { budget: rem, seen: seen, shared: false } }
     ComptimeVal::CVUnit => { { budget: rem, seen: seen, shared: false } }
@@ -987,6 +1077,8 @@ fn ct_val_node_count(val: ComptimeVal, budget: i32) -> i32 {
   match val {
     ComptimeVal::CVInt(x) => { rem }
     ComptimeVal::CVI64(x) => { rem }
+    ComptimeVal::CVF64(x) => { rem }
+    ComptimeVal::CVF32(x) => { rem }
     ComptimeVal::CVBool(x) => { rem }
     ComptimeVal::CVString(x) => { rem }
     ComptimeVal::CVUnit => { rem }
@@ -1032,6 +1124,8 @@ fn ct_val_to_expr(val: ComptimeVal, span: Span) -> ExprNode {
   match val {
     ComptimeVal::CVInt(x) => { ExprNode::EInt(x) }
     ComptimeVal::CVI64(x) => { ExprNode::EI64(x) }
+    ComptimeVal::CVF64(x) => { ExprNode::EF64(f64_bits(x)) }
+    ComptimeVal::CVF32(x) => { ExprNode::EF32(f32_bits(x)) }
     ComptimeVal::CVBool(x) => { ExprNode::EBool(x) }
     ComptimeVal::CVString(x) => { ExprNode::EString(x) }
     ComptimeVal::CVUnit => {
@@ -1159,6 +1253,40 @@ fn ct_eval_binary_i64(op: str, a: i64, b: i64, origins: OriginTable, span: Span,
   CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported i64 comptime operator ", op)))
 }
 
+fn ct_eval_binary_f64(op: str, a: f64, b: f64, origins: OriginTable, span: Span, state: CtState) -> CtEvalResult {
+  let env = ct_state_env(state);
+  let fuel = ct_state_fuel(state);
+  let value = if op == "+" { ComptimeVal::CVF64(a + b) }
+    else if op == "-" { ComptimeVal::CVF64(a - b) }
+    else if op == "*" { ComptimeVal::CVF64(a * b) }
+    else if op == "/" { ComptimeVal::CVF64(a / b) }
+    else if op == "==" { ComptimeVal::CVBool(a == b) }
+    else if op == "!=" { ComptimeVal::CVBool(a != b) }
+    else if op == "<" { ComptimeVal::CVBool(a < b) }
+    else if op == "<=" { ComptimeVal::CVBool(a <= b) }
+    else if op == ">" { ComptimeVal::CVBool(a > b) }
+    else if op == ">=" { ComptimeVal::CVBool(a >= b) }
+    else { return CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported f64 comptime operator ", op))); };
+  CtEvalResult::CtOk({ env: env, fuel: fuel, value: value })
+}
+
+fn ct_eval_binary_f32(op: str, a: f32, b: f32, origins: OriginTable, span: Span, state: CtState) -> CtEvalResult {
+  let env = ct_state_env(state);
+  let fuel = ct_state_fuel(state);
+  let value = if op == "+" { ComptimeVal::CVF32(a + b) }
+    else if op == "-" { ComptimeVal::CVF32(a - b) }
+    else if op == "*" { ComptimeVal::CVF32(a * b) }
+    else if op == "/" { ComptimeVal::CVF32(a / b) }
+    else if op == "==" { ComptimeVal::CVBool(a == b) }
+    else if op == "!=" { ComptimeVal::CVBool(a != b) }
+    else if op == "<" { ComptimeVal::CVBool(a < b) }
+    else if op == "<=" { ComptimeVal::CVBool(a <= b) }
+    else if op == ">" { ComptimeVal::CVBool(a > b) }
+    else if op == ">=" { ComptimeVal::CVBool(a >= b) }
+    else { return CtEvalResult::CtErr(ct_err(origins, span, concat("unsupported f32 comptime operator ", op))); };
+  CtEvalResult::CtOk({ env: env, fuel: fuel, value: value })
+}
+
 fn ct_eval_builtin(
   name: str,
   args: [mut ComptimeVal],
@@ -1171,6 +1299,39 @@ fn ct_eval_builtin(
   if ct_is_effectful_builtin(name) {
     return CtEvalResult::CtErr(ct_err(origins, span, concat("comptime cannot call effectful builtin ", name)));
   } else { };
+  if float_builtin(name) {
+    if len(args) != 1 { return CtEvalResult::CtErr(ct_err(origins, span, concat(name, " expects 1 argument"))); }
+    match args[0] {
+      ComptimeVal::CVInt(x) => {
+        if name == "f32_from_bits" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF32(f32_from_bits(x)) }); }
+        if name == "f64" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF64(f64(x)) }); }
+        if name == "f32" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF32(f32(x)) }); }
+      }
+      ComptimeVal::CVI64(x) => {
+        if name == "f64" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF64(f64(x)) }); }
+        if name == "f32" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF32(f32(x)) }); }
+        if name == "f64_from_bits" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF64(f64_from_bits(x)) }); }
+      }
+      ComptimeVal::CVF64(x) => {
+        if name == "f32" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF32(f32(x)) }); }
+        if name == "f64_bits" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(f64_bits(x)) }); }
+        if name == "f64_sqrt" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF64(f64_sqrt(x)) }); }
+      }
+      ComptimeVal::CVF32(x) => {
+        if name == "f64" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF64(f64(x)) }); }
+        if name == "f32_bits" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(f32_bits(x)) }); }
+        if name == "f32_sqrt" { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVF32(f32_sqrt(x)) }); }
+      }
+      ComptimeVal::CVBool(x) => { }
+      ComptimeVal::CVString(x) => { }
+      ComptimeVal::CVUnit => { }
+      ComptimeVal::CVArray(x) => { }
+      ComptimeVal::CVTuple(x) => { }
+      ComptimeVal::CVRecord(x) => { }
+      ComptimeVal::CVEnum(x) => { }
+    }
+    return CtEvalResult::CtErr(ct_err(origins, span, "invalid floating-point conversion in comptime"));
+  }
   if name == "i32" {
     if len(args) != 1 {
       return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects 1 argument"));
@@ -1178,6 +1339,8 @@ fn ct_eval_builtin(
     match args[0] {
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(x) }); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(i32(x)) }); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(i32(x)) }); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(i32(x)) }); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
       ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "i32 expects an integer argument")); }
@@ -1194,6 +1357,8 @@ fn ct_eval_builtin(
     match args[0] {
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(i64(x)) }); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(x) }); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(i64(x)) }); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVI64(i64(x)) }); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
       ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "i64 expects an integer argument")); }
@@ -1212,6 +1377,8 @@ fn ct_eval_builtin(
       ComptimeVal::CVArray(arr) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVInt(len(arr.items)) }); }
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
       ComptimeVal::CVTuple(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "len expects an array or string")); }
@@ -1235,6 +1402,8 @@ fn ct_eval_builtin(
           }
           ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
           ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+          ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
           ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
           ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
           ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
@@ -1245,6 +1414,8 @@ fn ct_eval_builtin(
       }
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
       ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "concat expects string arguments")); }
@@ -1260,6 +1431,8 @@ fn ct_eval_builtin(
     match args[0] {
       ComptimeVal::CVInt(b) => { return CtEvalResult::CtOk({ env: env, fuel: fuel, value: ComptimeVal::CVString(byte_string(b)) }); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
       ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "byte_string expects an i32 argument")); }
@@ -1288,6 +1461,8 @@ fn ct_eval_builtin(
                 return CtEvalResult::CtOk({ env: env, fuel: fuel - count, value: ComptimeVal::CVString(substring(s, start, count)) });
               }
               ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
+              ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
               ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
               ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
               ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 count")); }
@@ -1298,6 +1473,8 @@ fn ct_eval_builtin(
             }
           }
           ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
+          ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
           ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
           ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
           ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects i32 start")); }
@@ -1309,6 +1486,8 @@ fn ct_eval_builtin(
       }
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
       ComptimeVal::CVArray(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "substring expects a string")); }
@@ -1332,6 +1511,8 @@ fn ct_eval_builtin(
         return CtEvalResult::CtOk({ env: env, fuel: fuel - n, value: ComptimeVal::CVArray({ id: ct_next_array_id(ctx), items: array(n, args[1]) }) });
       }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
       ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "array expects an i32 length")); }
@@ -1360,6 +1541,8 @@ fn ct_eval_builtin(
           match xs[i] {
             ComptimeVal::CVInt(b) => { bytes[i] = b; }
             ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+            ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
             ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
             ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
             ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
@@ -1374,6 +1557,8 @@ fn ct_eval_builtin(
       }
       ComptimeVal::CVInt(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
       ComptimeVal::CVI64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVF64(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
+      ComptimeVal::CVF32(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
       ComptimeVal::CVBool(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
       ComptimeVal::CVString(x) => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
       ComptimeVal::CVUnit => { return CtEvalResult::CtErr(ct_err(origins, span, "bytepack expects an array of i32")); }
@@ -1389,6 +1574,7 @@ fn ct_is_builtin_name(name: str) -> bool {
   ct_is_effectful_builtin(name)
     || name == "i32"
     || name == "i64"
+    || float_builtin(name)
     || name == "len"
     || name == "concat"
     || name == "byte_string"
@@ -1418,6 +1604,8 @@ fn ct_eval_expr(
   match expr {
     ExprNode::EInt(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVInt(x) }) }
     ExprNode::EI64(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVI64(x) }) }
+    ExprNode::EF64(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVF64(f64_from_bits(x)) }) }
+    ExprNode::EF32(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVF32(f32_from_bits(x)) }) }
     ExprNode::EBool(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVBool(x) }) }
     ExprNode::EString(x) => { CtEvalResult::CtOk({ env: env, fuel: rem_fuel, value: ComptimeVal::CVString(x) }) }
     ExprNode::EVar(name) => {
@@ -1449,6 +1637,8 @@ fn ct_eval_expr(
             match res.value {
               ComptimeVal::CVInt(n) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVInt(0 - n) }) }
               ComptimeVal::CVI64(n) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVI64(0i64 - n) }) }
+              ComptimeVal::CVF64(n) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVF64(-n) }) }
+              ComptimeVal::CVF32(n) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVF32(-n) }) }
               ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
               ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
               ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "unary - expects an integer in comptime")) }
@@ -1463,6 +1653,8 @@ fn ct_eval_expr(
               ComptimeVal::CVBool(b) => { CtEvalResult::CtOk({ env: res.env, fuel: res.fuel, value: ComptimeVal::CVBool(!b) }) }
               ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
               ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
+              ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
               ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
               ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
               ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "unary ! expects a bool in comptime")) }
@@ -1494,6 +1686,8 @@ fn ct_eval_expr(
                         ComptimeVal::CVBool(rv) => { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(rv) }) }
                         ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
                         ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+                        ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
                         ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
                         ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
                         ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
@@ -1507,6 +1701,8 @@ fn ct_eval_expr(
               }
               ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
               ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
+              ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
               ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
               ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
               ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "&& expects bool operands in comptime")) }
@@ -1533,6 +1729,8 @@ fn ct_eval_expr(
                         ComptimeVal::CVBool(rv) => { CtEvalResult::CtOk({ env: rres.env, fuel: rres.fuel, value: ComptimeVal::CVBool(rv) }) }
                         ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
                         ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+                        ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
                         ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
                         ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
                         ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
@@ -1546,6 +1744,8 @@ fn ct_eval_expr(
               }
               ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
               ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
+              ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
               ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
               ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
               ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "|| expects bool operands in comptime")) }
@@ -1567,6 +1767,38 @@ fn ct_eval_expr(
                     match rres.value {
                       ComptimeVal::CVInt(rb) => { ct_eval_binary_i32(b.op, la, rb, origins, span, CtState::EvalState({ env: rres.env, fuel: rres.fuel })) }
                       ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                    }
+                  }
+                  ComptimeVal::CVF64(la) => {
+                    match rres.value {
+                      ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF64(rb) => { ct_eval_binary_f64(b.op, la, rb, origins, span, CtState::EvalState({ env: rres.env, fuel: rres.fuel })) }
+                      ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVRecord(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVEnum(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                    }
+                  }
+                  ComptimeVal::CVF32(la) => {
+                    match rres.value {
+                      ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF32(rb) => { ct_eval_binary_f32(b.op, la, rb, origins, span, CtState::EvalState({ env: rres.env, fuel: rres.fuel })) }
+                      ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
@@ -1579,6 +1811,8 @@ fn ct_eval_expr(
                   ComptimeVal::CVI64(la) => {
                     match rres.value {
                       ComptimeVal::CVI64(rb) => { ct_eval_binary_i64(b.op, la, rb, origins, span, CtState::EvalState({ env: rres.env, fuel: rres.fuel })) }
+                      ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
@@ -1599,6 +1833,8 @@ fn ct_eval_expr(
                       }
                       ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
@@ -1617,6 +1853,8 @@ fn ct_eval_expr(
                       }
                       ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
+                      ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
                       ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "binary operand type mismatch in comptime")) }
@@ -1656,7 +1894,7 @@ fn ct_eval_expr(
         };
         i = i + 1;
       }
-      if ct_is_builtin_name(call.name) {
+      if ct_is_builtin_name(call.name) && !(float_builtin(call.name) && functions_contain(module_functions(module), call.name)) {
         ct_eval_builtin(call.name, arg_vals, ctx, span, cur_env, cur_fuel)
       } else {
         match lookup_function(module_functions(module), call.name) {
@@ -1736,6 +1974,8 @@ fn ct_eval_expr(
             }
             ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
             ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
             ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
             ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
             ComptimeVal::CVArray(x) => { CtEvalResult::CtErr(ct_err(origins, span, "if condition must be bool in comptime")) }
@@ -1791,6 +2031,8 @@ fn ct_eval_expr(
                     }
                     ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
                     ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
+                    ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
                     ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
                     ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
                     ComptimeVal::CVTuple(x) => { CtEvalResult::CtErr(ct_err(origins, span, "cannot index non-array/string in comptime")) }
@@ -1799,6 +2041,8 @@ fn ct_eval_expr(
                   }
                 }
                 ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
+                ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
                 ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
                 ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
                 ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "index must be i32 in comptime")) }
@@ -1826,6 +2070,8 @@ fn ct_eval_expr(
             }
             ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
             ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
+            ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
             ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
             ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
             ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "tuple index requires a tuple in comptime")) }
@@ -1875,6 +2121,8 @@ fn ct_eval_expr(
             }
             ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
             ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
+            ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
             ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
             ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
             ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "field access requires a record in comptime")) }
@@ -1947,6 +2195,8 @@ fn ct_eval_expr(
             }
             ComptimeVal::CVInt(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVI64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVF64(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVF32(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVBool(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVString(x) => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVUnit => { CtEvalResult::CtErr(ct_err(origins, span, "match scrutinee must be an enum in comptime")) }
@@ -2010,6 +2260,8 @@ fn ct_eval_block_expr(
             }
             ComptimeVal::CVInt(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
             ComptimeVal::CVI64(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVF64(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
+            ComptimeVal::CVF32(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
             ComptimeVal::CVString(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
             ComptimeVal::CVUnit => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
             ComptimeVal::CVArray(x) => { CtBlockResult::CtBlockErr(ct_err(origins, if_node.span, "if condition must be bool in comptime")) }
@@ -2057,6 +2309,8 @@ fn ct_eval_block_expr(
             }
             ComptimeVal::CVInt(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVI64(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVF64(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
+            ComptimeVal::CVF32(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVBool(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVString(x) => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
             ComptimeVal::CVUnit => { CtBlockResult::CtBlockErr(ct_err(origins, mnode.span, "match scrutinee must be an enum in comptime")) }
@@ -2069,6 +2323,8 @@ fn ct_eval_block_expr(
     }
     ExprNode::EInt(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVInt(x) }) }
     ExprNode::EI64(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVI64(x) }) }
+    ExprNode::EF64(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVF64(f64_from_bits(x)) }) }
+    ExprNode::EF32(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVF32(f32_from_bits(x)) }) }
     ExprNode::EBool(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVBool(x) }) }
     ExprNode::EString(x) => { CtBlockResult::CtBlockOk({ env: env, flow: CtFlow::FlowNext, fuel: fuel, value: ComptimeVal::CVString(x) }) }
     ExprNode::EVar(x) => {
@@ -2295,6 +2551,8 @@ fn ct_eval_block(
                           }
                           ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
                           ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVF64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
+                          ComptimeVal::CVF32(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
                           ComptimeVal::CVBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
                           ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
                           ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "index assignment requires an array in comptime")); }
@@ -2304,6 +2562,8 @@ fn ct_eval_block(
                         }
                       }
                       ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVF64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
+                      ComptimeVal::CVF32(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
                       ComptimeVal::CVBool(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
                       ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
                       ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sia.span, "array index must be i32 in comptime")); }
@@ -2369,6 +2629,8 @@ fn ct_eval_block(
                 }
                 ComptimeVal::CVInt(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
                 ComptimeVal::CVI64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVF64(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
+                ComptimeVal::CVF32(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
                 ComptimeVal::CVString(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
                 ComptimeVal::CVUnit => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
                 ComptimeVal::CVArray(x) => { return CtBlockResult::CtBlockErr(ct_err(origins, sw.span, "while condition must be bool in comptime")); }
@@ -2419,6 +2681,8 @@ fn ct_collect_expr_const_deps(
   match expr {
     ExprNode::EInt(x) => { { deps: acc, visited: visited_fns } }
     ExprNode::EI64(x) => { { deps: acc, visited: visited_fns } }
+    ExprNode::EF64(x) => { { deps: acc, visited: visited_fns } }
+    ExprNode::EF32(x) => { { deps: acc, visited: visited_fns } }
     ExprNode::EBool(x) => { { deps: acc, visited: visited_fns } }
     ExprNode::EString(x) => { { deps: acc, visited: visited_fns } }
     ExprNode::EVar(name) => {
@@ -2721,6 +2985,8 @@ fn ct_lower_expr(
   match expr {
     ExprNode::EInt(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EInt(x), fuel: fuel, origins: origins }) }
     ExprNode::EI64(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EI64(x), fuel: fuel, origins: origins }) }
+    ExprNode::EF64(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EF64(x), fuel: fuel, origins: origins }) }
+    ExprNode::EF32(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EF32(x), fuel: fuel, origins: origins }) }
     ExprNode::EBool(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EBool(x), fuel: fuel, origins: origins }) }
     ExprNode::EString(x) => { CtLowerExprResult::CtLowerExprOk({ expr: ExprNode::EString(x), fuel: fuel, origins: origins }) }
     ExprNode::EVar(name) => {
@@ -3073,6 +3339,8 @@ fn ct_lower_stmts(
             }
             ExprNode::EInt(x) => { keep_peeling = false; }
             ExprNode::EI64(x) => { keep_peeling = false; }
+            ExprNode::EF64(x) => { keep_peeling = false; }
+            ExprNode::EF32(x) => { keep_peeling = false; }
             ExprNode::EBool(x) => { keep_peeling = false; }
             ExprNode::EString(x) => { keep_peeling = false; }
             ExprNode::EUnary(x) => { keep_peeling = false; }
@@ -3142,6 +3410,8 @@ fn ct_expr_has_comptime(expr: ExprNode) -> bool {
   match expr {
     ExprNode::EInt(x) => { false }
     ExprNode::EI64(x) => { false }
+    ExprNode::EF64(x) => { false }
+    ExprNode::EF32(x) => { false }
     ExprNode::EBool(x) => { false }
     ExprNode::EString(x) => { false }
     ExprNode::EVar(x) => { false }
@@ -3314,6 +3584,7 @@ fn eval_comptime_module_with_fuel(module: ModuleNode, fuel: i32) -> ComptimeModu
       }
 
       ComptimeModuleResult::ComptimeOk(ModuleNode::Module({
+        exports: md.exports,
         consts: empty_consts(),
         enums: md.enums,
         functions: out_fns,

@@ -1,0 +1,126 @@
+import "jq_format";
+import "regex";
+
+fn jq_numeric(c: JCtx, name: str, v: Json) -> Json {
+  let n = json_as_num(v);
+  let number = json_kind(v) == 3;
+  if name == "nan" { return json_num(0.0 / 0.0); }
+  if name == "infinite" { return json_num(math_inf()); }
+  if name == "isnan" { return json_bool(number && n != n); }
+  if name == "isfinite" { return json_bool(number && math_abs(n) < math_inf()); }
+  if name == "isinfinite" { return json_bool(number && math_abs(n) == math_inf()); }
+  if name == "isnormal" {
+    return json_bool(number && math_abs(n) < math_inf() && math_abs(n) >= 2.2250738585072014e-308);
+  }
+  if name == "abs" && json_kind(v) >= 4 { return v; }
+  if !number { return jq_error(c, concat(name, " expects a number")); }
+  if name == "abs" && n >= 0.0 { return v; }
+  if name == "abs" || name == "fabs" { return json_num(math_abs(n)); }
+  if name == "floor" { return json_num(math_floor(n)); }
+  if name == "ceil" { return json_num(-math_floor(-n)); }
+  if name == "round" {
+    let t = math_trunc(n);
+    if math_abs(n - t) < 0.5 { return json_num(t); }
+    return json_num(if n < 0.0 { t - 1.0 } else { t + 1.0 });
+  }
+  if name == "sqrt" { return json_num(f64_sqrt(n)); }
+  if name == "exp" { return json_num(math_exp(n)); }
+  if name == "log" { return json_num(math_log(n)); }
+  if name == "log10" { return json_num(math_log(n) / 2.302585092994046); }
+  if name == "sin" || name == "cos" { return json_num(math_trig(n, name == "cos")); }
+  jq_error(c, concat("unknown filter ", name))
+}
+
+fn jq_convert(c: JCtx, name: str, v: Json) -> Json {
+  let k = json_kind(v);
+  if name == "length" {
+    if k == 0 { return jq_integer(0); }
+    if k == 3 { return json_num(math_abs(json_as_num(v))); }
+    if k == 4 { return jq_integer(json_char_count(json_text(v))); }
+    if k >= 5 { return jq_integer(len(json_items(v))); }
+    return jq_error(c, "a boolean has no length");
+  }
+  if name == "not" { return json_bool(!json_truth(v)); }
+  if name == "type" { return Json::Text(json_typename(k)); }
+  if name == "tostring" { return Json::Text(jq_string(v)); }
+  if name == "tojson" { return Json::Text(json_render(v, json_compact(), 0)); }
+  if name == "tonumber" && k == 3 { return v; }
+  if name == "toboolean" && (k == 1 || k == 2) { return v; }
+  if name == "implode" { return jq_implode(c, v); }
+  if name[0] == 64 { return jq_format(c, name, v); }
+  if name == "tonumber" || name == "toboolean" || name == "fromjson" ||
+     name == "ascii_downcase" || name == "ascii_upcase" || name == "utf8bytelength" || name == "explode" {
+    if k != 4 { return jq_error(c, concat(name, " expects a string")); }
+    let s = json_text(v);
+    if name == "utf8bytelength" { return jq_integer(len(s)); }
+    if name == "ascii_downcase" || name == "ascii_upcase" { return Json::Text(text_case(s, name == "ascii_upcase")); }
+    if name == "explode" { return jq_explode(s); }
+    if name == "toboolean" {
+      if s == "true" || s == "false" { return json_bool(s == "true"); }
+      return jq_error(c, "invalid boolean");
+    }
+    let state = array(2, 0);
+    let parsed = json_document(s, state, len(s));
+    if name == "tonumber" && (state[1] != 0 || json_kind(parsed) != 3) {
+      let start = json_skip(s, 0, len(s));
+      let stop = num_end(s, start);
+      if stop > start && json_skip(s, stop, len(s)) == len(s) { return json_num(num_read(s, start, stop)); }
+      return jq_error(c, "invalid number");
+    }
+    if state[1] != 0 { return jq_error(c, json_message(state[1])); }
+    return parsed;
+  }
+  jq_numeric(c, name, v)
+}
+
+fn jq_has(c: JCtx, v: Json, key: Json) -> Json {
+  let kind = json_kind(v);
+  if kind == 0 { return Json::False; }
+  if kind == 6 && json_kind(key) == 4 {
+    return json_bool(json_find(json_keys(v), json_text(key)) >= 0);
+  }
+  if kind == 5 && json_kind(key) == 3 {
+    let index = i32(json_as_num(key));
+    return json_bool(index >= 0 && index < len(json_items(v)));
+  }
+  jq_error(c, "invalid key type for has")
+}
+
+fn jq_test(c: JCtx, v: Json, pattern: Json, flags: Json) -> Json {
+  if json_kind(v) != 4 || json_kind(pattern) != 4 || json_kind(flags) != 4 {
+    return jq_error(c, "test expects strings");
+  }
+  if json_text(flags) != "" && json_text(flags) != "i" {
+    return jq_error(c, "only the i regex flag is supported");
+  }
+  let code = regex_compile(json_text(pattern));
+  if len(code) < 3 { return jq_error(c, "invalid regular expression"); }
+  json_bool(regex_match_compiled_mode(code, json_text(v), json_text(flags) == "i"))
+}
+
+fn jq_with_arg(c: JCtx, name: str, v: Json, arg: Json) -> Json {
+  if name == "has" { return jq_has(c, v, arg); }
+  if name == "in" { return jq_has(c, arg, v); }
+  if name == "contains" || name == "inside" {
+    if json_typename(json_kind(v)) != json_typename(json_kind(arg)) { return jq_error(c, "incompatible types"); }
+    return json_bool(if name == "contains" { jq_contains(v, arg) } else { jq_contains(arg, v) });
+  }
+  if name == "index" || name == "rindex" || name == "indices" {
+    let found = jq_indices(c, v, arg);
+    if name == "indices" { return Json::List(found); }
+    if len(found) == 0 { return Json::Null; }
+    return found[if name == "index" { 0 } else { len(found) - 1 }];
+  }
+  if name == "error" { return jq_error(c, jq_string(arg)); }
+  if json_kind(arg) != 4 { return jq_error(c, concat(name, " expects a string")); }
+  let s = json_text(v);
+  let t = json_text(arg);
+  if name == "join" { return jq_row(c, v, t, name); }
+  if json_kind(v) != 4 { return jq_error(c, concat(name, " expects string input")); }
+  if name == "split" { return jq_split(s, t); }
+  let left = name == "startswith" || name == "ltrimstr";
+  let hit = len(s) >= len(t) && json_keyword(s, if left { 0 } else { len(s) - len(t) }, len(s), t);
+  if name == "startswith" || name == "endswith" { return json_bool(hit); }
+  if !hit { return v; }
+  Json::Text(substring(s, if left { len(t) } else { 0 }, len(s) - len(t)))
+}

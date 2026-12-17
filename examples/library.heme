@@ -1,0 +1,3 @@
+fn twice(n: i32) -> i32 { n + n }
+
+fn test_twice() -> bool { twice(21) == 42 }

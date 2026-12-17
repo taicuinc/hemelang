@@ -1,0 +1,253 @@
+import "integer";
+import "decimal";
+
+# Decimal input for command-line tools. num_end accepts a signed numeric
+# prefix and stops before an incomplete exponent. JSON validates its more
+# restrictive grammar separately before calling num_read.
+fn num_digit(ch: i32) -> bool { ch >= 48 && ch <= 57 }
+
+fn num_space(ch: i32) -> bool { ch == 32 || (ch >= 9 && ch <= 13) }
+
+fn num_end(s: str, begin: i32) -> i32 {
+  let mut i = begin;
+  if i < len(s) && (s[i] == 45 || s[i] == 43) { i += 1; }
+  let start = i;
+  while i < len(s) && num_digit(s[i]) { i += 1; }
+  let whole = i > start;
+  if i < len(s) && s[i] == 46 {
+    i += 1;
+    let frac = i;
+    while i < len(s) && num_digit(s[i]) { i += 1; }
+    if !whole && i == frac { return begin; }
+  } else if !whole { return begin; }
+  if i < len(s) && (s[i] == 69 || s[i] == 101) {
+    let before = i;
+    i += 1;
+    if i < len(s) && (s[i] == 45 || s[i] == 43) { i += 1; }
+    if i >= len(s) || !num_digit(s[i]) { return before; }
+    while i < len(s) && num_digit(s[i]) { i += 1; }
+  }
+  i
+}
+
+# As for num_read, the caller has already checked the numeric span.
+# Round binary32 directly so a nearby halfway value is never rounded twice.
+fn num_read32(s: str, start: i32, end: i32) -> f32 {
+  if end <= start { return 0f32; }
+  f32_from_bits(decimal_bits32(s, start, end))
+}
+
+# Up to 15 significant digits, and powers of ten through 10^22, are
+# exactly representable. A single hardware multiply or divide rounds
+# once. The slow path uses integer arithmetic for all other inputs.
+fn num_read(s: str, start: i32, end: i32) -> f64 {
+  if end <= start { return 0.0; }
+  let negative = s[start] == 45;
+  let mut i = if negative || s[start] == 43 { start + 1 } else { start };
+  let mut n = 0i64;
+  let mut scale = 0;
+  let mut point = false;
+  while i < end {
+    let ch = s[i];
+    if ch == 46 { point = true; }
+    else if ch == 69 || ch == 101 { break; }
+    else {
+      n = n * 10i64 + i64(ch - 48);
+      if n > 9007199254740991i64 { return f64_from_bits(decimal_bits(s, start, end)); }
+      if point { scale -= 1; }
+    }
+    i += 1;
+  }
+  if i < end {
+    i += 1;
+    let minus = i < end && s[i] == 45;
+    if minus || (i < end && s[i] == 43) { i += 1; }
+    let mut exp = 0;
+    while i < end {
+      if exp > 1000000 { return f64_from_bits(decimal_bits(s, start, end)); }
+      exp = exp * 10 + s[i] - 48;
+      i += 1;
+    }
+    scale += if minus { -exp } else { exp };
+  }
+  let v = if negative { -f64(n) } else { f64(n) };
+  if scale == 0 { return v; }
+  if scale < -22 || scale > 22 { return f64_from_bits(decimal_bits(s, start, end)); }
+  let mut factors = if scale < 0 { -scale } else { scale };
+  let mut power = 1.0;
+  while factors > 0 { power *= 10.0; factors -= 1; }
+  if scale < 0 { v / power } else { v * power }
+}
+
+# Exact nonnegative mantissa * 2^exponent. Store the decimal point
+# position and significant digit count in the first two slots. The two
+# binary64 rounding boundaries also fit in 780 digits.
+fn num_expand(mantissa: i64, exponent: i32) -> [mut i32] {
+  let mut m = mantissa;
+  let mut e = exponent;
+  let mut digits = array(784, 0);
+  if m == 0i64 { digits[0] = 1; digits[1] = 1; return digits; }
+  while e < 0 && (m & 1i64) == 0i64 { m = m >> 1i64; e += 1; }
+  let mut words = array(88, 0i64);
+  let mut count = 0;
+  while m != 0i64 {
+    words[count] = m % 1000000000i64;
+    m /= 1000000000i64;
+    count += 1;
+  }
+  let adjust = if e < 0 { e } else { 0 };
+  while e != 0 {
+    let mut factor = 1i64;
+    if e >= 29 { factor = 536870912i64; e -= 29; }
+    else if e > 0 { factor = 1i64 << i64(e); e = 0; }
+    else if e <= -12 { factor = 244140625i64; e += 12; }
+    else { while e < 0 { factor *= 5i64; e += 1; } }
+    let mut carry = 0i64;
+    let mut i = 0;
+    while i < count {
+      let value = words[i] * factor + carry;
+      words[i] = value % 1000000000i64;
+      carry = value / 1000000000i64;
+      i += 1;
+    }
+    if carry != 0i64 { words[count] = carry; count += 1; }
+  }
+  let mut size = 1 + 9 * (count - 1);
+  let mut leading = words[count - 1];
+  while leading >= 10i64 { size += 1; leading /= 10i64; }
+  digits[0] = size + adjust;
+  let mut k = size + 1;
+  let mut j = 0;
+  while j < count {
+    let mut part = i32(words[j]);
+    let mut limit = 9;
+    while limit > 0 && k > 1 {
+      digits[k] = part % 10;
+      part /= 10;
+      k -= 1;
+      limit -= 1;
+    }
+    j += 1;
+  }
+  while size > 1 && digits[size + 1] == 0 { size -= 1; }
+  digits[1] = size;
+  digits
+}
+
+# Round to 'keep' significant places. Mode zero rounds ties to even.
+# The other mode tries the opposite neighbor for asymmetric intervals
+# at powers of two. Zeros at the end are implicit.
+fn num_round(src: [i32], keep: i32, other: bool, dest: [mut i32]) -> [mut i32] {
+  let mut d = dest;
+  let mut n = if keep < src[1] { keep } else { src[1] };
+  d[0] = src[0];
+  let mut i = 0;
+  while i < n { d[2 + i] = src[2 + i]; i += 1; }
+  if n >= 0 && n < src[1] {
+    let x = src[2 + n];
+    let round_up = x > 5 || (x == 5 && (n + 1 < src[1] || (n > 0 && (d[n + 1] & 1) != 0)));
+    if round_up != other {
+      while n > 0 && d[n + 1] == 9 { n -= 1; }
+      if n == 0 {
+        d[0] = d[0] + 1;
+        d[2] = 1;
+        n = 1;
+      } else { d[n + 1] = d[n + 1] + 1; }
+    }
+  }
+  if n <= 0 { d[0] = 1; d[2] = 0; n = 1; }
+  while n > 1 && d[n + 1] == 0 { n -= 1; }
+  d[1] = n;
+  d
+}
+
+fn num_compare(a: [i32], b: [i32]) -> i32 {
+  if a[0] != b[0] { return a[0] - b[0]; }
+  let mut i = 0;
+  while i < a[1] && i < b[1] {
+    let diff = a[i + 2] - b[i + 2];
+    if diff != 0 { return diff; }
+    i += 1;
+  }
+  a[1] - b[1]
+}
+
+fn num_shortest(d: [mut i32], m: i64, e: i32) -> [mut i32] {
+  if d[1] <= 15 { return d; }
+  let asymmetric = m == 4503599627370496i64 && e > -1074;
+  let delta = if asymmetric { 1i64 } else { 2i64 };
+  let lower = num_expand(4i64 * m - delta, e - 2);
+  let upper = num_expand(4i64 * m + 2i64, e - 2);
+  let even = (m & 1i64) == 0i64;
+  let mut result = array(20, 0);
+  let mut n = 1;
+  while n <= 17 {
+    let mut side = 0;
+    while side < 2 {
+      result = num_round(d, n, side != 0, result);
+      let a = num_compare(result, lower);
+      let b = num_compare(result, upper);
+      if (a > 0 || (a == 0 && even)) && (b < 0 || (b == 0 && even)) { return result; }
+      if !asymmetric { break; }
+      side += 1;
+    }
+    n += 1;
+  }
+  d
+}
+
+# Render the magnitude. Mode uses the ASCII code of f, e, E, g or G.
+# Mode 0 selects shortest round-tripping digits for computed JSON numbers.
+fn num_magnitude(value: f64, mode: i32, precision: i32, alternate: bool) -> str {
+  let bits = f64_bits(value);
+  let mut mantissa = bits & 4503599627370495i64;
+  let exponent = i32((bits >>> 52i64) & 2047i64);
+  let upper = mode >= 65 && mode <= 90;
+  if exponent == 2047 {
+    if mantissa != 0i64 { return if upper { "NAN" } else { "nan" }; }
+    return if upper { "INF" } else { "inf" };
+  }
+  if exponent != 0 { mantissa += 4503599627370496i64; }
+  let e = if exponent == 0 { -1074 } else { exponent - 1075 };
+  let exact = num_expand(mantissa, e);
+  let p = if precision < 0 { 6 } else if precision > 65536 { 65536 } else { precision };
+  let sig = if p == 0 { 1 } else { p };
+  let general = mode == 0 || mode == 103 || mode == 71;
+  let exponential = mode == 101 || mode == 69;
+  let keep = if general { sig } else if exponential { 1 + p } else { exact[0] + p };
+  let digits = if mode == 0 { num_shortest(exact, mantissa, e) }
+    else if keep < exact[1] { num_round(exact, keep, false, array(784, 0)) }
+    else { exact };
+  let point = digits[0];
+  let limit = if mode == 0 { 16 } else { sig };
+  let sci = exponential || (general && (point < -3 || point > limit));
+  let before = if sci { 1 } else { point };
+  let whole = if before > 0 { before } else { 1 };
+  let mut after = p;
+  if general {
+    after = (if alternate { sig } else { digits[1] }) - before;
+    if after < 0 { after = 0; }
+  }
+  let dot = after > 0 || alternate;
+  let mut out = array(whole + after + (if dot { 1 } else { 0 }), 48);
+  let mut i = 0;
+  while i < digits[1] {
+    let pos = whole - before + i;
+    if pos < whole { out[pos] = 48 + digits[2 + i]; }
+    else if pos < whole + after { out[pos + 1] = 48 + digits[2 + i]; }
+    i += 1;
+  }
+  if dot { out[whole] = 46; }
+  let text = bytepack(out);
+  if !sci { return text; }
+  let exp = if point < 1 { 1 - point } else { point - 1 };
+  let prefix = if upper { "E" } else { "e" };
+  let sign = if point < 1 { "-" } else { "+" };
+  let es = if exp < 10 { concat("0", byte_string(48 + exp)) } else { num_integer(i64(exp)) };
+  concat(text, concat(prefix, concat(sign, es)))
+}
+
+fn num_format(value: f64, mode: i32, precision: i32, alternate: bool) -> str {
+  let text = num_magnitude(value, mode, precision, alternate);
+  if f64_bits(value) < 0i64 { concat("-", text) } else { text }
+}

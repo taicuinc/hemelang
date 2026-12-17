@@ -1,0 +1,68 @@
+# Binary counter of string fragments. Each append joins fragments of
+# equal rank, so a long output never repeatedly copies its entire prefix.
+pub type TextBuilder = { chunks: [mut str], count: [mut i32] };
+
+fn text_builder() -> TextBuilder { { chunks: array(32, ""), count: array(1, 0) } }
+
+fn text_append(b: TextBuilder, piece: str) -> TextBuilder {
+  if len(piece) == 0 { return b; }
+  let mut n = b.count[0];
+  let mut i = 0;
+  let mut part = piece;
+  while (n & 1) != 0 {
+    part = concat(b.chunks[i], part);
+    n = n >>> 1;
+    i += 1;
+  }
+  b.chunks[i] = part;
+  b.count[0] = b.count[0] + 1;
+  b
+}
+
+# Compatibility for programs that mutate a shared builder. Strict code
+# keeps ownership by assigning the result of text_append back to b.
+fn text_add(b: TextBuilder, piece: str) -> unit {
+  let _ = text_append(b, piece);
+}
+
+fn text_finish(b: TextBuilder) -> str {
+  let mut n = b.count[0];
+  let mut out = "";
+  let mut i = 0;
+  while n != 0 {
+    if (n & 1) != 0 { out = concat(b.chunks[i], out); }
+    n = n >>> 1;
+    i += 1;
+  }
+  out
+}
+
+fn text_repeat(piece: str, count: i32) -> str {
+  let mut result = "";
+  let mut chunk = piece;
+  let mut n = count;
+  while n > 0 {
+    if (n & 1) != 0 { result = concat(result, chunk); }
+    n = n >>> 1;
+    if n > 0 { chunk = concat(chunk, chunk); }
+  }
+  result
+}
+
+fn text_lower(ch: i32) -> i32 {
+  if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn text_upper(ch: i32) -> i32 {
+  if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+}
+
+fn text_case(s: str, upper: bool) -> str {
+  let mut bytes = array(len(s), 0);
+  let mut i = 0;
+  while i < len(s) {
+    bytes[i] = if upper { text_upper(s[i]) } else { text_lower(s[i]) };
+    i += 1;
+  }
+  bytepack(bytes)
+}

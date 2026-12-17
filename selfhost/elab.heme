@@ -20,6 +20,8 @@ enum TArm {
 enum TExprKind {
   KI32(i32),
   KI64(i64),
+  KF64(i64),
+  KF32(i32),
   KBool(bool),
   KStr(i32),
   KLocal(i32),
@@ -437,6 +439,8 @@ fn elab_enum_id(m: TirModule, name: str) -> i32 {
 
 fn elab_type_id(b: Builder, node: TypeNode) -> i32 {
   let k = type_kind(node);
+  if k == 12 { return elab_intern(b, Ty::TyF64); }
+  if k == 13 { return elab_intern(b, Ty::TyF32); }
   if k <= 5 {
     return k;
   } else {
@@ -499,7 +503,7 @@ fn elab_register_enums(module: ModuleNode, b: Builder) -> i32 {
 }
 
 # ---- opcodes ----
-# Binary opcode = base * 4 + class, class 0 i32, 1 i64, 2 bool.
+# Binary opcode = base * 5 + class, class 0 i32, 1 i64, 2 bool, 3 f64, 4 f32.
 
 fn elab_binary_base(op: str) -> i32 {
   if op == "+" { 0 } else { if op == "-" { 1 } else { if op == "*" { 2 } else { if op == "/" { 3 } else {
@@ -515,11 +519,15 @@ fn elab_binary_name(base: i32) -> str {
 }
 
 fn elab_class_name(class: i32) -> str {
+  if class == 3 { return "F64"; }
+  if class == 4 { return "F32"; }
   if class == 0 { "I32" } else { if class == 1 { "I64" } else { "Bool" } }
 }
 
-# Unary opcodes: 0 NegI32, 1 NegI64, 2 NotBool.
+# Unary opcodes: 0 NegI32, 1 NegI64, 2 NotBool, 3 NegF64, 4 NegF32.
 fn elab_unary_name(op: i32) -> str {
+  if op == 3 { return "NegF64"; }
+  if op == 4 { return "NegF32"; }
   if op == 0 { "NegI32" } else { if op == 1 { "NegI64" } else { "NotBool" } }
 }
 
@@ -534,16 +542,18 @@ fn elab_intrinsic_code(name: str) -> i32 {
   0 - 1
 }
 
-fn elab_intrinsic_names() -> [str; 13] {
-  ["len", "concat", "substring", "byte_string", "bytepack", "i32", "i64", "print", "read_file", "write_file", "arg", "arg_count", "clock_monotonic_ns"]
+fn elab_intrinsic_names() -> [str; 21] {
+  ["len", "concat", "substring", "byte_string", "bytepack", "i32", "i64", "print", "read_file", "write_file", "arg", "arg_count", "clock_monotonic_ns", "f64", "f64_bits", "f64_from_bits", "f64_sqrt", "f32", "f32_bits", "f32_from_bits", "f32_sqrt"]
 }
 
 fn elab_intrinsic_text(op: i32) -> str {
-  let names = ["Len", "Concat", "Substring", "ByteString", "Bytepack", "ToI32", "ToI64", "Print", "ReadFile", "WriteFile", "Arg", "ArgCount", "ClockMonotonicNs"];
+  let names = ["Len", "Concat", "Substring", "ByteString", "Bytepack", "ToI32", "ToI64", "Print", "ReadFile", "WriteFile", "Arg", "ArgCount", "ClockMonotonicNs", "ToF64", "F64Bits", "F64FromBits", "F64Sqrt", "ToF32", "F32Bits", "F32FromBits", "F32Sqrt"];
   names[op]
 }
 
 fn elab_intrinsic_ret(op: i32) -> TypeNode {
+  if op >= 17 { return if op == 18 { TypeNode::TI32 } else { TypeNode::TF32 }; }
+  if op >= 13 { return if op == 14 { TypeNode::TI64 } else { TypeNode::TF64 }; }
   if op == 0 || op == 5 || op == 11 { TypeNode::TI32 } else {
   if op == 6 || op == 12 { TypeNode::TI64 } else {
   if op == 7 || op == 9 { TypeNode::TUnit } else { TypeNode::TStr } } }
@@ -845,13 +855,13 @@ fn elab_store(target: ExprNode, index: ExprNode, value: ExprNode, cx: ElabCtx, b
 }
 
 fn elab_call(name: str, args: [ExprNode], cx: ElabCtx, b: Builder) -> Elab {
-  let op = elab_intrinsic_code(name);
+  let op = if float_builtin(name) && functions_contain(module_functions(ctx_module(elab_cx_check(cx))), name) { -1 } else { elab_intrinsic_code(name) };
   match elab_args(args, cx, b) {
     ElabList::ElabListError(message) => { Elab::ElabError(message) }
     ElabList::ElabListOk(ids) => {
       if op >= 0 {
         let node = elab_intrinsic_ret(op);
-        let ty = type_kind(node);
+        let ty = elab_type_id(b, node);
         elab_ok(elab_add_expr(b, TExprKind::KIntrinsic({ args: ids, op: op }), ty), ty, node)
       } else {
         let functions = module_functions(ctx_module(elab_cx_check(cx)));
@@ -891,11 +901,13 @@ fn elab_binary(op: str, lhs: i32, rhs: i32, lnode: TypeNode, b: Builder) -> Elab
   } else {
   };
   let base = elab_binary_base(op);
-  if base < 0 || lty > 2 {
+  let fp = tir_is_float(elab_module(b), lty);
+  if base < 0 || (lty > 2 && !fp) || (fp && base >= 4 && base < 11) {
     return Elab::ElabError("internal: unresolved binary operator");
   } else {
   };
-  let code = base * 4 + lty;
+  let class = if tir_is_single(elab_module(b), lty) { 4 } else if fp { 3 } else { lty };
+  let code = base * 5 + class;
   if base < 11 {
     elab_ok(elab_add_expr(b, TExprKind::KBinary({ lhs: lhs, op: code, rhs: rhs }), lty), lty, lnode)
   } else {
@@ -929,6 +941,14 @@ fn elab_expr(expr: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
   match expr {
     ExprNode::EInt(v32) => { elab_ok(elab_add_expr(b, TExprKind::KI32(v32), 0), 0, TypeNode::TI32) }
     ExprNode::EI64(v64) => { elab_ok(elab_add_expr(b, TExprKind::KI64(v64), 1), 1, TypeNode::TI64) }
+    ExprNode::EF32(bits) => {
+      let ty = elab_type_id(b, TypeNode::TF32);
+      elab_ok(elab_add_expr(b, TExprKind::KF32(bits), ty), ty, TypeNode::TF32)
+    }
+    ExprNode::EF64(bits) => {
+      let ty = elab_type_id(b, TypeNode::TF64);
+      elab_ok(elab_add_expr(b, TExprKind::KF64(bits), ty), ty, TypeNode::TF64)
+    }
     ExprNode::EBool(vb) => { elab_ok(elab_add_expr(b, TExprKind::KBool(vb), 2), 2, TypeNode::TBool) }
     ExprNode::EString(x) => { elab_ok(elab_add_expr(b, TExprKind::KStr(elab_add_string(b, x)), 3), 3, TypeNode::TStr) }
     ExprNode::EVar(name) => {
@@ -944,7 +964,7 @@ fn elab_expr(expr: ExprNode, cx: ElabCtx, b: Builder) -> Elab {
       match elab_expr(x.expr, cx, b) {
         Elab::ElabError(message) => { Elab::ElabError(message) }
         Elab::ElabOk(v) => {
-          let op = if x.op == "!" { 2 } else { if v.ty == tir_ty_i64() { 1 } else { 0 } };
+          let op = if x.op == "!" { 2 } else if tir_is_single(elab_module(b), v.ty) { 4 } else if tir_is_float(elab_module(b), v.ty) { 3 } else if v.ty == tir_ty_i64() { 1 } else { 0 };
           elab_ok(elab_add_expr(b, TExprKind::KUnary({ arg: v.expr, op: op }), v.ty), v.ty, v.node)
         }
       }
@@ -1334,10 +1354,16 @@ fn elab_verify_expr(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
       let err2 = elab_verify_expr(b, x.rhs, func, loop_id);
       if len(err2) > 0 { return err2; } else {
       };
-      let class = x.op % 4;
-      if elab_expr_ty(b, x.lhs) != class || elab_expr_ty(b, x.rhs) != class { return "binary operand does not match opcode"; } else {
-      };
-      if (x.op / 4 < 11 && ty != class) || (x.op / 4 >= 11 && ty != tir_ty_bool()) { "binary result does not match opcode" } else { "" }
+      let class = x.op % 5;
+      let operand = elab_expr_ty(b, x.lhs);
+      let base = x.op / 5;
+      let compatible = if class >= 3 {
+        tir_is_float(elab_module(b), operand) && (class == 4) == tir_is_single(elab_module(b), operand) && (base < 4 || base >= 11)
+      } else { operand == class };
+      if x.op < 0 || base > 16 || !compatible || elab_expr_ty(b, x.rhs) != operand {
+        return "binary operand does not match opcode";
+      }
+      if (base < 11 && ty != operand) || (x.op / 5 >= 11 && ty != tir_ty_bool()) { "binary result does not match opcode" } else { "" }
     }
     TExprKind::KStrEq(x) => { elab_verify_pair(b, x.lhs, x.rhs, func, loop_id, tir_ty_str()) }
     TExprKind::KAndThen(x) => { elab_verify_pair(b, x.lhs, x.rhs, func, loop_id, tir_ty_bool()) }
@@ -1430,6 +1456,8 @@ fn elab_verify_expr(b: Builder, id: i32, func: i32, loop_id: i32) -> str {
       elab_verify_block(b, x.else_b, func, loop_id)
     }
     TExprKind::KI32(v32) => { if ty != tir_ty_i32() { "i32 literal type mismatch" } else { "" } }
+    TExprKind::KF64(bits) => { if !tir_is_float(elab_module(b), ty) || tir_is_single(elab_module(b), ty) { "f64 literal type mismatch" } else { "" } }
+    TExprKind::KF32(bits) => { if !tir_is_single(elab_module(b), ty) { "f32 literal type mismatch" } else { "" } }
     TExprKind::KI64(v64) => { if ty != tir_ty_i64() { "i64 literal type mismatch" } else { "" } }
     TExprKind::KBool(vb) => { if ty != tir_ty_bool() { "bool literal type mismatch" } else { "" } }
     TExprKind::KStr(x) => { if ty != tir_ty_str() { "str literal type mismatch" } else { "" } }
@@ -1573,13 +1601,15 @@ fn elab_i64_text(value: i64) -> str {
 fn elab_kind_text(b: Builder, kind: TExprKind) -> str {
   match kind {
     TExprKind::KI32(v32) => { concat("KI32 ", tir_int_text(v32)) }
+    TExprKind::KF64(bits) => { concat("KF64 bits=", elab_i64_text(bits)) }
+    TExprKind::KF32(bits) => { concat("KF32 bits=", elab_i64_text(i64(bits))) }
     TExprKind::KI64(v64) => { concat("KI64 ", elab_i64_text(v64)) }
     TExprKind::KBool(vb) => { if vb { "KBool true" } else { "KBool false" } }
     TExprKind::KStr(x) => { concat("KStr ", elab_ref("s", x)) }
     TExprKind::KLocal(x) => { concat("KLocal ", elab_ref("l", x)) }
     TExprKind::KUnary(x) => { concat("KUnary ", concat(elab_unary_name(x.op), concat(" ", elab_ref("e", x.arg)))) }
     TExprKind::KBinary(x) => {
-      elab_join(["KBinary ", elab_binary_name(x.op / 4), elab_class_name(x.op % 4), " ", elab_ref("e", x.lhs), " ", elab_ref("e", x.rhs)])
+      elab_join(["KBinary ", elab_binary_name(x.op / 5), elab_class_name(x.op % 5), " ", elab_ref("e", x.lhs), " ", elab_ref("e", x.rhs)])
     }
     TExprKind::KStrEq(x) => { concat(if x.negate { "KStrEq ne " } else { "KStrEq eq " }, concat(elab_ref("e", x.lhs), concat(" ", elab_ref("e", x.rhs)))) }
     TExprKind::KAndThen(x) => { concat("KAndThen ", concat(elab_ref("e", x.lhs), concat(" ", elab_ref("e", x.rhs)))) }

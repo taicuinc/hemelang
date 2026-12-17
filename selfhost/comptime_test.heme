@@ -72,6 +72,14 @@ fn test_scalar_and_const_canonical_parity() -> i32 with console {
   let src_const = "const BASE: i32 = 20;\nconst ANSWER: i32 = BASE + 22;\nfn main() -> i32 { ANSWER }\n";
   let src_ct = "fn main() -> i32 { comptime { let mut s = 0; let mut i = 1; while i <= 6 { s = s + i; i = i + 1; } s * 2 } }\n";
   let src_lit = "fn main() -> i32 { 42 }\n";
+  let src_float = "const X: f64 = comptime { f64_sqrt(9.0 + 4e0 * f64(4i64)) }; fn main() -> i32 { comptime { i32(X * f64(9) - 3.0) } }";
+  errors += expect_ok_canonical_eq("const_f64.heme", src_float, "lit_42.heme", src_lit);
+  let src_bits = "fn main() -> i32 { comptime { let x = f64_from_bits(f64_bits(-0.0)); let nan = 0.0 / 0.0; if f64_bits(x) < 0i64 && nan != nan && !(nan < 0.0) && i64(nan) == 0i64 { 42 } else { 1 } } }";
+  errors += expect_ok_canonical_eq("ct_f64.heme", src_bits, "lit_42.heme", src_lit);
+  let src_single = "const X: f32 = comptime { f32_sqrt(9f32 + 4e0f32 * f32(4i64)) }; fn main() -> i32 { comptime { i32(f64(X * f32(9)) - 3.0) } }";
+  errors += expect_ok_canonical_eq("const_f32.heme", src_single, "lit_42.heme", src_lit);
+  let single_bits = "fn main() -> i32 { comptime { let x = f32_from_bits(f32_bits(-0f32)); let nan = 0f32 / 0f32; if f32_bits(x) == 0x80000000 && nan != nan && f32_bits(1.0000000596046447753906251f32) == 0x3f800001 { i32(f32(42.0)) } else { 1 } } }";
+  errors += expect_ok_canonical_eq("ct_f32.heme", single_bits, "lit_42.heme", src_lit);
   errors = errors + expect_ok_canonical_eq("const_basic.heme", src_const, "lit_42.heme", src_lit);
   errors = errors + expect_ok_canonical_eq("comptime_loop.heme", src_ct, "lit_42.heme", src_lit);
 

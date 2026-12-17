@@ -1,0 +1,181 @@
+import "jq_builtin";
+
+# A filter consumes one input and produces zero or more values. An empty
+# array, an empty output stream and one null output are distinct.
+fn jq_construct(c: JCtx, head: i32, v: Json) -> [Json] {
+  let mut dict = json_map(4);
+  let mut products = json_empty();
+  let mut id = head;
+  while id > 0 && c.error[0] == "" {
+    let n = c.nodes[id];
+    let keys = if n.x == 0 { json_one(Json::Text(n.text)) } else { jq_eval(c, n.x, v) };
+    let values = jq_eval(c, n.y, v);
+    if len(keys) == 0 || len(values) == 0 { return json_empty(); }
+    if len(keys) == 1 && len(values) == 1 && len(products) == 0 {
+      if json_kind(keys[0]) != 4 { return jq_fail(c, "object keys must be strings"); }
+      dict = json_put(dict, json_text(keys[0]), values[0]);
+    } else {
+      if len(products) == 0 { products = json_one(json_object(dict)); }
+      let mut next = json_list(len(products));
+      let mut i = 0;
+      while i < len(products) {
+        let mut j = 0;
+        while j < len(keys) {
+          if json_kind(keys[j]) != 4 { return jq_fail(c, "object keys must be strings"); }
+          let mut k = 0;
+          while k < len(values) {
+            let item = Json::Object({ keys: [json_text(keys[j])], values: [values[k]] });
+            next = json_push(next, jq_merge(products[i], item, false));
+            k += 1;
+          }
+          j += 1;
+        }
+        i += 1;
+      }
+      products = json_finish(next);
+    }
+    id = c.link[id];
+  }
+  if len(products) == 0 { json_one(json_object(dict)) } else { products }
+}
+
+fn jq_access(c: JCtx, n: JNode, v: Json, optional: bool) -> [Json] {
+  let source = jq_eval(c, n.x, v);
+  let mut out = json_list(len(source));
+  let mut err = c.error;
+  let keys = if n.y != 0 { jq_eval(c, n.y, v) } else { json_one(Json::Null) };
+  let ends = if n.z != 0 { jq_eval(c, n.z, v) } else { json_one(Json::Null) };
+  let mut i = 0;
+  while i < len(source) && err[0] == "" {
+    let item = source[i];
+    if n.op == "each" {
+      if json_kind(item) >= 5 { out = json_extend(out, json_items(item)); }
+      else if !optional { jq_error(c, concat("cannot iterate over ", json_typename(json_kind(item)))); }
+    } else {
+      let mut j = 0;
+      while j < len(keys) && err[0] == "" {
+        let mut k = 0;
+        while k < len(ends) && err[0] == "" {
+          let result = if n.op == "slice" { jq_slice(c, item, keys[j], ends[k]) }
+                       else if n.op == "field" { jq_get(c, item, Json::Text(n.text)) }
+                       else { jq_get(c, item, keys[j]) };
+          if err[0] == "" { out = json_push(out, result); }
+          else if optional { err[0] = ""; }
+          k += 1;
+        }
+        j += 1;
+      }
+    }
+    i += 1;
+  }
+  json_finish(out)
+}
+
+fn jq_apply(c: JCtx, n: JNode, v: Json) -> [Json] {
+  let op = n.op;
+  if op == "lit" { return json_one(n.value); }
+  if op == "var" { return json_one(c.vars[n.x]); }
+  if op == "call" { return jq_builtin(c, n, v); }
+  if op == "field" || op == "index" || op == "each" || op == "slice" {
+    return jq_access(c, n, v, false);
+  }
+  if op == "array" { return json_one(Json::List(jq_eval(c, n.x, v))); }
+  if op == "object" { return jq_construct(c, n.x, v); }
+  if op == "try" || op == "optional" {
+    let inner = c.nodes[n.x];
+    if op == "optional" && (inner.op == "each" || inner.op == "field" || inner.op == "index" || inner.op == "slice") {
+      return jq_access(c, inner, v, true);
+    }
+    let values = jq_eval(c, n.x, v);
+    let mut err = c.error;
+    if err[0] == "" { return values; }
+    let why = err[0];
+    err[0] = "";
+    if n.y == 0 { return json_empty(); }
+    return jq_eval(c, n.y, Json::Text(why));
+  }
+  if jq_assignment(op) { return jq_update(c, n, v); }
+  if op == "reduce" {
+    let xs = jq_eval(c, n.x, v);
+    let step = c.nodes[n.y];
+    let mut vars = c.vars;
+    let before = vars[step.z];
+    let mut acc = jq_eval(c, step.x, v);
+    let mut i = 0;
+    while i < len(xs) && c.error[0] == "" {
+      vars[step.z] = xs[i];
+      let updates = jq_eval(c, step.y, jq_first(acc));
+      acc = if len(updates) == 0 { json_one(Json::Null) } else { json_one(updates[len(updates) - 1]) };
+      i += 1;
+    }
+    vars[step.z] = before;
+    return acc;
+  }
+  if op == "," {
+    let a = jq_eval(c, n.x, v);
+    let b = jq_eval(c, n.y, v);
+    return json_finish(json_extend(json_extend(json_list(len(a) + len(b)), a), b));
+  }
+  if op == "as" || op == "if" || op == "|" || op == "neg" ||
+     op == "and" || op == "or" || op == "//" {
+    let xs = jq_eval(c, n.x, v);
+    let mut out = json_list(len(xs));
+    let mut vars = c.vars;
+    let mut i = 0;
+    while i < len(xs) && c.error[0] == "" {
+      let x = xs[i];
+      if op == "|" { out = json_extend(out, jq_eval(c, n.y, x)); }
+      else if op == "//" {
+        if json_truth(x) { out = json_push(out, x); }
+      } else if op == "as" {
+        let old = vars[n.z];
+        vars[n.z] = x;
+        out = json_extend(out, jq_eval(c, n.y, v));
+        vars[n.z] = old;
+      } else if op == "if" {
+        out = json_extend(out, jq_eval(c, if json_truth(x) { n.y } else { n.z }, v));
+      } else if op == "neg" {
+        if json_kind(x) != 3 { return jq_fail(c, "cannot negate a non-number"); }
+        out = json_push(out, json_num(-json_as_num(x)));
+      } else if json_truth(x) == (op == "or") {
+        out = json_push(out, json_bool(json_truth(x)));
+      } else {
+        let ys = jq_eval(c, n.y, v);
+        let mut j = 0;
+        while j < len(ys) {
+          out = json_push(out, json_bool(json_truth(ys[j])));
+          j += 1;
+        }
+      }
+      i += 1;
+    }
+    if op == "//" && out.size == 0 { return jq_eval(c, n.y, v); }
+    return json_finish(out);
+  }
+  # jq emits the left-hand stream once for each right-hand result.
+  let right = jq_eval(c, n.y, v);
+  if len(right) == 0 { return json_empty(); }
+  let left = jq_eval(c, n.x, v);
+  let mut results = json_list(0);
+  let mut i = 0;
+  while i < len(right) && c.error[0] == "" {
+    let mut j = 0;
+    while j < len(left) && c.error[0] == "" {
+      results = json_push(results, jq_binary(c, op, left[j], right[i]));
+      j += 1;
+    }
+    i += 1;
+  }
+  json_finish(results)
+}
+
+fn jq_eval(c: JCtx, id: i32, v: Json) -> [Json] {
+  if id == 0 || c.error[0] != "" { return json_empty(); }
+  if id == 1 { return json_one(v); }
+  let mut depth = c.depth;
+  if depth[0] >= 256 { return jq_fail(c, "filter recursion limit exceeded"); }
+  depth[0] = depth[0] + 1;
+  let values = jq_apply(c, c.nodes[id], v);
+  depth[0] = depth[0] - 1;
+  values
+}

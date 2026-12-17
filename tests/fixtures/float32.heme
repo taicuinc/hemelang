@@ -1,0 +1,48 @@
+type Triple = { x: f32, y: f32, z: f32 };
+enum Value { Empty, One(f32), Many([f32]) }
+
+fn second(v: Value) -> f32 {
+  match v {
+    Value::Empty => { 0f32 }
+    Value::One(x) => { x }
+    Value::Many(items) => { items[1] }
+  }
+}
+
+fn norm(v: Triple) -> f32 { f32_sqrt(v.x * v.x + v.y * v.y + v.z * v.z) }
+
+fn scale(x: f32, y: f32) -> f32 { (x + 0.25f32) * y - x / 2f32 }
+
+fn saturate(bits: i32) -> i64 { i64(f32_from_bits(bits)) }
+
+fn narrow(bits: i64) -> i32 { f32_bits(f32(f64_from_bits(bits))) }
+
+fn integer32(value: i64) -> i32 { f32_bits(f32(value)) }
+
+fn main() -> i32 {
+  let mut xs = array(3, 0f32);
+  xs[0] = 3f32;
+  xs[1] = 4.0f32;
+  let v = { z: xs[2], x: xs[0], y: xs[1] };
+  let pair = tuple(v, -2e-1f32);
+  if norm(pair.0) != 5f32 || pair.1 >= 0f32 { return 1; }
+  if f32_bits(-0f32) != 0x80000000 || f32_from_bits(0x80000000) != 0f32 { return 2; }
+  let nan = f32_from_bits(0x7fc12345);
+  if nan == nan || nan > 0f32 || nan <= 2f32 || i32(nan) != 0 { return 3; }
+  if saturate(0x7f800000) != 0x7fffffffffffffffi64 || saturate(0xff800000) != 0x8000000000000000i64 { return 4; }
+  if i32(1e29f32) != 0x7fffffff || i32(-1e29f32) != 0x80000000 { return 5; }
+  if f32(16777217) != 16777216f32 || 16777216f32 + 1f32 != 16777216f32 { return 6; }
+  if f64(1.25f32) != 1.25 || scale(3f32, 2f32) != 5f32 { return 7; }
+  if narrow(0x3ff0000000000000i64) != 0x3f800000 || integer32(-1i64) != 0xbf800000 { return 8; }
+  if f32_bits(1.0000000596046447753906251f32) != 0x3f800001 { return 9; }
+  if f32_bits(1.4e-45f32) != 1 || f32_bits(f32_from_bits(0xffc12345)) != 0xffc12345 { return 10; }
+  let mut x = -1f32;
+  while x < 1f32 { x += 0.25f32; }
+  if x != 1f32 || 0xffffffff != -1 || 0xffffffffffffffffi64 != -1i64 { return 11; }
+  if second(Value::Many(xs)) != 4f32 || second(Value::One(-3f32)) != -3f32 { return 12; }
+  let mix = { large: 1i64, small: 3.25f32, count: 17, values: [1f32, -1.25f32] };
+  if mix.small != 3.25f32 || mix.count != 17 || mix.values[1] != -1.25f32 { return 13; }
+  if f32_bits(f32(1.000000059604644775390625)) != 0x3f800000 { return 14; }
+  if f32_bits(0f32 / -1f32) != 0x80000000 || f32_bits(1.25f32) != 0x3fa00000 { return 15; }
+  42
+}

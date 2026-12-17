@@ -1,8 +1,26 @@
-# Heme self-hosting plan
+# Heme self-hosting
 
-The Rust implementation in `src/` is temporary bootstrap scaffolding. It is not the language, not a transpiler target, and not intended as the production compiler.
+The Rust bootstrap in `src/` builds compiler drivers written in Heme. The front end, typed IR and individual backends are at different stages of coverage. The Heme-written LLVM driver can compile itself on supported hosts.
 
-A first compiler cannot be written in a language that does not yet have a running compiler. Every self-hosted language solves this with a bootstrap stage. The goal is to make that stage small, auditable, and disposable.
+## Run the fixed-point check
+
+```sh
+scripts/bootstrap_selfhost.sh
+# Also exercise x86-64 on an Apple Silicon Mac with Rosetta
+scripts/bootstrap_selfhost.sh macos-x86_64
+```
+
+The script builds the Rust bootstrap in release mode unless `HEME_BIN` names an existing compiler. It compiles `selfhost/llvm_driver.heme` to a host executable, uses that driver to emit its own LLVM text, links it with Clang, and runs the rebuilt driver on the same source. It compares the two LLVM files byte for byte. On macOS it also compares their Linux LLVM output. The final step builds and executes tests of iteration, enums, layout, hexadecimal literals, both `f32` and `f64` arithmetic, division, unit values and process parallelism. Each program must exit 42.
+
+```sh
+target/release/heme build selfhost/llvm_driver.heme --backend llvm -o ./stage1
+./stage1 examples/fib.heme fib.ll --target macos-arm64
+clang -O3 -Wno-override-module -arch arm64 fib.ll -o fib
+```
+
+The driver accepts `macos-arm64`, `macos-x86_64` and `linux-x86_64`. Omitting `--target` keeps the original Linux default of this specific driver. For Linux, link the emitted IR with `clang -O3 -nostdlib -static`. Darwin uses libSystem and the [compiler runtime](selfhost/llvm_darwin.heme). Direct Heme-written native emission in `compiler_driver.heme` continues to produce x86‑64 Linux ELF.
+
+The comparison checks reproducible generated text for this driver. Broader bootstrap replacement still depends on matching diagnostics, foreign declarations, host primitives, artifacts, tooling and optimizer coverage. The earlier design stages and engineering notes below describe the path to that goal.
 
 ## Bootstrap rules
 
@@ -82,7 +100,7 @@ Required acceptance checks:
 - future Heme compilers are compiled by the previous Heme compiler;
 - content-addressed codebase history records the compiler chain for trust and reproducibility.
 
-## Immediate engineering order
+## Original engineering order
 
 1. ~~arrays/slices/strings and memory model~~;
 2. ~~records/variants and pattern matching~~;
@@ -100,7 +118,7 @@ Current WASM self-hosting milestone: `selfhost/lexer_test.heme`, `selfhost/typec
 
 Runtime validation now passes major self-hosting smoke tests under a wasmtime host harness: the lexer module returns the expected token count for `examples/fib.heme`; the typechecker module reports `OK` for every checked-in example plus `selfhost/lexer.heme`, `selfhost/parser.heme`, `selfhost/typecheck.heme`, `selfhost/backend.heme`, and `selfhost/compiler_driver.heme`; the WASM compiler driver compiles `fn main() -> i32 { 42 }` into a native ELF that exits `42`; and the complete Heme-written WASM compiler driver itself runs as WASM and compiles that program into a validating WASM module that returns `42`. Most importantly, the WASM compiler fixed point is reached: a WASM-compiled `selfhost/wasm_driver.heme` recompiles the same source into a byte-identical 254,845-byte WASM module, and the resulting generation repeats that hash when compiling the compiler again. Generated modules now start with only enough linear memory for static data and grow memory dynamically in the bump allocator; compiler self-compilation allocates about 12.72 MB because allocation is leak-only and parser/typechecker construction is copy-heavy; import caching and duplicate symbol elimination already reduced both heap use and compiler module size by roughly one quarter. The direct native backend now reserves enough zero-fill virtual memory for compiler-scale LLVM emission; a direct-native-compiled LLVM driver compiles `selfhost/typecheck_test.heme` and the complete `selfhost/wasm_driver.heme` successfully (about 380 MiB peak RSS for the latter because allocation remains leak-only). Active work is replacing heuristic type recovery with explicit typed IR, reducing memory use and recursion depth, and automating the fixed-point proof in portable regression tests.
 
-## LLVM backend track
+## Earlier LLVM backend milestones
 
 A bootstrap LLVM backend now exists as a separate compiler target (`heme llvm` / `heme llvm-ir`). It is not a transpilation layer or wrapper language: Heme source is still parsed and type-checked by the Heme compiler, then lowered directly to LLVM IR. Its runtime is written in LLVM IR and uses direct Linux syscalls with a custom `_start` and bump allocator, so generated executables are small static no-libc binaries rather than libc-dependent wrappers. The initial backend covers scalar `i32`/`i64`/`bool`, direct calls, arithmetic/bitwise/comparison operators, short-circuiting, locals, mutation, `if`, `while`/`break`/`continue`, length-prefixed strings, console output, process arguments, scalar and composite arrays/slices with runtime allocation, bounds-checked indexing/mutation, heterogeneous tuples/records, recursive enums/pattern matching, and direct-mapped memoization of effect-free unary recursive `i32 -> i32` functions; file capabilities and byte packing are implemented, and every checked-in example now compiles through the LLVM backend. Compiler-scale validation is much stronger than example coverage: the LLVM backend compiles the complete Heme-written `selfhost/wasm_driver.heme` into a static native executable, and that executable correctly compiles `fn main() -> i32 { 42 }` into validating WASM. The first Heme-written LLVM emitter now exists in `selfhost/llvm_backend.heme` with `selfhost/llvm_driver.heme`: it emits textual LLVM IR for `i32`/`i64`/`bool`, length-prefixed strings, scalar and composite arrays/slices, heterogeneous tuples/records, recursive nominal enums, payload pattern matching, process arguments, file/console capabilities, byte packing, unit-returning and value-returning functions, calls, recursion, locals, mutation, `if`, short-circuiting, and `while`/`break`/`continue`. Every checked-in example now compiles through this Heme-written LLVM path. Compiler-scale validation is now substantial: emitted lexer, parser, and typechecker test binaries assemble with clang and return their expected results; the typechecker binary reports `OK` across the example suite. The Heme-written LLVM emitter also compiles the complete Heme-written WASM and native compiler drivers to LLVM IR. After clang assembly, those compiler binaries compile `fn main() -> i32 { 42 }` into validating 354-byte WASM and into a native ELF that exits `42`. Regression tests compile the emitter through the bootstrap LLVM backend, run it as a native executable, assemble its emitted IR with clang, and execute scalar, composite-data, enum/match, array, string, process/file, lexer, parser, typechecker, and compiler-driver programs correctly. Generalized effects/runtime coverage, typed IR, memory reuse/ownership, and deeper optimization remain open.
 

@@ -1,5 +1,6 @@
 import "lexer";
 import "span";
+import "../lib/decimal";
 
 enum TypeNode {
   TI32,
@@ -13,7 +14,9 @@ enum TypeNode {
   TMutSlice({ elem: TypeNode }),
   TTuple([mut TypeNode]),
   TRecord([mut TypeFieldNode]),
-  TEnum(str)
+  TEnum(str),
+  TF64,
+  TF32
 }
 
 enum TypeFieldNode {
@@ -37,7 +40,9 @@ enum ExprNode {
   EField({ target: ExprNode, name: str, span: Span }),
   EEnumConstruct({ enum_name: str, variant: str, has_payload: bool, payload: ExprNode, span: Span }),
   EMatch({ scrutinee: ExprNode, arms: [mut MatchArmNode], span: Span }),
-  EComptime({ body: [mut StmtNode], span: Span })
+  EComptime({ body: [mut StmtNode], span: Span }),
+  EF64(i64),
+  EF32(i32)
 }
 
 enum RecordFieldNode {
@@ -81,7 +86,7 @@ enum ConstNode {
 }
 
 enum ModuleNode {
-  Module({ functions: [mut FunctionNode], enums: [mut EnumNode], consts: [mut ConstNode], imports: [mut str], span: Span, origins: OriginTable })
+  Module({ exports: TypeAliases, functions: [mut FunctionNode], enums: [mut EnumNode], consts: [mut ConstNode], imports: [mut str], span: Span, origins: OriginTable })
 }
 
 enum ExprResult {
@@ -198,14 +203,50 @@ fn span_tokens(file_id: i32, tokens: [Token], start_idx: i32, end_idx_exclusive:
   }
 }
 
-fn parse_err(origins: OriginTable, file_id: i32, tokens: [Token], index: i32, message: str) -> str {
-  format_diagnostic(origins, span_token(file_id, tokens, index), message)
+# Only explicitly public aliases are visible to an importing file.
+# Store their expanded node counts to bound repeated nested definitions.
+enum TypeAliases {
+  Empty,
+  Bind({ name: str, typ: TypeNode, nodes: i32, height: i32, previous: TypeAliases })
+}
+
+enum ParserFile {
+  Source({ table: OriginTable, aliases: TypeAliases, budget: [mut i32], imported: [mut EnumNode] })
+}
+
+fn alias_lookup(aliases: TypeAliases, name: str) -> TypeAliases {
+  let mut current = aliases;
+  while true {
+    match current {
+      TypeAliases::Empty => { break; }
+      TypeAliases::Bind(binding) => {
+        if binding.name == name { break; }
+        current = binding.previous;
+      }
+    }
+  }
+  current
+}
+
+fn alias_defined(aliases: TypeAliases, name: str) -> bool {
+  match alias_lookup(aliases, name) {
+    TypeAliases::Empty => { false }
+    TypeAliases::Bind(binding) => { true }
+  }
+}
+
+fn parse_err(origins: ParserFile, file_id: i32, tokens: [Token], index: i32, message: str) -> str {
+  match origins {
+    ParserFile::Source(file) => { format_diagnostic(file.table, span_token(file_id, tokens, index), message) }
+  }
 }
 
 fn expr_span(expr: ExprNode) -> Span {
   match expr {
     ExprNode::EInt(x) => { span_none() }
     ExprNode::EI64(x) => { span_none() }
+    ExprNode::EF64(x) => { span_none() }
+    ExprNode::EF32(x) => { span_none() }
     ExprNode::EBool(x) => { span_none() }
     ExprNode::EString(x) => { span_none() }
     ExprNode::EVar(x) => { span_none() }
@@ -250,6 +291,10 @@ fn enum_span(e: EnumNode) -> Span {
   }
 }
 
+fn module_exports(m: ModuleNode) -> TypeAliases {
+  match m { ModuleNode::Module(x) => { x.exports } }
+}
+
 fn module_span(m: ModuleNode) -> Span {
   match m {
     ModuleNode::Module(x) => { x.span }
@@ -271,7 +316,7 @@ fn module_consts(m: ModuleNode) -> [mut ConstNode] {
 fn module_with_origins(m: ModuleNode, origins: OriginTable) -> ModuleNode {
   match m {
     ModuleNode::Module(x) => {
-      ModuleNode::Module({ consts: x.consts, enums: x.enums, functions: x.functions, imports: x.imports, origins: origins, span: x.span })
+      ModuleNode::Module({ exports: x.exports, consts: x.consts, enums: x.enums, functions: x.functions, imports: x.imports, origins: origins, span: x.span })
     }
   }
 }
@@ -720,7 +765,14 @@ fn empty_enums() -> [mut EnumNode] { array(0, dummy_enum()) }
 fn empty_consts() -> [mut ConstNode] { array(0, dummy_const()) }
 fn empty_variants() -> [mut EnumVariantNode] { array(0, EnumVariantNode::EnumVariant({ has_payload: false, name: "", payload: dummy_type(), span: span_none() })) }
 
+fn parse_hex_bits(text: str, end: i32) -> i64 {
+  let mut out = 0i64;
+  for i in 2..end { out = (out << 4i64) | i64(hex_digit(text[i])); }
+  out
+}
+
 fn parse_i32_text(text: str) -> i32 {
+  if len(text) > 2 && text[1] == 120 { return i32(parse_hex_bits(text, len(text))); }
   let mut out = 0;
   let mut i = 0;
   while i < len(text) {
@@ -731,6 +783,7 @@ fn parse_i32_text(text: str) -> i32 {
 }
 
 fn parse_i64_text(text: str) -> i64 {
+  if len(text) > 2 && text[1] == 120 { return parse_hex_bits(text, len(text) - 3); }
   let mut out = 0i64;
   let mut i = 0;
   while i + 3 < len(text) {
@@ -740,8 +793,43 @@ fn parse_i64_text(text: str) -> i64 {
   out
 }
 
-fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> TypeResult {
+fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> TypeResult {
+  parse_nested_type(tokens, index, file_id, origins, 0)
+}
+
+fn parse_nested_type(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile, depth: i32) -> TypeResult {
+  if depth >= 128 {
+    return TypeResult::Error(parse_err(origins, file_id, tokens, index, "type nesting exceeds 128 levels"));
+  }
   let c = code_at(tokens, index);
+  match origins {
+    ParserFile::Source(file) => {
+      let mut budget = file.budget;
+      if budget[0] >= 0 && budget[1] <= depth { budget[1] = depth + 1; }
+      if c == 1 {
+        let name = text_at(tokens, index);
+        match alias_lookup(file.aliases, name) {
+          TypeAliases::Bind(binding) => {
+            if depth + binding.height > 128 {
+              return TypeResult::Error(parse_err(origins, file_id, tokens, index, "type nesting exceeds 128 levels"));
+            }
+            if budget[0] >= 0 {
+              if budget[1] < depth + binding.height { budget[1] = depth + binding.height; }
+              if budget[0] < binding.nodes { return TypeResult::Error(parse_err(origins, file_id, tokens, index, "type alias exceeds 4096 nodes")); }
+              budget[0] = budget[0] - binding.nodes;
+            }
+            return TypeResult::TypeOk({ next: index + 1, value: binding.typ });
+          }
+          TypeAliases::Empty => {}
+        }
+        if budget[0] >= 0 && !alias_primitive(name) && !alias_enum(tokens, file.imported, name) {
+          return TypeResult::Error(parse_err(origins, file_id, tokens, index, "unknown type in alias"));
+        }
+      }
+      if budget[0] == 0 { return TypeResult::Error(parse_err(origins, file_id, tokens, index, "type alias exceeds 4096 nodes")); }
+      if budget[0] > 0 { budget[0] = budget[0] - 1; }
+    }
+  }
   if c == 23 {
     let mut pos = index + 1;
     let mut fields = empty_type_fields();
@@ -760,7 +848,7 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
         return TypeResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected record field type"));
       } else {
       };
-      match parse_type(tokens, pos + 2, file_id, origins) {
+      match parse_nested_type(tokens, pos + 2, file_id, origins, depth + 1) {
         TypeResult::Error(message) => { return TypeResult::Error(message); }
         TypeResult::TypeOk(field_type) => {
           fields = type_field_buffer_push(fields, field_count, TypeFieldNode::TypeField({ name: field_name, typ: field_type.value }));
@@ -785,7 +873,7 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
     let mut items = empty_types();
     let mut item_count = 0;
     let mut pos = index + 1;
-    match parse_type(tokens, pos, file_id, origins) {
+    match parse_nested_type(tokens, pos, file_id, origins, depth + 1) {
       TypeResult::Error(message) => { return TypeResult::Error(message); }
       TypeResult::TypeOk(first) => {
         items = type_buffer_push(items, item_count, first.value);
@@ -794,7 +882,7 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
       }
     };
     while code_at(tokens, pos) == 27 {
-      match parse_type(tokens, pos + 1, file_id, origins) {
+      match parse_nested_type(tokens, pos + 1, file_id, origins, depth + 1) {
         TypeResult::Error(message) => { return TypeResult::Error(message); }
         TypeResult::TypeOk(item) => {
           items = type_buffer_push(items, item_count, item.value);
@@ -819,7 +907,7 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
     let elem_pos = if mutable_slice { index + 2 } else { index + 1 };
     let mut elem = dummy_type();
     let mut pos = index;
-    match parse_type(tokens, elem_pos, file_id, origins) {
+    match parse_nested_type(tokens, elem_pos, file_id, origins, depth + 1) {
       TypeResult::Error(message) => { return TypeResult::Error(message); }
       TypeResult::TypeOk(parsed) => {
         elem = parsed.value;
@@ -860,6 +948,8 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
     return TypeResult::Error(parse_err(origins, file_id, tokens, index, "ptr is not yet supported by the self-hosted parser"));
   } else {
   };
+  if name == "f32" { return TypeResult::TypeOk({ next: index + 1, value: TypeNode::TF32 }); }
+  if name == "f64" { return TypeResult::TypeOk({ next: index + 1, value: TypeNode::TF64 }); }
   let value = if name == "i32" { TypeNode::TI32 } else {
   if name == "i64" { TypeNode::TI64 } else {
   if name == "bool" { TypeNode::TBool } else {
@@ -870,11 +960,11 @@ fn parse_type(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
   TypeResult::TypeOk({ next: index + 1, value: value })
 }
 
-fn parse_expr(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_expr(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   parse_or(tokens, index, file_id, origins)
 }
 
-fn parse_or(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_or(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_and(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -897,7 +987,7 @@ fn parse_or(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable)
   }
 }
 
-fn parse_and(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_and(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_bit_or(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -920,7 +1010,7 @@ fn parse_and(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable
   }
 }
 
-fn parse_bit_or(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_bit_or(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_bit_xor(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -943,7 +1033,7 @@ fn parse_bit_or(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTa
   }
 }
 
-fn parse_bit_xor(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_bit_xor(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_bit_and(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -966,7 +1056,7 @@ fn parse_bit_xor(tokens: [mut Token], index: i32, file_id: i32, origins: OriginT
   }
 }
 
-fn parse_bit_and(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_bit_and(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_equality(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -989,7 +1079,7 @@ fn parse_bit_and(tokens: [mut Token], index: i32, file_id: i32, origins: OriginT
   }
 }
 
-fn parse_equality(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_equality(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_comparison(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -1012,7 +1102,7 @@ fn parse_equality(tokens: [mut Token], index: i32, file_id: i32, origins: Origin
   }
 }
 
-fn parse_comparison(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_comparison(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_shift(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -1035,7 +1125,7 @@ fn parse_comparison(tokens: [mut Token], index: i32, file_id: i32, origins: Orig
   }
 }
 
-fn parse_shift(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_shift(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_additive(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -1058,7 +1148,7 @@ fn parse_shift(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTab
   }
 }
 
-fn parse_additive(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_additive(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_multiplicative(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -1081,7 +1171,7 @@ fn parse_additive(tokens: [mut Token], index: i32, file_id: i32, origins: Origin
   }
 }
 
-fn parse_multiplicative(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_multiplicative(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_unary(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -1104,7 +1194,7 @@ fn parse_multiplicative(tokens: [mut Token], index: i32, file_id: i32, origins: 
   }
 }
 
-fn parse_unary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_unary(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   let c = code_at(tokens, index);
   if c == 31 || c == 42 {
     match parse_unary(tokens, index + 1, file_id, origins) {
@@ -1118,7 +1208,7 @@ fn parse_unary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTab
   }
 }
 
-fn parse_args(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprsResult {
+fn parse_args(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprsResult {
   let mut args = empty_exprs();
   let mut arg_count = 0;
   let mut pos = index;
@@ -1145,12 +1235,29 @@ fn parse_args(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTabl
   ExprsResult::ExprsOk({ next: pos, values: expr_buffer_finish(args, arg_count) })
 }
 
-fn parse_primary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_primary(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   let c = code_at(tokens, index);
   if c == 2 {
     return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EInt(parse_i32_text(text_at(tokens, index))) });
   } else {
   };
+  if c == 61 {
+    let text = text_at(tokens, index);
+    let bits = decimal_bits32(text, 0, len(text) - 3);
+    if bits == 2139095040 {
+      return ExprResult::Error(parse_err(origins, file_id, tokens, index, "overflowing f32 literal"));
+    }
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EF32(bits) });
+  }
+  if c == 59 {
+    let text = text_at(tokens, index);
+    let stop = if len(text) >= 3 && text[len(text) - 3] == 102 { len(text) - 3 } else { len(text) };
+    let bits = decimal_bits(text, 0, stop);
+    if bits == 9218868437227405312i64 {
+      return ExprResult::Error(parse_err(origins, file_id, tokens, index, "overflowing f64 literal"));
+    }
+    return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EF64(bits) });
+  }
   if c == 3 {
     return ExprResult::ExprOk({ next: index + 1, value: ExprNode::EI64(parse_i64_text(text_at(tokens, index))) });
   } else {
@@ -1336,9 +1443,17 @@ fn parse_primary(tokens: [mut Token], index: i32, file_id: i32, origins: OriginT
           BlockResult::Error(message) => { return ExprResult::Error(message); }
           BlockResult::BlockOk(then_part) => {
             if code_at(tokens, then_part.next) != 10 {
-              return ExprResult::Error(parse_err(origins, file_id, tokens, then_part.next, "expected else"));
-            } else {
-            };
+              return ExprResult::ExprOk({ next: then_part.next, value: ExprNode::EIf({ cond: cond.value, else_body: empty_stmts(), span: span_tokens(file_id, tokens, index, then_part.next), then_body: then_part.body }) });
+            } else {};
+            if code_at(tokens, then_part.next + 1) == 9 {
+              match parse_primary(tokens, then_part.next + 1, file_id, origins) {
+                ExprResult::Error(message) => { return ExprResult::Error(message); }
+                ExprResult::ExprOk(nested) => {
+                  let body = array(1, StmtNode::SFinal(nested.value));
+                  return ExprResult::ExprOk({ next: nested.next, value: ExprNode::EIf({ cond: cond.value, else_body: body, span: span_tokens(file_id, tokens, index, nested.next), then_body: then_part.body }) });
+                }
+              };
+            } else {};
             match parse_block(tokens, then_part.next + 1, file_id, origins) {
               BlockResult::Error(message) => { return ExprResult::Error(message); }
               BlockResult::BlockOk(else_part) => {
@@ -1390,6 +1505,8 @@ fn expr_var_name(expr: ExprNode) -> str {
   match expr {
     ExprNode::EInt(x) => { "" }
     ExprNode::EI64(x) => { "" }
+    ExprNode::EF64(x) => { "" }
+    ExprNode::EF32(x) => { "" }
     ExprNode::EBool(x) => { "" }
     ExprNode::EString(x) => { "" }
     ExprNode::EVar(x) => { x }
@@ -1408,7 +1525,7 @@ fn expr_var_name(expr: ExprNode) -> str {
   }
 }
 
-fn parse_postfix(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ExprResult {
+fn parse_postfix(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ExprResult {
   match parse_primary(tokens, index, file_id, origins) {
     ExprResult::Error(message) => { ExprResult::Error(message) }
     ExprResult::ExprOk(first) => {
@@ -1418,6 +1535,8 @@ fn parse_postfix(tokens: [mut Token], index: i32, file_id: i32, origins: OriginT
       while scanning {
         let c = code_at(tokens, pos);
         if c == 21 {
+          let first_kind = code_at(tokens, index);
+          if (first_kind == 9 || first_kind == 20) && code_at(tokens, pos - 1) == 24 { break; }
           let name = expr_var_name(expr);
           if len(name) == 0 {
             return ExprResult::Error(parse_err(origins, file_id, tokens, pos, "only direct function calls are supported"));
@@ -1468,7 +1587,7 @@ fn parse_postfix(tokens: [mut Token], index: i32, file_id: i32, origins: OriginT
   }
 }
 
-fn parse_block(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> BlockResult {
+fn parse_block(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> BlockResult {
   if code_at(tokens, index) != 23 {
     return BlockResult::Error(parse_err(origins, file_id, tokens, index, "expected block"));
   } else {
@@ -1493,8 +1612,75 @@ fn parse_block(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTab
   BlockResult::BlockOk({ body: stmt_buffer_finish(body, body_count), next: pos + 1 })
 }
 
-fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> StmtResult {
+# Keep this expansion identical to lower_for in the bootstrap. The scoped
+# counter is advanced before user statements so continue works unchanged.
+fn lower_for(name: str, first: ExprNode, range: bool, end: ExprNode, body: [mut StmtNode], span: Span) -> StmtNode {
+  let index = ExprNode::EVar(".for.index");
+  let items = ExprNode::EVar(".for.items");
+  let offset = if range { 0 } else { 1 };
+  let mut scope = array(offset + 3, dummy_stmt());
+  let mut start = first;
+  let mut limit = end;
+  let mut value = index;
+  if !range {
+    scope[0] = StmtNode::SLet({ name: ".for.items", mutable: false, has_type: false, typ: dummy_type(), value: first, span: span });
+    start = ExprNode::EInt(0);
+    limit = ExprNode::ECall({ name: "len", args: array(1, items), span: span });
+    value = ExprNode::EIndex({ target: items, index: index, span: span });
+  }
+  scope[offset] = StmtNode::SLet({ name: ".for.index", mutable: true, has_type: true, typ: TypeNode::TI32, value: start, span: span });
+  scope[offset + 1] = StmtNode::SLet({ name: ".for.limit", mutable: false, has_type: true, typ: TypeNode::TI32, value: limit, span: span });
+  let mut iteration = array(len(body) + 2, dummy_stmt());
+  iteration[0] = StmtNode::SLet({ name: name, mutable: false, has_type: false, typ: dummy_type(), value: value, span: span });
+  let step = ExprNode::EBinary({ left: index, op: "+", right: ExprNode::EInt(1), span: span });
+  iteration[1] = StmtNode::SAssign({ name: ".for.index", value: step, span: span });
+  let mut i = 0;
+  while i < len(body) {
+    iteration[i + 2] = body[i];
+    i += 1;
+  }
+  let cond = ExprNode::EBinary({ left: index, op: "<", right: ExprNode::EVar(".for.limit"), span: span });
+  scope[offset + 2] = StmtNode::SWhile({ cond: cond, body: iteration, span: span });
+  StmtNode::SExpr(ExprNode::EIf({ cond: ExprNode::EBool(true), then_body: scope, else_body: empty_stmts(), span: span }))
+}
+
+fn parse_for(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> StmtResult {
+  if code_at(tokens, index + 2) != 1 || text_at(tokens, index + 2) != "in" {
+    return StmtResult::Error(parse_err(origins, file_id, tokens, index + 2, "expected 'in' after for binding"));
+  }
+  let name = text_at(tokens, index + 1);
+  match parse_expr(tokens, index + 3, file_id, origins) {
+    ExprResult::Error(message) => { StmtResult::Error(message) }
+    ExprResult::ExprOk(first) => {
+      let range = code_at(tokens, first.next) == 60;
+      let mut pos = first.next;
+      let mut limit = dummy_expr();
+      if range {
+        match parse_expr(tokens, pos + 1, file_id, origins) {
+          ExprResult::Error(message) => { return StmtResult::Error(message); }
+          ExprResult::ExprOk(end) => {
+            pos = end.next;
+            limit = end.value;
+          }
+        }
+      }
+      match parse_block(tokens, pos, file_id, origins) {
+        BlockResult::Error(message) => { StmtResult::Error(message) }
+        BlockResult::BlockOk(body) => {
+          let next = if code_at(tokens, body.next) == 29 { body.next + 1 } else { body.next };
+          let span = span_tokens(file_id, tokens, index, next);
+          StmtResult::StmtOk({ next: next, value: lower_for(name, first.value, range, limit, body.body, span) })
+        }
+      }
+    }
+  }
+}
+
+fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> StmtResult {
   let c = code_at(tokens, index);
+  if c == 1 && text_at(tokens, index) == "for" && code_at(tokens, index + 1) == 1 {
+    return parse_for(tokens, index, file_id, origins);
+  }
   if c == 6 {
     let mutable = code_at(tokens, index + 1) == 7;
     let name_pos = if mutable { index + 2 } else { index + 1 };
@@ -1534,6 +1720,11 @@ fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
   } else {
   };
   if c == 8 {
+    if code_at(tokens, index + 1) == 29 {
+      let value = ExprNode::EIf({ cond: ExprNode::EBool(true), then_body: empty_stmts(),
+                                else_body: empty_stmts(), span: span_tokens(file_id, tokens, index, index + 2) });
+      return StmtResult::StmtOk({ next: index + 2, value: StmtNode::SReturn(value) });
+    }
     match parse_expr(tokens, index + 1, file_id, origins) {
       ExprResult::Error(message) => { return StmtResult::Error(message); }
       ExprResult::ExprOk(value) => {
@@ -1577,7 +1768,7 @@ fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
     return StmtResult::StmtOk({ next: index + 2, value: StmtNode::SContinue });
   } else {
   };
-  if c == 1 && code_at(tokens, index + 1) == 39 {
+  if c == 1 && (code_at(tokens, index + 1) == 39 || code_at(tokens, index + 1) == 58) {
     match parse_expr(tokens, index + 2, file_id, origins) {
       ExprResult::Error(message) => { return StmtResult::Error(message); }
       ExprResult::ExprOk(value) => {
@@ -1585,7 +1776,12 @@ fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
           return StmtResult::Error(parse_err(origins, file_id, tokens, value.next, "expected ; after assignment"));
         } else {
         };
-        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SAssign({ name: text_at(tokens, index), span: span_tokens(file_id, tokens, index, value.next + 1), value: value.value }) });
+        let name = text_at(tokens, index);
+        let rhs = if code_at(tokens, index + 1) == 58 {
+          let op = substring(text_at(tokens, index + 1), 0, 1);
+          ExprNode::EBinary({ left: ExprNode::EVar(name), op: op, right: value.value, span: span_tokens(file_id, tokens, index, value.next) })
+        } else { value.value };
+        return StmtResult::StmtOk({ next: value.next + 1, value: StmtNode::SAssign({ name: name, span: span_tokens(file_id, tokens, index, value.next + 1), value: rhs }) });
       }
     }
   } else {
@@ -1607,6 +1803,8 @@ fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
               }
               ExprNode::EInt(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
               ExprNode::EI64(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EF64(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
+              ExprNode::EF32(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
               ExprNode::EBool(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
               ExprNode::EString(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
               ExprNode::EVar(x) => { return StmtResult::Error(parse_err(origins, file_id, tokens, index, "assignment target must be a variable or array index")); }
@@ -1632,13 +1830,17 @@ fn parse_statement(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
       if code_at(tokens, expr.next) == 24 {
         StmtResult::StmtOk({ next: expr.next, value: StmtNode::SFinal(expr.value) })
       } else {
-        StmtResult::Error(parse_err(origins, file_id, tokens, expr.next, "expected ; or end of block"))
+        if (c == 9 || c == 20) && code_at(tokens, expr.next - 1) == 24 {
+          StmtResult::StmtOk({ next: expr.next, value: StmtNode::SExpr(expr.value) })
+        } else {
+          StmtResult::Error(parse_err(origins, file_id, tokens, expr.next, "expected ; or end of block"))
+        }
       }}
     }
   }
 }
 
-fn parse_function(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> FunctionResult {
+fn parse_function(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> FunctionResult {
   if code_at(tokens, index) != 5 {
     return FunctionResult::Error(parse_err(origins, file_id, tokens, index, "expected fn"));
   } else {
@@ -1720,7 +1922,7 @@ fn parse_function(tokens: [mut Token], index: i32, file_id: i32, origins: Origin
   }
 }
 
-fn parse_enum_def(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> EnumResult {
+fn parse_enum_def(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> EnumResult {
   if code_at(tokens, index) != 19 {
     return EnumResult::Error(parse_err(origins, file_id, tokens, index, "expected enum"));
   } else {
@@ -1777,7 +1979,7 @@ fn parse_enum_def(tokens: [mut Token], index: i32, file_id: i32, origins: Origin
   EnumResult::EnumOk({ next: pos + 1, value: EnumNode::EnumDef({ name: name, span: span_tokens(file_id, tokens, index, pos + 1), variants: variant_buffer_finish(variants, variant_count) }) })
 }
 
-fn parse_const_def(tokens: [mut Token], index: i32, file_id: i32, origins: OriginTable) -> ConstResult {
+fn parse_const_def(tokens: [mut Token], index: i32, file_id: i32, origins: ParserFile) -> ConstResult {
   if code_at(tokens, index) != 55 {
     return ConstResult::Error(parse_err(origins, file_id, tokens, index, "expected const"));
   } else {
@@ -1826,7 +2028,46 @@ fn parse_const_def(tokens: [mut Token], index: i32, file_id: i32, origins: Origi
   }
 }
 
-fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: OriginTable) -> ModuleResult {
+# These names were ordinary identifiers before floating-point support.
+# An existing function declaration takes precedence over the conversion.
+fn float_builtin(name: str) -> bool {
+  name == "f32" || name == "f32_bits" || name == "f32_from_bits" || name == "f32_sqrt" ||
+  name == "f64" || name == "f64_bits" || name == "f64_from_bits" || name == "f64_sqrt"
+}
+
+fn alias_imported_enum(imported: [mut EnumNode], name: str) -> bool {
+  let mut i = 0;
+  while i < len(imported) {
+    match imported[i] { EnumNode::EnumDef(e) => { if e.name == name { return true; } } };
+    i += 1;
+  }
+  false
+}
+
+fn alias_enum(tokens: [mut Token], imported: [mut EnumNode], name: str) -> bool {
+  if alias_imported_enum(imported, name) { return true; }
+  let mut i = 0;
+  while code_at(tokens, i) != 0 {
+    if code_at(tokens, i) == 19 && text_at(tokens, i + 1) == name { return true; }
+    i += 1;
+  }
+  false
+}
+
+fn alias_primitive(name: str) -> bool {
+  name == "i32" || name == "i64" || name == "f32" || name == "f64" || name == "bool" || name == "str" || name == "unit" || name == "ptr"
+}
+
+fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, table: OriginTable) -> ModuleResult {
+  parse_module_with_aliases(tokens, file_id, table, TypeAliases::Empty, empty_enums())
+}
+
+fn parse_module_with_aliases(tokens: [mut Token], file_id: i32, table: OriginTable, inherited: TypeAliases, imported: [mut EnumNode]) -> ModuleResult {
+  let mut aliases = inherited;
+  let mut exports = inherited;
+  let mut after_imports = false;
+  let mut budget = array(2, 0 - 1);
+  let mut origins = ParserFile::Source({ table: table, aliases: aliases, budget: budget, imported: imported });
   let mut pos = 0;
   let mut functions = empty_functions();
   let mut function_count = 0;
@@ -1836,7 +2077,48 @@ fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: Origi
   let mut imports = empty_strings();
   let mut import_count = 0;
   while code_at(tokens, pos) != 0 {
+    let public = code_at(tokens, pos) == 1 && text_at(tokens, pos) == "pub";
+    if public {
+      pos += 1;
+      if code_at(tokens, pos) != 1 || text_at(tokens, pos) != "type" {
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "expected type after pub"));
+      }
+    }
+    if code_at(tokens, pos) != 17 { after_imports = true; }
+    if code_at(tokens, pos) == 1 && text_at(tokens, pos) == "type" {
+      if function_count > 0 || enum_count > 0 || len(consts) > 0 {
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "type aliases belong after imports"));
+      }
+      if code_at(tokens, pos + 1) != 1 || code_at(tokens, pos + 2) != 39 {
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "expected type Name = T;"));
+      }
+      let name = text_at(tokens, pos + 1);
+      if alias_primitive(name) || alias_defined(aliases, name) || alias_imported_enum(imported, name) {
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos + 1, "duplicate or reserved type alias"));
+      }
+      budget[0] = 4096;
+      budget[1] = 0;
+      match parse_type(tokens, pos + 3, file_id, origins) {
+        TypeResult::Error(message) => { return ModuleResult::Error(message); }
+        TypeResult::TypeOk(parsed) => {
+          if code_at(tokens, parsed.next) != 29 {
+            return ModuleResult::Error(parse_err(origins, file_id, tokens, parsed.next, "expected ; after type alias"));
+          }
+          if public {
+            exports = TypeAliases::Bind({ name: name, typ: parsed.value, nodes: 4096 - budget[0], height: budget[1], previous: exports });
+          }
+          aliases = TypeAliases::Bind({ name: name, typ: parsed.value, nodes: 4096 - budget[0], height: budget[1], previous: aliases });
+          budget[0] = 0 - 1;
+          origins = ParserFile::Source({ table: table, aliases: aliases, budget: budget, imported: imported });
+          pos = parsed.next + 1;
+        }
+      }
+      continue;
+    }
     if code_at(tokens, pos) == 17 {
+      if after_imports {
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos, "imports must precede declarations"));
+      }
       if code_at(tokens, pos + 1) != 4 {
         return ModuleResult::Error(parse_err(origins, file_id, tokens, pos + 1, "expected import path string"));
       } else {
@@ -1860,6 +2142,9 @@ fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: Origi
       }
     } else {
     if code_at(tokens, pos) == 19 {
+      if alias_defined(aliases, text_at(tokens, pos + 1)) {
+        return ModuleResult::Error(parse_err(origins, file_id, tokens, pos + 1, "enum conflicts with type alias"));
+      }
       match parse_enum_def(tokens, pos, file_id, origins) {
         EnumResult::Error(message) => { return ModuleResult::Error(message); }
         EnumResult::EnumOk(def) => {
@@ -1885,7 +2170,7 @@ fn parse_module_tokens_in_file(tokens: [mut Token], file_id: i32, origins: Origi
     }}}}};
   }
   let mod_span = if pos > 0 { span_tokens(file_id, tokens, 0, pos) } else { span_token(file_id, tokens, 0) };
-  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ consts: consts, enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count), origins: origins, span: mod_span }) })
+  ModuleResult::ModuleOk({ next: pos, value: ModuleNode::Module({ exports: exports, consts: consts, enums: enum_buffer_finish(enums, enum_count), functions: function_buffer_finish(functions, function_count), imports: string_buffer_finish(imports, import_count), origins: table, span: mod_span }) })
 }
 
 fn parse_module_tokens(tokens: [mut Token]) -> ModuleResult {

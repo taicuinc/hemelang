@@ -1,248 +1,71 @@
-import "lib/cli";
+import "lib/awk_reduce";
 
-# hawk: a fast awk-subset prototype written in Heme.
-# Implemented benchmark core: -F X with integer field accumulation in the
-# canonical form { s += $N } END { print s }. Input is mmap'ed once and scanned
-# in parallel by line-start ownership. CSV quoting, floating point, regex, and
-# the full POSIX awk grammar are intentionally outside this first slice.
-
-fn hawk_i64_to_string(n: i64) -> str {
-  if n < 0i64 {
-    concat("-", hawk_i64_to_string(0i64 - n))
-  } else {
-    if n < 10i64 {
-      byte_string(48 + i32(n))
-    } else {
-      concat(hawk_i64_to_string(n / 10i64), byte_string(48 + i32(n % 10i64)))
-    }
-  }
+# Parse once, run BEGIN actions, visit records in order, then execute END.
+# Variable and file arguments are applied as their position is reached.
+fn hawk_usage() -> str {
+  "usage: hawk [-j jobs] [-F separator] [-v name=value] [-f file | program] [file ...]\nFields and records use FS and RS. Input defaults to stdin. Use - for stdin.\nExample: hawk -F, '$2 > 0 { sum += $2 } END { print sum }' data.csv\n"
 }
 
-fn hawk_field_number(program: str) -> i32 {
-  let dollar = str_find(program, "$", 0);
-  if dollar < 0 {
-    0
-  } else {
-    let mut index = dollar + 1;
-    let mut value = 0;
-    let mut digits = false;
-    while index < len(program) && program[index] >= 48 && program[index] <= 57 {
-      value = value * 10 + program[index] - 48;
-      digits = true;
-      index = index + 1;
-    }
-    if digits { value } else { 0 }
-  }
-}
-
-fn hawk_is_sum_program(program: str) -> bool {
-  str_find(program, "+=", 0) >= 0 && str_find(program, "END", 0) >= 0 && str_find(program, "print", 0) >= 0 && hawk_field_number(program) > 0
-}
-
-fn hawk_is_count_program(program: str) -> bool {
-  str_find(program, "END", 0) >= 0 && str_find(program, "print", 0) >= 0 && str_find(program, "NR", 0) >= 0 && str_find(program, "+=", 0) < 0
-}
-
-fn hawk_scan_sum(data: ptr, size: i64, start: i64, end: i64, sep: i32, target: i32) -> i64 with memory {
-  let mut linestart = start;
-  if start > 0i64 {
-    if sys_ptr_read_byte(data, start - 1i64) == 10 {
-    } else {
-      let mut probe = start;
-      let mut found = false;
-      while !found && probe < size {
-        if sys_ptr_read_byte(data, probe) == 10 { found = true; } else { probe = probe + 1i64; };
-      }
-      linestart = if probe < size { probe + 1i64 } else { size };
-    };
-  } else {};
-
-  let mut sum = 0i64;
-  let mut pos = linestart;
-  while pos < end && pos < size {
-    let mut field = 1;
-    let mut in_target = field == target;
-    let mut value = 0i64;
-    let mut sign = 1i64;
-    let mut saw_digit = false;
-    let mut numeric_done = false;
-    let mut line_done = false;
-    while !line_done && pos < size {
-      let ch = sys_ptr_read_byte(data, pos);
-      if ch == sep {
-        if in_target {
-          if saw_digit { sum = sum + sign * value; } else {};
-          in_target = false;
-        } else {};
-        field = field + 1;
-        if field == target {
-          in_target = true;
-          value = 0i64;
-          sign = 1i64;
-          saw_digit = false;
-          numeric_done = false;
-        } else {};
-      } else {
-        if ch == 10 {
-          if in_target && saw_digit { sum = sum + sign * value; } else {};
-          line_done = true;
-        } else {
-          if in_target {
-            if ch >= 48 && ch <= 57 {
-              if !numeric_done {
-                value = value * 10i64 + i64(ch - 48);
-                saw_digit = true;
-              } else {};
-            } else {
-              if ch == 45 && !saw_digit && value == 0i64 {
-                sign = 0i64 - 1i64;
-              } else {
-                if (ch == 32 || ch == 9) && !saw_digit { } else { numeric_done = true; };
-              };
-            };
-          } else {};
-        };
-      };
-      pos = pos + 1i64;
-    }
-    if !line_done {
-      if in_target && saw_digit { sum = sum + sign * value; } else {};
-    } else {};
-  }
-  sum
-}
-
-fn hawk_scan_count(data: ptr, size: i64, start: i64, end: i64) -> i64 with memory {
-  let mut linestart = start;
-  if start > 0i64 {
-    if sys_ptr_read_byte(data, start - 1i64) == 10 {
-    } else {
-      let mut probe = start;
-      let mut found = false;
-      while !found && probe < size {
-        if sys_ptr_read_byte(data, probe) == 10 { found = true; } else { probe = probe + 1i64; };
-      }
-      linestart = if probe < size { probe + 1i64 } else { size };
-    };
-  } else {};
-  let mut count = 0i64;
-  let mut pos = linestart;
-  while pos < end && pos < size {
-    count = count + 1i64;
-    let mut line_done = false;
-    while !line_done && pos < size {
-      if sys_ptr_read_byte(data, pos) == 10 { line_done = true; } else {};
-      pos = pos + 1i64;
-    }
-  }
-  count
-}
-
-fn hawk_write_stats(shared: ptr, worker: i32, sum: i64) -> unit with memory {
-  sys_ptr_write_i64(shared, i64(worker * 8), sum);
-}
-
-fn hawk_wait_status_code(status: i32) -> i32 {
-  if (status & 255) == 0 { (status & 65280) >> 8 } else { 2 }
-}
-
-fn hawk_run_parallel(path: str, sep: i32, field: i32, mode: i32) -> i32 with fs, memory, process {
-  let open_rc = sys_openat2(0 - 100, path, 524288, 0, 0i64);
-  if sys_is_err(open_rc) {
-    let _ = cli_write_stderr(concat(concat("hawk: ", path), ": open failed\n"));
-    2
-  } else {
-    let fd = i32(open_rc);
-    let st = sys_statx(0 - 100, path, 256, 4095);
-    if st.errno != 0 {
-      let _close0 = sys_close(fd);
-      let _err0 = cli_write_stderr(concat(concat("hawk: ", path), ": stat failed\n"));
-      2
-    } else {
-      let size = st.size;
-      let data = sys_mmap_file(fd, 0i64, if size == 0i64 { 4096i64 } else { size });
-      let workers = 8;
-      let shared = sys_mmap_shared(4096i64);
-      let mut worker = 1;
-      let mut spawn_failed = false;
-      while worker < workers && !spawn_failed {
-        let pid = sys_fork();
-        if sys_is_err(pid) {
-          spawn_failed = true;
-        } else {
-          if pid == 0i64 {
-            let start = size * i64(worker) / i64(workers);
-            let end = size * i64(worker + 1) / i64(workers);
-            let sum = if mode == 0 { hawk_scan_sum(data, size, start, end, sep, field) } else { hawk_scan_count(data, size, start, end) };
-            hawk_write_stats(shared, worker, sum);
-            sys_exit(0);
-          } else {};
-        };
-        worker = worker + 1;
-      }
-      let sum0 = if mode == 0 { hawk_scan_sum(data, size, 0i64, size / i64(workers), sep, field) } else { hawk_scan_count(data, size, 0i64, size / i64(workers)) };
-      hawk_write_stats(shared, 0, sum0);
-      let mut code = if spawn_failed { 2 } else { 0 };
-      let mut waits = 1;
-      while waits < worker {
-        let w = sys_wait4(0 - 1, 0);
-        if w.errno == 0 {
-          if hawk_wait_status_code(w.status) != 0 { code = 2; } else {};
-        } else {};
-        waits = waits + 1;
-      }
-      let _close1 = sys_close(fd);
-      if code != 0 {
-        let _err1 = cli_write_stderr("hawk: worker failed\n");
-        2
-      } else {
-        let mut total = 0i64;
-        let mut index = 0;
-        while index < workers {
-          total = total + sys_ptr_read_i64(shared, i64(index * 8));
-          index = index + 1;
-        }
-        let out = concat(hawk_i64_to_string(total), "\n");
-        if cli_write_stdout(out) == 0 { 0 } else { 2 }
-      }
-    }
-  }
-}
-
-fn hawk_usage() -> unit with fs {
-  let _ = cli_write_stderr("usage: hawk -FSEP '{ s += $N } END { print s }' FILE | hawk 'END { print NR }' FILE\n");
-}
-
-fn main() -> i32 with args, fs, memory, process {
-  let mut sep = 32;
-  let mut program = "";
-  let mut path = "";
+fn hawk_main() -> i32 with args, env, fs, memory, process {
   let mut index = 1;
-  let mut bad = false;
-  while index < arg_count() && !bad {
-    let a = arg(index);
-    if a == "-F" {
-      index = index + 1;
-      if index < arg_count() && len(arg(index)) > 0 { sep = arg(index)[0]; } else { bad = true; };
+  let mut jobs = 8;
+  let mut opts = array(arg_count(), "");
+  let mut count = 0;
+  let programs = text_builder();
+  let mut source_files = false;
+  while index < arg_count() {
+    let opt = arg(index);
+    if opt == "--" { index += 1; break; }
+    if len(opt) < 2 || opt[0] != 45 { break; }
+    if opt == "--help" || opt == "-h" { return cli_write_stdout(hawk_usage()); }
+    if opt == "--version" { return cli_version("hawk"); }
+    let flag = opt[1];
+    if flag != 70 && flag != 118 && flag != 102 && flag != 106 { aw_abort(concat("unknown option ", opt)); }
+    index += 1;
+    let mut value = "";
+    if len(opt) > 2 { value = substring(opt, 2, len(opt) - 2); }
+    else {
+      if index == arg_count() { aw_abort(concat("missing value for ", opt)); }
+      value = arg(index);
+      index += 1;
+    }
+    if flag == 106 {
+      jobs = cli_parse_int(value);
+      if jobs < 1 || jobs > 64 { aw_abort("expected 1..64 jobs"); }
+    } else if flag == 102 {
+      let f = cli_open_input(value);
+      if sys_is_err(f) { aw_abort(concat("cannot open program ", value)); }
+      let read = cli_read_fd(i32(f));
+      cli_close_input(i32(f));
+      if read.errno != 0 { aw_abort(concat("cannot read program ", value)); }
+      text_add(programs, read.data);
+      text_add(programs, "\n");
+      source_files = true;
     } else {
-      if len(a) > 2 && a[0] == 45 && a[1] == 70 {
-        if len(a) > 2 { sep = a[2]; } else { bad = true; };
-      } else {
-        if len(program) == 0 {
-          program = a;
-        } else {
-          if len(path) == 0 { path = a; } else { bad = true; };
-        };
-      };
-    };
-    index = index + 1;
+      opts[count] = if flag == 70 { concat("FS=", value) } else { value };
+      count += 1;
+    }
   }
-  let sum_mode = hawk_is_sum_program(program);
-  let count_mode = hawk_is_count_program(program);
-  if bad || len(program) == 0 || len(path) == 0 || (!sum_mode && !count_mode) {
-    hawk_usage();
-    2
-  } else {
-    hawk_run_parallel(path, sep, hawk_field_number(program), if sum_mode { 0 } else { 1 })
+  if !source_files {
+    if index == arg_count() { cli_write_stderr(hawk_usage()); return 2; }
+    text_add(programs, arg(index));
+    index += 1;
   }
+  let parser = aw_new(text_finish(programs));
+  let plan = aw_parse(parser);
+  if parser.tokens[2] != "" { aw_abort(parser.tokens[2]); }
+  let r = aw_run_new(plan);
+  aw_set_args(r, index);
+  let mut i = 0;
+  while i < count {
+    if !aw_assignment_arg(r, opts[i]) { aw_die(r, concat("invalid assignment ", opts[i])); }
+    i += 1;
+  }
+  aw_apply(r, "BEGIN");
+  let mut rule = plan.head;
+  while rule != 0 && plan.nodes[rule].op == "BEGIN" { rule = plan.link[rule]; }
+  if rule != 0 && r.state[0] == 0 { aw_process(r, jobs); }
+  aw_finish(r)
 }
+
+fn main() -> i32 with args, env, fs, memory, process { hawk_main() }

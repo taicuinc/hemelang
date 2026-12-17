@@ -1,0 +1,15 @@
+fn touch(xs: [mut i32], n: i32) -> unit {
+  let mut log = xs;
+  log[0] = 10 * log[0] + n;
+}
+
+fn consume(u: unit, v: unit, xs: [i32]) -> i32 {
+  let saved = u;
+  xs[0]
+}
+
+fn main() -> i32 {
+  let mut log = array(1, 0);
+  let first = touch(log, 4);
+  consume(first, touch(log, 2), log)
+}

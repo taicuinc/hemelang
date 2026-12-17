@@ -1,0 +1,277 @@
+import "../../lib/number";
+import "../../lib/math";
+import "json_string";
+import "cli";
+
+# JSON values are immutable. Slices can be shared by a filter and a
+# derived value, including when a nested update replaces a single path.
+pub type JsonObject = { keys: [str], values: [Json] };
+pub type JsonList = { data: [mut Json], size: i32 };
+pub type JsonMap = { keys: [mut str], values: [mut Json], slots: [mut i32], size: i32 };
+type Decimal = { negative: bool, digits: str, power: i64 };
+
+enum Json {
+  Null, False, True,
+  Number({ n: f64, source: str }),
+  Text(str), List([Json]), Object(JsonObject)
+}
+
+fn json_kind(v: Json) -> i32 {
+  match v {
+    Json::Null => { 0 }
+    Json::False => { 1 }
+    Json::True => { 2 }
+    Json::Number(n) => { 3 }
+    Json::Text(s) => { 4 }
+    Json::List(xs) => { 5 }
+    Json::Object(o) => { 6 }
+  }
+}
+
+fn json_typename(k: i32) -> str {
+  if k == 0 { return "null"; }
+  if k <= 2 { return "boolean"; }
+  if k == 3 { return "number"; }
+  if k == 4 { return "string"; }
+  if k == 5 { "array" } else { "object" }
+}
+
+fn json_bool(b: bool) -> Json { if b { Json::True } else { Json::False } }
+fn json_num(n: f64) -> Json { Json::Number({ n: n, source: "" }) }
+fn json_truth(v: Json) -> bool { json_kind(v) > 1 }
+
+fn json_as_num(v: Json) -> f64 {
+  match v {
+    Json::Null => { 0.0 }
+    Json::False => { 0.0 }
+    Json::True => { 0.0 }
+    Json::Number(n) => { n.n }
+    Json::Text(s) => { 0.0 }
+    Json::List(xs) => { 0.0 }
+    Json::Object(o) => { 0.0 }
+  }
+}
+
+fn json_text(v: Json) -> str {
+  match v {
+    Json::Null => { "" }
+    Json::False => { "" }
+    Json::True => { "" }
+    Json::Number(n) => { n.source }
+    Json::Text(s) => { s }
+    Json::List(xs) => { "" }
+    Json::Object(o) => { "" }
+  }
+}
+
+fn json_empty() -> [Json] { array(0, Json::Null) }
+fn json_one(v: Json) -> [Json] { [v] }
+fn json_items(v: Json) -> [Json] {
+  match v {
+    Json::Null => { json_empty() }
+    Json::False => { json_empty() }
+    Json::True => { json_empty() }
+    Json::Number(n) => { json_empty() }
+    Json::Text(s) => { json_empty() }
+    Json::List(xs) => { xs }
+    Json::Object(o) => { o.values }
+  }
+}
+
+fn json_keys(v: Json) -> [str] {
+  let empty: [str] = array(0, "");
+  match v {
+    Json::Null => { empty }
+    Json::False => { empty }
+    Json::True => { empty }
+    Json::Number(n) => { empty }
+    Json::Text(s) => { empty }
+    Json::List(xs) => { empty }
+    Json::Object(o) => { o.keys }
+  }
+}
+
+fn json_find(keys: [str], key: str) -> i32 {
+  let mut i = 0;
+  while i < len(keys) {
+    if keys[i] == key { return i; }
+    i += 1;
+  }
+  -1
+}
+
+fn json_member(v: Json, key: str) -> Json {
+  let i = json_find(json_keys(v), key);
+  if i < 0 { Json::Null } else { json_items(v)[i] }
+}
+
+fn json_part(xs: [Json], start: i32, stop: i32) -> [Json] {
+  if start == 0 && stop == len(xs) { return xs; }
+  if stop <= start { return json_empty(); }
+  let mut out = array(stop - start, Json::Null);
+  let mut i = start;
+  while i < stop { out[i - start] = xs[i]; i += 1; }
+  out
+}
+
+fn json_list(cap: i32) -> JsonList { { data: array(cap, Json::Null), size: 0 } }
+
+fn json_extend(builder: JsonList, values: [Json]) -> JsonList {
+  if len(values) == 0 { return builder; }
+  let mut data = builder.data;
+  let need = builder.size + len(values);
+  if need > len(data) {
+    let cap = len(data) * 2 + 4;
+    data = array(if cap > need { cap } else { need }, Json::Null);
+    let mut i = 0;
+    while i < builder.size { data[i] = builder.data[i]; i += 1; }
+  }
+  let mut i = 0;
+  while i < len(values) { data[builder.size + i] = values[i]; i += 1; }
+  { data: data, size: need }
+}
+
+fn json_push(builder: JsonList, value: Json) -> JsonList {
+  if len(builder.data) == builder.size { return json_extend(builder, [value]); }
+  let mut data = builder.data;
+  data[builder.size] = value;
+  { data: data, size: builder.size + 1 }
+}
+
+fn json_finish(builder: JsonList) -> [Json] {
+  json_part(builder.data, 0, builder.size)
+}
+
+# Object keys retain their original order. A later duplicate replaces its
+# value even when the two spellings use different JSON escapes.
+fn json_map(capacity: i32) -> JsonMap {
+  let mut n = 4;
+  while n < capacity { n *= 2; }
+  { keys: array(n, ""), values: array(n, Json::Null), size: 0, slots: array(2 * n, 0) }
+}
+
+fn json_hash(s: str) -> i32 {
+  let mut h = 5381;
+  let mut i = 0;
+  while i < len(s) { h = (h * 33) ^ s[i]; i += 1; }
+  h ^ (h >>> 16)
+}
+
+fn json_slot(obj: JsonMap, key: str) -> i32 {
+  let mask = len(obj.slots) - 1;
+  let mut pos = json_hash(key) & mask;
+  while obj.slots[pos] != 0 && obj.keys[obj.slots[pos] - 1] != key { pos = (pos + 1) & mask; }
+  pos
+}
+
+fn json_put(obj: JsonMap, key: str, value: Json) -> JsonMap {
+  let slot = json_slot(obj, key);
+  let mut vals = obj.values;
+  if obj.slots[slot] != 0 {
+    vals[obj.slots[slot] - 1] = value;
+    return obj;
+  }
+  if obj.size == len(vals) {
+    let mut bigger = json_map(obj.size * 2);
+    let mut i = 0;
+    while i < obj.size {
+      bigger = json_put(bigger, obj.keys[i], vals[i]);
+      i += 1;
+    }
+    return json_put(bigger, key, value);
+  }
+  let mut names = obj.keys;
+  let mut indices = obj.slots;
+  indices[slot] = obj.size + 1;
+  names[obj.size] = key;
+  vals[obj.size] = value;
+  { keys: names, values: vals, slots: indices, size: obj.size + 1 }
+}
+
+fn json_object(obj: JsonMap) -> Json {
+  if len(obj.keys) == obj.size {
+    return Json::Object({ keys: obj.keys, values: obj.values });
+  }
+  let mut names = array(obj.size, "");
+  let mut i = 0;
+  while i < obj.size { names[i] = obj.keys[i]; i += 1; }
+  Json::Object({ keys: names, values: json_part(obj.values, 0, obj.size) })
+}
+
+# Keep exact input digits until an arithmetic operation asks for a double.
+# power is the base-ten exponent of the least significant digit.
+fn json_decimal(text: str) -> Decimal {
+  let negative = text[0] == 45;
+  let start = if negative { 1 } else { 0 };
+  let mut i = start;
+  while i < len(text) && num_digit(text[i]) { i += 1; }
+  let mut digits = substring(text, start, i - start);
+  let mut power = 0i64;
+  if i < len(text) && text[i] == 46 {
+    i += 1;
+    let fraction = i;
+    while i < len(text) && num_digit(text[i]) { i += 1; }
+    digits = concat(digits, substring(text, fraction, i - fraction));
+    power = i64(fraction - i);
+  }
+  if i < len(text) {
+    i += 1;
+    let minus = text[i] == 45;
+    if minus || text[i] == 43 { i += 1; }
+    let mut exp = 0i64;
+    while i < len(text) && exp < 10000000000i64 { exp = exp * 10i64 + i64(text[i] - 48); i += 1; }
+    power += if minus { -exp } else { exp };
+  }
+  let mut leading = 0;
+  while leading + 1 < len(digits) && digits[leading] == 48 { leading += 1; }
+  { digits: substring(digits, leading, len(digits) - leading), negative: negative, power: power }
+}
+
+fn json_literal_text(raw: str) -> str {
+  let mut i = if raw[0] == 45 { 1 } else { 0 };
+  while i < len(raw) && num_digit(raw[i]) { i += 1; }
+  if i == len(raw) { return raw; }
+  let d = json_decimal(raw);
+  let sign = if d.negative { "-" } else { "" };
+  let n = len(d.digits);
+  let place = i64(n) + d.power;
+  if d.power > 0i64 || place < -5i64 {
+    let fraction = if n == 1 { "" } else { concat(".", substring(d.digits, 1, n - 1)) };
+    let exp = concat(if place > 0i64 { "E+" } else { "E" }, num_integer(place - 1i64));
+    return concat(concat(sign, byte_string(d.digits[0])), concat(fraction, exp));
+  }
+  if place <= 0i64 {
+    return concat(concat(sign, "0."), concat(text_repeat("0", i32(-place)), d.digits));
+  }
+  if place == i64(n) { return concat(sign, d.digits); }
+  concat(concat(sign, substring(d.digits, 0, i32(place))), concat(".", substring(d.digits, i32(place), n - i32(place))))
+}
+
+fn json_num_text(n: f64, raw: str) -> str {
+  if raw != "" { return json_literal_text(raw); }
+  if n != n { return "null"; }
+  if n == math_inf() { return "1.7976931348623157e+308"; }
+  if n == -math_inf() { return "-1.7976931348623157e+308"; }
+  if n == 0.0 && f64_bits(n) < 0i64 { return "-0"; }
+  if n > -1e16 && n < 1e16 && n == math_trunc(n) { return num_integer(i64(n)); }
+  num_format(n, 0, 0, false)
+}
+
+fn json_decimal_compare(a: Decimal, b: Decimal) -> i32 {
+  if a.digits == "0" && b.digits == "0" { return 0; }
+  if a.negative != b.negative { return if a.negative { -1 } else { 1 }; }
+  let sign = if a.negative { -1 } else { 1 };
+  let x = a.power + i64(len(a.digits));
+  let y = b.power + i64(len(b.digits));
+  if a.digits == "0" { return -sign; }
+  if b.digits == "0" { return sign; }
+  if x != y { return if x < y { -sign } else { sign }; }
+  let mut i = 0;
+  while i < len(a.digits) || i < len(b.digits) {
+    let left = if i < len(a.digits) { a.digits[i] } else { 48 };
+    let right = if i < len(b.digits) { b.digits[i] } else { 48 };
+    if left != right { return (left - right) * sign; }
+    i += 1;
+  }
+  0
+}
