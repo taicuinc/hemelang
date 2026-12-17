@@ -1,8 +1,10 @@
 # Heme
 
-Heme is an experimental systems language inspired by [Blood](https://blood-lang.org/) and [Bend](https://bend-lang.org/). It combines checked effects, content-addressed definitions and semantic merges with native and WebAssembly compilation.
+Heme is a systems programming language for developers and coding agents. It compiles to native code and WebAssembly, checks ownership and effects, and supports structured concurrency, SIMD and WebGPU. [Lean proofs](#what-lean-verifies) cover selected compiler optimizations.
 
-**Developer preview** · [Lean proofs](proofs/) · [Agent guide](docs/agents.md) · [Numerics](docs/numerics.md) · [Seven CLI tools](docs/cli-tools.md) · [Measurements](docs/preview-measurements.md)
+**Developer preview** · [Get started](#get-started) · [Agent guide](docs/agents.md) · [Numerics](docs/numerics.md) · [CLI tools](docs/cli-tools.md) · [Measurements](docs/preview-measurements.md)
+
+## A first program
 
 ```heme
 fn sum(values: [i32]) -> i32 {
@@ -11,50 +13,54 @@ fn sum(values: [i32]) -> i32 {
   result
 }
 
+fn test_sum() -> bool { sum([12, 14, 16]) == 42 }
+
 fn main() -> i32 with console {
   if sum([12, 14, 16]) == 42 { print("hello from Heme\n"); }
   0
 }
 ```
 
-The effect on `main` allows it to print. Adding the same call to `sum` makes the checker reject the program. See the [language guide and design draft](LANGUAGE_SPEC.md) for the distinction between working features and future guarantees about ownership and proofs.
+`sum` is pure. The `with console` declaration lets `main` print a greeting. Remove it and `heme check` flags the call to `print` before the program runs.
 
 ## Get started
 
-Use a current stable Rust toolchain with Cargo and a C compiler for bundled SQLite. LLVM builds require Clang. On macOS, install the Xcode Command Line Tools. Run these commands from a checkout with an unused directory name for your first project.
+Use a current stable Rust toolchain with Cargo and a C compiler for bundled SQLite. LLVM builds require Clang. On macOS, install the Xcode Command Line Tools.
 
-```sh
-cargo install --locked --path . --bin heme
-heme --version
-heme new hello
-heme check hello --locked --symbols
-heme test hello --locked --json
-heme run hello/main.heme
-heme build hello/main.heme -o hello/app
-./hello/app
-```
-
-The starter prints `hello from Heme` and exits successfully. `heme new` leaves existing projects untouched. The same program is in [examples/start.heme](examples/start.heme). Cargo installs into its bin directory, typically `$HOME/.cargo/bin`. To work directly from the checkout, use the following commands.
+From the repository root, build the compiler and create a project in a new directory called `hello`.
 
 ```sh
 cargo build --release --locked --bin heme
 export PATH="$PWD/target/release:$PATH"
-heme run examples/start.heme
-heme run examples/hjq.heme -- -nc '[1,2,3] | map(. * .)'
-heme check selfhost/llvm_driver.heme --json --symbols
-printf 'fn twice(x: i32) -> i32 { x + x }\n' | heme check - --symbols
+heme new hello
+heme check hello --locked --symbols
+heme test hello --locked --json
+heme run hello/main.heme
 ```
 
-Use `heme check -` to check a single UTF-8 source buffer without writing a file or running it. Embedded `std:` imports work on stdin. Relative imports and packages require a path. The `--symbols` option includes parameter and result types, effects and 1-based source positions. Columns count UTF-8 bytes.
+The [starter program](examples/start.heme) above has one test, `test_sum`. The `run` command prints `hello from Heme`. To build a standalone executable and a WebAssembly module from the same source, run
+
+```sh
+heme build hello/main.heme -o hello/app
+./hello/app
+heme compile hello/main.heme -o hello.wasm
+```
+
+To install the compiler for future shells, run `cargo install --locked --path . --bin heme` and put Cargo's bin directory, usually `$HOME/.cargo/bin`, on your `PATH`.
 
 ## Agents, safety and libraries
+
+The CLI reports diagnostics, function signatures, effects and source positions as JSON. An editor or agent can check a buffer on stdin, look up a library function and evaluate pure code without creating a project.
 
 ```sh
 heme capabilities --json
 heme std --find matmul --json
 heme test examples/tasks.heme --json
+printf 'fn twice(x: i32) -> i32 { x + x }\n' | heme check - --json --symbols
 printf 'import "std:vector"; fn main() -> f64 { norm64([3.0, 4.0]) }\n' | heme eval - --json
 ```
+
+Standard library imports work on stdin. Relative imports and packages require a file path. Source positions use 1-based lines and UTF-8 byte columns.
 
 New projects check ownership and effects and pin local dependencies in `heme.lock`. On standalone files use `--strict` to check moves and loans and exclude raw pointers, memory effects and FFI. Add `--allow pure` to prohibit all declared effects. These checks are a preview. Heme still lacks general lifetime inference and destructors.
 
@@ -71,8 +77,6 @@ For an agent running pure functions, `heme test` and `heme eval` use fresh Wasm 
 | x86‑64 Linux | Direct static ELF | LLVM and Clang, Wasm |
 
 Choose `--backend llvm` explicitly on Linux to use LLVM. Foreign calls and linked objects require LLVM. Standalone LLVM runs can reuse a verified executable for unchanged inputs. The cache is private to the user under the temporary directory, with limits of 64 entries and 128 MiB. Projects, explicit policy checks, linked objects and foreign declarations bypass it. Use `--no-cache` to force a rebuild.
-
-`heme check --json` reports diagnostics with file names, 1-based line numbers and UTF-8 byte columns when available. Add `--symbols` to get function signatures, effects and source locations on success.
 
 ## Choose a target
 
@@ -116,7 +120,7 @@ The [preview measurements](docs/preview-measurements.md) compare matrix
 multiplication with Rust, show the cost of integer loops before and after
 optimization, and report the memory used for streaming and temporary arrays.
 
-The bootstrap compiler speeds up counted integer updates, weighted range sums, sums of squares and rolling hashes. See [Lean proofs, compiler checks and paired timings](docs/affine-loops.md) for the exact loop shapes and limits. A [separate proof](proofs/Simd.lean) covers the partition of independent updates into vector batches and a scalar tail. Lean is optional for building and using Heme.
+The bootstrap compiler speeds up counted integer updates, weighted range sums, sums of squares and rolling hashes. See [Lean proofs, compiler checks and paired timings](docs/affine-loops.md) for the exact loop shapes and limits. The [numerics guide](docs/numerics.md) explains which loops the LLVM backend can vectorize.
 
 See [earlier native benchmarks](BENCHMARKS.md) for the original workload definitions. [WebAssembly measurements](BENCHMARKS_WASM.md) have a separate methodology.
 
@@ -125,20 +129,25 @@ cargo test --release --locked -- --test-threads=1
 scripts/bootstrap_selfhost.sh
 ```
 
-The six [Lean files](proofs/) cover affine loops, SIMD batches, ownership,
-memory regions, CRC-32 and Adler-32. To check the proofs and compare
-Lean-generated cases against compiled Heme, install the [pinned Lean
-version](proofs/lean-toolchain) and run
+### What Lean verifies
+
+The [six Lean files](proofs/) model specific rules. The integration tests use cases generated by Lean to check how the compiler implements those rules.
+
+| Area | What the proof covers |
+| --- | --- |
+| [Integer loops](proofs/Affine.lean) | Optimized recurrences and range sums preserve wrapping integer arithmetic. |
+| [SIMD](proofs/Simd.lean) | Independent updates in vector batches and a scalar tail give the same result as a scalar loop. |
+| [Ownership](proofs/Ownership.lean) | Rules determine when moving one field affects access to another. |
+| [Memory regions](proofs/Regions.lean) | Clearing a released region preserves live memory under the stated lifetime assumptions. |
+| [CRC-32](proofs/Crc32.lean) and [Adler-32](proofs/Adler32.lean) | The PNG encoder's eight-byte checksum updates agree with byte-by-byte updates. |
+
+The compiler still needs independent tests to check when each rule applies. Lean is optional for building Heme. To run the six additional checks, install [Lean 4.34.1](proofs/lean-toolchain) and run
 
 ```sh
 cargo test --release --locked --test affine_tests --test matrix_tests \
   --test graphics_tests --test region_tests --test ownership_tests \
-  -- --include-ignored --test-threads=1
+  -- --ignored --test-threads=1
 ```
-
-These proofs cover specific arithmetic, batching, checksums, ownership and
-memory reuse rules. The compiler's choice of when to apply each rule still needs
-independent testing.
 
 The [Heme-written compiler](SELF_HOSTING.md) includes its own lexer, parser, checker, typed IR and code generators. The LLVM driver can rebuild itself on the host. The Rust bootstrap remains the reference CLI and implements additional runtime, codebase and FFI features.
 
@@ -198,6 +207,8 @@ The SQLite prototype stores definitions and dependency edges by content hash. Wo
 
 ## Explore the project
 
+- [Language guide and design draft](LANGUAGE_SPEC.md)
+- [Try a JSON filter](examples/hjq.heme) with `heme run examples/hjq.heme -- -nc '[1,2,3] | map(. * .)'`
 - [Progress](PROGRESS.md) and [next steps](CONTINUATION.md)
 - [Bootstrap frontend and Wasm](src/compiler.rs), [LLVM](src/llvm.rs), [direct ELF](src/native.rs) and [component encoder](src/component.rs)
 - [Self-hosted source](selfhost/), [libraries](lib/), [examples](examples/) and [tests](tests/)
