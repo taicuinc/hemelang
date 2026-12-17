@@ -1,0 +1,126 @@
+# The Heme website is assembled by this program.
+#
+#   heme run website/site.heme -- PAGE PARTS KIND > out.html
+#
+# PAGE is an HTML template. Each marker such as <!-- footer --> is replaced by
+# the file PARTS/footer.html. The builder writes generated values (version,
+# benchmark rows, the starter program) into PARTS first. KIND is "index" or
+# "guide" and selects the link rewrites for that page.
+import "std:text";
+import "../examples/lib/cli_base";
+
+fn site_fail(what: str, path: str) -> i32 with fs {
+  cli_write_stderr(concat(concat(concat(concat("site: ", what), ": "), path), "\n"));
+  1
+}
+
+# Read a whole file. An empty name in the result marks a failure.
+fn site_read(path: str) -> { ok: bool, text: str } with fs {
+  let opened = cli_open_input(path);
+  if sys_is_err(opened) { return { ok: false, text: "" }; }
+  let fd = i32(opened);
+  let out = text_builder();
+  let mut ok = true;
+  let mut more = true;
+  while more {
+    let chunk = io_read_some(fd, 1048576);
+    if chunk.errno != 0 { ok = false; more = false; }
+    else if len(chunk.data) == 0 { more = false; }
+    else { text_add(out, chunk.data); }
+  }
+  cli_close_input(fd);
+  { ok: ok, text: text_finish(out) }
+}
+
+# First index of needle in hay at or after from, or -1.
+fn site_find(hay: str, needle: str, from: i32) -> i32 {
+  let n = len(needle);
+  let last = len(hay) - n;
+  let mut i = from;
+  while i <= last {
+    let mut j = 0;
+    while j < n && hay[i + j] == needle[j] { j += 1; }
+    if j == n { return i; }
+    i += 1;
+  }
+  -1
+}
+
+fn site_replace(text: str, from: str, to: str) -> str {
+  let out = text_builder();
+  let mut at = 0;
+  let mut hit = site_find(text, from, 0);
+  while hit >= 0 {
+    text_add(out, substring(text, at, hit - at));
+    text_add(out, to);
+    at = hit + len(from);
+    hit = site_find(text, from, at);
+  }
+  text_add(out, substring(text, at, len(text) - at));
+  text_finish(out)
+}
+
+# A marker name is lower-case letters and hyphens.
+fn site_marker(name: str) -> bool {
+  if len(name) == 0 { return false; }
+  let mut i = 0;
+  while i < len(name) {
+    let c = name[i];
+    if !((c >= 97 && c <= 122) || c == 45) { return false; }
+    i += 1;
+  }
+  true
+}
+
+# Replace each marker with its part, expanding markers inside parts too.
+fn site_expand(text: str, parts: str, depth: i32) -> { ok: bool, text: str, missing: str } with fs {
+  let open = "<!-- ";
+  let close = " -->";
+  let out = text_builder();
+  let mut at = 0;
+  let mut hit = site_find(text, open, 0);
+  while hit >= 0 {
+    let end = site_find(text, close, hit + len(open));
+    if end < 0 { hit = -1; }
+    else {
+      let name = substring(text, hit + len(open), end - hit - len(open));
+      if site_marker(name) {
+        let part = site_read(concat(concat(concat(parts, "/"), name), ".html"));
+        if !part.ok { return { ok: false, text: "", missing: name }; }
+        let mut body = part.text;
+        if depth < 3 {
+          let inner = site_expand(part.text, parts, depth + 1);
+          if !inner.ok { return inner; }
+          body = inner.text;
+        }
+        text_add(out, substring(text, at, hit - at));
+        text_add(out, body);
+        at = end + len(close);
+      }
+      hit = site_find(text, open, end + len(close));
+    }
+  }
+  text_add(out, substring(text, at, len(text) - at));
+  { ok: true, text: text_finish(out), missing: "" }
+}
+
+fn main() -> i32 with args, fs {
+  if arg_count() != 4 {
+    cli_write_stderr("usage: site PAGE PARTS KIND\n");
+    return 2;
+  }
+  let page = site_read(arg(1));
+  if !page.ok { return site_fail("cannot read page", arg(1)); }
+  let parts = arg(2);
+  let kind = arg(3);
+  let built = site_expand(page.text, parts, 0);
+  if !built.ok { return site_fail("missing part", built.missing); }
+  let mut html = built.text;
+  if kind == "index" {
+    html = site_replace(html, "href=\"index.html#", "href=\"#");
+  } else {
+    html = site_replace(html, "href=\"guide.html\">Docs", "href=\"guide.html\" aria-current=\"page\">Docs");
+  }
+  if cli_write_stdout(html) != 0 { return 1; }
+  0
+}

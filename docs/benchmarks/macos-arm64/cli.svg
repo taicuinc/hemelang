@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1808" viewBox="0 0 1680 1808" role="img" aria-labelledby="title desc">
+<title id="title">Heme • Command-line performance</title>
+<desc id="desc">Seven tools  ·  21 workloads with verified output  ·  Median of 7 runs macOS 27.3    /    arm64    /    10 logical CPUs</desc>
+<rect x="0" y="0" width="1680" height="1808" rx="0" fill="#ffffff"/>
+<rect x="68" y="51" width="40" height="40" rx="9" fill="#102c38"/>
+<rect x="78" y="60" width="6" height="22" rx="1" fill="white"/>
+<rect x="92" y="60" width="6" height="22" rx="1" fill="white"/>
+<rect x="84" y="68" width="8" height="6" rx="0" fill="#58e1c4"/>
+<text x="121" y="82" font-family="Helvetica,Arial,sans-serif" font-size="34" font-weight="700" text-anchor="start" fill="#102c38">Heme</text>
+<text x="239" y="80" font-family="Helvetica,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#49616c">BENCHMARKS    /    01</text>
+<text x="1612" y="80" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="400" text-anchor="end" fill="#49616c">macOS 27.3    /    arm64    /    10 logical CPUs</text>
+<text x="66" y="175" font-family="Helvetica,Arial,sans-serif" font-size="65" font-weight="700" text-anchor="start" fill="#102c38">Command-line performance</text>
+<text x="69" y="228" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="400" text-anchor="start" fill="#49616c">Seven tools  ·  21 workloads with verified output  ·  Median of 7 runs</text>
+<circle cx="80" cy="292" r="9" fill="#00796b"/>
+<text x="102" y="300" font-family="Helvetica,Arial,sans-serif" font-size="27" font-weight="700" text-anchor="start" fill="#102c38">11</text>
+<text x="154" y="300" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">Above 1.05×</text>
+<circle cx="389" cy="292" r="9" fill="#667c86"/>
+<text x="411" y="300" font-family="Helvetica,Arial,sans-serif" font-size="27" font-weight="700" text-anchor="start" fill="#102c38">4</text>
+<text x="463" y="300" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">0.95× to 1.05×</text>
+<circle cx="739" cy="292" r="9" fill="#b44621"/>
+<text x="761" y="300" font-family="Helvetica,Arial,sans-serif" font-size="27" font-weight="700" text-anchor="start" fill="#102c38">6</text>
+<text x="813" y="300" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">Below 0.95×</text>
+<text x="1612" y="300" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="end" fill="#49616c">Higher ratios favor Heme</text>
+<rect x="56" y="337" width="1568" height="74" rx="10" fill="#f3f7f8"/>
+<text x="70" y="382" font-family="Helvetica,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#49616c">TOOL</text>
+<text x="214" y="382" font-family="Helvetica,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#49616c">WORKLOAD</text>
+<text x="553" y="382" font-family="Helvetica,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#49616c">BASELINE</text>
+<text x="810" y="382" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end" fill="#102c38">Heme (ms)</text>
+<text x="951" y="382" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end" fill="#49616c">Ref. (ms)</text>
+<text x="1612" y="382" font-family="Helvetica,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="end" fill="#49616c">RATIO</text>
+<line x1="1024" y1="421" x2="1024" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<line x1="1078.5" y1="421" x2="1078.5" y2="1576" stroke="#667c86" stroke-width="2"/>
+<text x="1078.5" y="382" font-family="Helvetica,Arial,sans-serif" font-size="19" font-weight="700" text-anchor="middle" fill="#102c38">1×</text>
+<line x1="1133" y1="421" x2="1133" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<line x1="1187.5" y1="421" x2="1187.5" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<text x="1187.5" y="382" font-family="Helvetica,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="middle" fill="#49616c">4×</text>
+<line x1="1242" y1="421" x2="1242" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<line x1="1296.5" y1="421" x2="1296.5" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<text x="1296.5" y="382" font-family="Helvetica,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="middle" fill="#49616c">16×</text>
+<line x1="1351" y1="421" x2="1351" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<line x1="1405.5" y1="421" x2="1405.5" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<text x="1405.5" y="382" font-family="Helvetica,Arial,sans-serif" font-size="19" font-weight="400" text-anchor="middle" fill="#49616c">64×</text>
+<line x1="1460" y1="421" x2="1460" y2="1576" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="456.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hjq</text>
+<text x="214" y="456.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Select and project</text>
+<text x="553" y="456.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">jq</text>
+<text x="810" y="456.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">22.18</text>
+<text x="951" y="456.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">1,418.52</text>
+<line x1="1078.5" y1="448.5" x2="1405.45" y2="448.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1405.45" cy="448.5" r="8" fill="#00796b"/>
+<text x="1612" y="456.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">64.0×</text>
+<text x="214" y="511.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Count all values</text>
+<text x="553" y="511.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">jq</text>
+<text x="810" y="511.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">20.25</text>
+<text x="951" y="511.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">1,120.55</text>
+<line x1="1078.5" y1="503.5" x2="1394.07" y2="503.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1394.07" cy="503.5" r="8" fill="#00796b"/>
+<text x="1612" y="511.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">55.3×</text>
+<text x="214" y="566.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Count filtered values</text>
+<text x="553" y="566.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">jq</text>
+<text x="810" y="566.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">19.69</text>
+<text x="951" y="566.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">1,436.49</text>
+<line x1="1078.5" y1="558.5" x2="1415.81" y2="558.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1415.81" cy="558.5" r="8" fill="#00796b"/>
+<text x="1612" y="566.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">73.0×</text>
+<line x1="68" y1="586" x2="1612" y2="586" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="621.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hawk</text>
+<text x="214" y="621.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Sum column 2</text>
+<text x="553" y="621.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">mawk</text>
+<text x="810" y="621.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">91.96</text>
+<text x="951" y="621.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">5,952.63</text>
+<line x1="1078.5" y1="613.5" x2="1406.39" y2="613.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1406.39" cy="613.5" r="8" fill="#00796b"/>
+<text x="1612" y="621.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">64.7×</text>
+<text x="214" y="676.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Count records *</text>
+<text x="553" y="676.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">mawk</text>
+<text x="810" y="676.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">29.36</text>
+<text x="951" y="676.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">1,051.45</text>
+<line x1="1078.5" y1="668.5" x2="1359.86" y2="668.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1359.86" cy="668.5" r="8" fill="#00796b"/>
+<text x="1612" y="676.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">35.8×</text>
+<line x1="68" y1="696" x2="1612" y2="696" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="731.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hwc</text>
+<text x="214" y="731.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Count lines</text>
+<text x="553" y="731.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">wc</text>
+<text x="810" y="731.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">44.28</text>
+<text x="951" y="731.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">1,069.18</text>
+<line x1="1078.5" y1="723.5" x2="1328.86" y2="723.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1328.86" cy="723.5" r="8" fill="#00796b"/>
+<text x="1612" y="731.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">24.1×</text>
+<text x="214" y="786.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Lines, words and bytes</text>
+<text x="553" y="786.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">wc</text>
+<text x="810" y="786.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">169.95</text>
+<text x="951" y="786.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">2,286.35</text>
+<line x1="1078.5" y1="778.5" x2="1282.87" y2="778.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1282.87" cy="778.5" r="8" fill="#00796b"/>
+<text x="1612" y="786.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">13.5×</text>
+<line x1="68" y1="806" x2="1612" y2="806" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="841.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hdu</text>
+<text x="214" y="841.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Size of generated tree</text>
+<text x="553" y="841.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">du</text>
+<text x="810" y="841.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">44.87</text>
+<text x="951" y="841.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">288.03</text>
+<line x1="1078.5" y1="833.5" x2="1224.68" y2="833.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1224.68" cy="833.5" r="8" fill="#00796b"/>
+<text x="1612" y="841.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">6.42×</text>
+<text x="214" y="896.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Size of Cargo tree *</text>
+<text x="553" y="896.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">du</text>
+<text x="810" y="896.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">419.64</text>
+<text x="951" y="896.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">2,767.27</text>
+<line x1="1078.5" y1="888.5" x2="1226.81" y2="888.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1226.81" cy="888.5" r="8" fill="#00796b"/>
+<text x="1612" y="896.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">6.59×</text>
+<line x1="68" y1="916" x2="1612" y2="916" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="951.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hgrep</text>
+<text x="214" y="951.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">List matching files *</text>
+<text x="553" y="951.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">rg</text>
+<text x="810" y="951.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">5,111.54</text>
+<text x="951" y="951.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">7,167.77</text>
+<line x1="1078.5" y1="943.5" x2="1105.08" y2="943.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1105.08" cy="943.5" r="8" fill="#00796b"/>
+<text x="1612" y="951.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">1.40×</text>
+<text x="214" y="1006.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Count matching lines *</text>
+<text x="553" y="1006.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">rg</text>
+<text x="810" y="1006.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">4,044.19</text>
+<text x="951" y="1006.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">5,143.54</text>
+<line x1="1078.5" y1="998.5" x2="1097.41" y2="998.5" stroke="#00796b" stroke-width="6"/>
+<circle cx="1097.41" cy="998.5" r="8" fill="#00796b"/>
+<text x="1612" y="1006.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#00796b">1.27×</text>
+<line x1="68" y1="1026" x2="1612" y2="1026" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="1061.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hfd</text>
+<text x="214" y="1061.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">List generated tree *</text>
+<text x="553" y="1061.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1061.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">79.00</text>
+<text x="951" y="1061.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">68.34</text>
+<line x1="1078.5" y1="1053.5" x2="1067.1" y2="1053.5" stroke="#b44621" stroke-width="6"/>
+<circle cx="1067.1" cy="1053.5" r="8" fill="#b44621"/>
+<text x="1612" y="1061.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#b44621">0.87×</text>
+<text x="214" y="1116.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">List all Cargo entries</text>
+<text x="553" y="1116.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1116.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">435.97</text>
+<text x="951" y="1116.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">372.02</text>
+<line x1="1078.5" y1="1108.5" x2="1066.03" y2="1108.5" stroke="#b44621" stroke-width="6"/>
+<circle cx="1066.03" cy="1108.5" r="8" fill="#b44621"/>
+<text x="1612" y="1116.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#b44621">0.85×</text>
+<text x="214" y="1171.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Rust extension</text>
+<text x="553" y="1171.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1171.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">360.42</text>
+<text x="951" y="1171.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">358.85</text>
+<line x1="1078.5" y1="1163.5" x2="1078.16" y2="1163.5" stroke="#667c86" stroke-width="6"/>
+<circle cx="1078.16" cy="1163.5" r="8" fill="#667c86"/>
+<text x="1612" y="1171.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#667c86">1.00×</text>
+<text x="214" y="1226.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Default search</text>
+<text x="553" y="1226.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1226.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">376.72</text>
+<text x="951" y="1226.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">350.46</text>
+<line x1="1078.5" y1="1218.5" x2="1072.82" y2="1218.5" stroke="#b44621" stroke-width="6"/>
+<circle cx="1072.82" cy="1218.5" r="8" fill="#b44621"/>
+<text x="1612" y="1226.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#b44621">0.93×</text>
+<text x="214" y="1281.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Smart case</text>
+<text x="553" y="1281.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1281.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">376.63</text>
+<text x="951" y="1281.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">355.43</text>
+<line x1="1078.5" y1="1273.5" x2="1073.95" y2="1273.5" stroke="#b44621" stroke-width="6"/>
+<circle cx="1073.95" cy="1273.5" r="8" fill="#b44621"/>
+<text x="1612" y="1281.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#b44621">0.94×</text>
+<text x="214" y="1336.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Fixed string</text>
+<text x="553" y="1336.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1336.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">291.67</text>
+<text x="951" y="1336.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">299.23</text>
+<line x1="1078.5" y1="1328.5" x2="1080.51" y2="1328.5" stroke="#667c86" stroke-width="6"/>
+<circle cx="1080.51" cy="1328.5" r="8" fill="#667c86"/>
+<text x="1612" y="1336.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#667c86">1.03×</text>
+<text x="214" y="1391.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Regex suffix</text>
+<text x="553" y="1391.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1391.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">337.30</text>
+<text x="951" y="1391.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">327.53</text>
+<line x1="1078.5" y1="1383.5" x2="1076.19" y2="1383.5" stroke="#667c86" stroke-width="6"/>
+<circle cx="1076.19" cy="1383.5" r="8" fill="#667c86"/>
+<text x="1612" y="1391.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#667c86">0.97×</text>
+<text x="214" y="1446.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Regex alternatives</text>
+<text x="553" y="1446.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1446.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">318.60</text>
+<text x="951" y="1446.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">273.19</text>
+<line x1="1078.5" y1="1438.5" x2="1066.41" y2="1438.5" stroke="#b44621" stroke-width="6"/>
+<circle cx="1066.41" cy="1438.5" r="8" fill="#b44621"/>
+<text x="1612" y="1446.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#b44621">0.86×</text>
+<text x="214" y="1501.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Regex, no matches</text>
+<text x="553" y="1501.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">fd</text>
+<text x="810" y="1501.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">334.08</text>
+<text x="951" y="1501.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">322.41</text>
+<line x1="1078.5" y1="1493.5" x2="1075.7" y2="1493.5" stroke="#667c86" stroke-width="6"/>
+<circle cx="1075.7" cy="1493.5" r="8" fill="#667c86"/>
+<text x="1612" y="1501.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#667c86">0.97×</text>
+<line x1="68" y1="1521" x2="1612" y2="1521" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="1556.5" font-family="Menlo,monospace" font-size="26" font-weight="700" text-anchor="start" fill="#102c38">hcat</text>
+<text x="214" y="1556.5" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#102c38">Copy NDJSON file</text>
+<text x="553" y="1556.5" font-family="Menlo,monospace" font-size="23" font-weight="400" text-anchor="start" fill="#49616c">cat</text>
+<text x="810" y="1556.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="700" text-anchor="end" fill="#102c38">15.23</text>
+<text x="951" y="1556.5" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="end" fill="#49616c">12.32</text>
+<line x1="1078.5" y1="1548.5" x2="1061.86" y2="1548.5" stroke="#b44621" stroke-width="6"/>
+<circle cx="1061.86" cy="1548.5" r="8" fill="#b44621"/>
+<text x="1612" y="1556.5" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#b44621">0.81×</text>
+<line x1="68" y1="1603" x2="1612" y2="1603" stroke="#102c38" stroke-width="2"/>
+<text x="68" y="1640" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">Ratio = fastest baseline time ÷ Heme time. The axis is logarithmic. Gray marks ratios within 5% of 1×.</text>
+<text x="68" y="1675" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">JSON  150,000 rows     /     CSV  16,000,000 rows     /     Cargo  132,953 entries     /     Generated tree  42,016 entries</text>
+<text x="68" y="1710" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">Rotating order, one warmup, output to a temporary file. All times include process launch.</text>
+<text x="68" y="1745" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">* Wider spread. The interquartile range exceeded 25% of the median for at least one of the two tools shown.</text>
+</svg>

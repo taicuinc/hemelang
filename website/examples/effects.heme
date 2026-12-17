@@ -1,0 +1,9 @@
+# Try removing "with console" from greet.
+fn greet() -> unit with console {
+  print("Hello, Heme!\n");
+}
+
+fn main() -> i32 with console {
+  greet();
+  0
+}

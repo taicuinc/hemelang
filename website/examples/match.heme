@@ -1,0 +1,12 @@
+enum Value { One(i32), Pair([i32]) }
+
+fn total(v: Value) -> i32 {
+  match v {
+    Value::One(n) => { n }
+    Value::Pair(p) => { p[0] + p[1] }
+  }
+}
+
+fn main() -> i32 {
+  total(Value::Pair([13, 29]))
+}

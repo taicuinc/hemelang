@@ -1,0 +1,110 @@
+{
+  "machine": "macOS-27.3-arm64-arm-64bit-Mach-O",
+  "arch": "arm64",
+  "compiler_sha256": "1e959cbab8ab9b31ecd590f584f93c881a17ada50d35f49680be1c8a769961bc",
+  "rounds": 7,
+  "method": "LLVM heme run total wall time, alternating order, one warmup per mode, same inputs",
+  "cases": [
+    {
+      "source": "examples/hello.heme",
+      "args": [],
+      "exit": 7,
+      "stdout": "hello from heme\n",
+      "empty_cache_ms": 478.416875,
+      "runs_ms": {
+        "cached": [
+          16.746959,
+          16.5795,
+          15.6465,
+          16.682334,
+          15.590708,
+          15.388333,
+          14.28525
+        ],
+        "rebuild": [
+          245.41675,
+          246.878167,
+          236.688792,
+          245.354458,
+          243.864625,
+          237.114792,
+          240.001667
+        ]
+      },
+      "median_ms": {
+        "cached": 15.6465,
+        "rebuild": 243.864625
+      },
+      "rebuild_over_cached": 15.585889815613715
+    },
+    {
+      "source": "examples/hawk.heme",
+      "args": [
+        "BEGIN {for (i=1; i<=3; i++) x += i * i; print x}"
+      ],
+      "exit": 0,
+      "stdout": "14\n",
+      "empty_cache_ms": 3923.044375,
+      "runs_ms": {
+        "cached": [
+          16.892042,
+          15.852333,
+          12.037208,
+          20.874333,
+          17.680792,
+          20.65625,
+          19.468
+        ],
+        "rebuild": [
+          2222.453458,
+          2598.354291,
+          2887.771542,
+          3936.074791,
+          3818.109959,
+          3823.134792,
+          4070.021417
+        ]
+      },
+      "median_ms": {
+        "cached": 17.680792,
+        "rebuild": 3818.109959
+      },
+      "rebuild_over_cached": 215.94677201111804
+    },
+    {
+      "source": "examples/hjq.heme",
+      "args": [
+        "-nc",
+        "[1,2,3] | map(. * .)"
+      ],
+      "exit": 0,
+      "stdout": "[1,4,9]\n",
+      "empty_cache_ms": 4246.038334,
+      "runs_ms": {
+        "cached": [
+          23.136667,
+          22.9795,
+          17.297375,
+          21.49775,
+          17.572458,
+          21.610167,
+          17.418417
+        ],
+        "rebuild": [
+          5016.058125,
+          5157.243875,
+          5552.408709,
+          5622.63725,
+          6090.579375,
+          5613.573375,
+          5769.608958
+        ]
+      },
+      "median_ms": {
+        "cached": 21.49775,
+        "rebuild": 5613.573375
+      },
+      "rebuild_over_cached": 261.12376295193684
+    }
+  ]
+}

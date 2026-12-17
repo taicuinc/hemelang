@@ -1,0 +1,119 @@
+{
+  "os": "Darwin",
+  "machine": "arm64",
+  "fixture_sha256": "640c8857bb0e4bba195ff68eabc34be8b976691e8b93a5981d13ab3c249c2d0d",
+  "warmups": 1,
+  "order": "alternating",
+  "results": {
+    "current": {
+      "binary_sha256": "8aeeb9f999c15436fc7ea755dc9894f7cf0c980bfe36e35c4458a2b797b5496b",
+      "runs": [
+        {
+          "ms": 3.911625,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 3.923375,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 3.802291,
+          "peak_mib": 1.671875,
+          "minor_faults": 188
+        },
+        {
+          "ms": 3.866,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 3.677542,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 3.899,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 3.636709,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 4.094542,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        },
+        {
+          "ms": 3.749125,
+          "peak_mib": 1.6875,
+          "minor_faults": 189
+        }
+      ],
+      "medians": {
+        "ms": 3.866,
+        "peak_mib": 1.6875,
+        "minor_faults": 189
+      }
+    },
+    "previous": {
+      "binary_sha256": "d9c14cf12eaa2dee00a25d39d5107c0d83219f770663b487c5b555ee3920ed69",
+      "runs": [
+        {
+          "ms": 9.162833,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.982,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.055625,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.20525,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.725792,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.624167,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.239083,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.569042,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        },
+        {
+          "ms": 8.625,
+          "peak_mib": 69.78125,
+          "minor_faults": 4547
+        }
+      ],
+      "medians": {
+        "ms": 8.624167,
+        "peak_mib": 69.78125,
+        "minor_faults": 4547
+      }
+    }
+  }
+}

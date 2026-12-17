@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1209" viewBox="0 0 1680 1209" role="img" aria-labelledby="title desc">
+<title id="title">Heme • Running unchanged source</title>
+<desc id="desc">LLVM runner  ·  Rebuild every time vs. reuse a verified executable macOS 27.3    /    arm64    /    10 logical CPUs</desc>
+<rect x="0" y="0" width="1680" height="1209" rx="0" fill="#ffffff"/>
+<rect x="68" y="51" width="40" height="40" rx="9" fill="#102c38"/>
+<rect x="78" y="60" width="6" height="22" rx="1" fill="white"/>
+<rect x="92" y="60" width="6" height="22" rx="1" fill="white"/>
+<rect x="84" y="68" width="8" height="6" rx="0" fill="#58e1c4"/>
+<text x="121" y="82" font-family="Helvetica,Arial,sans-serif" font-size="34" font-weight="700" text-anchor="start" fill="#102c38">Heme</text>
+<text x="239" y="80" font-family="Helvetica,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#49616c">BENCHMARKS    /    03</text>
+<text x="1612" y="80" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="400" text-anchor="end" fill="#49616c">macOS 27.3    /    arm64    /    10 logical CPUs</text>
+<text x="66" y="175" font-family="Helvetica,Arial,sans-serif" font-size="65" font-weight="700" text-anchor="start" fill="#102c38">Running unchanged source</text>
+<text x="69" y="228" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="400" text-anchor="start" fill="#49616c">LLVM runner  ·  Rebuild every time vs. reuse a verified executable</text>
+<circle cx="80" cy="304" r="9" fill="#00796b"/>
+<text x="102" y="313" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#00796b">Cached</text>
+<circle cx="319" cy="304" r="9" fill="#345ecb"/>
+<text x="341" y="313" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#345ecb">Rebuilt</text>
+<text x="1612" y="313" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="end" fill="#49616c">Wall time in milliseconds   /   Lower is better</text>
+<rect x="56" y="357" width="1568" height="70" rx="10" fill="#f3f7f8"/>
+<text x="70" y="400" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#49616c">EXAMPLE</text>
+<text x="1612" y="400" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end" fill="#49616c">RATIO</text>
+<text x="380" y="400" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#49616c">10</text>
+<line x1="380" y1="428" x2="380" y2="1019" stroke="#d7e2e5" stroke-width="1"/>
+<text x="700" y="400" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#49616c">100</text>
+<line x1="700" y1="428" x2="700" y2="1019" stroke="#d7e2e5" stroke-width="1"/>
+<text x="1020" y="400" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#49616c">1,000</text>
+<line x1="1020" y1="428" x2="1020" y2="1019" stroke="#d7e2e5" stroke-width="1"/>
+<text x="1340" y="400" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="middle" fill="#49616c">10,000</text>
+<line x1="1340" y1="428" x2="1340" y2="1019" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="548" font-family="Menlo,monospace" font-size="28" font-weight="700" text-anchor="start" fill="#102c38">hello.heme</text>
+<text x="1612" y="551" font-family="Helvetica,Arial,sans-serif" font-size="39" font-weight="700" text-anchor="end" fill="#102c38">15.6×</text>
+<line x1="429.564" y1="507" x2="451.66" y2="507" stroke="#00796b" stroke-width="3"/>
+<circle cx="442.214" cy="507" r="11" fill="#00796b"/>
+<text x="474.66" y="516" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start" fill="#00796b">15.6 ms</text>
+<line x1="819.737" y1="571" x2="825.594" y2="571" stroke="#345ecb" stroke-width="3"/>
+<circle cx="823.888" cy="571" r="11" fill="#345ecb"/>
+<text x="848.594" y="580" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start" fill="#345ecb">243.9 ms</text>
+<line x1="68" y1="629" x2="1612" y2="629" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="728" font-family="Menlo,monospace" font-size="28" font-weight="700" text-anchor="start" fill="#102c38">hawk.heme</text>
+<text x="1612" y="731" font-family="Helvetica,Arial,sans-serif" font-size="39" font-weight="700" text-anchor="end" fill="#102c38">215.9×</text>
+<line x1="405.768" y1="687" x2="482.276" y2="687" stroke="#00796b" stroke-width="3"/>
+<circle cx="459.201" cy="687" r="11" fill="#00796b"/>
+<text x="505.276" y="696" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start" fill="#00796b">17.7 ms</text>
+<line x1="1130.99" y1="751" x2="1215.07" y2="751" stroke="#345ecb" stroke-width="3"/>
+<circle cx="1206.19" cy="751" r="11" fill="#345ecb"/>
+<text x="1107.99" y="760" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="end" fill="#345ecb">3,818.1 ms</text>
+<line x1="68" y1="809" x2="1612" y2="809" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="908" font-family="Menlo,monospace" font-size="28" font-weight="700" text-anchor="start" fill="#102c38">hjq.heme</text>
+<text x="1612" y="911" font-family="Helvetica,Arial,sans-serif" font-size="39" font-weight="700" text-anchor="end" fill="#102c38">261.1×</text>
+<line x1="456.154" y1="867" x2="496.576" y2="867" stroke="#00796b" stroke-width="3"/>
+<circle cx="486.366" cy="867" r="11" fill="#00796b"/>
+<text x="519.576" y="876" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start" fill="#00796b">21.5 ms</text>
+<line x1="1244.12" y1="931" x2="1271.09" y2="931" stroke="#345ecb" stroke-width="3"/>
+<circle cx="1259.76" cy="931" r="11" fill="#345ecb"/>
+<text x="1221.12" y="940" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="end" fill="#345ecb">5,613.6 ms</text>
+<line x1="68" y1="1039" x2="1612" y2="1039" stroke="#102c38" stroke-width="2"/>
+<text x="68" y="1076" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">Ratio = rebuild time ÷ cached time. Dots show medians of 7 alternating runs. Lines show the full range on a log scale.</text>
+<text x="68" y="1111" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">Both modes launch a fresh child and check stdout, stderr and exit status. One warmup per mode is excluded.</text>
+<text x="68" y="1146" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">This measures build and launch latency for unchanged Heme source. It does not compare languages or CLI execution speeds.</text>
+</svg>

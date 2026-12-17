@@ -1,0 +1,137 @@
+# The Heme mark, drawn by Heme. Four pyrrole rings in riso inks hold an iron
+# core inside a hand-drawn ring, like the molecule the language is named for.
+# The pen is the same one that draws the site: ink.heme's tremor and pressure.
+#
+#   heme run website/logo.heme > logo.svg
+#
+# Coordinates are in tenths of a unit on a 128 × 128 canvas.
+import "std:math";
+import "std:text";
+import "std:integer";
+import "std:io";
+import "ink";
+
+fn num(x: f64) -> str { num_integer(i64(math_floor(x * 10.0 + 0.5))) }
+
+fn cosine(a: f64) -> f64 { math_trig(a, true) }
+fn sine(a: f64) -> f64 { math_trig(a, false) }
+
+# A pressure stroke along a polyline, written as one closed outline path.
+fn pen(out: TextBuilder, xs: [f64], ys: [f64], n: i32, seed: i32, width: f64,
+       amp: f64, ink: str) -> unit {
+  let mut src = ink_buffer(2 * n);
+  let mut i = 0;
+  while i < n { src[2 * i] = xs[i]; src[2 * i + 1] = ys[i]; i += 1; }
+  let mid = ink_buffer(3 * 4096);
+  let dst = ink_buffer(4 * 4096);
+  let m = ink_stroke(src, n, mid, dst, seed, width, amp);
+  text_add(out, "<path fill=\"");
+  text_add(out, ink);
+  text_add(out, "\" d=\"M");
+  let mut q = 0;
+  while q < 2 * m {
+    if q > 0 { text_add(out, "L"); }
+    text_add(out, num(dst[2 * q]));
+    text_add(out, " ");
+    text_add(out, num(dst[2 * q + 1]));
+    q += 1;
+  }
+  text_add(out, "Z\"/>\n");
+}
+
+# A flat riso fill: the shape, nudged off register and roughened by the tremor.
+fn fill(out: TextBuilder, xs: [f64], ys: [f64], n: i32, seed: i32, dx: f64,
+        dy: f64, ink: str) -> unit {
+  text_add(out, "<path style=\"mix-blend-mode:multiply\" fill=\"");
+  text_add(out, ink);
+  text_add(out, "\" d=\"M");
+  let mut i = 0;
+  while i < n {
+    if i > 0 { text_add(out, "L"); }
+    let t = f64(i) / 2.0;
+    text_add(out, num(xs[i] + dx + tremor(seed, t) * 0.7));
+    text_add(out, " ");
+    text_add(out, num(ys[i] + dy + tremor(seed + 3, t) * 0.7));
+    i += 1;
+  }
+  text_add(out, "Z\"/>\n");
+}
+
+# Points around a circle, with an optional overshoot so the pen overlaps
+# where it started, as a hand would.
+fn ring(cx: f64, cy: f64, r: f64, start: f64, sweep: f64, n: i32, xs: [mut f64], ys: [mut f64]) -> unit {
+  let mut xs = xs;
+  let mut ys = ys;
+  let mut i = 0;
+  while i < n {
+    let a = start + sweep * f64(i) / f64(n - 1);
+    xs[i] = cx + r * cosine(a);
+    ys[i] = cy + r * sine(a);
+    i += 1;
+  }
+}
+
+fn main() -> i32 with fs {
+  let tau = 6.283185307179586;
+  let ink = "#1F1D2B";
+  let inks = ["#3D9284", "#EBA43A", "#F27A90", "#3346A0"];
+  let out = text_builder();
+  let art = text_builder();
+  let cx = 64.0;
+  let cy = 64.0;
+  let mut xs = array(64, 0.0);
+  let mut ys = array(64, 0.0);
+  # Four pyrrole rings, each a pentagon pointing at the iron core.
+  let mut k = 0;
+  while k < 4 {
+    let a = tau * f64(k) / 4.0 - tau / 4.0;
+    let px = cx + 34.0 * cosine(a);
+    let py = cy + 34.0 * sine(a);
+    let mut j = 0;
+    while j < 7 {
+      let t = a + tau / 2.0 + tau * f64(j) / 5.0;
+      xs[j] = px + 13.5 * cosine(t);
+      ys[j] = py + 13.5 * sine(t);
+      j += 1;
+    }
+    fill(art, xs, ys, 5, 40 + k, 2.0, 1.8, inks[k]);
+    pen(out, xs, ys, 7, 60 + k, 2.3, 0.3, ink);
+    # The bond from each ring's nitrogen to the iron.
+    let mut bx = array(2, 0.0);
+    let mut by = array(2, 0.0);
+    bx[0] = cx + 12.0 * cosine(a);
+    by[0] = cy + 12.0 * sine(a);
+    bx[1] = cx + 19.0 * cosine(a);
+    by[1] = cy + 19.0 * sine(a);
+    pen(out, bx, by, 2, 80 + k, 3.2, 0.15, ink);
+    # A methine bridge between this ring and the next.
+    let b = a + tau / 8.0;
+    ring(cx + 35.0 * cosine(b), cy + 35.0 * sine(b), 2.6, 0.0, tau + 0.4, 12, xs, ys);
+    fill(out, xs, ys, 12, 90 + k, 0.0, 0.0, ink);
+    k += 1;
+  }
+  # The iron core.
+  ring(cx, cy, 10.5, 0.0, tau, 40, xs, ys);
+  fill(art, xs, ys, 40, 7, 1.6, 1.4, "#F27A90");
+  ring(cx, cy, 10.5, -1.9, tau + 0.35, 44, xs, ys);
+  pen(out, xs, ys, 44, 9, 2.6, 0.3, ink);
+  ring(cx, cy, 3.4, 0.0, tau, 16, xs, ys);
+  fill(out, xs, ys, 16, 11, 0.0, 0.0, ink);
+  # The hand-drawn outer ring, overlapping where the pen started.
+  ring(cx, cy, 58.5, -2.2, tau + 0.42, 64, xs, ys);
+  pen(out, xs, ys, 64, 13, 3.4, 0.55, ink);
+  # Colour plates carry the print grain; the ink plate stays crisp on top.
+  let page = text_builder();
+  text_add(page, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1280 1280\" role=\"img\" aria-label=\"Heme\">\n");
+  text_add(page, "<defs><filter id=\"heme-grain\" x=\"-2%\" y=\"-2%\" width=\"104%\" height=\"104%\">");
+  text_add(page, "<feTurbulence type=\"fractalNoise\" baseFrequency=\".12\" numOctaves=\"2\" seed=\"4\" result=\"n\"/>");
+  text_add(page, "<feColorMatrix in=\"n\" type=\"matrix\" values=\"0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -1.2 1.6\" result=\"m\"/>");
+  text_add(page, "<feComposite in=\"SourceGraphic\" in2=\"m\" operator=\"in\"/></filter></defs>\n");
+  text_add(page, "<g id=\"heme-mark\"><g filter=\"url(#heme-grain)\">\n");
+  text_add(page, text_finish(art));
+  text_add(page, "</g>\n");
+  text_add(page, text_finish(out));
+  text_add(page, "</g>\n</svg>\n");
+  io_stdout(text_finish(page));
+  0
+}

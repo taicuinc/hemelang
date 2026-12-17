@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1567" viewBox="0 0 1680 1567" role="img" aria-labelledby="title desc">
+<title id="title">Heme • How performance scales</title>
+<desc id="desc">Heme LLVM, C, C++ and Rust  ·  Median of 20 runs  ·  Process startup included macOS 27.3    /    arm64    /    10 logical CPUs</desc>
+<rect x="0" y="0" width="1680" height="1567" rx="0" fill="#ffffff"/>
+<rect x="68" y="51" width="40" height="40" rx="9" fill="#102c38"/>
+<rect x="78" y="60" width="6" height="22" rx="1" fill="white"/>
+<rect x="92" y="60" width="6" height="22" rx="1" fill="white"/>
+<rect x="84" y="68" width="8" height="6" rx="0" fill="#58e1c4"/>
+<text x="121" y="82" font-family="Helvetica,Arial,sans-serif" font-size="34" font-weight="700" text-anchor="start" fill="#102c38">Heme</text>
+<text x="239" y="80" font-family="Helvetica,Arial,sans-serif" font-size="20" font-weight="700" text-anchor="start" fill="#49616c">BENCHMARKS    /    04</text>
+<text x="1612" y="80" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="400" text-anchor="end" fill="#49616c">macOS 27.3    /    arm64    /    10 logical CPUs</text>
+<text x="66" y="175" font-family="Helvetica,Arial,sans-serif" font-size="65" font-weight="700" text-anchor="start" fill="#102c38">How performance scales</text>
+<text x="69" y="228" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="400" text-anchor="start" fill="#49616c">Heme LLVM, C, C++ and Rust  ·  Median of 20 runs  ·  Process startup included</text>
+<text x="68" y="315" font-family="Helvetica,Arial,sans-serif" font-size="35" font-weight="700" text-anchor="start" fill="#102c38">Recursive Fibonacci</text>
+<text x="1612" y="314" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="end" fill="#49616c">Wall time in milliseconds   /   Lower is better</text>
+<circle cx="80" cy="368" r="9" fill="#345ecb"/>
+<text x="102" y="376" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="start" fill="#345ecb">Plain recursion, fastest of C, C++ and Rust</text>
+<circle cx="666" cy="368" r="9" fill="#b44621"/>
+<text x="688" y="376" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="start" fill="#b44621">C with manual memoization</text>
+<circle cx="1125" cy="368" r="9" fill="#00796b"/>
+<text x="1147" y="376" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="start" fill="#00796b">Heme with automatic memoization</text>
+<text x="135" y="808" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#49616c">1</text>
+<line x1="155" y1="800" x2="1000" y2="800" stroke="#d7e2e5" stroke-width="1"/>
+<text x="135" y="716.75" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#49616c">10</text>
+<line x1="155" y1="708.75" x2="1000" y2="708.75" stroke="#d7e2e5" stroke-width="1"/>
+<text x="135" y="625.5" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#49616c">100</text>
+<line x1="155" y1="617.5" x2="1000" y2="617.5" stroke="#d7e2e5" stroke-width="1"/>
+<text x="135" y="534.25" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#49616c">1,000</text>
+<line x1="155" y1="526.25" x2="1000" y2="526.25" stroke="#d7e2e5" stroke-width="1"/>
+<text x="135" y="443" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="end" fill="#49616c">10,000</text>
+<line x1="155" y1="435" x2="1000" y2="435" stroke="#d7e2e5" stroke-width="1"/>
+<text x="169" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">20</text>
+<text x="317" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">24</text>
+<text x="465" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">28</text>
+<text x="613" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">32</text>
+<text x="761" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">36</text>
+<text x="909" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">40</text>
+<text x="983" y="840" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="middle" fill="#49616c">42</text>
+<text x="576" y="884" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="700" text-anchor="middle" fill="#102c38">Input n</text>
+<line x1="169" y1="724.154" x2="317" y2="725.478" stroke="#345ecb" stroke-width="6.0"/>
+<line x1="317" y1="725.478" x2="465" y2="722.233" stroke="#345ecb" stroke-width="6.0"/>
+<line x1="465" y1="722.233" x2="613" y2="709.926" stroke="#345ecb" stroke-width="6.0"/>
+<line x1="613" y1="709.926" x2="761" y2="642.426" stroke="#345ecb" stroke-width="6.0"/>
+<line x1="761" y1="642.426" x2="909" y2="554.929" stroke="#345ecb" stroke-width="6.0"/>
+<line x1="909" y1="554.929" x2="983" y2="508.127" stroke="#345ecb" stroke-width="6.0"/>
+<circle cx="169" cy="724.154" r="13" fill="white"/>
+<circle cx="169" cy="724.154" r="12" fill="#345ecb"/>
+<circle cx="317" cy="725.478" r="13" fill="white"/>
+<circle cx="317" cy="725.478" r="12" fill="#345ecb"/>
+<circle cx="465" cy="722.233" r="13" fill="white"/>
+<circle cx="465" cy="722.233" r="12" fill="#345ecb"/>
+<circle cx="613" cy="709.926" r="13" fill="white"/>
+<circle cx="613" cy="709.926" r="12" fill="#345ecb"/>
+<circle cx="761" cy="642.426" r="13" fill="white"/>
+<circle cx="761" cy="642.426" r="12" fill="#345ecb"/>
+<circle cx="909" cy="554.929" r="13" fill="white"/>
+<circle cx="909" cy="554.929" r="12" fill="#345ecb"/>
+<circle cx="983" cy="508.127" r="13" fill="white"/>
+<circle cx="983" cy="508.127" r="12" fill="#345ecb"/>
+<line x1="169" y1="726.089" x2="317" y2="724.471" stroke="#b44621" stroke-width="4.5"/>
+<line x1="317" y1="724.471" x2="465" y2="726.806" stroke="#b44621" stroke-width="4.5"/>
+<line x1="465" y1="726.806" x2="613" y2="749.778" stroke="#b44621" stroke-width="4.5"/>
+<line x1="613" y1="749.778" x2="761" y2="723.821" stroke="#b44621" stroke-width="4.5"/>
+<line x1="761" y1="723.821" x2="909" y2="729.812" stroke="#b44621" stroke-width="4.5"/>
+<line x1="909" y1="729.812" x2="983" y2="730.929" stroke="#b44621" stroke-width="4.5"/>
+<circle cx="169" cy="726.089" r="10" fill="white"/>
+<circle cx="169" cy="726.089" r="9" fill="#b44621"/>
+<circle cx="317" cy="724.471" r="10" fill="white"/>
+<circle cx="317" cy="724.471" r="9" fill="#b44621"/>
+<circle cx="465" cy="726.806" r="10" fill="white"/>
+<circle cx="465" cy="726.806" r="9" fill="#b44621"/>
+<circle cx="613" cy="749.778" r="10" fill="white"/>
+<circle cx="613" cy="749.778" r="9" fill="#b44621"/>
+<circle cx="761" cy="723.821" r="10" fill="white"/>
+<circle cx="761" cy="723.821" r="9" fill="#b44621"/>
+<circle cx="909" cy="729.812" r="10" fill="white"/>
+<circle cx="909" cy="729.812" r="9" fill="#b44621"/>
+<circle cx="983" cy="730.929" r="10" fill="white"/>
+<circle cx="983" cy="730.929" r="9" fill="#b44621"/>
+<line x1="169" y1="724.961" x2="317" y2="724.843" stroke="#00796b" stroke-width="3.0"/>
+<line x1="317" y1="724.843" x2="465" y2="724.875" stroke="#00796b" stroke-width="3.0"/>
+<line x1="465" y1="724.875" x2="613" y2="749.139" stroke="#00796b" stroke-width="3.0"/>
+<line x1="613" y1="749.139" x2="761" y2="728.206" stroke="#00796b" stroke-width="3.0"/>
+<line x1="761" y1="728.206" x2="909" y2="730.366" stroke="#00796b" stroke-width="3.0"/>
+<line x1="909" y1="730.366" x2="983" y2="729.583" stroke="#00796b" stroke-width="3.0"/>
+<circle cx="169" cy="724.961" r="7" fill="white"/>
+<circle cx="169" cy="724.961" r="6" fill="#00796b"/>
+<circle cx="317" cy="724.843" r="7" fill="white"/>
+<circle cx="317" cy="724.843" r="6" fill="#00796b"/>
+<circle cx="465" cy="724.875" r="7" fill="white"/>
+<circle cx="465" cy="724.875" r="6" fill="#00796b"/>
+<circle cx="613" cy="749.139" r="7" fill="white"/>
+<circle cx="613" cy="749.139" r="6" fill="#00796b"/>
+<circle cx="761" cy="728.206" r="7" fill="white"/>
+<circle cx="761" cy="728.206" r="6" fill="#00796b"/>
+<circle cx="909" cy="730.366" r="7" fill="white"/>
+<circle cx="909" cy="730.366" r="6" fill="#00796b"/>
+<circle cx="983" cy="729.583" r="7" fill="white"/>
+<circle cx="983" cy="729.583" r="6" fill="#00796b"/>
+<rect x="1071" y="424" width="553" height="471" rx="16" fill="#f3f7f8"/>
+<text x="1110" y="478" font-family="Helvetica,Arial,sans-serif" font-size="30" font-weight="700" text-anchor="start" fill="#102c38">At n = 42</text>
+<text x="1110" y="542" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#345ecb">Plain C++</text>
+<text x="1582" y="542" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#345ecb">1,579.836 ms</text>
+<text x="1110" y="595" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#b44621">C, memoized</text>
+<text x="1582" y="595" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#b44621">5.714 ms</text>
+<text x="1110" y="648" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="start" fill="#00796b">Heme LLVM</text>
+<text x="1582" y="648" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#00796b">5.911 ms</text>
+<line x1="1110" y1="690" x2="1582" y2="690" stroke="#d7e2e5" stroke-width="2"/>
+<text x="1110" y="760" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#49616c">Plain ÷ Heme</text>
+<text x="1582" y="760" font-family="Helvetica,Arial,sans-serif" font-size="38" font-weight="700" text-anchor="end" fill="#102c38">267.3×</text>
+<text x="1110" y="833" font-family="Helvetica,Arial,sans-serif" font-size="25" font-weight="400" text-anchor="start" fill="#49616c">Memoized C ÷ Heme</text>
+<text x="1582" y="833" font-family="Helvetica,Arial,sans-serif" font-size="38" font-weight="700" text-anchor="end" fill="#102c38">0.97×</text>
+<text x="68" y="981" font-family="Helvetica,Arial,sans-serif" font-size="35" font-weight="700" text-anchor="start" fill="#102c38">Allocate, fill and sum an integer array</text>
+<text x="1612" y="980" font-family="Helvetica,Arial,sans-serif" font-size="24" font-weight="400" text-anchor="end" fill="#49616c">Ratio = fastest baseline time ÷ Heme time</text>
+<rect x="56" y="1023" width="1568" height="70" rx="10" fill="#f3f7f8"/>
+<text x="70" y="1067" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="start" fill="#49616c">ELEMENTS</text>
+<text x="566" y="1067" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="end" fill="#102c38">Heme LLVM (ms)</text>
+<text x="800" y="1067" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="end" fill="#49616c">C (ms)</text>
+<text x="1034" y="1067" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="end" fill="#49616c">C++ (ms)</text>
+<text x="1268" y="1067" font-family="Helvetica,Arial,sans-serif" font-size="23" font-weight="700" text-anchor="end" fill="#49616c">Rust (ms)</text>
+<text x="1612" y="1067" font-family="Helvetica,Arial,sans-serif" font-size="21" font-weight="700" text-anchor="end" fill="#49616c">RATIO</text>
+<text x="70" y="1140" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="start" fill="#102c38">30,003</text>
+<text x="566" y="1140" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#102c38">5.174</text>
+<text x="800" y="1140" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">5.965</text>
+<text x="1034" y="1140" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">5.430</text>
+<text x="1268" y="1140" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">5.780</text>
+<text x="1612" y="1140" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="700" text-anchor="end" fill="#102c38">1.05×</text>
+<line x1="68" y1="1163" x2="1612" y2="1163" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="1204" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="start" fill="#102c38">300,003</text>
+<text x="566" y="1204" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#102c38">6.021</text>
+<text x="800" y="1204" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">5.856</text>
+<text x="1034" y="1204" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">5.833</text>
+<text x="1268" y="1204" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">6.257</text>
+<text x="1612" y="1204" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="700" text-anchor="end" fill="#102c38">0.97×</text>
+<line x1="68" y1="1227" x2="1612" y2="1227" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="1268" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="start" fill="#102c38">3,000,003</text>
+<text x="566" y="1268" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#102c38">8.797</text>
+<text x="800" y="1268" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">8.771</text>
+<text x="1034" y="1268" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">9.048</text>
+<text x="1268" y="1268" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">9.388</text>
+<text x="1612" y="1268" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="700" text-anchor="end" fill="#102c38">1.00×</text>
+<line x1="68" y1="1291" x2="1612" y2="1291" stroke="#d7e2e5" stroke-width="1"/>
+<text x="70" y="1332" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="start" fill="#102c38">30,000,003</text>
+<text x="566" y="1332" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="700" text-anchor="end" fill="#102c38">22.474</text>
+<text x="800" y="1332" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">21.562</text>
+<text x="1034" y="1332" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">21.899</text>
+<text x="1268" y="1332" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="400" text-anchor="end" fill="#49616c">21.765</text>
+<text x="1612" y="1332" font-family="Helvetica,Arial,sans-serif" font-size="28" font-weight="700" text-anchor="end" fill="#102c38">0.96×</text>
+<line x1="68" y1="1397" x2="1612" y2="1397" stroke="#102c38" stroke-width="2"/>
+<text x="68" y="1434" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">Fibonacci has a logarithmic time axis. Memoization reuses repeated results, changing the amount of work.</text>
+<text x="68" y="1469" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">The hand-memoized C control uses the same recurrence. All programs start a fresh process for every input.</text>
+<text x="68" y="1504" font-family="Helvetica,Arial,sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#49616c">Heme LLVM, C and C++ use -O3. Rust uses -O. Each exit code is checked against a separate calculation.</text>
+</svg>

@@ -1,0 +1,5 @@
+# Allocate through the same Wasm heap as the running tool. The host skips
+# the array's four-byte length field and uses the payload as a byte buffer.
+fn heme_host_alloc(bytes: i32) -> [mut i32] {
+  array((bytes + 3) / 4, 0)
+}

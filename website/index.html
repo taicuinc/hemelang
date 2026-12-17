@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#F3EAD7">
+  <title>Heme — A systems language with checked effects</title>
+  <meta name="description" content="Write Heme in your browser. Explore checked effects, compile to WebAssembly and inspect the measurements behind seven command-line tools.">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="js/data.js" defer></script>
+  <script src="js/main.js" defer></script>
+  <script src="js/ink.js" defer></script>
+  <script src="js/worker.js" defer></script>
+  <script src="js/play.js" defer></script>
+  <script src="js/lab.js" defer></script>
+  <script src="js/merge.js" defer></script>
+  <script src="js/tool-host.js" defer></script>
+  <script src="js/tools.js" defer></script>
+  <script src="js/samples.js" defer></script>
+  <script src="js/benchmarks.js" defer></script>
+</head>
+<body class="home">
+<!-- shared -->
+<main id="main">
+  <section class="hero" id="start" aria-labelledby="title">
+    <div class="wrap hero-copy">
+      <p class="tag"><span class="pulse" aria-hidden="true"></span>Developer preview <b>v<!-- version --></b></p>
+      <h1 id="title">Code that says what it <em>touches</em>.</h1>
+      <p class="lead">Heme is a systems language with checked effects. Every function declares whether it prints, reads files or touches memory, and the compiler holds it to that. Native executables or WebAssembly, from the same source.</p>
+      <p class="tagline"><b>Native</b> speed · <b>Wasm</b> anywhere · <b>Lean</b>-checked loops · <b>Agent</b>-safe evaluation</p>
+      <div class="actions">
+        <a class="btn primary" href="#get"><svg class="i"><use href="#terminal"/></svg>Get started</a>
+        <a class="btn" href="#playground"><svg class="i"><use href="#play"/></svg>Try it in the browser</a>
+      </div>
+      <div class="install-pill">
+        <span aria-hidden="true">$</span>
+        <code id="hero-install">sh install.sh --from heme-0.1.0-preview-macos-arm64.tar.gz</code>
+        <button type="button" class="icon-btn" data-copy="hero-install" aria-label="Copy install command" title="Copy install command"><svg class="i"><use href="#copy"/></svg></button>
+      </div>
+      <p class="install-note">Prebuilt native package · no Rust needed · <a class="text-link" href="assets/install.sh" download="install.sh">get install.sh</a> · <a class="text-link" href="guide.html#install">other platforms</a></p>
+    </div>
+    <figure class="wrap hero-art" aria-label="A risograph-style landscape print. The heme molecule rises like a sun over layered hills.">
+      <div class="print" data-ink="hero"></div>
+      <figcaption><span>Plate I — Heme rising, C₃₄H₃₂O₄N₄Fe</span><span>Drawn in your browser by <code>ink.heme</code> · <span data-ink-time>compiled to Wasm</span> <button type="button" class="reprint" id="reprint">Reprint</button></span></figcaption>
+    </figure>
+  </section>
+  <noscript><p class="wrap warn">Enable JavaScript for the live examples and interactive charts. The <a href="guide.html">guide</a> and <a href="assets/cli.csv">timings</a> are available without it.</p></noscript>
+
+  <div class="ticker" aria-hidden="true">
+    <div class="ticker-track"><div class="ticker-art" data-ink="ticker"></div><div class="ticker-art" data-ink="ticker"></div></div>
+  </div>
+
+  <section class="section effects" id="why" aria-labelledby="why-title">
+    <div class="wrap">
+      <div class="effect-split">
+        <div>
+          <p class="eyebrow">01 · Checked effects</p>
+          <h2 id="why-title">A pure function can’t print.</h2>
+          <p class="section-lead">Every function is a room, and its signature lists the doors. <code>report</code> prints and reads its arguments, so it needs <code>console</code> and <code>args</code>. Close a door and the checker stops the call before the program ever runs.</p>
+          <div class="effect-toggles" role="group" aria-label="Effects declared by report">
+            <span>with</span>
+            <button type="button" class="chip" data-effect="console" aria-pressed="false">console</button>
+            <button type="button" class="chip" data-effect="args" aria-pressed="false">args</button>
+          </div>
+          <p class="effect-hint">Toggle an effect. Heme’s compiler checks the code right here, in WebAssembly.</p>
+          <a class="text-link" href="guide.html#effects">How effects work →</a>
+        </div>
+        <figure class="effect-lab">
+          <div class="chart-art lab-art" data-ink="doors" data-open=""></div>
+          <div class="diag">
+            <div class="diag-file"><span>report.heme</span></div>
+            <pre><code id="lab-code"></code></pre>
+            <figcaption class="diag-term" id="lab-out" aria-live="polite"><span class="line">$ heme check report.heme</span></figcaption>
+          </div>
+        </figure>
+      </div>
+
+      <div class="grid">
+        <article class="card">
+          <div class="card-art" data-ink="targets"></div>
+          <p class="card-tag">Targets</p>
+          <h3>Native code or WebAssembly.</h3>
+          <p>LLVM on macOS, a direct static ELF emitter on x86-64 Linux, and wasm32, wasm64 or components for the web.</p>
+          <pre class="card-code"><code><span class="prompt">$</span> heme build app.heme
+<span class="prompt">$</span> heme compile app.heme -o app.wasm</code></pre>
+        </article>
+        <article class="card">
+          <div class="card-art" data-ink="merge"></div>
+          <p class="card-tag">Semantic merge</p>
+          <h3>Merges that read expressions.</h3>
+          <p>Definitions are stored by content hash. Two branches can change different operands of the same line and Heme combines them.</p>
+          <a class="text-link" href="#merge">Try a three-way merge →</a>
+        </article>
+        <article class="card">
+          <div class="card-art" data-ink="sandbox"></div>
+          <p class="card-tag">Sandboxed</p>
+          <h3>Safe to hand to an agent.</h3>
+          <p><code>heme eval</code> and <code>heme test</code> run pure functions in fresh Wasm instances with no host imports and per-call memory and fuel limits.</p>
+        </article>
+        <article class="card">
+          <div class="card-art" data-ink="selfhost"></div>
+          <p class="card-tag">Self-hosted</p>
+          <h3>A compiler written in Heme.</h3>
+          <p>Its own lexer, parser, checker, typed IR and code generators. The LLVM driver can rebuild itself on the host.</p>
+        </article>
+        <article class="card">
+          <div class="card-art" data-ink="proofs"></div>
+          <p class="card-tag">Proofs</p>
+          <h3>Optimizations backed by Lean.</h3>
+          <p>Proofs cover specific loop rewrites, SIMD batching, checksums, ownership and memory reuse rules. Lean stays optional.</p>
+        </article>
+        <article class="card">
+          <div class="card-art" data-ink="tools"></div>
+          <p class="card-tag">Tools</p>
+          <h3>Seven CLI tools, written in Heme.</h3>
+          <p>hjq, hawk, hgrep, hfd, hdu, hwc and hcat each run in this page and are timed against the fastest alternative we tested.</p>
+          <a class="text-link" href="#tools">Run them below →</a>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section fast" id="fast" aria-labelledby="fast-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">02 · Performance</p>
+          <h2 id="fast-title">Heme runs <em>fast</em>.</h2>
+        </div>
+        <div class="head-side">
+          <p>Each bar is a ratio of medians from the measurements below. Right of 1× means Heme finished first; left means the alternative did. Nothing is hidden, including where Heme loses.</p>
+        </div>
+      </div>
+      <div class="charts">
+        <figure class="chart-card">
+          <div class="chart-art" data-ink="chart-cli"></div>
+          <figcaption><b>Seven tools</b> against the fastest alternative we tested, geometric mean per tool <span>Apple silicon · 10 cores · higher is better</span></figcaption>
+        </figure>
+        <figure class="chart-card">
+          <div class="chart-art" data-ink="chart-native"></div>
+          <figcaption><b>Compiled programs</b> against the fastest of C, C++ and Rust <span>Apple silicon · 10 cores · higher is better</span></figcaption>
+        </figure>
+      </div>
+      <a class="text-link" href="#benchmarks">Open every run →</a>
+    </div>
+  </section>
+
+  <section class="section made" id="made" aria-labelledby="made-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">06 · Made in Heme</p>
+          <h2 id="made-title">This page is a Heme program.</h2>
+        </div>
+        <div class="head-side">
+          <p>The site you are reading was assembled and drawn by programs written in Heme. Every illustration is generated in your browser; there are no image files.</p>
+        </div>
+      </div>
+      <div class="made-grid">
+        <ol class="made-list">
+          <li><code>site.heme</code><p>Assembles every page from its templates and shared parts at build time.</p></li>
+          <li><code>ink.heme</code><p>Draws each print in your browser. Stroke geometry, tremor and pen pressure run as WebAssembly.</p></li>
+          <li><code>chart pen</code><p>Every chart is drawn from the raw measurements below by the same Heme pen, never from a screenshot.</p></li>
+          <li><code>heme → wasm</code><p>The playground compiles your code in a worker. The seven tools are Heme compiled to Wasm.</p></li>
+        </ol>
+        <figure class="made-art"><div class="chart-art" data-ink="made"></div><figcaption>Fig. 8 · From source to this page, every step in Heme</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section playground" id="playground" aria-labelledby="play-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">03 · Playground</p>
+          <h2 id="play-title">Run Heme here.</h2>
+        </div>
+        <div class="head-side">
+          <div class="vignette" data-ink="compile"></div>
+          <p id="lesson">Edit a program and compile it to WebAssembly. Your code stays in this browser.</p>
+          <button id="effect-switch" type="button" class="text-link" hidden>Remove the console effect</button>
+        </div>
+      </div>
+      <div class="studio">
+        <div class="machine ide">
+          <div class="bar tab-bar">
+            <div id="examples" class="examples" role="group" aria-label="Playground programs"></div>
+            <div class="bar-actions">
+              <button type="button" id="reset-code" title="Reset example" aria-label="Reset example" class="icon-btn"><svg class="i"><use href="#reset"/></svg></button>
+              <button type="button" class="icon-btn" data-copy="editor" aria-label="Copy code" title="Copy code"><svg class="i"><use href="#copy"/></svg></button>
+              <button type="button" id="check-code" class="btn small" title="Check types and effects without running (Control or Command + Shift + Enter)">Check</button>
+              <button type="button" id="run" class="btn small primary" title="Run (Control or Command + Enter)"><svg class="i"><use href="#play"/></svg><span>Run</span></button>
+            </div>
+          </div>
+          <div class="ide-body">
+            <div class="edit" id="edit">
+              <pre id="numbers" aria-hidden="true"></pre>
+              <pre id="highlight" aria-hidden="true"></pre>
+              <textarea id="editor" aria-label="Heme source code" aria-describedby="tip" autocomplete="off" autocapitalize="off" spellcheck="false" wrap="off"><!-- starter --></textarea>
+            </div>
+            <div class="result">
+              <div class="result-top"><span id="result-label">Output</span><span id="status"></span></div>
+              <pre id="stdout" role="status" aria-live="polite">Ready to run</pre>
+              <button class="text-link" type="button" id="go-error" hidden></button>
+              <div id="bytecode" hidden>
+                <button id="byte-toggle" type="button" aria-expanded="false" aria-controls="bytes">Compiled Wasm <span id="module-size"></span></button>
+                <pre id="bytes" aria-label="Hexadecimal bytes of the current module"></pre>
+              </div>
+            </div>
+          </div>
+          <div class="bar foot">
+            <span class="file"><svg class="i"><use href="#file"/></svg><span id="filename">main.heme</span><span id="tip">Single file · Console output</span></span>
+            <div class="save-program">
+              <input type="file" id="local-source" accept=".heme" hidden>
+              <button class="download" id="open-source" type="button" title="Open one UTF-8 .heme file up to 32 KiB">Open .heme</button>
+              <a class="download" id="save-source" download="hello.heme" aria-keyshortcuts="Control+S Meta+S" title="Save source (Ctrl or ⌘ + S)">Save .heme</a>
+              <a class="download" id="wasm" hidden download="main.wasm">Download .wasm</a>
+            </div>
+          </div>
+          <p id="source-error" role="alert" hidden></p>
+        </div>
+        <div class="studio-note">
+          <a class="text-link" href="guide.html#effects">How effects work →</a>
+          <span>Run with <kbd>⌘ Enter</kbd> or <kbd>Ctrl Enter</kbd> · Check with <kbd>⇧</kbd></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section merge" id="merge" aria-labelledby="merge-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">04 · Semantic merge</p>
+          <h2 id="merge-title">Two edits. One line.</h2>
+        </div>
+        <div class="head-side">
+          <p>One branch changes the first number. The other changes the second. Heme reads the expression and combines both edits. Change the same number on both sides and Heme flags the conflict.</p>
+          <a class="text-link" href="guide.html#definitions">Use merge from the CLI →</a>
+        </div>
+      </div>
+      <div class="studio">
+        <div class="examples pills" id="merge-examples" role="group" aria-label="Merge examples">
+          <button type="button" aria-pressed="true">Independent edits</button>
+          <button type="button" aria-pressed="false">Conflict</button>
+        </div>
+        <div class="branch-art" data-ink="branches" aria-hidden="true"></div>
+        <div class="machine">
+          <div class="merge-inputs">
+            <label class="base">Base<textarea id="base" rows="1" spellcheck="false" autocapitalize="off" autocomplete="off">fn main() -&gt; i32 { 4 * 5 }</textarea></label>
+            <label class="ours">Ours<textarea id="ours" rows="1" spellcheck="false" autocapitalize="off" autocomplete="off">fn main() -&gt; i32 { 6 * 5 }</textarea></label>
+            <label class="theirs">Theirs<textarea id="theirs" rows="1" spellcheck="false" autocapitalize="off" autocomplete="off">fn main() -&gt; i32 { 4 * 7 }</textarea></label>
+          </div>
+          <div class="bar">
+            <button class="icon-btn" type="button" id="reset-merge" title="Reset merge example" aria-label="Reset merge example"><svg class="i"><use href="#reset"/></svg></button>
+            <span class="merge-limit">32 KiB total</span>
+            <button class="btn primary small" type="button" id="preview-merge">Preview merge</button>
+          </div>
+          <div class="result merge-result">
+                        <div class="merge-out">
+              <div class="result-top"><span>Result</span><span id="merge-status" role="status"></span></div>
+              <pre id="merged" tabindex="0">Ready to preview</pre>
+              <pre id="merge-output" role="status" hidden></pre>
+            </div>
+          </div>
+          <div class="bar foot">
+            <button type="button" id="edit-merged" class="download" disabled>Edit in playground</button>
+            <div class="bar-actions">
+              <button type="button" class="icon-btn" data-copy="merged" disabled title="Copy merged source" aria-label="Copy merged source"><svg class="i"><use href="#copy"/></svg></button>
+              <button class="btn small" type="button" id="run-merged" disabled><svg class="i"><use href="#play"/></svg><span>Run result</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section tools" id="tools" aria-labelledby="tools-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">05 · Command-line tools</p>
+          <h2 id="tools-title">Seven tools, built with Heme.</h2>
+        </div>
+        <div class="head-side">
+          <p>Each tool is compiled to WebAssembly and runs in your browser against a small sample tree. Edit the arguments and press Run.</p>
+        </div>
+      </div>
+      <div class="tool-panel">
+        <div id="tool-list" class="tool-list" role="group" aria-label="Choose a command-line tool"></div>
+        <div class="tool-detail">
+          <div class="tool-description" aria-live="polite">
+                        <div>
+              <div class="tool-title" id="command-title" aria-hidden="true">hjq</div>
+              <h3 id="tool-name"></h3>
+              <p id="tool-text"></p>
+            </div>
+          </div>
+          <div class="terminal" role="group" aria-label="Run a tool in your browser">
+            <div class="bar">
+              <span>Local Wasm</span>
+              <div class="bar-actions">
+                <button type="button" class="icon-btn" id="tool-reset" aria-label="Reset example" title="Reset example"><svg class="i"><use href="#reset"/></svg></button>
+                <button type="button" class="icon-btn" data-copy="command" aria-label="Copy shell command" title="Copy shell command"><svg class="i"><use href="#copy"/></svg></button>
+                <button type="button" class="btn primary small" id="run-tool" aria-keyshortcuts="Control+Enter Meta+Enter" title="Run in browser (Ctrl or ⌘ + Enter)"><svg class="i"><use href="#play"/></svg><span>Run</span></button>
+              </div>
+            </div>
+            <code id="command" hidden></code>
+            <div class="tool-inputs">
+              <label><span class="prompt" id="tool-prompt"></span><textarea id="tool-args" rows="1" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Command arguments" placeholder="Arguments" maxlength="32768"></textarea></label>
+              <label><span>stdin</span><textarea id="tool-stdin" rows="1" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="Standard input" placeholder="Optional input" maxlength="32768"></textarea></label>
+            </div>
+            <div class="tool-output">
+              <div class="result-top"><span>Output</span><span id="tool-status" role="status">Ready</span></div>
+              <pre id="shell-out" tabindex="0" aria-label="Tool output"></pre>
+            </div>
+            <details id="tool-files">
+              <summary>Sample files &amp; usage</summary>
+              <p>Edit the arguments and input, then press Run or ⌘ / Ctrl + Enter. Quote text with spaces. The tool can read these five sample files. Select a path to see its contents.</p>
+              <div id="tool-paths"></div>
+            </details>
+          </div>
+          <div class="tool-links">
+            <a class="btn" href="guide.html#install-tools"><svg class="i"><use href="#terminal"/></svg>Install tools</a>
+            <button class="quiet" type="button" id="view-tool" aria-haspopup="dialog"><svg class="i"><use href="#code"/></svg><span>View source</span></button>
+            <a id="tool-results" class="text-link" href="#benchmarks">See timings →</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section get" id="get" aria-labelledby="get-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">07 · Get started</p>
+          <h2 id="get-title">Hand it to your agent.</h2>
+        </div>
+        <div class="head-side">
+          <p>Heme answers in JSON, runs pure code in sandboxed Wasm and explains every error with a code and a fix. Coding agents pick it up quickly. Three steps:</p>
+        </div>
+      </div>
+      <div class="get-grid">
+        <ol class="steps">
+          <li>
+            <h3><span>1</span>Install</h3>
+            <div class="snippet"><pre><code id="get-install">sh install.sh --from heme-0.1.0-preview-macos-arm64.tar.gz
+export PATH="$HOME/.heme/bin:$PATH"
+heme --version</code></pre><button type="button" class="icon-btn" data-copy="get-install" aria-label="Copy install commands" title="Copy"><svg class="i"><use href="#copy"/></svg></button></div>
+            <p>Prebuilt packages are native executables, so no Rust is needed. Get the <a class="text-link" href="assets/install.sh" download="install.sh">installer</a>, or <a class="text-link" href="guide.html#install">build from source</a>.</p>
+          </li>
+          <li>
+            <h3><span>2</span>Add this to your <code>AGENTS.md</code></h3>
+            <div class="snippet"><pre><code id="get-agents">When using Heme:
+- run `heme capabilities --json` and `heme std --find NAME --json` before guessing an API
+- declare only the effects a function needs; keep logic pure
+- check with `heme check FILE --json --symbols` and fix each diagnostic code
+- test pure code with `heme test PROJECT --json`
+- run `heme check` and `heme test` before committing</code></pre><button type="button" class="icon-btn" data-copy="get-agents" aria-label="Copy AGENTS.md rules" title="Copy"><svg class="i"><use href="#copy"/></svg></button></div>
+            <p>Prefer a skill? <a class="text-link" href="assets/heme-skill/SKILL.md" download="SKILL.md">Download the Heme agent skill</a> and place it in your agent’s skills folder.</p>
+          </li>
+          <li>
+            <h3><span>3</span>Then just say “use Heme”.</h3>
+            <p>Ask for laws you care about as pure functions with tests, and let the checker keep effects honest. Heme is young: if something breaks, have your agent <a class="text-link" href="https://github.com/taicuinc/heme-lang/issues">open an issue</a>.</p>
+          </li>
+        </ol>
+        <aside class="prompt-card">
+          <div class="chart-art" data-ink="agent"></div>
+          <p class="prompt-title">Or paste one prompt</p>
+          <div class="snippet"><pre><code id="get-prompt">Set up the Heme language here. Install the prebuilt package for this machine with `sh install.sh --from heme-0.1.0-preview-PLATFORM.tar.gz` and add `~/.heme/bin` to PATH; only if no package is available, clone https://github.com/taicuinc/heme-lang and run `cargo install --locked --path . --bin heme`. Confirm with `heme --version`. Run `heme capabilities --json` to learn its targets and effects. Then add Heme rules to AGENTS.md: declare only needed effects, keep logic pure, run `heme check --json` and `heme test --json` before committing.</code></pre><button type="button" class="icon-btn" data-copy="get-prompt" aria-label="Copy setup prompt" title="Copy"><svg class="i"><use href="#copy"/></svg></button></div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <section class="section timings" id="benchmarks" aria-labelledby="time-title">
+    <div class="wrap">
+      <div class="section-head vista">
+        <div>
+          <p class="eyebrow">08 · The data</p>
+          <h2 id="time-title">Every run, in the open.</h2>
+        </div>
+        <div class="head-side">
+          <div class="vignette" data-ink="stopwatch"></div>
+          <p class="description" id="test-description">Each row compares a Heme tool with the fastest alternative tested on the same input.</p>
+          <div class="actions downloads">
+            <a class="btn small" id="bench-csv" href="assets/cli.csv" download="heme-cli-macos-arm64.csv">Timings CSV</a>
+            <a class="btn small" id="bench-json" href="assets/cli.json" download="heme-cli-macos-arm64.json">Raw JSON</a>
+          </div>
+        </div>
+      </div>
+      <div class="suite-picker pills" role="group" aria-label="Benchmark suite">
+        <button type="button" data-suite="cli" aria-pressed="true">CLI tools</button>
+        <button type="button" data-suite="regex" aria-pressed="false">Search</button>
+        <button type="button" data-suite="compiler" aria-pressed="false">Native code</button>
+        <button type="button" data-suite="scaling" aria-pressed="false">Scaling</button>
+        <button type="button" data-suite="runner" aria-pressed="false">Run cache</button>
+      </div>
+      <div class="data-block">
+        <div class="chart-control">
+          <label class="filter"><span id="filter-label">Show</span> <select id="bench-filter"><option value="">All tools</option></select></label>
+          <div class="legend"><span id="legend-a">Heme</span><span id="legend-b">Alternative</span></div>
+        </div>
+        <div id="summary" role="status"></div>
+        <div class="col-head" aria-hidden="true"><span>Workload</span><span>Median time (ms)</span><span>Ratio</span></div>
+        <div id="measurements" aria-describedby="test-description"></div>
+        <p id="variable">* Times varied widely. Open the row to see the individual runs.</p>
+        <button class="btn more" id="show-all" type="button" aria-expanded="false" aria-controls="measurements">Show all workloads</button>
+        <details class="method">
+          <summary>How we measured</summary>
+          <div>
+            <p id="conditions"></p>
+            <p id="method-details"></p>
+            <p>Each row has its own scale. Shorter bars mean less time. We divide the second median by the first, so a ratio above 1 favors the first bar. We count ratios within 5% of 1 as close before rounding. Open a row and move the slider to compare individual runs. The chart always shows medians.</p>
+            <p>We ran these tests on a shared Mac under high background load. Filesystem caching and input shape can also change the results. We don’t have a matching macOS run of Blood.</p>
+            <p>Download the <a class="text-link" href="assets/tool-changes.json" download>before-and-after trials for hgrep and hfd</a> or the <a class="text-link" href="assets/tuning.json" download>worker and buffer trials for hfd and hcat</a>. Both files include individual runs and executable hashes.</p>
+            <p>Benchmark compiler SHA-256 <code id="compiler-digest"></code></p>
+          </div>
+        </details>
+        <details class="method supplement" id="memory-samples">
+          <summary>Peak memory on Apple silicon</summary>
+          <div>
+            <p>Median peak resident memory in MiB. Each comparison uses two builds of Heme, one before and one after the change.</p>
+            <table aria-label="Peak resident memory in MiB">
+              <thead><tr><th scope="col">Workload</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
+              <tbody><!-- memory-rows --></tbody>
+            </table>
+            <p>The first test keeps every short read from a 16-byte file. The runtime now reclaims unused buffer space. The other tests pass the same directory to one <code>hfd</code> process multiple times. It reuses two buffers across roots.</p>
+            <p>Download the <a class="text-link" href="assets/retained-reads.json" download>nine read trials</a> or the <a class="text-link" href="assets/multi-root.json" download>five trials per root count</a>.</p>
+          </div>
+        </details>
+        <details class="method supplement" id="linux-archive">
+          <summary>Heme and Blood · Linux archive</summary>
+          <div>
+            <p>These ten pairs come from an earlier x86-64 Linux VM, recorded at <code>a114abc</code>. We have no matching Blood run on Mac. Later single runs found <code>bfd</code> faster on some regular expressions.</p>
+            <table aria-label="Archived Linux x86-64 comparison in milliseconds">
+              <thead><tr><th scope="col">Workload</th><th scope="col">Heme<br>ms</th><th scope="col">Blood<br>ms</th><th scope="col">Ratio</th></tr></thead>
+              <tbody><!-- blood-rows --></tbody>
+            </table>
+            <p>Ratio divides Blood’s time by Heme’s time. The original samples and binary hashes are unavailable. These results are excluded from the Apple silicon totals.</p>
+            <p><a class="text-link" href="assets/blood-linux-archive.csv" download>Download archived timings CSV</a></p>
+          </div>
+        </details>
+        <button type="button" class="quiet source-note" id="view-ink" aria-haspopup="dialog"><svg class="i"><use href="#code"/></svg>See the Heme code that draws these illustrations</button>
+      </div>
+    </div>
+  </section>
+</main>
+<dialog id="source-dialog" aria-labelledby="source-name">
+  <div class="bar">
+    <span id="source-name"></span>
+    <div class="bar-actions">
+      <button type="button" class="icon-btn" data-copy="source-code" aria-label="Copy source" title="Copy source"><svg class="i"><use href="#copy"/></svg></button>
+      <form method="dialog"><button class="icon-btn" aria-label="Close source" title="Close source"><svg class="i"><use href="#close"/></svg></button></form>
+    </div>
+  </div>
+  <div id="source-nav" hidden>
+    <select id="source-file" aria-label="Source file"></select>
+    <select id="source-fn" aria-label="Jump to function"></select>
+    <a class="download" href="assets/heme-tools.zip" download="heme-tools.zip">Download all sources ↓</a>
+  </div>
+  <p id="source-description" role="status"></p>
+  <pre tabindex="0" aria-labelledby="source-name" id="source-code"></pre>
+</dialog>
+<!-- footer -->
+</body>
+</html>

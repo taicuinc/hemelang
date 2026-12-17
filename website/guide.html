@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#F3EAD7">
+  <title>Heme docs — install, language, effects, targets and tools</title>
+  <meta name="description" content="Install Heme, write your first program, learn the language and its checked effects, compile to native code or WebAssembly, test in a sandbox and hand it to an agent.">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="js/data.js" defer></script>
+  <script src="js/main.js" defer></script>
+  <script src="js/ink.js" defer></script>
+</head>
+<body class="docs">
+<!-- shared -->
+<main class="guide wrap" id="main">
+  <aside>
+    <p class="eyebrow">Heme v<!-- version --></p>
+    <nav aria-label="Guide contents">
+      <p class="nav-group">Start</p>
+      <!-- preview-link -->
+      <a href="#install">Installation</a>
+      <a href="#first">Your first program</a>
+      <a href="#projects">Projects and packages</a>
+      <p class="nav-group">Language</p>
+      <a href="#values">Values and types</a>
+      <a href="#flow">Functions and control flow</a>
+      <a href="#types">Records, enums and match</a>
+      <a href="#arrays">Arrays, slices and strings</a>
+      <a href="#effects">Checked effects</a>
+      <a href="#strict">Ownership and strict mode</a>
+      <a href="#concurrency">Tasks and parallel loops</a>
+      <a href="#modules">Imports and the standard library</a>
+      <p class="nav-group">Build</p>
+      <a href="#targets">Compilation targets</a>
+      <a href="#ffi">C interop</a>
+      <p class="nav-group">Tools</p>
+      <a href="#testing">Testing and evaluation</a>
+      <a href="#agents">Working with agents</a>
+      <a href="#install-tools">Command-line tools</a>
+      <a href="#definitions">Definition history and merge</a>
+      <a href="#artifacts">Verifiable Linux artifacts</a>
+      <p class="nav-group">Reference</p>
+      <a href="#commands">Command reference</a>
+      <a href="#limits">Preview limits</a>
+    </nav>
+  </aside>
+  <article>
+    <h1>Heme docs.</h1>
+    <p class="lead">Everything you need to write Heme: install it, learn the language, keep effects honest, build for native code or the web, and let an agent work with it. You can also try Heme in the <a href="index.html#playground">playground</a> without installing anything.</p>
+    <div class="quick" aria-label="Quick start">
+      <div><span>1</span><p>Install a prebuilt package</p><code>sh install.sh --from heme-…tar.gz</code></div>
+      <div><span>2</span><p>Create a project</p><code>heme new hello</code></div>
+      <div><span>3</span><p>Check, test and run</p><code>heme run hello/main.heme</code></div>
+    </div>
+    <div class="guide-art" data-ink="effects" aria-hidden="true"></div>
+    <!-- previews -->
+
+    <section id="install">
+      <h2>Installation</h2>
+      <p>Heme ships as native executables. A prebuilt package contains the <code>heme</code> compiler, the seven command-line tools, examples and docs. You don’t need Rust or Cargo to use it.</p>
+      <h3>Install a prebuilt package</h3>
+      <p>Download the package for your machine, <code>macos-arm64</code>, <code>macos-x86_64</code> or <code>linux-x86_64</code>, along with its <code>.sha256</code> file. The installer verifies the checksum, installs into <code>~/.heme</code> and links the executables into <code>~/.heme/bin</code>.</p>
+      <pre><code id="install-cmd">sh install.sh --from heme-0.1.0-preview-macos-arm64.tar.gz
+export PATH="$HOME/.heme/bin:$PATH"
+heme --version</code></pre>
+      <ul>
+        <li><strong>macOS</strong> builds native programs with Clang and the Apple SDK. Install them with <code>xcode-select --install</code> if they’re missing. Checking, testing and WebAssembly output work without them.</li>
+        <li><strong>x86-64 Linux</strong> packages are static. The compiler emits ELF executables directly, so native builds need no C toolchain. Install Clang for the LLVM backend and C interop.</li>
+      </ul>
+      <p>Get the installer from <a href="assets/install.sh" download="install.sh">install.sh</a>. Every package also includes it, so you can extract a package and run <code>sh heme-0.1.0-preview-macos-arm64/scripts/install.sh</code>. Use <code>--prefix DIR</code> to install somewhere else, and delete the directory to uninstall.</p>
+      <h3>Build from source</h3>
+      <p>Contributors can build the compiler from the <a href="https://github.com/taicuinc/heme-lang">source tree</a>. Today the reference compiler is built with Cargo, so this path needs a stable Rust toolchain and a C compiler for the bundled SQLite. A driver written in Heme already compiles itself, and it is on the path to replacing that bootstrap.</p>
+      <pre><code id="checkout-cmd">cargo install --locked --path . --bin heme
+heme --version</code></pre>
+    </section>
+
+    <section id="first">
+      <h2>Your first program</h2>
+      <p><code>heme new</code> creates a project directory with a source file, a manifest and a lock file. It leaves existing directories untouched, so choose an unused name.</p>
+      <pre><code id="new-cmd">heme new hello
+heme check hello/main.heme
+heme run hello/main.heme</code></pre>
+      <p>The starter adds three integers and prints <code>hello from Heme</code> when the sum is 42. The last expression in a function body is its value, so <code>main</code> returns zero to the shell.</p>
+      <pre><code data-heme id="new-src"><!-- project --></code></pre>
+      <p>Change one of the numbers and run it again. The sum changes, so the print is skipped. You can <a href="index.html?example=start#playground">try this example in the browser</a>.</p>
+      <p>A program’s <code>main</code> takes no parameters. Returning <code>i32</code> or <code>i64</code> sets the exit status, <code>true</code> exits with 1, and <code>false</code> or <code>unit</code> exit with 0. Pass arguments after <code>--</code>: <code>heme run app.heme -- one two</code>.</p>
+      <p>To try your own code without installing, choose <strong>Open .heme</strong> in the playground or drop a UTF-8 file up to 32 KiB onto the editor. <strong>Check</strong> shows signatures and effects, <strong>Run</strong> executes it as WebAssembly. Use the CLI for projects with imports.</p>
+    </section>
+
+    <section id="projects">
+      <h2>Projects and packages</h2>
+      <p>A project is a directory with a <code>heme.json</code> manifest. The manifest names the entry file and the effects the whole project may use. Projects always use strict ownership checking.</p>
+      <pre><code id="manifest-src">{
+  "name": "hello",
+  "version": "0.1.0",
+  "entry": "main.heme",
+  "allow": ["console"],
+  "dependencies": []
+}</code></pre>
+      <p>Pass the directory, not the file, to check or test the whole project. <code>--locked</code> requires <code>heme.lock</code> to match, which keeps local dependencies pinned.</p>
+      <pre><code id="project-cmd">heme check hello --locked --symbols
+heme test hello --locked --json
+heme build hello/main.heme -o hello/app</code></pre>
+      <p>Dependencies are local directories. Add one with <code>heme pkg add</code>, then import it as <code>"pkg:name"</code>. Packages never touch the network.</p>
+      <pre><code id="pkg-cmd">heme pkg add hello ../calc --json
+heme pkg tree hello --json
+heme pkg verify hello --json</code></pre>
+    </section>
+
+    <section id="values">
+      <h2>Values and types</h2>
+      <p><code>let</code> introduces a binding and <code>let mut</code> one you can reassign. Parameters and results are always typed; the compiler infers the types of locals.</p>
+      <pre><code data-heme id="values-src">fn main() -> i32 {
+  let answer: i32 = 40;
+  let wide = 9007199254740993i64;
+  let ratio = 1.25f32;
+  let precise = 2.5;
+  let ready = true;
+  let name = "heme";
+  if ready && wide > 0i64 && precise > 2.0 && ratio > 1f32 { answer + len(name) - 2 } else { 0 }
+}</code></pre>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Type</th><th scope="col">Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>i32</code>, <code>i64</code></td><td>Signed integers. Arithmetic wraps at the width, division truncates and a zero divisor traps. Suffix a literal with <code>i64</code> for 64 bits.</td></tr>
+          <tr><td><code>f32</code>, <code>f64</code></td><td>IEEE floats. Unsuffixed fractions are <code>f64</code>; write <code>1.25f32</code> for single precision.</td></tr>
+          <tr><td><code>bool</code>, <code>unit</code></td><td>Truth values, and the single value of a function that returns nothing.</td></tr>
+          <tr><td><code>str</code></td><td>Immutable bytes. Indexing, <code>len</code> and <code>substring</code> count bytes.</td></tr>
+          <tr><td><code>[T]</code>, <code>[mut T]</code>, <code>[T; N]</code></td><td>Read-only slices, mutable slices and fixed-size arrays.</td></tr>
+          <tr><td><code>{ x: f64 }</code>, <code>enum</code></td><td>Structural records and nominal enums with payloads.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Numbers never convert implicitly. Use <code>i32(x)</code>, <code>i64(x)</code>, <code>f32(x)</code> or <code>f64(x)</code>. Float-to-integer conversion truncates and saturates.</p>
+    </section>
+
+    <section id="flow">
+      <h2>Functions and control flow</h2>
+      <p><code>if</code> is an expression, so both branches can produce a value. <code>while</code> and <code>for</code> loops support <code>break</code> and <code>continue</code>. A function ends with its last expression or an explicit <code>return</code>.</p>
+      <pre><code data-heme id="flow-src">fn collatz(start: i64) -> i32 {
+  let mut n = start;
+  let mut steps = 0;
+  while n != 1i64 {
+    if n % 2i64 == 0i64 { n = n / 2i64; } else { n = 3i64 * n + 1i64; }
+    steps += 1;
+  }
+  steps
+}
+
+fn main() -> i32 { collatz(27i64) }</code></pre>
+      <p>This exits with 111. <code>for i in 0..n</code> visits integers from zero up to, but excluding, <code>n</code>. Shifts are <code>&lt;&lt;</code>, <code>&gt;&gt;</code> (arithmetic) and <code>&gt;&gt;&gt;</code> (logical).</p>
+    </section>
+
+    <section id="types">
+      <h2>Records, enums and match</h2>
+      <p>A <code>type</code> names a structural record. An <code>enum</code> describes a choice, and <code>match</code> must cover every variant, so a missing case is a compile error.</p>
+      <pre><code data-heme id="types-src">type Point = { x: f64, y: f64 };
+
+enum Shape { Circle(f64), Rect(Point) }
+
+fn area(shape: Shape) -> f64 {
+  match shape {
+    Shape::Circle(r) => { 3.14159 * r * r }
+    Shape::Rect(p) => { p.x * p.y }
+  }
+}
+
+fn main() -> i32 {
+  i32(area(Shape::Rect({ x: 6.0, y: 7.0 })))
+}</code></pre>
+      <p>This returns 42. Delete a branch in <a href="index.html?example=match#playground">the match example</a> to see the exhaustiveness check. Mark a type <code>pub</code> to use it from another file. Enums can be recursive.</p>
+    </section>
+
+    <section id="arrays">
+      <h2>Arrays, slices and strings</h2>
+      <p><code>array(len, initial)</code> allocates a mutable array at runtime. Pass it as <code>[i32]</code> to promise the callee won’t write to it. Every index is bounds-checked.</p>
+      <pre><code data-heme id="arrays-src">fn total(values: [i32]) -> i32 {
+  let mut sum = 0;
+  for v in values { sum += v; }
+  sum
+}
+
+fn main() -> i32 {
+  let mut squares = array(5, 0);
+  for i in 0..5 { squares[i] = i * i; }
+  let word = "heme";
+  total(squares) + str_find(word, "me", 0) + len(word)
+}</code></pre>
+      <p>This returns 36. Strings are bytes: <code>word[0]</code> is an <code>i32</code> from 0 to 255, and <code>for c in word</code> visits bytes. Build strings with <code>concat</code>, or with <code>text_builder</code> from <code>std:text</code> when joining many pieces. <code>str_find</code> and <code>str_find_byte</code> return an index or <code>-1</code>.</p>
+    </section>
+
+    <section id="effects">
+      <h2>Checked effects</h2>
+      <p>A function lists what it may touch after <code>with</code>. Without that list it is pure. The checker follows every call, so a pure function can’t reach the console, the file system or the process through a helper.</p>
+      <pre><code data-heme id="effects-src">fn greet() -> unit with console {
+  print("Hello, Heme!\n");
+}
+
+fn main() -> i32 with console {
+  greet();
+  0
+}</code></pre>
+      <p>Remove <code>with console</code> from <code>greet</code> and <code>heme check</code> fails with code <code>H0102</code>: <code>type error in greet: call to print requires effect console, but greet only declares no effects</code>. Try it in <a href="index.html?example=effects#playground">this playground example</a> or in the <a href="index.html#why">effects lab</a>.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Effect</th><th scope="col">Needed for</th></tr></thead>
+        <tbody>
+          <tr><td><code>console</code></td><td><code>print</code> and standard output helpers</td></tr>
+          <tr><td><code>args</code></td><td><code>arg_count</code> and <code>arg(i)</code></td></tr>
+          <tr><td><code>fs</code></td><td>File system calls such as open, read and write</td></tr>
+          <tr><td><code>env</code>, <code>entropy</code></td><td>The environment and auxiliary vector; <code>getrandom</code></td></tr>
+          <tr><td><code>process</code>, <code>pipe</code></td><td>Creating and waiting for processes; pipes and descriptor duplication</td></tr>
+          <tr><td><code>memory</code>, <code>ffi</code></td><td>Raw pointers; calls into C. Both are trust boundaries.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Narrow a whole module with <code>--allow</code>: <code>--allow args,console</code> permits only those, and <code>--allow pure</code> forbids every effect. In a project the manifest’s <code>allow</code> list does the same. Effects are a compile-time check. They are not a runtime sandbox, and raw memory or foreign code can still do anything.</p>
+    </section>
+
+    <section id="strict">
+      <h2>Ownership and strict mode</h2>
+      <p>Strict mode checks moves and loans and rejects raw pointers, foreign calls and the <code>memory</code> effect. Projects, <code>heme test</code> and <code>heme eval</code> always use it. For a standalone file, add <code>--strict</code>.</p>
+      <pre><code data-heme id="strict-src">fn main() -> i32 {
+  let a = array(3, 1);
+  let b = a;
+  b[0] + len(a)
+}</code></pre>
+      <p>Binding the array to <code>b</code> moves it, so <code>heme check --strict</code> reports <code>moved value a cannot be used again</code>. A read-only <code>[T]</code> parameter borrows instead of moving. General lifetime inference and destructors are still on the roadmap.</p>
+    </section>
+
+    <section id="concurrency">
+      <h2>Tasks and parallel loops</h2>
+      <p><code>async { … }</code> starts pure work that can overlap the caller, and <code>await</code> joins it. Every task must be joined before control leaves its block. <code>await [ … ]</code> waits for an ordered group.</p>
+      <pre><code data-heme id="tasks-src">fn work(seed: i32, n: i32) -> i32 {
+  let mut x = seed;
+  for i in 0..n { x = (x ^ i) * 16777619; }
+  x
+}
+
+fn score(n: i32) -> i32 {
+  let left = async { work(17, n) };
+  let right = async { work(29, n) };
+  let center = work(41, n);
+  let a = await left;
+  let b = await right;
+  a ^ b ^ center
+}</code></pre>
+      <p><code>par_map</code> builds an ordered array from independent iterations. The LLVM backend can spread them across native workers.</p>
+      <pre><code data-heme id="par-src">fn square(i: i32) -> i32 { i * i }
+
+fn main() -> i32 {
+  let squares = par_map i in 0..8 { square(i) };
+  squares[7] - 7
+}</code></pre>
+    </section>
+
+    <section id="modules">
+      <h2>Imports and the standard library</h2>
+      <p>Import a relative file with <code>import "lib/geometry";</code> and a standard module with <code>import "std:vector";</code>. Each file loads once and circular imports are rejected. The standard library is embedded in the compiler, so it works offline and on stdin.</p>
+      <pre><code data-heme id="std-src">import "std:vector";
+
+fn main() -> f64 { norm64([3.0, 4.0]) }</code></pre>
+      <p>Search it instead of guessing names. Results include parameter and result types, effects and documentation.</p>
+      <pre><code id="std-cmd">heme std --json                 # every module, its effects and strict status
+heme std --find matmul --json   # search signatures
+heme std vector --source        # read a module</code></pre>
+      <p>Modules include <code>io</code>, <code>text</code>, <code>math</code>, <code>integer</code>, <code>decimal</code>, <code>number</code>, <code>vector</code>, <code>matrix</code>, <code>float32</code>, <code>gpu</code>, <code>image</code>, <code>png</code>, <code>crc32</code> and <code>adler32</code>.</p>
+    </section>
+
+    <section id="targets">
+      <h2>Compilation targets</h2>
+      <div class="guide-art small" data-ink="targets" aria-hidden="true"></div>
+      <p>Build a standalone executable for this machine, then a wasm32 module from the same source.</p>
+      <pre><code id="build-cmd">heme build hello/main.heme -o hello/app
+./hello/app
+heme compile hello/main.heme -o hello/app.wasm</code></pre>
+      <div class="table-wrap"><table>
+        <thead><tr><th scope="col">Command</th><th scope="col">Output</th></tr></thead>
+        <tbody>
+          <tr><td><code>heme build</code>, <code>heme run</code></td><td>A native executable. LLVM on macOS, a direct static ELF on x86-64 Linux. Add <code>--backend llvm</code> on Linux.</td></tr>
+          <tr><td><code>heme llvm</code>, <code>heme llvm-ir</code></td><td>Executables or IR for <code>macos-arm64</code>, <code>macos-x86_64</code>, <code>linux-x86_64</code> or <code>linux-x86_64-libc</code>.</td></tr>
+          <tr><td><code>heme native</code></td><td>Direct x86-64 Linux ELF with a manifest, from any host.</td></tr>
+          <tr><td><code>heme compile</code></td><td>A wasm32 module, or memory64 with <code>--target wasm64</code>.</td></tr>
+          <tr><td><code>heme wit</code>, <code>heme component</code></td><td>A WIT interface, or a WebAssembly component.</td></tr>
+          <tr><td><code>heme gpu</code></td><td>A WebGPU compute shader, or an ES module with <code>--js</code>.</td></tr>
+        </tbody>
+      </table></div>
+      <p>A Wasm module exports <code>main</code> and its memory; the host supplies <code>env.print</code> when the program prints. Heme strings are bytes, so WIT uses <code>list&lt;u8&gt;</code>. Unchanged standalone LLVM runs reuse a cached, verified executable; pass <code>--no-cache</code> to rebuild.</p>
+      <pre><code id="gpu-cmd">heme gpu examples/gpu.heme --fn gpu_matmul32 --js -o product.mjs</code></pre>
+    </section>
+
+    <section id="ffi">
+      <h2>C interop</h2>
+      <p>Declare a C function with <code>foreign "C"</code> and mark callers with the <code>ffi</code> effect. Foreign calls need the LLVM backend.</p>
+      <pre><code data-heme id="ffi-src">foreign "C" fn scale(x: f64, factor: f64) -> f64;
+
+fn main() -> i32 with ffi {
+  i32(scale(10.5, 4.0))
+}</code></pre>
+      <pre><code id="ffi-cmd">printf '%s\n' 'double scale(double x, double k) { return x * k; }' > scale.c
+clang -O2 -ffreestanding -fno-builtin -c scale.c -o scale.o
+heme build program.heme --link scale.o -o program
+./program   # exits 42</code></pre>
+      <p>Parameters accept <code>i32</code>, <code>i64</code>, <code>f32</code>, <code>f64</code>, <code>ptr</code> and <code>str</code>; results accept the numeric types, <code>ptr</code> and <code>unit</code>. <code>str</code> arguments are temporary NUL-terminated buffers, so never keep the pointer. Foreign code runs with the program’s full permissions.</p>
+    </section>
+
+    <section id="testing">
+      <h2>Testing and evaluation</h2>
+      <div class="guide-art small" data-ink="sandbox" aria-hidden="true"></div>
+      <p>Any <code>fn test_name() -> bool</code> reachable from the entry point is a test. <code>heme test</code> runs each one in a fresh Wasm instance with no host imports, 64 MiB of memory and a fuel budget, so a test can’t touch your machine or loop forever.</p>
+      <pre><code id="test-cmd">heme test hello --json
+heme test hello --filter sum --fuel 50000 --json</code></pre>
+      <p><code>heme eval</code> calls one pure function with arguments in the same sandbox. Signed 64-bit results are decimal strings so no bits are lost.</p>
+      <pre><code id="eval-cmd">printf 'fn square(x: i64) -> i64 { x * x }\n' |
+  heme eval - --fn square --arg 12 --json
+# … "type":"i64","value":"144" …</code></pre>
+      <p>A false result, a trap, running out of fuel or an empty selection fails the command. A failing test does not stop the ones after it.</p>
+    </section>
+
+    <section id="agents">
+      <h2>Working with agents</h2>
+      <p>Heme is built for agent loops. It works offline, reports in JSON with stable codes and a fix hint, and runs pure code in a sandbox. Ask the installed compiler what it supports instead of guessing.</p>
+      <pre><code id="agent-cmd">heme capabilities --json                     # targets, effects, limits, modules
+heme check app --locked --json --symbols     # diagnostics and typed signatures
+printf 'fn f(x: i32) -> i32 { x + 1 }\n' | heme check - --strict --allow pure --symbols</code></pre>
+      <p>Diagnostics carry the file, a 1-based line, a UTF-8 byte column, the function, a code such as <code>H0102</code> and a <code>help</code> string. Add these rules to your project’s <code>AGENTS.md</code>:</p>
+      <pre><code id="agents-md">When using Heme:
+- run `heme capabilities --json` and `heme std --find NAME --json` before guessing an API
+- declare only the effects a function needs; keep logic pure
+- check with `heme check FILE --json --symbols` and fix each diagnostic code
+- test pure code with `heme test PROJECT --json`
+- run `heme check` and `heme test` before committing</code></pre>
+      <p>Or <a href="assets/heme-skill/SKILL.md" download="SKILL.md">download the Heme agent skill</a> and place it in your agent’s skills folder. The <a href="https://github.com/taicuinc/heme-lang/blob/main/docs/agents.md">agent guide</a> covers execution limits and task lifetimes in detail.</p>
+    </section>
+
+    <section id="install-tools">
+      <h2>Command-line tools</h2>
+      <div class="guide-art small" data-ink="tools" aria-hidden="true"></div>
+      <p>Seven utilities are written in Heme: <code>hjq</code>, <code>hawk</code>, <code>hgrep</code>, <code>hfd</code>, <code>hdu</code>, <code>hwc</code> and <code>hcat</code>. <a href="index.html#tools">Try all seven in your browser</a>, where each runs as WebAssembly against a read-only sample tree.</p>
+      <p>Run the installer from the repository root after installing Heme. It stages all seven before installing and replaces existing utilities with the same names.</p>
+      <pre><code id="tools-cmd">PREFIX="$HOME/.local/bin" HEME_BIN=heme scripts/install_cli_tools.sh
+export PATH="$HOME/.local/bin:$PATH"
+hgrep -n -F 'fn ' examples/fib.heme
+hjq -nc '[1,2,3] | map(. * .)'</code></pre>
+      <p>The first command finds both functions in the Fibonacci example; the second prints <code>[1,4,9]</code>. Run any tool with <code>--help</code>. Each implements a subset of its familiar counterpart. See <a href="index.html#benchmarks">the measurements</a> for how they compare.</p>
+    </section>
+
+    <section id="definitions">
+      <h2>Definition history and merge</h2>
+      <div class="guide-art small" data-ink="merge" aria-hidden="true"></div>
+      <p>Heme can store functions and their dependencies by content hash in a local SQLite database. A new worktree shares unchanged definitions with its parent.</p>
+      <pre><code id="history-cmd">heme ingest examples/fib.heme
+heme worktree create experiment --parent main
+heme worktree list</code></pre>
+      <p>Merges compare definitions, not lines, so two branches can change different operands of the same expression. Edits to the same operand conflict. <a href="index.html#merge">Try a three-way merge</a> in the browser.</p>
+      <p>Preview with <code>--dry-run</code>, which writes nothing and records no history. <code>--json</code> returns the source, conflict names or an error. A conflict exits with status 1 and withholds the incomplete source.</p>
+      <pre><code id="preview-cmd">heme merge base.heme ours.heme theirs.heme --dry-run --json</code></pre>
+      <p>To write the result, choose a new output path, then check it before running.</p>
+      <pre><code id="merge-cmd">heme merge base.heme ours.heme theirs.heme -o merged.heme
+heme check merged.heme</code></pre>
+    </section>
+
+    <section id="artifacts">
+      <h2>Verifiable Linux artifacts</h2>
+      <p>The direct ELF emitter places each function in a deterministic slot, so a binary can be inspected, verified against its source and patched one function at a time.</p>
+      <pre><code id="artifact-cmd">heme native old.heme -o app
+heme artifact observe app --range fn:add --pretty
+heme artifact verify app --source old.heme
+receipt=$(heme artifact apply app --base old.heme --source new.heme --range fn:add -o update)
+heme artifact rollback update --expect "$receipt" -o restored</code></pre>
+      <p>An update may change only the named function and must keep its machine-code length. Apply and rollback write a new directory with the program, its predecessor, both manifests and a receipt; the input stays intact. A digest checks integrity, not authorship.</p>
+    </section>
+
+    <section id="commands">
+      <h2>Command reference</h2>
+      <div class="table-wrap"><table class="commands">
+        <tbody>
+          <tr><th scope="row" colspan="2">Write</th></tr>
+          <tr><td><code>heme new DIR</code></td><td>Create a project with <code>main.heme</code>, <code>heme.json</code> and <code>heme.lock</code>.</td></tr>
+          <tr><td><code>heme check FILE|DIR|-</code></td><td>Parse and type check. <code>--json</code>, <code>--symbols</code>, <code>--strict</code>, <code>--allow</code>, <code>--locked</code>.</td></tr>
+          <tr><td><code>heme std [MODULE]</code></td><td>Search or read the embedded standard library.</td></tr>
+          <tr><td><code>heme capabilities --json</code></td><td>Targets, effects, limits and modules of this build.</td></tr>
+          <tr><th scope="row" colspan="2">Verify</th></tr>
+          <tr><td><code>heme test</code></td><td>Run <code>test_*</code> functions in sandboxed Wasm. <code>--filter</code>, <code>--fuel</code>.</td></tr>
+          <tr><td><code>heme eval</code></td><td>Call one pure function. <code>--fn</code>, <code>--arg</code>.</td></tr>
+          <tr><th scope="row" colspan="2">Build</th></tr>
+          <tr><td><code>heme run</code>, <code>heme build</code></td><td>Native program for this host. <code>--backend</code>, <code>--link</code>, <code>--no-cache</code>.</td></tr>
+          <tr><td><code>heme compile</code>, <code>heme component</code>, <code>heme wit</code></td><td>WebAssembly module, component or interface.</td></tr>
+          <tr><td><code>heme llvm</code>, <code>heme llvm-ir</code>, <code>heme native</code>, <code>heme gpu</code></td><td>Explicit native targets and WebGPU output.</td></tr>
+          <tr><th scope="row" colspan="2">Share</th></tr>
+          <tr><td><code>heme pkg add|remove|lock|verify|tree</code></td><td>Offline local packages.</td></tr>
+          <tr><td><code>heme ingest</code>, <code>heme worktree</code>, <code>heme merge</code></td><td>Content-addressed history and semantic merge.</td></tr>
+          <tr><td><code>heme artifact observe|verify|apply|rollback</code></td><td>Inspect and patch direct ELF binaries.</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section id="limits">
+      <h2>Preview limits</h2>
+      <p>Heme is experimental. Its syntax, runtime and tools can change. Checked effects constrain calls at compile time; raw memory and foreign calls can still bypass them. General lifetimes, destructors, language-level proofs and full effect handlers are design goals, not current features.</p>
+      <p>The playground accepts one file up to 32 KiB with only console output. Each run gets three seconds, 64 MiB of program memory and 64 KiB of output. The downloaded Wasm module uses normal compiler settings.</p>
+      <p>The <a href="https://github.com/taicuinc/heme-lang/blob/main/LANGUAGE_SPEC.md">language specification</a> separates current behavior from the longer-term design. The <a href="https://github.com/taicuinc/heme-lang/blob/main/SELF_HOSTING.md">self-hosting notes</a> cover the compiler written in Heme, and the <a href="https://github.com/taicuinc/heme-lang/blob/main/docs/numerics.md">numerics guide</a> covers vectors, matrices, SIMD and GPU kernels.</p>
+    </section>
+  </article>
+</main>
+<!-- footer -->
+</body>
+</html>
