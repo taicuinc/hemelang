@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, path::Path};
 fn signature(text: &str) -> Result<&str, String> {
     let mut depth = 0;
     for token in lex(text).map_err(|e| e.to_string())?.iter().rev() {
-        match token.kind.as_str() {
+        match token.kind {
             "}" => depth += 1,
             "{" if depth == 1 => return Ok(text[..token.pos].trim()),
             "{" => depth -= 1,

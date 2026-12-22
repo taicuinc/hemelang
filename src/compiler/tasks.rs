@@ -138,6 +138,7 @@ pub(crate) fn joined(e: &Expr) -> Option<&str> {
 pub(super) fn join_statement(stmt: &Stmt) -> Option<&str> {
     match stmt {
         Stmt::Let { expr, .. }
+        | Stmt::Assign { expr, .. }
         | Stmt::FinalExpr(expr)
         | Stmt::ExprStmt(expr)
         | Stmt::Return(expr) => joined(expr),

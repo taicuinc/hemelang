@@ -6396,7 +6396,7 @@ fn main() -> i32 {
 fn logical_right_shift_lexing_parsing_precedence_formatting_and_typechecking() {
     // Lexing: >>> is a single token, distinct from >> and >; >>>> lexes as >>> followed by >.
     let tokens = lex("a >>> b >> c > d >>>> e").unwrap();
-    let kinds: Vec<&str> = tokens.iter().map(|t| t.kind.as_str()).collect();
+    let kinds: Vec<&str> = tokens.iter().map(|t| t.kind).collect();
     assert_eq!(
         kinds,
         vec!["ident", ">>>", "ident", ">>", "ident", ">", "ident", ">>>", ">", "ident", "eof"]
@@ -6404,7 +6404,7 @@ fn logical_right_shift_lexing_parsing_precedence_formatting_and_typechecking() {
 
     // Multibyte UTF-8 immediately after punctuation must not panic on 3-byte operator lookahead.
     let utf8_tokens = lex("f(\"é\")").unwrap();
-    let utf8_kinds: Vec<&str> = utf8_tokens.iter().map(|t| t.kind.as_str()).collect();
+    let utf8_kinds: Vec<&str> = utf8_tokens.iter().map(|t| t.kind).collect();
     assert_eq!(utf8_kinds, vec!["ident", "(", "string", ")", "eof"]);
 
     // Precedence and left-associativity:
@@ -7744,7 +7744,8 @@ fn concise_syntax_keeps_type_mutability_and_effect_checks() {
     ] {
         assert!(typecheck(&parse(source).unwrap()).is_err(), "{source}");
     }
-    assert!(parse("fn main() -> i32 { let mut a = [1]; a[0] += 1; a[0] }").is_err());
+    // Records are immutable values, so their fields have no update form.
+    assert!(parse("fn main() -> i32 { let p = { x: 1 }; p.x += 1; p.x }").is_err());
 }
 
 #[test]

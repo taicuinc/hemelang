@@ -203,7 +203,7 @@ impl<'a> WitTypeRenderer<'a> {
             Type::Unit => Err(cerr(
                 "WIT boundary type error: unit is only valid as an empty function result",
             )),
-            Type::Never => Err(cerr(
+            Type::Never | Type::Apply(..) => Err(cerr(
                 "WIT boundary type error: never cannot cross a component boundary",
             )),
         }
@@ -374,10 +374,10 @@ pub fn generate_wit(module: &ModuleAst) -> Result<String> {
     let mut renderer = WitTypeRenderer::new(&enums);
     renderer
         .used_type_names
-        .extend(module.functions.iter().map(|f| wit_ident(&f.name)));
+        .extend(module.exported().map(|f| wit_ident(&f.name)));
     let mut exports = Vec::new();
     let mut seen_exports = HashSet::new();
-    for function in &module.functions {
+    for function in module.exported() {
         let export_name = validate_wit_name(&function.name, "exported function")?;
         if !seen_exports.insert(wit_name_key(&export_name)) {
             return Err(cerr(format!(
@@ -489,7 +489,7 @@ fn validate_export(typ: &Type, target: WasmTarget) -> Result<()> {
 
 fn validate_component_function_boundary(module: &ModuleAst, target: WasmTarget) -> Result<()> {
     let mut seen_exports = HashSet::new();
-    for function in &module.functions {
+    for function in module.exported() {
         let export_name = validate_wit_name(&function.name, "exported function")?;
         if !seen_exports.insert(wit_name_key(&export_name)) {
             return Err(cerr(format!(
@@ -574,7 +574,7 @@ impl<'a> ExportTypes<'a> {
         let mut names = WitTypeRenderer::new(enums);
         names
             .used_type_names
-            .extend(module.functions.iter().map(|f| wit_ident(&f.name)));
+            .extend(module.exported().map(|f| wit_ident(&f.name)));
         Self {
             names,
             defined: HashMap::new(),
@@ -772,9 +772,7 @@ fn compile_component_with_glue(
     } else {
         Some(import_adapter_module(&imports))
     };
-    let wrapper_functions = module
-        .functions
-        .iter()
+    let wrapper_functions = module.exported()
         .filter(|function| export_needs_wrapper(function))
         .cloned()
         .collect::<Vec<_>>();
@@ -883,7 +881,7 @@ fn compile_component_with_glue(
     let mut boundary = ExportTypes::new(&enums, module);
     let mut post_returns = HashMap::new();
     let mut type_indices: HashMap<(Vec<(String, Type)>, Type), u32> = HashMap::new();
-    for function in &module.functions {
+    for function in module.exported() {
         let params = function
             .params
             .iter()
@@ -943,7 +941,7 @@ pub fn compile_component_with_target(module: &ModuleAst, target: WasmTarget) -> 
     validate_component_function_boundary(module, target)?;
     let imports = host_imports_used(module);
     validate_component_imports(&imports, target)?;
-    let needs_glue = module.functions.iter().any(export_needs_wrapper)
+    let needs_glue = module.exported().any(export_needs_wrapper)
         || imports.iter().any(|spec| {
             spec.params.iter().any(|param| uses_byte_list(&param.typ))
                 || uses_byte_list(&spec.result)
@@ -1024,7 +1022,7 @@ pub fn compile_component_with_target(module: &ModuleAst, target: WasmTarget) -> 
     let enums = enum_map(module);
     let mut boundary = ExportTypes::new(&enums, module);
     let mut type_indices: HashMap<(Vec<(String, Type)>, Type), u32> = HashMap::new();
-    for function in &module.functions {
+    for function in module.exported() {
         let params = function
             .params
             .iter()

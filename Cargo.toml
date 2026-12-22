@@ -16,3 +16,12 @@ wasmi = "1.1.0"
 wasmparser = "0.264.0"
 wit-parser = "0.264.0"
 wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "std", "component-model", "anyhow"] }
+
+[profile.release]
+strip = "symbols"
+
+# Smaller and faster, but slow to build. Use it for installed compilers.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

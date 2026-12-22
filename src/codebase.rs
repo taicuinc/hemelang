@@ -6,7 +6,7 @@ use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
 use crate::compiler::{
-    CompileError, EnumDecl, Expr, Function, Stmt, Type, canonical_enum, canonical_function, parse,
+    CompileError, EnumDecl, Expr, Function, Stmt, Type, canonical_enum, canonical_expr, canonical_function, parse,
 };
 
 mod merge;
@@ -262,7 +262,24 @@ pub fn ingest_source(conn: &Connection, source_name: &Path, source: &str) -> Res
             source_name.display()
         )));
     }
+    if module.has_generics() {
+        return Err(CompileError(format!(
+            "codebase ingestion does not yet support laws, proof claims or generics in {}",
+            source_name.display()
+        )));
+    }
     let mut hashes = Vec::new();
+    for constant in &module.constants {
+        let text = &source[constant.start..constant.end];
+        let signature = constant.typ.canonical_name();
+        let sem = sha256_text(&format!("const:{}:{}:{signature}:{}", constant.public, constant.name, canonical_expr(&constant.value)));
+        let hash = sha256_text(&format!("{text}\n{sem}"));
+        conn.execute(
+            "INSERT OR IGNORE INTO defs(hash,name,kind,source,semantic_hash,effect_hash,type_signature,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            params![hash, constant.name, "const", text, sem, effect_hash(&[]), signature, now()],
+        ).map_err(|e| CompileError(format!("failed to ingest {}: {e}", source_name.display())))?;
+        hashes.push(hash);
+    }
     for alias in &module.aliases {
         let text = &source[alias.start..alias.end];
         let signature = alias.typ.canonical_name();

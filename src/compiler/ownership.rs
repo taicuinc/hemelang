@@ -607,6 +607,9 @@ impl Pass<'_> {
             }
             Expr::If(cond, yes, no) => {
                 self.expr(flow, cond, Use::Read)?;
+                if super::surface::is_block(cond, no) {
+                    return self.block(flow, yes);
+                }
                 let mut other = flow.clone();
                 self.block(flow, yes)?;
                 self.block(&mut other, no)?;

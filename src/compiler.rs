@@ -14,6 +14,15 @@ pub mod diagnostics;
 pub mod ownership;
 #[path = "compiler/sources.rs"]
 pub mod sources;
+#[path = "compiler/generics.rs"]
+pub mod generics;
+
+#[path = "compiler/laws.rs"]
+pub mod laws;
+#[path = "compiler/contracts.rs"]
+pub mod contracts;
+#[path = "compiler/surface.rs"]
+pub mod surface;
 #[path = "compiler/tasks.rs"]
 pub(crate) mod tasks;
 
@@ -40,7 +49,7 @@ fn err<T>(message: impl Into<String>) -> Result<T> {
 
 #[derive(Debug, Clone)]
 pub struct Token {
-    pub kind: String,
+    pub kind: &'static str,
     pub value: String,
     pub pos: usize,
     pub end: usize,
@@ -48,15 +57,21 @@ pub struct Token {
     pub col: usize,
 }
 
-const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "return", "if", "else", "while", "true", "false", "with", "break", "continue", "import", "tuple", "enum", "match", "par_map", "foreign",
+/// Token kinds are fixed words, so tokens share them instead of allocating.
+macro_rules! fixed {
+    ($name:ident: $($word:literal)*) => {
+        fn $name(text: &str) -> Option<&'static str> {
+            match text { $($word => Some($word),)* _ => None }
+        }
+    };
+}
+fixed!(keyword: "fn" "let" "mut" "return" "if" "else" "while" "true" "false" "with" "break" "continue" "import" "tuple" "enum" "match" "par_map" "foreign");
+fixed!(two_char: "==" "!=" "<=" ">=" "&&" "||" "->" "<<" ">>" "::" "=>" ".." "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=");
+const LONG_OPS: &[&str] = &[">>>=", ">>>", "<<=", ">>=", "..="];
+const ASSIGN: &[&str] = &[
+    "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>=",
 ];
-const THREE_CHAR: &[&str] = &[">>>"];
-const TWO_CHAR: &[&str] = &[
-    "==", "!=", "<=", ">=", "&&", "||", "->", "<<", ">>", "::", "=>", "..", "+=", "-=", "*=", "/=",
-    "%=", "&=", "|=", "^=",
-];
-const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.";
+const ONE_CHAR: &str = "(){}[],:;+-*/%<>=!&|^.?";
 
 pub fn lex(source: &str) -> Result<Vec<Token>> {
     lex_prefix(source, false)
@@ -103,7 +118,7 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
                 col += 1;
             }
             let value = source[start..i].to_string();
-            let kind = if KEYWORDS.contains(&value.as_str()) { value.clone() } else { "ident".to_string() };
+            let kind = keyword(&value).unwrap_or("ident");
             tokens.push(Token { kind, value, pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
@@ -131,7 +146,7 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
             i += 3;
             col += 3;
             tokens.push(Token {
-                kind: "string".to_string(),
+                kind: "string",
                 value,
                 pos: start,
                 end: i,
@@ -186,7 +201,7 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
                 i += 1;
                 col += 1;
             }
-            tokens.push(Token { kind: "string".to_string(), value, pos: start, end: i, line: start_line, col: start_col });
+            tokens.push(Token { kind: "string", value, pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
         // A hex literal denotes a bit pattern of the selected width. Keep
@@ -213,7 +228,7 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
             )))?;
             col = start_col + i - start;
             tokens.push(Token {
-                kind: if wide { "int64" } else { "int" }.to_string(),
+                kind: if wide { "int64" } else { "int" },
                 value, pos: start, end: i, line: start_line, col: start_col,
             });
             continue;
@@ -265,7 +280,7 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
             }
             col = start_col + i - start;
             tokens.push(Token {
-                kind: kind.to_string(),
+                kind,
                 value: source[start..digits_end].to_string(),
                 pos: start,
                 end: i,
@@ -274,24 +289,24 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
             });
             continue;
         }
-        if let Some(&triple) = THREE_CHAR.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
-            i += 3;
-            col += 3;
-            tokens.push(Token { kind: triple.to_string(), value: triple.to_string(), pos: start, end: i, line: start_line, col: start_col });
+        if matches!(bytes[i], b'<' | b'>' | b'.') && let Some(&triple) = LONG_OPS.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
+            i += triple.len();
+            col += triple.len();
+            tokens.push(Token { kind: triple, value: triple.to_string(), pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
         if let Some(pair) = source.get(i..i + 2) {
-            if TWO_CHAR.contains(&pair) {
+            if let Some(pair) = two_char(pair) {
                 i += 2;
                 col += 2;
-                tokens.push(Token { kind: pair.to_string(), value: pair.to_string(), pos: start, end: i, line: start_line, col: start_col });
+                tokens.push(Token { kind: pair, value: pair.to_string(), pos: start, end: i, line: start_line, col: start_col });
                 continue;
             }
         }
-        if ONE_CHAR.contains(c) {
+        if let Some(at) = ONE_CHAR.find(c) {
             i += 1;
             col += 1;
-            tokens.push(Token { kind: c.to_string(), value: c.to_string(), pos: start, end: i, line: start_line, col: start_col });
+            tokens.push(Token { kind: &ONE_CHAR[at..=at], value: c.to_string(), pos: start, end: i, line: start_line, col: start_col });
             continue;
         }
         let unexpected = source[i..].chars().next().unwrap();
@@ -300,7 +315,7 @@ fn lex_prefix(source: &str, imports_only: bool) -> Result<Vec<Token>> {
         ));
     }
     tokens.push(Token {
-        kind: "eof".to_string(),
+        kind: "eof",
         value: String::new(),
         pos: i,
         end: i,
@@ -325,6 +340,8 @@ pub enum Type {
     Tuple(Vec<Type>),
     Record(Vec<(String, Type)>),
     Enum(String),
+    /// A generic enum before its instance is made. Later passes never see it.
+    Apply(String, Vec<Type>),
     Borrow { elem: Box<Type>, mutable: bool },
     Unit,
     Never,
@@ -360,6 +377,7 @@ impl Type {
             Type::Tuple(items) => format!("({})", items.iter().map(Type::canonical_name).collect::<Vec<_>>().join(", ")),
             Type::Record(fields) => format!("{{ {} }}", fields.iter().map(|(name, typ)| format!("{name}: {}", typ.canonical_name())).collect::<Vec<_>>().join(", ")),
             Type::Enum(name) => name.clone(),
+            Type::Apply(name, items) => format!("{name}<{}>", items.iter().map(Type::canonical_name).collect::<Vec<_>>().join(", ")),
             Type::Borrow { elem, mutable } => {
                 if *mutable {
                     format!("&mut {}", elem.canonical_name())
@@ -385,7 +403,7 @@ impl Type {
             Type::MutSlice(_) => "mutable slice",
             Type::Tuple(_) => "tuple",
             Type::Record(_) => "record",
-            Type::Enum(_) => "enum",
+            Type::Enum(_) | Type::Apply(..) => "enum",
             Type::Borrow { mutable: false, .. } => "shared borrow",
             Type::Borrow { mutable: true, .. } => "mutable borrow",
             Type::Unit => "unit",
@@ -533,9 +551,15 @@ pub(crate) const FOR_INDEX: &str = ".for.index";
 pub(crate) const FOR_LIMIT: &str = ".for.limit";
 pub(crate) const FOR_ITEMS: &str = ".for.items";
 
-fn lower_for(name: String, first: Expr, end: Option<Expr>, body: Block) -> Stmt {
+fn lower_for(name: String, first: Expr, end: Option<Expr>, inclusive: bool, body: Block) -> Stmt {
     let index = || Expr::Var(FOR_INDEX.into());
     let items = || Expr::Var(FOR_ITEMS.into());
+    // A literal bound below the maximum has an equivalent exclusive bound,
+    // which keeps the loop shape that the vectorizers recognize.
+    let (end, inclusive) = match end {
+        Some(Expr::IntLit(n)) if inclusive && n < i32::MAX => (Some(Expr::IntLit(n + 1)), false),
+        end => (end, inclusive),
+    };
     let mut scope = Vec::with_capacity(4);
     let (start, limit, value) = if let Some(end) = end {
         (first, end, index())
@@ -562,7 +586,7 @@ fn lower_for(name: String, first: Expr, end: Option<Expr>, body: Block) -> Stmt 
         name: FOR_LIMIT.into(),
         typ: Some(Type::I32),
         expr: limit,
-        mutable: false,
+        mutable: inclusive,
     });
     let mut iteration = Vec::with_capacity(body.len() + 2);
     iteration.push(Stmt::Let {
@@ -573,14 +597,25 @@ fn lower_for(name: String, first: Expr, end: Option<Expr>, body: Block) -> Stmt 
     });
     // Advance before the user's body so even a nested continue makes progress.
     // The exclusive i32 bound guarantees that this increment cannot overflow.
-    iteration.push(Stmt::Assign {
+    let advance = Stmt::Assign {
         name: FOR_INDEX.into(),
         expr: Expr::Binary("+".into(), Box::new(index()), Box::new(Expr::IntLit(1))),
+    };
+    iteration.push(if inclusive {
+        // An inclusive bound can be the maximum, which has no successor.
+        // Lower the bound instead, so the next comparison ends the loop.
+        Stmt::ExprStmt(Expr::If(
+            Box::new(Expr::Binary("==".into(), Box::new(index()), Box::new(Expr::IntLit(i32::MAX)))),
+            vec![Stmt::Assign { name: FOR_LIMIT.into(), expr: Expr::IntLit(i32::MIN) }],
+            vec![advance],
+        ))
+    } else {
+        advance
     });
     iteration.extend(body);
     scope.push(Stmt::While {
         cond: Expr::Binary(
-            "<".into(),
+            if inclusive { "<=" } else { "<" }.into(),
             Box::new(index()),
             Box::new(Expr::Var(FOR_LIMIT.into())),
         ),
@@ -647,16 +682,45 @@ type AliasMap = HashMap<String, TypeAlias>;
 #[derive(Clone, Default)]
 struct TypeExports {
     aliases: AliasMap,
+    constants: HashMap<String, surface::ConstDecl>,
     enums: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ModuleAst {
     pub aliases: Vec<TypeAlias>,
+    /// Uses of a constant are replaced by its value while parsing.
+    pub constants: Vec<surface::ConstDecl>,
+    /// Templates. Calls refer to instances in `functions` after expansion.
+    pub generics: Vec<generics::Generic>,
+    pub enum_templates: Vec<generics::EnumTemplate>,
+    pub enum_instances: generics::EnumInstances,
+    /// Source notation for the generated name of each instance.
+    pub instances: HashMap<String, String>,
     pub functions: Vec<Function>,
+    /// Each law has a function named `law.NAME` until checking ends.
+    pub laws: Vec<laws::Law>,
+    /// True if a function or loop makes claims for `heme prove`.
+    pub contracts: bool,
     pub enums: Vec<EnumDecl>,
     pub foreigns: Vec<ForeignFunction>,
     pub imports: Vec<String>,
+}
+
+impl ModuleAst {
+    /// True if the source has a law, or declares or uses a generic function or enum.
+    pub fn has_generics(&self) -> bool {
+        !self.generics.is_empty()
+            || !self.instances.is_empty()
+            || !self.laws.is_empty()
+            || self.contracts
+            || self.enum_templates.iter().any(|t| !t.prelude)
+    }
+
+    /// Functions visible to a host. Instances of templates stay private.
+    pub fn exported(&self) -> impl Iterator<Item = &Function> {
+        self.functions.iter().filter(|f| !generics::is_instance(&f.name))
+    }
 }
 
 pub const SYNTAX_DEPTH: usize = 128;
@@ -668,10 +732,15 @@ pub struct Parser<'a> {
     index: usize,
     // Public aliases from imports and aliases declared earlier in this file.
     aliases: AliasMap,
+    constants: HashMap<String, surface::ConstDecl>,
+    type_params: Vec<String>,
     alias_size: Option<(usize, usize)>,
+    // Statements copied while lowering matches.
+    copies: usize,
     locations: Option<diagnostics::FileLocations>,
     depth: usize,
     height: usize,
+    contracts: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -685,10 +754,14 @@ impl<'a> Parser<'a> {
             tokens: lex_prefix(source, imports_only)?,
             index: 0,
             aliases: HashMap::new(),
+            constants: HashMap::new(),
+            type_params: Vec::new(),
             alias_size: None,
+            copies: 0,
             locations: None,
             depth: 0,
             height: 0,
+            contracts: false,
         })
     }
 
@@ -696,8 +769,12 @@ impl<'a> Parser<'a> {
         &self.tokens[usize::min(self.index + offset, self.tokens.len() - 1)]
     }
 
+    // The parser asks this many times for each token. Most kinds differ in
+    // length or in the first byte.
+    #[inline]
     fn at(&self, kind: &str) -> bool {
-        self.peek(0).kind == kind
+        let found = self.peek(0).kind;
+        found.len() == kind.len() && found.as_bytes().first() == kind.as_bytes().first() && found == kind
     }
 
     fn take(&mut self, kind: Option<&str>) -> Result<Token> {
@@ -742,17 +819,27 @@ impl<'a> Parser<'a> {
         imported_enums: &HashSet<String>,
     ) -> Result<ModuleAst> {
         let mut aliases = Vec::new();
-        // Contextual keyword: identifiers named "type" inside existing
-        // programs remain valid. Aliases may refer to earlier aliases.
-        while self.at("ident") && matches!(self.peek(0).value.as_str(), "type" | "pub") {
+        let mut constants = Vec::new();
+        // Contextual keywords: identifiers named "type" inside existing
+        // programs remain valid. Aliases and constants may refer to earlier
+        // ones. Functions and enums may appear before them.
+        let first = self.index;
+        let mut parsed = HashMap::new();
+        for item in self.header_items() {
+            self.index = item;
             let start = self.peek(0).pos;
             let public = self.peek(0).value == "pub";
             if public {
                 self.take(None)?;
             }
+            if self.at_word("const") {
+                constants.push(self.constant(public, start)?);
+                parsed.insert(item, self.index);
+                continue;
+            }
             if !self.at("ident") || self.peek(0).value != "type" {
                 return err(format!(
-                    "parse error at {}:{}: expected type after pub",
+                    "parse error at {}:{}: expected type or const after pub",
                     self.peek(0).line,
                     self.peek(0).col
                 ));
@@ -787,17 +874,41 @@ impl<'a> Parser<'a> {
             };
             self.aliases.insert(alias.name.clone(), alias.clone());
             aliases.push(alias);
+            parsed.insert(item, self.index);
         }
+        self.index = first;
         let mut functions = Vec::new();
         let mut enums = Vec::new();
         let mut foreigns = Vec::new();
+        let mut generics = Vec::new();
+        let mut laws = Vec::new();
+        let mut instances = HashMap::new();
+        let mut enum_templates: Vec<generics::EnumTemplate> = Vec::new();
         while !self.at("eof") {
-            if self.at("enum") {
-                enums.push(self.parse_enum()?);
+            if let Some(end) = parsed.get(&self.index) {
+                self.index = *end;
+            } else if self.at("enum") {
+                let (params, decl) = self.parse_enum()?;
+                if params.is_empty() {
+                    enums.push(decl);
+                } else {
+                    enum_templates.push(generics::EnumTemplate { params, decl, prelude: false });
+                }
+            } else if self.at_law() {
+                let (law, function) = self.law()?;
+                instances.insert(function.name.clone(), format!("law {}", law.name));
+                laws.push(law);
+                functions.push(function);
             } else if self.at("foreign") {
                 foreigns.push(self.parse_foreign_function()?);
             } else {
-                functions.push(self.parse_function()?);
+                let function = self.parse_function()?;
+                let params = std::mem::take(&mut self.type_params);
+                if params.is_empty() {
+                    functions.push(function);
+                } else {
+                    generics.push(generics::Generic { params, function });
+                }
             }
         }
         // Unlike an alias, a named enum is an indirection. A structural
@@ -806,20 +917,28 @@ impl<'a> Parser<'a> {
         for alias in &aliases {
             validate_type_names(
                 &alias.typ,
-                &|name| imported_enums.contains(name) || enums.iter().any(|decl| decl.name == name),
+                &|name| imported_enums.contains(name) || enums.iter().any(|decl| decl.name == name)
+                    || enum_templates.iter().any(|t| t.decl.name == name) || generics::PRELUDE.contains(&name),
                 true,
             )?;
         }
         Ok(ModuleAst {
             aliases,
+            constants,
+            generics,
+            enum_templates,
+            enum_instances: Default::default(),
+            instances,
             functions,
+            laws,
+            contracts: self.contracts,
             enums,
             foreigns,
             imports,
         })
     }
 
-    fn parse_enum(&mut self) -> Result<EnumDecl> {
+    fn parse_enum(&mut self) -> Result<(Vec<String>, EnumDecl)> {
         let start_tok = self.take(Some("enum"))?;
         let name = self.take(Some("ident"))?.value;
         if self.aliases.contains_key(&name) {
@@ -828,6 +947,10 @@ impl<'a> Parser<'a> {
                 start_tok.line, start_tok.col
             ));
         }
+        let aliases = std::mem::take(&mut self.aliases);
+        let params = self.type_params(&aliases);
+        self.aliases = aliases;
+        let params = params?;
         self.take(Some("{"))?;
         let mut variants = Vec::new();
         while !self.at("}") {
@@ -843,7 +966,7 @@ impl<'a> Parser<'a> {
             if !self.accept(",") { break; }
         }
         let end = self.take(Some("}"))?.end;
-        Ok(EnumDecl { name, variants, start: start_tok.pos, end })
+        Ok((params, EnumDecl { name, variants, start: start_tok.pos, end }))
     }
 
     fn parse_foreign_function(&mut self) -> Result<ForeignFunction> {
@@ -882,11 +1005,15 @@ impl<'a> Parser<'a> {
             map.functions
                 .insert(name.clone(), (start_tok.line, start_tok.col));
         }
+        let aliases = std::mem::take(&mut self.aliases);
+        let type_params = self.type_params(&aliases);
+        self.aliases = aliases;
+        self.type_params = type_params?;
         self.take(Some("("))?;
         let mut params = Vec::new();
         if !self.at(")") {
             loop {
-                let pname = self.take(Some("ident"))?.value;
+                let pname = self.binder()?;
                 self.take(Some(":"))?;
                 let ptype = self.parse_type()?;
                 params.push(Param { name: pname, typ: ptype });
@@ -894,6 +1021,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.take(Some(")"))?;
+        if let Some(name) = self.type_params.iter().find(|name| !params.iter().any(|p| generics::mentions(&p.typ, name))) {
+            return err(format!(
+                "parse error at {}:{}: type parameter {name} must appear in a parameter type, so that calls can infer it",
+                start_tok.line, start_tok.col
+            ));
+        }
         self.take(Some("->"))?;
         let return_type = self.parse_type()?;
         let mut effects = Vec::new();
@@ -905,7 +1038,8 @@ impl<'a> Parser<'a> {
         }
         effects.sort();
         effects.dedup();
-        let body = self.parse_block()?;
+        let claims = self.claims(&[("requires", contracts::REQUIRES)])?;
+        let body = self.claimed(claims)?;
         let end = self.tokens[self.index - 1].end;
         let _ = self.source;
         Ok(Function { name, params, return_type, effects, body, start: start_tok.pos, end })
@@ -994,7 +1128,18 @@ impl<'a> Parser<'a> {
             return Ok(Type::Array(Box::new(elem), len));
         }
         let tok = self.take(Some("ident"))?;
-        Type::parse(&tok.value, tok.line, tok.col)
+        let typ = Type::parse(&tok.value, tok.line, tok.col)?;
+        if let Type::Enum(name) = &typ
+            && self.accept("<")
+        {
+            let mut items = vec![self.parse_nested_type(depth + 1)?];
+            while self.accept(",") {
+                items.push(self.parse_nested_type(depth + 1)?);
+            }
+            self.close_angle()?;
+            return Ok(Type::Apply(name.clone(), items));
+        }
+        Ok(typ)
     }
 
     fn parse_block(&mut self) -> Result<Block> {
@@ -1017,6 +1162,14 @@ impl<'a> Parser<'a> {
                 let tok = self.peek(0);
                 starts.push((tok.line, tok.col));
             }
+            if self.at("let") && matches!(self.peek(1).kind, "(" | "{") {
+                let position = statements.len();
+                statements.append(&mut self.destructure(position)?);
+                if let Some(start) = starts.last().copied() {
+                    starts.resize(statements.len(), start);
+                }
+                continue;
+            }
             statements.push(self.parse_statement()?);
         }
         self.take(Some("}"))?;
@@ -1033,7 +1186,7 @@ impl<'a> Parser<'a> {
         // Contextual, so existing functions and locals named 'for' still work.
         if self.at("ident") && self.peek(0).value == "for" && self.peek(1).kind == "ident" {
             self.take(None)?;
-            let name = self.take(Some("ident"))?.value;
+            let name = self.binder()?;
             let token = self.take(None)?;
             if token.kind != "ident" || token.value != "in" {
                 return err(format!(
@@ -1042,15 +1195,17 @@ impl<'a> Parser<'a> {
                 ));
             }
             let first = self.parse_expr()?;
-            let end = if self.accept("..") {
+            let inclusive = self.at("..=");
+            let end = if self.accept("..") || self.accept("..=") {
                 Some(self.parse_expr()?)
             } else {
                 None
             };
-            let body = self.parse_block()?;
+            let claims = self.loop_claims()?;
+            let body = self.claimed(claims)?;
             self.accept(";");
             let body_starts = self.locations.as_mut().map(|map| map.take_starts(&body));
-            let lowered = lower_for(name, first, end, body);
+            let lowered = lower_for(name, first, end, inclusive, body);
             if let (Some(map), Some(starts)) = (&mut self.locations, body_starts) {
                 map.record_for_body(&lowered, starts);
             }
@@ -1070,10 +1225,18 @@ impl<'a> Parser<'a> {
             self.take(Some(";"))?;
             return Ok(Stmt::Return(expr));
         }
+        if self.at_word("loop") && (self.peek(1).kind == "{" || self.peek(1).kind == "ident" && matches!(self.peek(1).value.as_str(), "invariant" | "decreases")) {
+            self.take(None)?;
+            let claims = self.loop_claims()?;
+            let body = self.claimed(claims)?;
+            self.accept(";");
+            return Ok(Stmt::While { cond: Expr::BoolLit(true), body });
+        }
         if self.at("while") {
             self.take(None)?;
             let cond = self.parse_expr()?;
-            let body = self.parse_block()?;
+            let claims = self.loop_claims()?;
+            let body = self.claimed(claims)?;
             self.accept(";");
             return Ok(Stmt::While { cond, body });
         }
@@ -1087,20 +1250,13 @@ impl<'a> Parser<'a> {
             self.take(Some(";"))?;
             return Ok(Stmt::Continue);
         }
-        // Desugar only named locals. Rewriting an indexed target would
-        // evaluate its base and index twice, including any effects.
-        if self.at("ident")
-            && matches!(
-                self.peek(1).kind.as_str(),
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
-            )
-        {
-            let name = self.take(Some("ident"))?.value;
-            let op = self.take(None)?.kind;
-            let mut expr = self.parse_expr()?;
+        if self.at("ident") && ASSIGN.contains(&self.peek(1).kind) {
+            let name = self.binder()?;
+            let op = self.take(None)?.kind.to_string();
+            let mut expr = if op == "=" && self.starts_await() { self.await_value()? } else { self.parse_expr()? };
             if op != "=" {
                 expr = Expr::Binary(
-                    op[..1].into(),
+                    op[..op.len() - 1].into(),
                     Box::new(Expr::Var(name.clone())),
                     Box::new(expr),
                 );
@@ -1108,14 +1264,28 @@ impl<'a> Parser<'a> {
             self.take(Some(";"))?;
             return Ok(Stmt::Assign { name, expr });
         }
+        let start = self.peek(0).clone();
         let expr = if self.starts_await() { self.await_value()? } else { self.parse_expr()? };
-        if self.accept("=") {
+        if ASSIGN.contains(&self.peek(0).kind) {
+            let op = self.take(None)?.kind.to_string();
+            if !matches!(expr, Expr::Index(..)) {
+                let help = if matches!(expr, Expr::Field(..) | Expr::TupleIndex(..)) {
+                    ". Records and tuples are immutable, so assign a whole new value"
+                } else {
+                    ""
+                };
+                return err(format!(
+                    "parse error at {}:{}: assignment target must be a variable or array index{help}",
+                    start.line, start.col
+                ));
+            }
             let value = self.parse_expr()?;
             self.take(Some(";"))?;
-            if let Expr::Index(array, index) = expr {
-                return Ok(Stmt::IndexAssign { array: *array, index: *index, expr: value });
+            if op != "=" {
+                return self.compound_index(&start, expr, &op[..op.len() - 1], value);
             }
-            return err("parse error: assignment target must be a variable or array index");
+            let Expr::Index(array, index) = expr else { unreachable!("indexed target") };
+            return Ok(Stmt::IndexAssign { array: *array, index: *index, expr: value });
         }
         if self.accept(";") || (!self.at("}") && matches!(expr, Expr::If(..) | Expr::Match(..))) {
             return Ok(Stmt::ExprStmt(expr));
@@ -1130,7 +1300,7 @@ impl<'a> Parser<'a> {
     fn parse_let(&mut self) -> Result<Stmt> {
         self.take(Some("let"))?;
         let mutable = self.accept("mut");
-        let name = self.take(Some("ident"))?.value;
+        let name = self.binder()?;
         let typ = if self.accept(":") { Some(self.parse_type()?) } else { None };
         self.take(Some("="))?;
         if self.at("ident") && self.peek(0).value == "async" && self.peek(1).kind == "{" {
@@ -1179,7 +1349,7 @@ impl<'a> Parser<'a> {
     fn parse_binary(&mut self, minimum: u8) -> Result<Expr> {
         let mut expr = self.parse_unary()?;
         loop {
-            let precedence = match self.peek(0).kind.as_str() {
+            let precedence = match self.peek(0).kind {
                 "||" => 1,
                 "&&" => 2,
                 "|" => 3,
@@ -1193,7 +1363,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             if precedence < minimum { break; }
-            let op = self.take(None)?.kind;
+            let op = self.take(None)?.kind.to_string();
             // Equal precedence continues on the left. Only a strictly
             // higher precedence operator can recurse on the right.
             let left = std::mem::take(&mut self.height);
@@ -1211,7 +1381,17 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Borrow { target: Box::new(self.nested(Self::parse_unary)?), mutable });
         }
         if self.at("-") || self.at("!") {
-            let op = self.take(None)?.kind;
+            let op = self.take(None)?.kind.to_string();
+            // The smallest integers have no positive counterpart to negate.
+            let least = match (self.peek(0).kind, self.peek(0).value.as_str()) {
+                ("int", "2147483648") => Some(Expr::IntLit(i32::MIN)),
+                ("int64", "9223372036854775808") => Some(Expr::I64Lit(i64::MIN)),
+                _ => None,
+            };
+            if op == "-" && let Some(least) = least {
+                self.take(None)?;
+                return Ok(least);
+            }
             return Ok(Expr::Unary(op, Box::new(self.nested(Self::parse_unary)?)));
         }
         self.parse_call()
@@ -1227,16 +1407,11 @@ impl<'a> Parser<'a> {
                     Expr::If(..) | Expr::Match(..) if self.tokens[self.index - 1].kind == "}" => break,
                     _ => return err("parse error: only direct function calls are supported in the bootstrap compiler"),
                 };
-                self.take(Some("("))?;
                 let mut args = Vec::new();
-                if !self.at(")") {
-                    loop {
-                        args.push(self.parse_expr()?);
-                        if !self.accept(",") { break; }
-                    }
-                }
-                self.take(Some(")"))?;
-                expr = Expr::Call(name, args);
+                self.call_args(&mut args)?;
+                expr = self.short_call(name, args);
+            } else if self.at("?") {
+                expr = self.propagate(expr)?;
             } else if self.accept(".") {
                 if self.at("int") {
                     let tok = self.take(Some("int"))?;
@@ -1244,7 +1419,14 @@ impl<'a> Parser<'a> {
                     expr = Expr::TupleIndex(Box::new(expr), index);
                 } else {
                     let field = self.take(Some("ident"))?.value;
-                    expr = Expr::Field(Box::new(expr), field);
+                    // x.f(y) is f(x, y).
+                    expr = if self.at("(") {
+                        let mut args = vec![expr];
+                        self.call_args(&mut args)?;
+                        Expr::Call(field, args)
+                    } else {
+                        Expr::Field(Box::new(expr), field)
+                    };
                 }
             } else if self.accept("[") {
                 let index = self.parse_expr()?;
@@ -1264,6 +1446,9 @@ impl<'a> Parser<'a> {
         if self.at("ident") && tok.value == "await" && self.peek(1).kind == "["
             && (self.peek(2).kind == "]" || (self.peek(2).value == "async" && self.peek(3).kind == "{")) {
             return self.group();
+        }
+        if self.at_quantifier() {
+            return self.quantifier();
         }
         if self.accept("int") {
             let value = tok.value.parse::<i32>().map_err(|_| CompileError(format!("parse error at {}:{}: invalid i32 literal", tok.line, tok.col)))?;
@@ -1296,6 +1481,9 @@ impl<'a> Parser<'a> {
             return Ok(Expr::F64Lit(value.to_bits()));
         }
         if self.accept("string") { return Ok(Expr::StringLit(tok.value)); }
+        if self.at("{") && self.peek(1).kind != "}" && !(self.peek(1).kind == "ident" && self.peek(2).kind == ":") {
+            return Ok(surface::block_expr(self.parse_block()?));
+        }
         if self.accept("{") {
             let mut fields = Vec::new();
             if self.at("}") {
@@ -1337,7 +1525,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Call("tuple".to_string(), args));
         }
         if self.accept("par_map") {
-            let var = self.take(Some("ident"))?.value;
+            let var = self.binder()?;
             let in_tok = self.take(Some("ident"))?;
             if in_tok.value != "in" {
                 return err(format!(
@@ -1356,28 +1544,8 @@ impl<'a> Parser<'a> {
                 body,
             });
         }
-        if self.accept("match") {
-            let scrutinee = self.parse_expr()?;
-            self.take(Some("{"))?;
-            let mut arms = Vec::new();
-            while !self.at("}") {
-                let enum_name = self.take(Some("ident"))?.value;
-                self.take(Some("::"))?;
-                let variant = self.take(Some("ident"))?.value;
-                let binding = if self.accept("(") {
-                    let name = self.take(Some("ident"))?.value;
-                    self.take(Some(")"))?;
-                    Some(name)
-                } else {
-                    None
-                };
-                self.take(Some("=>"))?;
-                let body = self.parse_block()?;
-                arms.push(MatchArm { enum_name, variant, binding, body });
-                self.accept(",");
-            }
-            self.take(Some("}"))?;
-            return Ok(Expr::Match(Box::new(scrutinee), arms));
+        if self.at("match") {
+            return self.match_expr();
         }
         if self.at("ident") && self.peek(1).kind == "::" {
             let enum_name = self.take(Some("ident"))?.value;
@@ -1392,9 +1560,25 @@ impl<'a> Parser<'a> {
             };
             return Ok(Expr::EnumConstruct { enum_name, variant, payload });
         }
-        if self.accept("ident") { return Ok(Expr::Var(tok.value)); }
+        if self.accept("ident") {
+            if !self.at("(") && let Some(constant) = self.constants.get(&tok.value) {
+                return Ok(constant.value.clone());
+            }
+            if tok.value == "None" && !self.at("(") {
+                return Ok(Expr::EnumConstruct { enum_name: "Option".into(), variant: tok.value, payload: None });
+            }
+            return Ok(Expr::Var(tok.value));
+        }
         if self.accept("(") {
             let expr = self.parse_expr()?;
+            if self.accept(",") {
+                let mut items = vec![expr, self.parse_expr()?];
+                while self.accept(",") && !self.at(")") {
+                    items.push(self.parse_expr()?);
+                }
+                self.take(Some(")"))?;
+                return Ok(Expr::Call("tuple".into(), items));
+            }
             self.take(Some(")"))?;
             return Ok(expr);
         }
@@ -1417,7 +1601,9 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse(source: &str) -> Result<ModuleAst> {
-    Parser::new(source)?.parse_module()
+    let mut module = Parser::new(source)?.parse_module()?;
+    generics::expand(&mut module);
+    Ok(module)
 }
 
 pub fn load_module(path: &Path) -> Result<ModuleAst> {
@@ -1436,8 +1622,17 @@ fn load_module_from(
     trace: Option<&mut diagnostics::SourceMap>,
     sources: Option<&sources::Snapshot>,
 ) -> Result<ModuleAst> {
+    // A traced load expands later, when it can locate copied statements.
+    let untraced = trace.is_none();
     let mut module = ModuleAst {
+        constants: Vec::new(),
+        generics: Vec::new(),
+        enum_templates: Vec::new(),
+        enum_instances: Default::default(),
+        instances: HashMap::new(),
         functions: Vec::new(),
+        laws: Vec::new(),
+        contracts: false,
         enums: Vec::new(),
         foreigns: Vec::new(),
         aliases: Vec::new(),
@@ -1453,13 +1648,18 @@ fn load_module_from(
     )?;
     module.aliases = exports.aliases.into_values().collect();
     module.aliases.sort_by(|a, b| a.name.cmp(&b.name));
-    for decl in &module.enums {
+    module.constants = exports.constants.into_values().collect();
+    module.constants.sort_by(|a, b| a.name.cmp(&b.name));
+    for decl in module.enums.iter().chain(module.enum_templates.iter().map(|t| &t.decl)) {
         if module.aliases.iter().any(|a| a.name == decl.name) {
             return err(format!(
                 "enum {} conflicts with public type alias",
                 decl.name
             ));
         }
+    }
+    if untraced {
+        generics::expand(&mut module);
     }
     Ok(module)
 }
@@ -1525,6 +1725,12 @@ fn load_module_into(
             map.current = path.to_path_buf();
         }
         enums.extend(imported.enums);
+        for (name, constant) in imported.constants {
+            if let Some(prev) = parser.constants.insert(name.clone(), constant)
+                && canonical_expr(&prev.value) != canonical_expr(&parser.constants[&name].value) {
+                return err(format!("{}: conflicting public constant {name}", path.display()));
+            }
+        }
         for (name, alias) in imported.aliases {
             if let Some(prev) = parser.aliases.insert(name.clone(), alias) {
                 if prev.typ != parser.aliases[&name].typ {
@@ -1539,6 +1745,7 @@ fn load_module_into(
     if imports_only {
         let exports = TypeExports {
             aliases: AliasMap::new(),
+            constants: HashMap::new(),
             enums,
         };
         visiting.remove(&key);
@@ -1550,16 +1757,23 @@ fn load_module_into(
         map.finish_file(path, &module, locations);
     }
     enums.extend(module.enums.iter().map(|decl| decl.name.clone()));
+    enums.extend(module.enum_templates.iter().map(|t| t.decl.name.clone()));
     let aliases = parser
         .aliases
         .into_iter()
         .filter(|(_, item)| item.public)
         .collect();
-    let exports = TypeExports { aliases, enums };
+    let constants = parser.constants.into_iter().filter(|(_, item)| item.public).collect();
+    let exports = TypeExports { aliases, constants, enums };
     visiting.remove(&key);
     loaded.insert(key, exports.clone());
     result.functions.extend(module.functions);
+    result.laws.extend(module.laws);
+    result.contracts |= module.contracts;
+    result.instances.extend(module.instances);
+    result.generics.extend(module.generics);
     result.enums.extend(module.enums);
+    result.enum_templates.extend(module.enum_templates);
     result.foreigns.extend(module.foreigns);
     Ok(exports)
 }
@@ -1669,6 +1883,17 @@ fn validate_type_names(
         }
         Type::Record(fields) => {
             for (_, item) in fields {
+                validate_type_names(item, known, false)?;
+            }
+        }
+        Type::Apply(name, items) => {
+            if !known(name) {
+                return err(format!(
+                    "type error: no generic enum {name} takes {} type argument(s), or {} is too large",
+                    items.len(), generics::short(typ.canonical_name())
+                ));
+            }
+            for item in items {
                 validate_type_names(item, known, false)?;
             }
         }
@@ -1813,6 +2038,15 @@ pub struct TypeChecker<'a> {
     current_stmt: std::cell::Cell<Option<usize>>,
     uses: Option<std::cell::RefCell<ownership::Uses>>,
     task_arrays: std::cell::Cell<bool>,
+    // Type arguments by call identity, with the index of the template.
+    generic_calls: std::cell::RefCell<HashMap<usize, (usize, Vec<Type>)>>,
+    instances: std::cell::RefCell<generics::EnumInstances>,
+    resolved: std::cell::RefCell<HashMap<usize, generics::Resolved>>,
+    // The type that the context of the next checked expression or block
+    // expects. It only guides inference, and the usual checks still apply.
+    expected: std::cell::RefCell<Option<Type>>,
+    retries: std::cell::Cell<usize>,
+    declarations: std::cell::RefCell<HashMap<String, std::rc::Rc<EnumDecl>>>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -1934,6 +2168,8 @@ impl<'a> TypeChecker<'a> {
                 return err(format!("type error: duplicate function name {}", f.name));
             }
         }
+        *index = None;
+        Self::check_templates(module, &functions, &enums)?;
         Ok(Self {
             module,
             functions,
@@ -1941,6 +2177,12 @@ impl<'a> TypeChecker<'a> {
             current_stmt: std::cell::Cell::new(None),
             uses: None,
             task_arrays: std::cell::Cell::new(false),
+            generic_calls: Default::default(),
+            instances: std::cell::RefCell::new(module.enum_instances.clone()),
+            resolved: Default::default(),
+            expected: Default::default(),
+            retries: Default::default(),
+            declarations: Default::default(),
         })
     }
 
@@ -1948,6 +2190,7 @@ impl<'a> TypeChecker<'a> {
         for f in &self.module.functions {
             self.check_function(f)?;
         }
+        self.check_expanded()?;
         self.check_task_arrays().map_err(|e| CompileError(e.message))
     }
 
@@ -1971,6 +2214,7 @@ impl<'a> TypeChecker<'a> {
                 return err(format!("type error in {}: duplicate parameter {}", f.name, p.name));
             }
         }
+        self.expect(Some(&f.return_type));
         let body_type = self.check_block(&f.body, &mut env, &mut borrows, f)?;
         if body_type != Type::Never && !types_compatible(&f.return_type, &body_type) {
             self.current_stmt
@@ -1983,6 +2227,16 @@ impl<'a> TypeChecker<'a> {
             ));
         }
         Ok(())
+    }
+
+    fn expect(&self, typ: Option<&Type>) {
+        // Only an instance of a generic enum needs a hint, and a hint cannot
+        // mention one before it exists.
+        if typ.is_none() || !self.has_enum_instances() {
+            self.expected.take();
+            return;
+        }
+        self.expected.replace(typ.map(|typ| peel_borrow(typ).clone()));
     }
 
     fn lookup(&self, env: &[HashMap<String, (Type, bool)>], name: &str) -> Option<(Type, bool)> {
@@ -2159,6 +2413,7 @@ impl<'a> TypeChecker<'a> {
         borrows: &mut Vec<Vec<ActiveBorrow>>,
         f: &Function,
     ) -> Result<Type> {
+        let expected = self.expected.take();
         env.push(HashMap::new());
         borrows.push(Vec::new());
         let mut result = Type::Unit;
@@ -2176,6 +2431,7 @@ impl<'a> TypeChecker<'a> {
                         validate_type(annotation, &self.enums, true)?;
                     }
                     borrows.push(Vec::new());
+                    self.expect(typ.as_ref());
                     let expr_type_res = self.check_expr(expr, env, borrows, f);
                     let temp_borrows = borrows.pop().unwrap();
                     let expr_type = expr_type_res?;
@@ -2232,6 +2488,7 @@ impl<'a> TypeChecker<'a> {
                         return err(format!("type error in {}: cannot assign immutable variable {name}", f.name));
                     }
                     borrows.push(Vec::new());
+                    self.expect(Some(&typ));
                     let expr_type_res = self.check_expr(expr, env, borrows, f);
                     borrows.pop();
                     let expr_type = expr_type_res?;
@@ -2245,6 +2502,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Stmt::Return(expr) => {
                     borrows.push(Vec::new());
+                    self.expect(Some(&f.return_type));
                     let expr_type_res = self.check_expr(expr, env, borrows, f);
                     borrows.pop();
                     let expr_type = expr_type_res?;
@@ -2263,6 +2521,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 Stmt::FinalExpr(expr) => {
                     borrows.push(Vec::new());
+                    self.expect(expected.as_ref());
                     let res = self.check_expr(expr, env, borrows, f);
                     borrows.pop();
                     result = res?;
@@ -2283,7 +2542,12 @@ impl<'a> TypeChecker<'a> {
                             }
                             Type::Borrow { elem, mutable: true } => {
                                 let Some(elem_type) = array_element_type(elem).filter(|_| matches!(elem.as_ref(), Type::Array(_, _) | Type::MutSlice(_))) else {
-                                    return err(format!("type error in {}: index assignment target must be mutable array memory, got {}", f.name, array_type.canonical_name()));
+                                    let help = if let Type::Slice(item) = elem.as_ref() {
+                                        format!(". Declare the parameter as &mut [mut {}] to write elements", item.canonical_name())
+                                    } else {
+                                        String::new()
+                                    };
+                                    return err(format!("type error in {}: index assignment target must be mutable array memory, got {}{help}", f.name, array_type.canonical_name()));
                                 };
                                 elem_type
                             }
@@ -2311,6 +2575,7 @@ impl<'a> TypeChecker<'a> {
                             return err(format!("type error in {}: array index must be i32, got {}", f.name, index_type.as_str()));
                         }
                         borrows.push(Vec::new());
+                        self.expect(Some(&element_type));
                         let value_type_res = self.check_expr(expr, env, borrows, f);
                         borrows.pop();
                         let value_type = value_type_res?;
@@ -2399,6 +2664,7 @@ impl<'a> TypeChecker<'a> {
         f: &Function,
         check_read: bool,
     ) -> Result<Type> {
+        let expected = self.expected.take();
         if check_read && matches!(expr, Expr::Var(_) | Expr::Field(_, _) | Expr::TupleIndex(_, _) | Expr::Index(_, _)) {
             if let Some(place) = self.extract_place(expr, env) {
                 self.check_can_read(&place, borrows, f)?;
@@ -2415,7 +2681,9 @@ impl<'a> TypeChecker<'a> {
                 if let Some((typ, _)) = self.lookup(env, name) {
                     Ok(typ)
                 } else {
-                    err(format!("type error in {}: unknown variable {name}", f.name))
+                    let known = env.iter().flat_map(HashMap::keys).map(String::as_str);
+                    let help = surface::suggest(name, known);
+                    err(format!("type error in {}: unknown variable {name}{help}", f.name))
                 }
             }
             Expr::Borrow { target, mutable } => {
@@ -2504,6 +2772,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Call(name, args) => {
                 borrows.push(Vec::new());
+                self.expect(expected.as_ref());
                 let call_result = self.check_call(name, args, env, borrows, f);
                 borrows.pop();
                 call_result
@@ -2512,11 +2781,15 @@ impl<'a> TypeChecker<'a> {
                 if items.is_empty() {
                     return err(format!("type error in {}: empty array literals cannot infer an element type", f.name));
                 }
+                if let Some(Type::Array(t, _) | Type::Slice(t) | Type::MutSlice(t)) = &expected {
+                    self.expect(Some(t));
+                }
                 let element_type = self.check_expr(&items[0], env, borrows, f)?;
                 if matches!(element_type, Type::Borrow { .. }) {
                     return err(format!("type error in {}: second-class borrow cannot be stored in an array", f.name));
                 }
                 for item in &items[1..] {
+                    self.expect(Some(&element_type));
                     let item_type = self.check_expr(item, env, borrows, f)?;
                     if item_type != element_type {
                         return err(format!(
@@ -2534,6 +2807,9 @@ impl<'a> TypeChecker<'a> {
                 for (name, value) in fields {
                     if typed_fields.iter().any(|(existing, _)| existing == name) {
                         return err(format!("type error in {}: duplicate record field {name}", f.name));
+                    }
+                    if let Some(Type::Record(fields)) = &expected {
+                        self.expect(fields.iter().find(|(field, _)| field == name).map(|(_, t)| t));
                     }
                     let typ = self.check_expr(value, env, borrows, f)?;
                     if matches!(typ, Type::Borrow { .. }) {
@@ -2584,7 +2860,41 @@ impl<'a> TypeChecker<'a> {
                 Ok(element_type)
             }
             Expr::EnumConstruct { enum_name, variant, payload } => {
-                let Some(declaration) = self.enums.get(enum_name) else {
+                let (source, spelled) = (enum_name, variant);
+                use std::borrow::Cow;
+                let (mut enum_name, mut variant, mut payload) = (Cow::Borrowed(enum_name), Cow::Borrowed(variant), payload.as_ref());
+                let mut checked = None;
+                if source == surface::TRY {
+                    // The early return of `?` rebuilds the failure for the
+                    // return type of this function.
+                    let returned = match &expected {
+                        Some(Type::Enum(name)) => self.enum_decl(name).filter(|d| surface::outcome(d).is_some()),
+                        _ => None,
+                    };
+                    let Some(declaration) = returned else {
+                        return err(format!(
+                            "type error in {}: ? returns early on failure, so the function must return an Option or Result, not {}",
+                            f.name, f.return_type.canonical_name()
+                        ));
+                    };
+                    let failure = &declaration.variants[surface::outcome(&declaration).unwrap().1];
+                    (enum_name, variant) = (Cow::Owned(declaration.name.clone()), Cow::Owned(failure.name.clone()));
+                    // None carries nothing. The arm check rejects mixing the two.
+                    if failure.payload.is_none() {
+                        payload = None;
+                    }
+                } else if let Some((instance, actual)) = self.generic_construct(&enum_name, &variant, expected.as_ref(), f, || {
+                    payload.map(|payload| self.check_expr(payload, env, borrows, f)).transpose()
+                })? {
+                    (enum_name, checked) = (Cow::Owned(instance), actual);
+                }
+                if *source != *enum_name || *spelled != *variant {
+                    self.resolve_enum(expr, generics::Resolved::Construct {
+                        enum_name: enum_name.to_string(), variant: variant.to_string(), payload: payload.is_some(),
+                    });
+                }
+                let (enum_name, variant): (&String, &String) = (&enum_name, &variant);
+                let Some(declaration) = self.enum_decl(enum_name) else {
                     return err(format!("type error in {}: unknown enum type {enum_name}", f.name));
                 };
                 let Some(declared) = declaration.variants.iter().find(|item| item.name == *variant) else {
@@ -2592,7 +2902,13 @@ impl<'a> TypeChecker<'a> {
                 };
                 match (&declared.payload, payload) {
                     (Some(expected), Some(actual)) => {
-                        let actual_type = self.check_expr(actual, env, borrows, f)?;
+                        let actual_type = match checked {
+                            Some(typ) => typ,
+                            None => {
+                                self.expect(Some(expected));
+                                self.check_expr(actual, env, borrows, f)?
+                            }
+                        };
                         if matches!(actual_type, Type::Borrow { .. }) {
                             return err(format!("type error in {}: second-class borrow cannot be stored in enum variant {enum_name}::{variant}", f.name));
                         }
@@ -2619,26 +2935,77 @@ impl<'a> TypeChecker<'a> {
                 borrows.push(Vec::new());
                 let res = (|| -> Result<Type> {
                     let scrutinee_type = self.check_expr(scrutinee, env, borrows, f)?;
-                    let type_name = scrutinee_type.canonical_name();
+                    let type_name = || scrutinee_type.canonical_name();
+                    let propagates = arms.first().is_some_and(|arm| arm.enum_name == surface::TRY);
                     let Type::Enum(enum_name) = peel_borrow(&scrutinee_type).clone() else {
-                        return err(format!("type error in {}: match requires an enum, got {}", f.name, type_name));
+                        if propagates {
+                            return err(format!("type error in {}: ? needs an Option or Result, got {}", f.name, type_name()));
+                        }
+                        return err(format!("type error in {}: match requires an enum, got {}", f.name, type_name()));
                     };
-                    let Some(declaration) = self.enums.get(&enum_name).cloned() else {
+                    let Some(declaration) = self.enum_decl(&enum_name) else {
                         return err(format!("type error in {}: cannot match opaque {enum_name}", f.name));
                     };
-                    let mut seen = HashSet::new();
+                    let mut seen: Vec<String> = Vec::with_capacity(arms.len());
+                    let mut wildcard = false;
                     let mut result: Option<Type> = None;
-                    for arm in arms {
+                    let outcome = surface::outcome(&declaration);
+                    if propagates {
+                        let Some((_, failure)) = outcome else {
+                            return err(format!("type error in {}: ? needs an Option or Result, got {}", f.name, type_name()));
+                        };
+                        // The two kinds of failure carry different information.
+                        if let Type::Enum(returned) = &f.return_type
+                            && let Some(target) = self.enum_decl(returned)
+                            && let Some((_, other)) = surface::outcome(&target)
+                            && target.variants[other].name != declaration.variants[failure].name
+                        {
+                            return err(format!(
+                                "type error in {}: ? on {} cannot return early from a function that returns {}",
+                                f.name, type_name(), f.return_type.canonical_name()
+                            ));
+                        }
+                    }
+                    let mut found = Vec::new();
+                    let template = self.template_name(&enum_name);
+                    for written in arms {
+                        let mut arm = std::borrow::Cow::Borrowed(written);
+                        if arm.enum_name.is_empty() || Some(arm.enum_name.as_str()) == template {
+                            arm.to_mut().enum_name = enum_name.clone();
+                        } else if arm.enum_name == surface::TRY {
+                            let (success, failure) = outcome.expect("checked outcome");
+                            let index = if arm.variant == surface::TRY { failure } else { success };
+                            let variant = &declaration.variants[index];
+                            let arm = arm.to_mut();
+                            arm.enum_name = enum_name.clone();
+                            arm.variant = variant.name.clone();
+                            if variant.payload.is_none() {
+                                arm.binding = None;
+                            }
+                        }
                         if arm.enum_name != enum_name {
                             return err(format!("type error in {}: match arm {}::{} does not match scrutinee enum {}", f.name, arm.enum_name, arm.variant, enum_name));
                         }
-                        if !seen.insert(arm.variant.clone()) {
+                        if seen.contains(&arm.variant) {
                             return err(format!("type error in {}: duplicate match arm {}", f.name, arm.variant));
                         }
-                        let Some(variant) = declaration.variants.iter().find(|item| item.name == arm.variant) else {
+                        seen.push(arm.variant.clone());
+                        if arm.variant == surface::WILDCARD {
+                            wildcard = true;
+                            if seen.len() > declaration.variants.len() {
+                                // Guarded arms already contain a copy of it.
+                                if written.binding.is_some() {
+                                    seen.pop();
+                                    break;
+                                }
+                                return err(format!("type error in {}: the _ arm is unreachable, every variant of {enum_name} already has an arm", f.name));
+                            }
+                        }
+                        let Some(variant) = declaration.variants.iter().find(|item| item.name == arm.variant || wildcard) else {
                             return err(format!("type error in {}: enum {} has no variant {}", f.name, enum_name, arm.variant));
                         };
                         match (&variant.payload, &arm.binding) {
+                            _ if wildcard => {}
                             (Some(_), None) => {
                                 return err(format!("type error in {}: match arm {}::{} must bind its payload", f.name, enum_name, arm.variant));
                             }
@@ -2647,11 +3014,14 @@ impl<'a> TypeChecker<'a> {
                             }
                             _ => {}
                         }
+                        found.push((arm.variant.clone(), arm.binding.is_some() && !wildcard));
                         env.push(HashMap::new());
-                        if let (Some(payload), Some(binding)) = (&variant.payload, &arm.binding) {
+                        if let (false, Some(payload), Some(binding)) = (wildcard, &variant.payload, &arm.binding) {
                             env.last_mut().unwrap().insert(binding.clone(), (payload.clone(), false));
                         }
-                        let arm_type = self.check_block(&arm.body, env, borrows, f);
+                        // Check the source statements, whose positions are known.
+                        self.expect(expected.as_ref().or(result.as_ref()));
+                        let arm_type = self.check_block(&written.body, env, borrows, f);
                         env.pop();
                         let arm_type = arm_type?;
                         if matches!(arm_type, Type::Borrow { .. }) {
@@ -2672,13 +3042,19 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                     }
-                    if seen.len() != declaration.variants.len() {
+                    if !wildcard && seen.len() != declaration.variants.len() {
                         let missing = declaration.variants.iter()
                             .filter(|variant| !seen.contains(&variant.name))
                             .map(|variant| variant.name.clone())
                             .collect::<Vec<_>>()
                             .join(", ");
                         return err(format!("type error in {}: non-exhaustive match on {}; missing {}", f.name, enum_name, missing));
+                    }
+                    let rewritten = found.len() != arms.len() || arms.iter().zip(&found).any(|(arm, (variant, binds))| {
+                        arm.enum_name != enum_name || arm.variant != *variant || arm.binding.is_some() != *binds
+                    });
+                    if rewritten {
+                        self.resolve_enum(expr, generics::Resolved::Match { enum_name, arms: found });
                     }
                     Ok(result.unwrap_or(Type::Never))
                 })();
@@ -2693,12 +3069,14 @@ impl<'a> TypeChecker<'a> {
                 if *peel_borrow(&cond_type) != Type::Bool {
                     return err(format!("type error in {}: if condition must be bool, got {}", f.name, cond_type.as_str()));
                 }
+                self.expect(expected.as_ref());
                 let tt = self.check_block(then_block, env, borrows, f)?;
+                self.expect(expected.as_ref().or(Some(&tt)));
                 let et = self.check_block(else_block, env, borrows, f)?;
                 if matches!(tt, Type::Borrow { .. }) || matches!(et, Type::Borrow { .. }) {
                     return err(format!("type error in {}: second-class borrow cannot escape an if expression", f.name));
                 }
-                if tt == et { Ok(tt) }
+                if tt == et || surface::is_block(cond, else_block) { Ok(tt) }
                 else if tt == Type::Never { Ok(et) }
                 else if et == Type::Never { Ok(tt) }
                 else {
@@ -2751,7 +3129,7 @@ impl<'a> TypeChecker<'a> {
                                 path: Vec::new(),
                             };
                             self.check_can_shared_borrow(&place, borrows, f)?;
-                            let frozen = freeze_type_for_par(&orig_type, &self.enums, &f.name, cap_name)?;
+                            let frozen = freeze_type_for_par(&orig_type, &self.all_enums(), &f.name, cap_name)?;
                             borrows.last_mut().unwrap().push(ActiveBorrow {
                                 place,
                                 mutable: false,
@@ -2808,12 +3186,16 @@ impl<'a> TypeChecker<'a> {
         borrows: &mut Vec<Vec<ActiveBorrow>>,
         f: &Function,
     ) -> Result<Type> {
+        let expected = self.expected.take();
         if name == "tuple" {
             if args.len() < 2 {
                 return err(format!("type error in {}: tuple expects at least two elements", f.name));
             }
             let mut items = Vec::new();
-            for arg in args {
+            for (index, arg) in args.iter().enumerate() {
+                if let Some(Type::Tuple(items)) = &expected {
+                    self.expect(items.get(index));
+                }
                 let item = self.check_expr(arg, env, borrows, f)?;
                 if matches!(item, Type::Borrow { .. }) {
                     return err(format!("type error in {}: second-class borrow cannot be stored in a tuple", f.name));
@@ -2930,6 +3312,15 @@ impl<'a> TypeChecker<'a> {
             }
             return Ok(Type::Str);
         }
+        if let contracts::REQUIRES | contracts::INVARIANT | contracts::DECREASES = name {
+            let actual = self.check_expr(&args[0], env, borrows, f)?;
+            let integer = name == contracts::DECREASES;
+            if !(if integer { matches!(actual, Type::I32 | Type::I64) } else { actual == Type::Bool }) {
+                let wanted = if integer { "an i32 or i64" } else { "bool" };
+                return err(format!("type error in {}: {} needs {wanted}, got {}", f.name, &name[1..], actual.canonical_name()));
+            }
+            return Ok(Type::Unit);
+        }
         if name == "array" {
             if args.len() != 2 {
                 return err(format!("type error in {}: array expects length and initial element arguments", f.name));
@@ -2954,8 +3345,25 @@ impl<'a> TypeChecker<'a> {
             }
             return Ok(Type::I32);
         }
-        let Some(sig) = self.functions.get(name) else {
-            return err(format!("type error in {}: unknown function {name}", f.name));
+        let stmt = self.current_stmt.get();
+        let generic = self.generic_signature(name, args, f, expected.as_ref(), |index, expected| {
+            // Infer with separate loans. The checks below evaluate the
+            // arguments in order and record the real ones.
+            let depth = env.len();
+            self.expect(expected);
+            let typ = self.check_expr(&args[index], env, &mut borrows.clone(), f);
+            if typ.is_err() {
+                // A failed attempt may leave scopes behind.
+                env.truncate(depth);
+            } else {
+                self.current_stmt.set(stmt);
+            }
+            typ
+        })?;
+        let Some(sig) = generic.as_ref().or_else(|| self.functions.get(name)) else {
+            let known = self.functions.keys().chain(self.module.generics.iter().map(|g| &g.function.name));
+            let help = surface::suggest(name, known.map(String::as_str));
+            return err(format!("type error in {}: unknown function {name}{help}", f.name));
         };
         if args.len() != sig.params.len() {
             return err(format!("type error in {}: {name} expects {} args, got {}", f.name, sig.params.len(), args.len()));
@@ -2976,6 +3384,7 @@ impl<'a> TypeChecker<'a> {
         // involve an index expression) still borrow at their evaluation site.
         let mut reborrows = Vec::new();
         for (index, (arg, expected)) in args.iter().zip(sig.params.iter()).enumerate() {
+            self.expect(Some(expected));
             let actual = self.check_expr(arg, env, borrows, f)?;
             if !types_compatible(expected, &actual) {
                 return err(format!("type error in {}: argument {} to {name} expects {}, got {}",
@@ -3259,6 +3668,7 @@ fn pointer_store_free(typ: &Type, enums: &HashMap<&str, &EnumDecl>, seen: &mut H
         | Type::Ptr
         | Type::Unit
         | Type::Never => true,
+        Type::Apply(..) => false,
         // A read-only slice cannot replace an element, but its elements
         // might still expose writable storage (for example [[mut str]]).
         Type::Slice(elem) => pointer_store_free(elem, enums, seen),
@@ -3537,7 +3947,7 @@ fn type_contains_mutable_memory(
     visited_enums: &mut HashSet<String>,
 ) -> bool {
     match typ {
-        Type::MutSlice(_) | Type::Array(_, _) | Type::Borrow { mutable: true, .. } => true,
+        Type::MutSlice(_) | Type::Array(_, _) | Type::Borrow { mutable: true, .. } | Type::Apply(..) => true,
         Type::Slice(elem) | Type::Borrow { elem, mutable: false } => {
             type_contains_mutable_memory(elem, enums, visited_enums)
         }
@@ -3577,6 +3987,7 @@ fn freeze_type_for_par(
     cap_name: &str,
 ) -> Result<Type> {
     match typ {
+        Type::Apply(..) => err(format!("type error in {fn_name}: par_map cannot capture {cap_name}")),
         Type::Borrow { mutable: true, .. } => err(format!(
             "type error in {fn_name}: par_map cannot capture mutable borrow {cap_name}"
         )),
@@ -3630,6 +4041,14 @@ enum ConstValue {
     Unit,
 }
 
+/// Why evaluation stopped before producing a value.
+enum Halt {
+    /// An operation that has no compile-time result.
+    Unknown,
+    /// A return statement, possibly inside nested blocks.
+    Return(ConstValue),
+}
+
 struct ConstEvaluator {
     functions: HashMap<String, Function>,
     memo: HashMap<(String, Vec<ConstValue>), ConstValue>,
@@ -3639,27 +4058,33 @@ struct ConstEvaluator {
 
 impl ConstEvaluator {
     fn new(module: &ModuleAst) -> Self {
+        Self::with(module.functions.iter().map(|f| (f.name.clone(), f.clone())).collect())
+    }
+
+    fn with(functions: HashMap<String, Function>) -> Self {
         Self {
-            functions: module.functions.iter().map(|f| (f.name.clone(), f.clone())).collect(),
+            functions,
             memo: HashMap::new(),
             active: HashSet::new(),
             fuel: 1_000_000,
         }
     }
 
-    fn burn(&mut self) -> std::result::Result<(), ()> {
-        if self.fuel == 0 { return Err(()); }
+    fn burn(&mut self) -> std::result::Result<(), Halt> {
+        if self.fuel == 0 { return Err(Halt::Unknown); }
         self.fuel -= 1;
         Ok(())
     }
 
-    fn eval_block(&mut self, block: &Block, env: &mut HashMap<String, ConstValue>) -> std::result::Result<ConstValue, ()> {
+    fn eval_block(&mut self, block: &Block, env: &mut HashMap<String, ConstValue>) -> std::result::Result<ConstValue, Halt> {
         let mut result = ConstValue::Unit;
+        // Restore the outer bindings that this block shadows.
+        let mut shadowed = Vec::new();
         for stmt in block {
             match stmt {
                 Stmt::Let { name, expr, .. } => {
                     let value = self.eval_expr(expr, env)?;
-                    env.insert(name.clone(), value);
+                    shadowed.push((name, env.insert(name.clone(), value)));
                     result = ConstValue::Unit;
                 }
                 Stmt::ExprStmt(expr) => {
@@ -3667,27 +4092,33 @@ impl ConstEvaluator {
                     result = ConstValue::Unit;
                 }
                 Stmt::FinalExpr(expr) => result = self.eval_expr(expr, env)?,
-                Stmt::Return(expr) => return self.eval_expr(expr, env),
-                _ => return Err(()),
+                Stmt::Return(expr) => return Err(Halt::Return(self.eval_expr(expr, env)?)),
+                _ => return Err(Halt::Unknown),
             }
+        }
+        for (name, before) in shadowed.into_iter().rev() {
+            match before {
+                Some(value) => env.insert(name.clone(), value),
+                None => env.remove(name),
+            };
         }
         Ok(result)
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &mut HashMap<String, ConstValue>) -> std::result::Result<ConstValue, ()> {
+    fn eval_expr(&mut self, expr: &Expr, env: &mut HashMap<String, ConstValue>) -> std::result::Result<ConstValue, Halt> {
         self.burn()?;
         match expr {
             Expr::IntLit(value) => Ok(ConstValue::I32(*value)),
             Expr::I64Lit(value) => Ok(ConstValue::I64(*value)),
             Expr::BoolLit(value) => Ok(ConstValue::Bool(*value)),
-            Expr::Var(name) => env.get(name).cloned().ok_or(()),
+            Expr::Var(name) => env.get(name).cloned().ok_or(Halt::Unknown),
             Expr::Unary(op, inner) => {
                 let value = self.eval_expr(inner, env)?;
                 match (op.as_str(), value) {
                     ("-", ConstValue::I32(x)) => Ok(ConstValue::I32(x.wrapping_neg())),
                     ("-", ConstValue::I64(x)) => Ok(ConstValue::I64(x.wrapping_neg())),
                     ("!", ConstValue::Bool(x)) => Ok(ConstValue::Bool(!x)),
-                    _ => Err(()),
+                    _ => Err(Halt::Unknown),
                 }
             }
             Expr::Binary(op, left, right) => {
@@ -3722,7 +4153,7 @@ impl ConstEvaluator {
                         "<=" => Ok(ConstValue::Bool(x <= y)),
                         ">" => Ok(ConstValue::Bool(x > y)),
                         ">=" => Ok(ConstValue::Bool(x >= y)),
-                        _ => Err(()),
+                        _ => Err(Halt::Unknown),
                     },
                     (ConstValue::I64(x), ConstValue::I64(y)) => match op.as_str() {
                         "+" => Ok(ConstValue::I64(x.wrapping_add(y))),
@@ -3742,51 +4173,54 @@ impl ConstEvaluator {
                         "<=" => Ok(ConstValue::Bool(x <= y)),
                         ">" => Ok(ConstValue::Bool(x > y)),
                         ">=" => Ok(ConstValue::Bool(x >= y)),
-                        _ => Err(()),
+                        _ => Err(Halt::Unknown),
                     },
                     (ConstValue::Bool(x), ConstValue::Bool(y)) => match op.as_str() {
                         "==" => Ok(ConstValue::Bool(x == y)),
                         "!=" => Ok(ConstValue::Bool(x != y)),
-                        _ => Err(()),
+                        _ => Err(Halt::Unknown),
                     },
-                    _ => Err(()),
+                    _ => Err(Halt::Unknown),
                 }
             }
             Expr::If(cond, then_block, else_block) => {
                 match self.eval_expr(cond, env)? {
                     ConstValue::Bool(true) => self.eval_block(then_block, env),
                     ConstValue::Bool(false) => self.eval_block(else_block, env),
-                    _ => Err(()),
+                    _ => Err(Halt::Unknown),
                 }
             }
             Expr::Call(name, args) => {
                 if is_intrinsic_function_name(name) {
-                    return Err(());
+                    return Err(Halt::Unknown);
                 }
                 let mut values = Vec::new();
                 for arg in args { values.push(self.eval_expr(arg, env)?); }
                 self.eval_function(name, values)
             }
-            _ => Err(()),
+            _ => Err(Halt::Unknown),
         }
     }
 
-    fn eval_function(&mut self, name: &str, args: Vec<ConstValue>) -> std::result::Result<ConstValue, ()> {
+    fn eval_function(&mut self, name: &str, args: Vec<ConstValue>) -> std::result::Result<ConstValue, Halt> {
         let key = (name.to_string(), args.clone());
         if let Some(value) = self.memo.get(&key) { return Ok(value.clone()); }
-        if !self.active.insert(key.clone()) { return Err(()); }
-        let function = self.functions.get(name).cloned().ok_or(())?;
+        if !self.active.insert(key.clone()) { return Err(Halt::Unknown); }
+        let function = self.functions.get(name).cloned().ok_or(Halt::Unknown)?;
         if !function.effects.is_empty() || function.params.len() != args.len() {
             self.active.remove(&key);
-            return Err(());
+            return Err(Halt::Unknown);
         }
         let mut env = HashMap::new();
         for (param, value) in function.params.iter().zip(args.iter()) {
             let scalar = matches!(param.typ, Type::I32 | Type::I64 | Type::Bool);
-            if !scalar { self.active.remove(&key); return Err(()); }
+            if !scalar { self.active.remove(&key); return Err(Halt::Unknown); }
             env.insert(param.name.clone(), value.clone());
         }
-        let result = self.eval_block(&function.body, &mut env);
+        let result = match self.eval_block(&function.body, &mut env) {
+            Err(Halt::Return(value)) => Ok(value),
+            result => result,
+        };
         self.active.remove(&key);
         if let Ok(value) = &result {
             self.memo.insert(key, value.clone());
@@ -3967,6 +4401,15 @@ fn typecheck_with_context<E>(
     module: &ModuleAst,
     report: impl Fn(Option<usize>, Option<usize>, CompileError) -> E,
 ) -> std::result::Result<(), E> {
+    let report = |function, stmt, e: CompileError| {
+        let mut message = generics::readable(module, e.0);
+        for template in &module.enum_templates {
+            if message.ends_with(&format!("unknown enum type {}", template.decl.name)) {
+                message.push_str(&format!(". It needs type arguments, as in {}<{}>", template.decl.name, vec!["i32"; template.params.len()].join(", ")));
+            }
+        }
+        report(function, stmt, CompileError(message))
+    };
     for (i, f) in module.functions.iter().enumerate() {
         let mut stmt = None;
         validate_loop_control_block(&f.body, 0, &f.name, &mut stmt)
@@ -3978,8 +4421,10 @@ fn typecheck_with_context<E>(
     for (i, f) in module.functions.iter().enumerate() {
         checker
             .check_function(f)
-            .map_err(|e| report(Some(i), checker.current_stmt.get(), e))?;
+            .map_err(|e| report(Some(i), checker.current_stmt.get(), checker.readable(e)))?;
     }
+    checker.check_expanded().map_err(|e| report(None, None, e))?;
+    laws::check(module).map_err(|e| report(None, None, e))?;
     checker.check_task_arrays().map_err(|e| {
         report(e.function, e.statement, CompileError(format!("async array ownership: {}", e.message)))
     })?;
@@ -4769,12 +5214,14 @@ impl<'a> WasmFunctionCompiler<'a> {
         out.extend(Self::local_set(scrutinee_temp));
         out.extend(self.encode_match_arms(scrutinee_temp, arms, &declaration, &result_type, 0));
         self.release_ptr_temp(scrutinee_temp);
+        if result_type == Type::Never { out.push(0x00); }
         out
     }
 
     fn encode_match_arms(&mut self, scrutinee_temp: usize, arms: &[MatchArm], declaration: &EnumDecl, result_type: &Type, index: usize) -> Vec<u8> {
         if index == arms.len() { return vec![0x00]; } // unreachable; type checking proves exhaustiveness
         let arm = &arms[index];
+        if arm.variant == surface::WILDCARD { return self.encode_block(&arm.body); }
         let tag = declaration.variants.iter().position(|item| item.name == arm.variant).unwrap() as i32;
         let variant = declaration.variants.iter().find(|item| item.name == arm.variant).unwrap().clone();
         let payload_offset = self.enum_payload_offset();
@@ -4899,8 +5346,9 @@ impl<'a> WasmFunctionCompiler<'a> {
                 }
                 result
             }
-            Expr::If(_, then_block, else_block) => {
+            Expr::If(cond, then_block, else_block) => {
                 let tt = self.infer_block(then_block);
+                if surface::is_block(cond, else_block) { return tt; }
                 let et = self.infer_block(else_block);
                 if tt == et { tt } else if tt == Type::Never { et } else { tt }
             }
@@ -5323,9 +5771,15 @@ impl<'a> WasmFunctionCompiler<'a> {
                 self.structured_depth += 1;
                 out.extend(self.encode_block(then_block));
                 out.push(0x05);
-                out.extend(self.encode_block(else_block));
+                if surface::is_block(cond, else_block) && result_type != Type::Unit {
+                    out.push(0x00); // unreachable, a block always runs
+                } else {
+                    out.extend(self.encode_block(else_block));
+                }
                 self.structured_depth -= 1;
                 out.push(0x0b);
+                // Every path left the block, so nothing follows with a value.
+                if result_type == Type::Never { out.push(0x00); }
                 out
             }
             Expr::ParMap { var, start, end, body } => {
@@ -5906,34 +6360,40 @@ pub fn collect_string_literals(module: &ModuleAst) -> Vec<String> {
     out
 }
 
-pub fn module_uses_function(module: &ModuleAst, wanted: &str) -> bool {
-    fn exprs(expr: &Expr, wanted: &str) -> bool {
+/// Calls `visit` with the name of every function the module calls, until it
+/// returns true. Returns whether it did.
+fn any_call<'m>(module: &'m ModuleAst, visit: &mut impl FnMut(&'m str) -> bool) -> bool {
+    fn exprs<'m>(expr: &'m Expr, visit: &mut impl FnMut(&'m str) -> bool) -> bool {
         match expr {
-            Expr::Call(name, args) => name == wanted || args.iter().any(|arg| exprs(arg, wanted)),
-            Expr::Unary(_, inner) => exprs(inner, wanted),
-            Expr::Borrow { target, .. } => exprs(target, wanted),
-            Expr::Binary(_, left, right) => exprs(left, wanted) || exprs(right, wanted),
-            Expr::If(cond, then_block, else_block) => exprs(cond, wanted) || block(then_block, wanted) || block(else_block, wanted),
-            Expr::ArrayLit(items) => items.iter().any(|item| exprs(item, wanted)),
-            Expr::Index(array, index) => exprs(array, wanted) || exprs(index, wanted),
-            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, wanted),
-            Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value, wanted)),
-            Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|payload| exprs(payload, wanted)),
-            Expr::Match(scrutinee, arms) => exprs(scrutinee, wanted) || arms.iter().any(|arm| block(&arm.body, wanted)),
-            Expr::ParMap { start, end, body, .. } => exprs(start, wanted) || exprs(end, wanted) || block(body, wanted),
+            Expr::Call(name, args) => visit(name) || args.iter().any(|arg| exprs(arg, visit)),
+            Expr::Unary(_, inner) => exprs(inner, visit),
+            Expr::Borrow { target, .. } => exprs(target, visit),
+            Expr::Binary(_, left, right) => exprs(left, visit) || exprs(right, visit),
+            Expr::If(cond, then_block, else_block) => exprs(cond, visit) || block(then_block, visit) || block(else_block, visit),
+            Expr::ArrayLit(items) => items.iter().any(|item| exprs(item, visit)),
+            Expr::Index(array, index) => exprs(array, visit) || exprs(index, visit),
+            Expr::TupleIndex(tuple, _) | Expr::Field(tuple, _) => exprs(tuple, visit),
+            Expr::RecordLit(fields) => fields.iter().any(|(_, value)| exprs(value, visit)),
+            Expr::EnumConstruct { payload, .. } => payload.as_ref().is_some_and(|payload| exprs(payload, visit)),
+            Expr::Match(scrutinee, arms) => exprs(scrutinee, visit) || arms.iter().any(|arm| block(&arm.body, visit)),
+            Expr::ParMap { start, end, body, .. } => exprs(start, visit) || exprs(end, visit) || block(body, visit),
             _ => false,
         }
     }
-    fn block(stmts: &[Stmt], wanted: &str) -> bool {
+    fn block<'m>(stmts: &'m [Stmt], visit: &mut impl FnMut(&'m str) -> bool) -> bool {
         stmts.iter().any(|stmt| match stmt {
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return(expr) |
-            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, wanted),
-            Stmt::While { cond, body } => exprs(cond, wanted) || block(body, wanted),
-            Stmt::IndexAssign { array, index, expr } => exprs(array, wanted) || exprs(index, wanted) || exprs(expr, wanted),
+            Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => exprs(expr, visit),
+            Stmt::While { cond, body } => exprs(cond, visit) || block(body, visit),
+            Stmt::IndexAssign { array, index, expr } => exprs(array, visit) || exprs(index, visit) || exprs(expr, visit),
             Stmt::Break | Stmt::Continue => false,
         })
     }
-    module.functions.iter().any(|f| block(&f.body, wanted))
+    module.functions.iter().any(|f| block(&f.body, visit))
+}
+
+pub fn module_uses_function(module: &ModuleAst, wanted: &str) -> bool {
+    any_call(module, &mut |name| name == wanted)
 }
 
 fn wasm_numeric_opcode(op: &str, typ: Type) -> u8 {
@@ -6162,9 +6622,14 @@ pub fn host_imports_used(module: &ModuleAst) -> Vec<HostImportSpec> {
 }
 
 fn linked_host_imports(module: &ModuleAst) -> Vec<HostImportSpec> {
+    let mut called = HashSet::new();
+    any_call(module, &mut |name| {
+        called.insert(name);
+        false
+    });
     all_host_import_specs()
         .into_iter()
-        .filter(|spec| module_uses_function(module, spec.name))
+        .filter(|spec| called.contains(spec.name))
         .collect()
 }
 
@@ -6335,7 +6800,7 @@ fn compile_wasm_impl(module: &ModuleAst, target: WasmTarget, import_runtime_memo
     } else {
         Some((memory_section, global_section))
     };
-    let mut exports = module.functions.iter().take(exported_functions).enumerate().map(|(index, f)| {
+    let mut exports = module.functions.iter().take(exported_functions).enumerate().filter(|(_, f)| !generics::is_instance(&f.name)).map(|(index, f)| {
         let mut out = name_bytes(&f.name);
         out.push(0);
         out.extend(uleb((index + imported_functions) as u64));

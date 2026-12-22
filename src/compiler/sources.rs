@@ -17,7 +17,7 @@ macro_rules! modules {
 
 modules!(
     "adler32", "crc32", "decimal", "float32", "gpu", "image", "integer", "io", "math", "matrix",
-    "number", "png", "png_stream", "text", "vector"
+    "number", "numbers", "option", "png", "png_stream", "text", "vector"
 );
 
 pub fn standard(name: &str) -> Option<&'static str> {
@@ -28,7 +28,7 @@ pub fn imports(text: &str) -> Result<Vec<String>> {
     Parser::new_prefix(text, true)?.parse_imports()
 }
 
-pub(super) fn builtin(path: &Path) -> Option<&str> {
+pub fn builtin(path: &Path) -> Option<&str> {
     path.to_str()?.strip_prefix("std:")
 }
 

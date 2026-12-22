@@ -39,8 +39,17 @@ declare i32 @heme_rt_detect_cpus()
 declare void @heme_rt_par_dispatch(i32, i32, void (i32, i32, i8*)*, i8*)
 declare i32 @heme_rt_str_find_byte(i8*, i32, i32)
 declare i32 @heme_rt_str_find(i8*, i8*, i32)
-declare i32 @heme_rt_memcmp(i8*, i8*, i64)
-declare i64 @heme_rt_strlen(i8*)
+; LLVM can expand short comparisons when it sees the library names.
+declare i32 @memcmp(i8*, i8*, i64)
+declare i64 @strlen(i8*)
+define internal i32 @heme_rt_memcmp(i8* %a, i8* %b, i64 %len) alwaysinline {
+  %order = call i32 @memcmp(i8* %a, i8* %b, i64 %len)
+  ret i32 %order
+}
+define internal i64 @heme_rt_strlen(i8* %text) alwaysinline {
+  %len = call i64 @strlen(i8* %text)
+  ret i64 %len
+}
 
 define internal void @heme_rt_trap() noreturn {
   call void @llvm.trap()

@@ -1,0 +1,52 @@
+# Every law here has a proof for all inputs. See tests/law_tests.rs.
+enum List<T> { Nil, Cons({ head: T, tail: List<T> }) }
+enum Tree { Leaf, Node((Tree, i32, Tree)) }
+
+fn sum(n: i32) -> i32 { if n <= 0 { 0 } else { n + sum(n - 1) } }
+fn squares(n: i32) -> i32 { if n <= 0 { 0 } else { n * n + squares(n - 1) } }
+law sum_closed(n: i32) requires n >= 0 { 2 * sum(n) == n * (n + 1) }
+law squares_closed(n: i32) requires n >= 0 { 6 * squares(n) == n * (n + 1) * (2 * n + 1) }
+
+fn gcd(a: i32, b: i32) -> i32 { if b == 0 { a } else { gcd(b, a % b) } }
+law gcd_zero(a: i32) { gcd(a, 0) == a }
+law gcd_nonnegative(a: i32, b: i32) requires a >= 0 && b >= 0 { gcd(a, b) >= 0 }
+
+fn power(x: i64, n: i32) -> i64 { if n <= 0 { 1i64 } else { x * power(x, n - 1) } }
+law power_adds(x: i64, n: i32) requires n >= 0 && n < 1000000 { power(x, n + 1) == x * power(x, n) }
+law power_of_product(x: i64, y: i64, n: i32) { power(x * y, n) == power(x, n) * power(y, n) }
+
+fn append<T>(a: List<T>, b: List<T>) -> List<T> {
+  match a { Nil => b, Cons(n) => List::Cons({ head: n.head, tail: append(n.tail, b) }) }
+}
+fn length<T>(a: List<T>) -> i32 { match a { Nil => 0, Cons(n) => 1 + length(n.tail) } }
+fn total(a: List<i32>) -> i32 { match a { Nil => 0, Cons(n) => n.head + total(n.tail) } }
+law length_of_append(a: List<i32>, b: List<i32>) { length(append(a, b)) == length(a) + length(b) }
+law total_of_append(a: List<i32>, b: List<i32>) { total(append(a, b)) == total(a) + total(b) }
+
+fn mirror(t: Tree) -> Tree { match t { Leaf => t, Node(n) => Tree::Node((mirror(n.2), n.1, mirror(n.0))) } }
+fn weight(t: Tree) -> i32 { match t { Leaf => 0, Node(n) => weight(n.0) + n.1 + weight(n.2) } }
+law mirror_keeps_weight(t: Tree) { weight(mirror(t)) == weight(t) }
+
+law add_without_carry(x: i32, y: i32) { (x ^ y) + 2 * (x & y) == x + y }
+law difference_of_squares(a: i32, b: i32) { (a + b) * (a - b) == a * a - b * b }
+law divide(a: i32, b: i32) requires b != 0 { a / b * b + a % b == a }
+
+fn clamp(x: i32, low: i32, high: i32) -> i32 {
+  let mut out = x;
+  if out < low { out = low; }
+  if out > high { return high; }
+  out
+}
+law clamp_in_range(x: i32, low: i32, high: i32) requires low <= high {
+  let y = clamp(x, low, high);
+  y >= low && y <= high && (x < low || x > high || y == x)
+}
+
+fn half(x: i32) -> Option<i32> { if x % 2 == 0 { Some(x / 2) } else { None } }
+fn quarter(x: i32) -> Option<i32> { let h = half(x)?; half(h) }
+law quarter_exact(x: i32) { match quarter(x) { Some(q) => q * 4 == x, None => (x & 3) != 0 } }
+
+fn count_up(i: i32, n: i32) -> i32 { if i >= n { 0 } else { 1 + count_up(i + 1, n) } }
+law count_from(i: i32, n: i32) requires i <= n { count_up(i, n) == n - i }
+law count_up_total(n: i32) requires n >= 0 using count_from { count_up(0, n) == n }
+fn main() -> i32 { sum(4) + gcd(12, 18) }

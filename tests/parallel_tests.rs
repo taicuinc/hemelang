@@ -55,7 +55,9 @@ fn assert_all_backends(source: &str, expected_exit: i32, tag: &str) {
     wasmparser::validate(&wasm).unwrap_or_else(|e| panic!("wasm validate {tag}: {e}"));
 
     let ir = compile_llvm_ir(&module).unwrap_or_else(|e| panic!("llvm-ir {tag}: {e}"));
-    assert!(ir.contains("heme_rt_par_dispatch"), "expected par dispatch in {tag}");
+    // The runtime is pruned, so this shows that the program itself dispatches.
+    let parallel = source.contains("par_map ");
+    assert_eq!(ir.contains("heme_rt_par_dispatch"), parallel, "par dispatch in {tag}");
 
     let native_bin = temp_path(&format!("{tag}-native"));
     write_native_executable(&module, &native_bin).unwrap_or_else(|e| panic!("native {tag}: {e}"));

@@ -1,0 +1,110 @@
+# Generic enums, Option, Result, ? and guards. main returns the number of the
+# first failing group, or 0.
+import "std:option";
+
+enum List<T> { Nil, Cons({ head: T, tail: List<T> }) }
+enum Pair<A, B> { Both((A, B)), Neither }
+enum Shape { Circle(i32), Square(i32), Empty }
+
+type Score = Option<i32>;
+
+fn digit(c: i32) -> Option<i32> { if c >= 48 && c <= 57 { Some(c - 48) } else { None } }
+
+fn parse(text: str) -> Result<i32, str> {
+  if len(text) == 0 { return Err("empty"); }
+  let mut total = 0;
+  for i in 0..len(text) { total = total * 10 + digit(text[i]).ok_or("not a digit")?; }
+  Ok(total)
+}
+
+fn add(a: str, b: str) -> Result<i64, str> { Ok(i64(parse(a)? + parse(b)?)) }
+
+fn message(r: Result<i64, str>) -> str { match r { Ok(_) => "ok", Err(why) => why } }
+
+fn push<T>(list: List<T>, head: T) -> List<T> { List::Cons({ head: head, tail: list }) }
+
+fn count<T>(list: List<T>) -> i32 {
+  match list { List::Nil => 0, List::Cons(node) => 1 + count(node.tail) }
+}
+
+fn sum(list: List<i32>) -> i32 { match list { Nil => 0, Cons(node) => node.head + sum(node.tail) } }
+
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+  match p { Both(x) => Pair::Both((x.1, x.0)), Neither => Pair::Neither }
+}
+
+fn first<T>(items: [T]) -> Option<T> { if len(items) > 0 { Some(items[0]) } else { None } }
+
+fn second_digit(text: str) -> Score {
+  if len(text) < 2 { return None; }
+  let d = digit(text[1])?;
+  Some(d * 1)
+}
+
+fn classify(s: Shape) -> i32 {
+  match s {
+    Circle(r) if r > 100 => 1,
+    Circle(r) if r > 10 => { let twice = r * 2; twice }
+    Square(w) if w == 0 => 3,
+    Circle(n) | Square(n) => n,
+    _ => 9,
+  }
+}
+
+fn covered(v: Option<i32>) -> i32 { match v { Some(x) if x > 5 => 1, None => 2, _ => 3 } }
+
+fn band(n: i32, wide: bool) -> i32 {
+  match n { 0 => 0, 1..=9 if wide => 1, 1..=9 => 2, _ => 3 }
+}
+
+fn best(items: [i32]) -> Option<i32> {
+  let mut out: Option<i32> = None;
+  for x in items {
+    out = match out { Some(y) if y >= x => out, _ => Some(x) };
+  }
+  out
+}
+
+fn nested(flag: bool) -> Option<Option<i32>> { if flag { Some(None) } else { Some(Some(4)) } }
+
+fn test_option() -> bool {
+  let missing: Option<i32> = None;
+  digit(55).unwrap_or(0) == 7 && digit(65).unwrap_or(-1) == -1
+    && missing.is_none() && first(["a", "b"]).unwrap_or("z") == "a"
+    && second_digit("x5").unwrap_or(0) == 5 && second_digit("xy").is_none() && second_digit("x").is_none()
+    && missing.or_else(Some(3)).unwrap_or(0) == 3
+}
+fn test_result() -> bool {
+  message(add("12", "30")) == "ok" && message(add("12", "3x")) == "not a digit" && message(add("", "1")) == "empty"
+    && add("12", "30").value_or(0i64) == 42i64 && parse("7").ok_value().is_some() && parse("").error_value().unwrap_or("") == "empty"
+}
+fn test_enums() -> bool {
+  let list = push(push(push(List::Nil, 1), 2), 3);
+  let words: List<str> = push(List::Nil, "x");
+  let flipped = match swap(Pair::Both((1, "one"))) { Both(p) => p.0, Neither => "" };
+  count(list) == 3 && sum(list) == 6 && count(words) == 1 && flipped == "one"
+}
+fn test_guards() -> bool {
+  classify(Shape::Circle(101)) == 1 && classify(Shape::Circle(11)) == 22 && classify(Shape::Circle(5)) == 5
+    && classify(Shape::Square(0)) == 3 && classify(Shape::Square(8)) == 8 && classify(Shape::Empty) == 9
+    && covered(Some(6)) == 1 && covered(None) == 2 && covered(Some(1)) == 3
+    && band(4, true) == 1 && band(4, false) == 2 && band(12, true) == 3 && band(0, true) == 0
+}
+fn test_inference() -> bool {
+  let pair: (Option<i32>, Result<i32, str>) = (None, Ok(2));
+  let record: { a: Option<str>, b: i32 } = { a: None, b: 1 };
+  let items = [Some(1), None, Some(3)];
+  let deep = match nested(true) { Some(x) => is_none(x), None => false };
+  let four = match nested(false) { Some(x) => x.unwrap_or(0), None => 0 };
+  best([3, 9, 4]).unwrap_or(0) == 9 && best(array(0, 1)).is_none() && pair.0.is_none() && record.a.is_none()
+    && items[1].is_none() && items[2].unwrap_or(0) == 3 && deep && four == 4 && "abc".len() == 3
+}
+
+fn main() -> i32 {
+  if !test_option() { return 1; }
+  if !test_result() { return 2; }
+  if !test_enums() { return 3; }
+  if !test_guards() { return 4; }
+  if !test_inference() { return 5; }
+  0
+}

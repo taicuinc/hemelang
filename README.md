@@ -2,7 +2,7 @@
 
 Heme is a systems programming language for developers and coding agents. It compiles to native code and WebAssembly, checks ownership and effects, and supports structured concurrency, SIMD and WebGPU. [Lean proofs](#what-lean-verifies) cover selected compiler optimizations.
 
-**Developer preview** · [Get started](#get-started) · [Agent guide](docs/agents.md) · [Numerics](docs/numerics.md) · [CLI tools](docs/cli-tools.md) · [Measurements](docs/preview-measurements.md)
+**Developer preview** · [Get started](#get-started) · [Agent guide](docs/agents.md) · [Syntax](docs/syntax.md) · [Laws and proofs](docs/laws.md) · [Numerics](docs/numerics.md) · [CLI tools](docs/cli-tools.md) · [Measurements](docs/preview-measurements.md)
 
 ## A first program
 
@@ -46,7 +46,7 @@ heme build hello/main.heme -o hello/app
 heme compile hello/main.heme -o hello.wasm
 ```
 
-To install the compiler for future shells, run `cargo install --locked --path . --bin heme` and put Cargo's bin directory, usually `$HOME/.cargo/bin`, on your `PATH`.
+To install the compiler for future shells, run `cargo install --locked --profile dist --path . --bin heme` and put Cargo's bin directory, usually `$HOME/.cargo/bin`, on your `PATH`.
 
 ## Agents, safety and libraries
 

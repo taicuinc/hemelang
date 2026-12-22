@@ -1,9 +1,6 @@
 // Darwin ABI for the LLVM backend. Heme's typed OS primitives use Linux
 // constants and return negative errno values. Keep the translations here,
 // behind the shared LLVM runtime, so Heme source is platform-independent.
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -392,8 +389,10 @@ I64 heme_rt_sys_clock_gettime_ns(int id) {
 // Darwin has no ELF auxiliary vector. Absent keys use the Heme value 0.
 I64 heme_rt_sys_auxv(I64 key) { return key == 6 ? getpagesize() : 0; }
 
-I64 heme_rt_strlen(const char *s) { return strlen(s); }
-int heme_rt_memcmp(const void *a, const void *b, I64 n) { return memcmp(a, b, n); }
+#ifdef HEME_SEARCH
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static int byte_count(const Byte *s) {
     int len;
@@ -454,3 +453,4 @@ int heme_rt_str_find(const Byte *s, const Byte *needle, int start) {
     const Byte *p = memmem(base + start, n - start, key, k);
     return p ? (int)(p - base) : -1;
 }
+#endif

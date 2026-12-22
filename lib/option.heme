@@ -1,0 +1,14 @@
+# Helpers for Option and Result, which need no import themselves.
+# Call them as methods, for example value.unwrap_or(0).
+
+fn is_some<T>(value: Option<T>) -> bool { match value { Some(_) => true, None => false } }
+fn is_none<T>(value: Option<T>) -> bool { !is_some(value) }
+fn unwrap_or<T>(value: Option<T>, other: T) -> T { match value { Some(x) => x, None => other } }
+fn or_else<T>(value: Option<T>, other: Option<T>) -> Option<T> { match value { Some(_) => value, None => other } }
+fn ok_or<T, E>(value: Option<T>, error: E) -> Result<T, E> { match value { Some(x) => Ok(x), None => Err(error) } }
+
+fn is_ok<T, E>(value: Result<T, E>) -> bool { match value { Ok(_) => true, Err(_) => false } }
+fn is_err<T, E>(value: Result<T, E>) -> bool { !is_ok(value) }
+fn ok_value<T, E>(value: Result<T, E>) -> Option<T> { match value { Ok(x) => Some(x), Err(_) => None } }
+fn error_value<T, E>(value: Result<T, E>) -> Option<E> { match value { Ok(_) => None, Err(e) => Some(e) } }
+fn value_or<T, E>(value: Result<T, E>, other: T) -> T { match value { Ok(x) => x, Err(_) => other } }

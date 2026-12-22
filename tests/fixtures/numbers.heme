@@ -1,0 +1,22 @@
+import "std:numbers";
+fn slow_prime(n: i64) -> bool { if n < 2i64 { return false; } let mut d = 2i64; while d * d <= n { if n % d == 0i64 { return false; } d += 1i64; } true }
+fn test_primes() -> bool {
+  for n in -3..3000 { if is_prime(i64(n)) != slow_prime(i64(n)) { return false; } }
+  is_prime(2305843009213693951i64) && !is_prime(2305843009213693953i64) && !is_prime(3215031751i64) && !is_prime(3825123056546413051i64) && is_prime(1000000007i64)
+}
+fn test_powers() -> bool {
+  power(3i64, 5) == 243i64 && power_mod(2i64, 1000000006i64, 1000000007i64) == 1i64 && power_mod(-2i64, 3i64, 7i64) == 6i64
+    && power_mod(5i64, 2305843009213693950i64, 2305843009213693951i64) == 1i64 && power_mod(9i64, 0i64, 1i64) == 0i64
+}
+fn test_divisors() -> bool {
+  gcd(12i64, 18i64) == 6i64 && gcd(-12i64, 18i64) == 6i64 && lcm(4i64, -6i64) == 12i64 && lcm(0i64, 5i64) == 0i64 && modulo(-7i64, 5i64) == 3i64
+}
+fn test_roots() -> bool {
+  for n in 0..5000 { let r = square_root(i64(n)); if r * r > i64(n) || (r + 1i64) * (r + 1i64) <= i64(n) { return false; } }
+  square_root(9223372036854775807i64) == 3037000499i64
+}
+fn test_binomials() -> bool {
+  for n in 1..40 { for k in 1..=n { if binomial(n, k) != binomial(n - 1, k - 1) + binomial(n - 1, k) { return false; } } }
+  binomial(60, 30) == 118264581564861424i64 && binomial(5, 6) == 0i64
+}
+fn main() -> i32 { if test_primes() && test_powers() && test_divisors() && test_roots() && test_binomials() { 0 } else { 1 } }

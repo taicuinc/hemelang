@@ -11,6 +11,8 @@ Start a program
   heme std [MODULE] [--find NAME | --source] [--json]
     Search embedded signatures and effects, or inspect a module without network access.
   heme test <project|input.heme|-> [--filter NAME] [--json] [--fuel N]
+  heme prove <project|input.heme|-> [--filter NAME] [--json | --lean]
+    Prove every law for all inputs with Lean 4, or show an input that breaks it.
   heme eval <project|input.heme|-> [--fn NAME] [--arg VALUE]... [--json] [--fuel N]
     Run pure test_*() -> bool functions or a pure scalar function in fresh Wasm instances.
     Evaluation always uses strict checking, a memory cap and no host imports.

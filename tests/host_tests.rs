@@ -61,7 +61,7 @@ fn check_program(bin: &Path, data: &Path) {
 
 #[test]
 fn host_and_cross_targets_keep_separate_startup_and_abi() {
-    let ast = parse("fn main() -> i32 { 42 }").unwrap();
+    let ast = parse("fn main() -> i32 { let a = par_map i in 0..9 { i }; a[4] }").unwrap();
     let emit = |target| compile_llvm_ir_for_target(&ast, target).unwrap();
     let linux = emit(LlvmTarget::LinuxX86_64);
     assert!(linux.contains("x86_64-pc-linux-gnu"));

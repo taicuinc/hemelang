@@ -78,6 +78,7 @@ fn run() -> Result<u8, (u8, String)> {
         "capabilities" => return Err((2, "expected heme capabilities --json".into())),
         "pkg" => return driver::project::command(&args[1..]),
         "gpu" => return driver::gpu::command(&args, policy),
+        "prove" => return driver::laws::command(&args, policy),
         "test" | "eval" => return driver::evaluate::command(&args, policy),
         "new" => {
             let flags = &args[2..];
@@ -104,7 +105,7 @@ fn run() -> Result<u8, (u8, String)> {
             let result = driver::evaluate::checked_input(input, &policy);
             match result {
                 Ok(result) if json => println!("{}", result.to_json(symbols)),
-                Ok(result) => println!("ok: {} function(s)", result.module.functions.len()),
+                Ok(result) => println!("ok: {} function(s)", result.function_count()),
                 Err(error) if json => {
                     println!(r#"{{"ok":false,"diagnostics":[{}]}}"#, error.to_json());
                     return Ok(1);

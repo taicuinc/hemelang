@@ -21,6 +21,8 @@ fn main() -> i32 {
 
 ### Working semantics
 
+The [syntax guide](docs/syntax.md) covers constants, patterns, guards, block expressions, generic functions and generic enums. [Laws](docs/laws.md) covers `law` and `heme prove`, which replace the draft `law` and `proof` syntax below.
+
 - `type Name = T;` creates an alias. A `pub type` can be used by importing files. Aliases are transparent to type checking. Record fields are structural and layout follows canonical field order. Recursive values use nominal enums. Cyclic alias expansions are rejected.
 - `for i in start..end` evaluates two `i32` bounds once, left to right. It visits the half-open interval in increasing order and does nothing for reversed or empty bounds. `for x in values` evaluates the array, slice or string expression once. It visits successive elements, or bytes as `i32` for a string. A loop binding is immutable and scoped to the body. A later iteration can observe an update through another alias of the collection. `continue` advances to the next item. `break` leaves the nearest loop.
 - Signed `i32` and `i64` addition, subtraction, negation and multiplication wrap at their width. Division truncates toward zero. Remainder follows the dividend’s sign. A zero divisor traps at runtime and is an error in a required constant evaluation. `MIN / -1` wraps to `MIN` and `MIN % -1` is zero. Shifts mask the count to the operand width. `>>` is arithmetic and `>>>` is logical.
@@ -556,7 +558,7 @@ These features are available in the Rust bootstrap.
 - native frameless emission for simple functions, linear-tail-recursion reassociation and direct-mapped runtime memoization for qualifying pure integer recurrences, memoized partial evaluation of pure scalar literal calls, and unreachable-function removal;
 - a first Heme-written backend/driver that compiles scalar expressions, strings, arrays, tuples, records, recursive enums/matching, locals, loops, direct calls, and recursive functions directly into executable static ELF files end to end, with a verified stage2/stage3 compiler-generation fixed point.
 
-Remaining work includes full effects, language-level proofs, dependent types, metaprogramming, generalized ADT patterns, general ownership and freeing, asynchronous I/O, broader GPU support, full WASI, whole-program optimization, more general semantic merging and full compiler self-hosting.
+Remaining work includes full effects, proofs about strings and floats, proof terms in Heme, dependent types, metaprogramming, generalized ADT patterns, general ownership and freeing, asynchronous I/O, broader GPU support, full WASI, whole-program optimization, more general semantic merging and full compiler self-hosting.
 
 ## 16. Roadmap
 

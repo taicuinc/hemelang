@@ -16,6 +16,7 @@ mod cache;
 pub(super) mod emit;
 pub(super) mod evaluate;
 pub(super) mod gpu;
+pub(super) mod laws;
 pub(super) mod merge;
 pub(super) mod policy;
 pub(super) mod project;

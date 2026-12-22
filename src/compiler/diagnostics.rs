@@ -47,6 +47,15 @@ impl FileLocations {
         }
     }
 
+    /// Give the statements of a copy the positions of the original.
+    pub(super) fn copy(&mut self, copies: &[usize], originals: &[usize]) {
+        for (copy, original) in copies.iter().zip(originals) {
+            if let Some(position) = self.statements.get(original).copied() {
+                self.statements.insert(*copy, position);
+            }
+        }
+    }
+
     pub(super) fn take_starts(&mut self, body: &[Stmt]) -> Vec<Position> {
         body.iter()
             .map(|s| {
@@ -70,6 +79,7 @@ pub(super) struct SourceMap {
     digest: Sha256,
     sources: Vec<PathBuf>,
     origins: Vec<(PathBuf, Position)>,
+    generics: Vec<(PathBuf, Position)>,
     statements: HashMap<usize, Position>,
 }
 
@@ -92,6 +102,10 @@ impl SourceMap {
         for f in &module.functions {
             self.origins
                 .push((path.into(), locations.functions[&f.name]));
+        }
+        for g in &module.generics {
+            self.generics
+                .push((path.into(), locations.functions[&g.function.name]));
         }
         self.statements.extend(locations.statements);
     }
@@ -214,15 +228,27 @@ impl fmt::Display for Diagnostic {
 
 pub struct CheckedFile {
     pub module: ModuleAst,
+    /// The module and its origins before laws were removed.
+    with_laws: Option<Box<(ModuleAst, Vec<(PathBuf, Position)>)>>,
     pub source_digest: [u8; 32],
     /// All source files in the import graph, including type-only modules.
     pub sources: Vec<PathBuf>,
     origins: Vec<(PathBuf, Position)>,
+    generic_origins: Vec<(PathBuf, Position)>,
     statements: HashMap<usize, Position>,
     entry: PathBuf,
 }
 
 impl CheckedFile {
+    /// Bring back the functions of all laws, for tools that evaluate them.
+    pub fn restore_laws(&mut self) {
+        if let Some(full) = self.with_laws.take() {
+            (self.module, self.origins) = *full;
+            // Statement positions belong to the module that was checked.
+            self.statements.clear();
+        }
+    }
+
     pub fn function_origin(&self, index: usize) -> (&Path, Position) {
         let (path, position) = &self.origins[index];
         (path, *position)
@@ -252,23 +278,34 @@ impl CheckedFile {
                 phase: issue.phase,
                 function: issue
                     .function
-                    .map(|i| self.module.functions[i].name.clone()),
+                    .map(|i| super::generics::readable(&self.module, self.module.functions[i].name.clone())),
                 message: issue.message,
             }
         })
+    }
+
+    /// Functions declared in the source, counting each template once.
+    pub fn function_count(&self) -> usize {
+        self.module.functions.iter().filter(|f| !super::generics::is_instance(&f.name)).count()
+            + self.module.generics.len()
     }
 
     pub fn to_json(&self, symbols: bool) -> String {
         use std::fmt::Write;
         let mut out = format!(
             r#"{{"ok":true,"functions":{},"diagnostics":[]"#,
-            self.module.functions.len()
+            self.function_count()
         );
         if symbols {
             out.push_str(",\"symbols\":[");
-            for (i, (f, (file, (line, col)))) in
-                self.module.functions.iter().zip(&self.origins).enumerate()
-            {
+            // List what the source declares: ordinary functions and templates,
+            // without the instances generated from the templates.
+            let declared = self.module.functions.iter().zip(&self.origins)
+                .filter(|(f, _)| !super::generics::is_instance(&f.name))
+                .map(|(f, origin)| (f, origin, None));
+            let templates = self.module.generics.iter().zip(&self.generic_origins)
+                .map(|(g, origin)| (&g.function, origin, Some(&g.params)));
+            for (i, (f, (file, (line, col)), type_params)) in declared.chain(templates).enumerate() {
                 if i != 0 {
                     out.push(',');
                 }
@@ -279,7 +316,7 @@ impl CheckedFile {
                         format!(
                             r#"{{"name":{},"type":{}}}"#,
                             json_quote(&p.name),
-                            json_quote(&p.typ.canonical_name())
+                            json_quote(&super::generics::readable(&self.module, p.typ.canonical_name()))
                         )
                     })
                     .collect::<Vec<_>>()
@@ -290,9 +327,13 @@ impl CheckedFile {
                     .map(|e| json_quote(e))
                     .collect::<Vec<_>>()
                     .join(",");
-                write!(out, r#"{{"name":{},"file":{},"line":{line},"column":{col},"params":[{params}],"result":{},"effects":[{effects}]}}"#,
+                let generic = type_params.map_or_else(String::new, |names| format!(
+                    r#","type_params":[{}]"#,
+                    names.iter().map(|name| json_quote(name)).collect::<Vec<_>>().join(",")
+                ));
+                write!(out, r#"{{"name":{},"file":{},"line":{line},"column":{col},"params":[{params}],"result":{},"effects":[{effects}]{generic}}}"#,
                     json_quote(&f.name), json_quote(&file.to_string_lossy()),
-                    json_quote(&f.return_type.canonical_name())).unwrap();
+                    json_quote(&super::generics::readable(&self.module, f.return_type.canonical_name()))).unwrap();
             }
             out.push(']');
         }
@@ -364,7 +405,16 @@ pub fn check_source(name: &Path, source: &str) -> Result<CheckedFile, Diagnostic
     finish_check(name, module, map)
 }
 
-fn finish_check(path: &Path, module: ModuleAst, map: SourceMap) -> Result<CheckedFile, Diagnostic> {
+fn finish_check(path: &Path, mut module: ModuleAst, mut map: SourceMap) -> Result<CheckedFile, Diagnostic> {
+    let expansion = super::generics::expand(&mut module);
+    for template in expansion.templates {
+        map.origins.push(map.generics[template].clone());
+    }
+    for (copy, original) in expansion.statements {
+        if let Some(position) = map.statements.get(&original).copied() {
+            map.statements.insert(copy, position);
+        }
+    }
     let diagnostic = |index: Option<usize>, stmt: Option<usize>, e: CompileError| {
         let (file, position) = index.map_or_else(
             || (path.to_path_buf(), None),
@@ -383,16 +433,37 @@ fn finish_check(path: &Path, module: ModuleAst, map: SourceMap) -> Result<Checke
             file,
             position,
             phase: "type",
-            function: index.map(|i| module.functions[i].name.clone()),
+            function: index.map(|i| super::generics::readable(&module, module.functions[i].name.clone())),
             message: e.0,
         }
     };
     typecheck_with_context(&module, diagnostic)?;
+    let mut with_laws = None;
+    if !module.laws.is_empty() || module.contracts {
+        with_laws = Some(Box::new((module.clone(), map.origins.clone())));
+        super::contracts::strip(&mut module.functions, &mut |before, after| {
+            let places = before.iter().map(|id| map.statements.get(id).copied()).collect::<Vec<_>>();
+            for (id, place) in after.iter().zip(places) {
+                match place {
+                    Some(place) => map.statements.insert(*id, place),
+                    None => map.statements.remove(id),
+                };
+            }
+        });
+        module.contracts = false;
+        let kept = super::laws::kept(&module);
+        let mut keep = kept.iter();
+        module.functions.retain(|_| *keep.next().unwrap());
+        let mut keep = kept.iter();
+        map.origins.retain(|_| *keep.next().unwrap());
+    }
     Ok(CheckedFile {
         module,
+        with_laws,
         source_digest: map.digest.finalize().into(),
         sources: map.sources,
         origins: map.origins,
+        generic_origins: map.generics,
         statements: map.statements,
         entry: path.into(),
     })

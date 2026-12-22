@@ -1,6 +1,6 @@
 //! Effect-free tests and scalar evaluation for tools. No host functions are
 //! linked. Each invocation gets a fresh, bounded Wasm32 instance.
-use super::project;
+use super::{laws, project};
 use heme::compiler::{
     Function, Type, compile_wasm,
     diagnostics::{self, CheckedFile, Diagnostic},
@@ -130,7 +130,17 @@ fn arguments(f: &Function, values: &[&str]) -> Result<Vec<Val>, String> {
         .collect()
 }
 
-fn invoke(
+/// Translate before metering. A shared helper must cost the same fuel to every
+/// test, regardless of which test was the first to call it.
+pub(super) fn config() -> Config {
+    let mut config = Config::default();
+    config
+        .compilation_mode(wasmi::CompilationMode::Eager)
+        .consume_fuel(true);
+    config
+}
+
+pub(super) fn invoke(
     module: &Module,
     f: &Function,
     inputs: &[Val],
@@ -206,9 +216,10 @@ fn run(file: &CheckedFile, opts: &Options<'_>) -> Result<Value, String> {
         .enumerate()
         .filter(|(_, f)| opts.selects(f))
         .collect();
-    if selected.is_empty() {
+    let laws = if opts.tests { laws::own(file, opts.name) } else { vec![] };
+    if selected.is_empty() && laws.is_empty() {
         return Err(if opts.tests {
-            "no matching test_* functions".into()
+            "no matching test_* functions or laws".into()
         } else {
             format!("no function named {}", opts.name.unwrap_or("main"))
         });
@@ -233,13 +244,7 @@ fn run(file: &CheckedFile, opts: &Options<'_>) -> Result<Value, String> {
     let roots: Vec<_> = selected.iter().map(|(_, f)| f.name.clone()).collect();
     let module = reachable_from(&file.module, &roots);
     let bytes = compile_wasm(&module).map_err(|e| e.to_string())?;
-    let mut config = Config::default();
-    // Translate before metering. A shared helper must cost the same fuel to
-    // every test, regardless of which test was the first to call it.
-    config
-        .compilation_mode(wasmi::CompilationMode::Eager)
-        .consume_fuel(true);
-    let engine = Engine::new(&config);
+    let engine = Engine::new(&config());
     let wasm = Module::new(&engine, &bytes[..]).map_err(|e| e.to_string())?;
     if wasm.imports().next().is_some() {
         return Err("evaluation forbids host imports".into());
@@ -283,6 +288,33 @@ fn run(file: &CheckedFile, opts: &Options<'_>) -> Result<Value, String> {
         }
         results.push(record);
     }
+    for (i, law) in laws {
+        let (path, (line, column)) = file.function_origin(i);
+        let name = format!("law {}", law.name);
+        let mut record = json!({"name":name,"file":path.to_string_lossy(),"line":line,"column":column,"type":"law"});
+        let message = match laws::sample(file, law) {
+            Ok(laws::Sampled { counterexample: Some((input, problem)), .. }) if input.is_empty() => Some(problem),
+            Ok(laws::Sampled { counterexample: Some((input, problem)), .. }) => Some(format!("{problem} for {input}")),
+            Ok(laws::Sampled { tested: 0, .. }) => Some("no sample input could test it. Use heme prove".into()),
+            Ok(laws::Sampled { tested, .. }) => {
+                record["samples"] = json!(tested);
+                None
+            }
+            Err(e) => Some(e),
+        };
+        record["ok"] = json!(message.is_none());
+        if let Some(message) = message {
+            record["code"] = json!("H0401");
+            record["error"] = json!(message);
+            diagnostics.push(json!({
+                "severity":"error","phase":"evaluate","code":"H0401","help":"Correct the law, or the code it describes.",
+                "message":message,"file":path.to_string_lossy(),"line":line,"column":column,"function":name
+            }));
+        } else {
+            passed += 1;
+        }
+        results.push(record);
+    }
     Ok(
         json!({"ok":passed==results.len(),"passed":passed,"failed":results.len()-passed,
               "target":"wasm32","fuel_per_call":opts.fuel,"memory_bytes":MEMORY,
@@ -294,7 +326,14 @@ pub(crate) fn command(args: &[String], mut policy: Policy) -> Result<u8, (u8, St
     let opts = Options::parse(args).map_err(|e| (2, e))?;
     policy.strict = true;
     let checked = match checked_input(&args[1], &policy) {
-        Ok(file) => file,
+        Ok(mut file) => {
+            if opts.tests {
+                file.restore_laws();
+                file.module = heme::compiler::contracts::stripped(&file.module);
+                file.enforce(&policy).map_err(|e| (1, e.to_string()))?;
+            }
+            file
+        }
         Err(e) if opts.json => {
             println!(r#"{{"ok":false,"diagnostics":[{}]}}"#, e.to_json());
             return Ok(1);
@@ -318,6 +357,8 @@ pub(crate) fn command(args: &[String], mut policy: Policy) -> Result<u8, (u8, St
             let name = item["name"].as_str().unwrap();
             if let Some(error) = item["error"].as_str() {
                 eprintln!("FAIL {name} ({error})");
+            } else if let Some(n) = item["samples"].as_u64() {
+                println!("ok {name} ({n} samples)");
             } else if opts.tests {
                 println!("ok {name}");
             } else if let Some(v) = item["value"].as_str() {

@@ -944,18 +944,34 @@ fn linear_recursion_shape(f: &Function) -> Option<LinearRecursionShape> {
     })
 }
 
+/// An operand is evaluated while temporaries are on the stack. Without a
+/// frame pointer, a return inside it could not find the return address.
+fn operand_is_frameless(expr: &Expr) -> bool {
+    fn returns(block: &Block) -> bool {
+        block.iter().any(|stmt| match stmt {
+            Stmt::Return(_) => true,
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::ExprStmt(expr) | Stmt::FinalExpr(expr) => {
+                matches!(expr, Expr::If(_, yes, no) if returns(yes) || returns(no))
+            }
+            Stmt::While { body, .. } => returns(body),
+            Stmt::IndexAssign { .. } | Stmt::Break | Stmt::Continue => false,
+        })
+    }
+    expr_is_frameless(expr) && !matches!(expr, Expr::If(_, yes, no) if returns(yes) || returns(no))
+}
+
 fn expr_is_frameless(expr: &Expr) -> bool {
     match expr {
-        Expr::Unary(_, inner) => expr_is_frameless(inner),
-        Expr::Binary(_, left, right) => expr_is_frameless(left) && expr_is_frameless(right),
-        Expr::Call(_, args) => args.len() <= ARG_REGS.len() && args.iter().all(expr_is_frameless),
+        Expr::Unary(_, inner) => operand_is_frameless(inner),
+        Expr::Binary(_, left, right) => operand_is_frameless(left) && operand_is_frameless(right),
+        Expr::Call(_, args) => args.len() <= ARG_REGS.len() && args.iter().all(operand_is_frameless),
         Expr::If(cond, then_block, else_block) => expr_is_frameless(cond) && block_is_frameless(then_block) && block_is_frameless(else_block),
-        Expr::ArrayLit(items) => items.iter().all(expr_is_frameless),
-        Expr::Index(target, index) => expr_is_frameless(target) && expr_is_frameless(index),
+        Expr::ArrayLit(items) => items.iter().all(operand_is_frameless),
+        Expr::Index(target, index) => operand_is_frameless(target) && operand_is_frameless(index),
         Expr::TupleIndex(target, _) => expr_is_frameless(target),
-        Expr::RecordLit(fields) => fields.iter().all(|(_, value)| expr_is_frameless(value)),
+        Expr::RecordLit(fields) => fields.iter().all(|(_, value)| operand_is_frameless(value)),
         Expr::Field(target, _) => expr_is_frameless(target),
-        Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| expr_is_frameless(value)).unwrap_or(true),
+        Expr::EnumConstruct { payload, .. } => payload.as_ref().map(|value| operand_is_frameless(value)).unwrap_or(true),
         Expr::Match(_, _) => false,
         Expr::ParMap { .. } => false,
         Expr::Borrow { target, .. } => expr_is_frameless(target),
@@ -1874,8 +1890,9 @@ impl<'a> FunctionEmitter<'a> {
                 .map(|arm| self.infer_block_type(&arm.body))
                 .find(|typ| *typ != Type::Never)
                 .unwrap_or(Type::Never),
-            Expr::If(_, then_block, else_block) => {
+            Expr::If(cond, then_block, else_block) => {
                 let tt = self.infer_block_type(then_block);
+                if crate::compiler::surface::is_block(cond, else_block) { return tt; }
                 let et = self.infer_block_type(else_block);
                 if tt == et { tt } else if tt == Type::Never { et } else { tt }
             }
@@ -7041,6 +7058,14 @@ impl<'a> FunctionEmitter<'a> {
                 self.store_slot(temp_slot);
                 let mut end_patches = Vec::new();
                 for arm in arms {
+                    if arm.variant == crate::compiler::surface::WILDCARD {
+                        self.checked_bounds.clear();
+                        self.encode_block(&arm.body)?;
+                        self.emit(b"\xe9");
+                        end_patches.push(self.buf.len());
+                        self.emit(b"\x00\x00\x00\x00");
+                        continue;
+                    }
                     let tag = declaration.variants.iter().position(|item| item.name == arm.variant).unwrap();
                     let variant = declaration.variants[tag].clone();
                     self.load_slot(temp_slot);

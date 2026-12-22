@@ -100,6 +100,14 @@ scripts/install_cli_tools.sh
 
 The unified CLI benchmark harness exits nonzero on correctness mismatches; keep it that way. Do not weaken correctness gates to improve timings.
 
+## Laws and generic enums
+
+- `src/prove.rs` translates laws to Lean. Anything it cannot translate exactly must stay an error. `lean_definitions_agree_with_compiled_code` compares the translation with Wasm.
+- `src/driver/laws.rs` accepts a proof only if Lean exits cleanly and names no axiom beyond its three standard ones, SAT certificates and laws listed in `using`.
+- Run `cargo test --release --test law_tests -- --include-ignored` after changing either file or the pinned Lean version.
+- `src/prove/loops.rs` turns each loop into a recursive Lean definition that is opaque outside its own proof. `heme prove` relies on strict ownership, since the array model has no aliasing.
+- The self-hosted frontend does not parse laws, loop claims, quantifiers, generic enums, `?` or guards.
+
 ## Important correctness model
 
 - Heme arrays/slices are reference-like mutable memory. Rebinding a mutable slice copies the reference, not the elements. Transformations must preserve object identity/aliasing.

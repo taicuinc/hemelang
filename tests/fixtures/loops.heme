@@ -1,0 +1,149 @@
+# Laws about loops and arrays. Every one has a proof for all inputs, and none
+# of the proofs needs a SAT solver. See tests/law_tests.rs.
+fn sum(n: i32) -> i32 { if n <= 0 { 0 } else { n + sum(n - 1) } }
+fn total(n: i32) -> i32 requires n < 2147483647 {
+  let mut t = 0;
+  for i in 1..=n invariant t == sum(i - 1) { t += i; }
+  t
+}
+law loop_is_recursion(n: i32) requires n >= 0 && n < 2147483647 { total(n) == sum(n) }
+
+fn below(n: i32) -> i32 {
+  let mut t = 0;
+  for i in 0..n invariant 2 * t == i * (i - 1) { t += i; }
+  t
+}
+law below_closed(n: i32) requires n >= 0 { 2 * below(n) == n * (n - 1) }
+
+fn grid(n: i32, m: i32) -> i32 requires m >= 0 {
+  let mut t = 0;
+  for i in 0..n invariant t == i * m {
+    for j in 0..m invariant t == i * m + j { t += 1; }
+  }
+  t
+}
+law grid_counts(n: i32, m: i32) requires n >= 0 && m >= 0 { grid(n, m) == n * m }
+
+fn gcd(a: i32, b: i32) -> i32 {
+  let mut x = a;
+  let mut y = b;
+  while y != 0 invariant a < 0 || b < 0 || (x >= 0 && y >= 0) { let r = x % y; x = y; y = r; }
+  x
+}
+law gcd_nonnegative(a: i32, b: i32) requires a >= 0 && b >= 0 { gcd(a, b) >= 0 }
+
+# The largest r with r * r <= n, by halving.
+fn root(n: i32) -> i32 requires n >= 0 {
+  let mut low = 0;
+  let mut high = if n < 46340 { n } else { 46340 };
+  while low < high
+    invariant 0 <= low, low <= high, high <= 46340, low * low <= n, high == 46340 || n < (high + 1) * (high + 1)
+  {
+    let middle = high - (high - low) / 2;
+    if middle * middle <= n { low = middle; } else { high = middle - 1; }
+  }
+  low
+}
+law root_exact(n: i32) requires n >= 0 { let r = root(n); r * r <= n && (r == 46340 || n < (r + 1) * (r + 1)) }
+
+fn first_even(n: i32) -> i32 requires n >= 0 {
+  let mut i = n;
+  loop invariant i >= n decreases 2147483647 - i {
+    if i % 2 == 0 || i > 2147483600 { break; }
+    i += 1;
+  }
+  i
+}
+law first_even_after(n: i32) requires n >= 0 { first_even(n) >= n }
+
+fn find(a: [i32], x: i32) -> i32 {
+  let mut i = 0;
+  while i < len(a) invariant all k in 0..i { a[k] != x } {
+    if a[i] == x { return i; }
+    i += 1;
+  }
+  -1
+}
+law found(a: [i32], x: i32) {
+  let i = find(a, x);
+  if i == -1 { all k in 0..len(a) { a[k] != x } } else { i >= 0 && i < len(a) && a[i] == x }
+}
+
+fn fill(n: i32, v: i32) -> [mut i32] requires n >= 0 {
+  let mut a = array(n, 0);
+  for i in 0..n invariant all k in 0..i { a[k] == v } { a[i] = v; }
+  a
+}
+law filled(n: i32, v: i32, k: i32) requires 0 <= k && k < n { let a = fill(n, v); len(a) == n && a[k] == v }
+
+fn largest(a: [i32]) -> i32 requires len(a) > 0 {
+  let mut best = a[0];
+  for i in 1..len(a) invariant all k in 0..i { a[k] <= best }, any k in 0..i { a[k] == best } {
+    if a[i] > best { best = a[i]; }
+  }
+  best
+}
+law largest_is_upper_bound(a: [i32], k: i32) requires 0 <= k && k < len(a) { a[k] <= largest(a) }
+law largest_is_there(a: [i32]) requires len(a) > 0 { let m = largest(a); any x in a { x == m } }
+
+# Swapping two items twice changes nothing.
+fn swap(a: [mut i32], i: i32, j: i32) -> [mut i32] requires i >= 0 && i < len(a) && j >= 0 && j < len(a) {
+  let mut b = a;
+  let x = b[i];
+  let y = b[j];
+  b[i] = y;
+  b[j] = x;
+  b
+}
+fn pair(n: i32, x: i32, y: i32) -> [mut i32] requires n >= 2 { let mut a = array(n, 0); a[0] = x; a[1] = y; a }
+law swap_twice(n: i32, x: i32, y: i32, k: i32) requires n >= 2 && k >= 0 && k < n {
+  swap(swap(pair(n, x, y), 0, 1), 0, 1)[k] == pair(n, x, y)[k]
+}
+fn is_sorted(a: [i32]) -> bool { for i in 1..len(a) invariant all k in 1..i { a[k - 1] <= a[k] } { if a[i - 1] > a[i] { return false; } } true }
+law sorted_means_sorted(a: [i32], k: i32) requires k >= 1 && k < len(a) && is_sorted(a) { a[k - 1] <= a[k] }
+
+# Selection sort, proved to sort.
+fn sorted_to(a: [i32], n: i32) -> bool requires n <= len(a) { all i in 0..n { all j in i..n { a[i] <= a[j] } } }
+fn sort(start: [mut i32]) -> [mut i32] {
+  let mut a = start;
+  let n = len(a);
+  for i in 0..n
+    invariant n == len(a), all p in 0..i { all q in p..n { a[p] <= a[q] } }
+  {
+    let mut best = i;
+    for j in i..n invariant i <= best, best < n, all k in i..j { a[best] <= a[k] } {
+      if a[j] < a[best] { best = j; }
+    }
+    let x = a[i];
+    a[i] = a[best];
+    a[best] = x;
+  }
+  a
+}
+fn three(x: i32, y: i32, z: i32) -> [mut i32] { let mut a = array(3, x); a[1] = y; a[2] = z; a }
+law sorts(x: i32, y: i32, z: i32, i: i32, j: i32) requires 0 <= i && i <= j && j < 3 { let b = sort(three(x, y, z)); len(b) == 3 && b[i] <= b[j] }
+
+# How a loop ends: break, continue, return, and one loop inside another.
+fn a1(n: i32) -> i32 { let mut t = 0; for i in 0..10 invariant t == i, i <= 3 { if i == 3 { break; } t += 1; } t }
+law break_state(n: i32) { a1(n) == 3 }
+fn a2(n: i32) -> i32 { let mut t = 0; for i in 0..4 invariant t <= i { if i == 2 { continue; } t += 1; } t }
+law continue_skips(n: i32) { a2(n) <= 4 }
+fn a3(n: i32) -> i32 { let mut i = 0; while i < 10 invariant n < 0 || i <= n { if i == n { return 7; } i += 1; } 0 }
+law return_value(n: i32) { (a3(n) == 7) == (n >= 0 && n < 10) }
+fn a4(n: i32) -> i32 { for i in 0..3 invariant i == 0 { for j in 0..3 invariant j <= 1 { if j == 1 { return 9; } } return 8; } 4 }
+law nested_return(n: i32) { a4(n) == 9 }
+fn a5(n: i32) -> i32 { let mut t = 0; for i in 0..3 invariant t == i { for j in 0..5 { break; } t += 1; } t }
+law nested_break(n: i32) { a5(n) == 3 }
+fn a6(a: [i32; 3]) -> i32 { len(a) }
+law fixed_len(n: i32) { a6([1, 2, n]) == 3 }
+fn a7(n: i32) -> i32 { let mut a = [[1, 2], [3, 4]]; a[1][0] = n; a[0][0] + a[1][0] }
+law matrix(n: i32) { a7(n) == n + 1 }
+fn a8(n: i64) -> i64 requires n >= 0i64 { let mut i = 0i64; while i < n invariant i >= 0i64 { i += 1i64; } i }
+law wide(n: i64) requires n >= 0i64 { a8(n) == n }
+fn a9(n: i32) -> i32 { let mut c = 0; let mut x = n; while x > 0 invariant n < 0 || x >= 0 { c += x & 1; x = x >> 1; } x }
+law bits(n: i32) requires n >= 0 { a9(n) == 0 }
+law quantified(n: i32) { all i in 0..n { any j in 0..n { i == j } } }
+enum Shape { Dot, Line(i32) }
+fn a10(s: Shape) -> i32 { let mut t = 0; match s { Dot => { t = 1; }, Line(n) => { for i in 0..n invariant t == i { t += 1; } } } t }
+law in_match(n: i32) requires n >= 0 { a10(Shape::Line(n)) == n }
+fn main() -> i32 { total(4) + root(50) + largest([3, 9, 4]) }

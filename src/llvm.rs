@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 mod affine;
+mod reachable;
 mod simd;
 
 use crate::compiler::affine::{match_affine_i32_step, match_i32_const, match_increment_by_one};
@@ -176,9 +177,13 @@ struct Binding {
     typ: Type,
 }
 
-struct StringGlobals {
+/// Whole-program tables that every function shares.
+struct Globals<'m> {
     literals: HashMap<String, (String, usize)>,
     definitions: String,
+    signatures: HashMap<&'m str, (Vec<Type>, Type)>,
+    foreigns: HashMap<&'m str, &'m ForeignFunction>,
+    enums: HashMap<&'m str, &'m EnumDecl>,
 }
 
 struct TailRecursionContext {
@@ -190,10 +195,7 @@ struct TailRecursionContext {
 
 struct FunctionCompiler<'m> {
     _module: &'m ModuleAst,
-    signatures: HashMap<String, (Vec<Type>, Type)>,
-    foreigns: HashMap<String, ForeignFunction>,
-    enums: HashMap<String, EnumDecl>,
-    strings: &'m StringGlobals,
+    globals: &'m Globals<'m>,
     allocas: String,
     body: String,
     scopes: Vec<HashMap<String, Binding>>,
@@ -212,49 +214,10 @@ struct FunctionCompiler<'m> {
 }
 
 impl<'m> FunctionCompiler<'m> {
-    fn new(module: &'m ModuleAst, strings: &'m StringGlobals) -> Self {
-        let mut signatures: HashMap<String, (Vec<Type>, Type)> = module
-            .functions
-            .iter()
-            .map(|function| {
-                (
-                    function.name.clone(),
-                    (
-                        function
-                            .params
-                            .iter()
-                            .map(|param| param.typ.clone())
-                            .collect(),
-                        function.return_type.clone(),
-                    ),
-                )
-            })
-            .collect();
-        for foreign in &module.foreigns {
-            signatures.insert(
-                foreign.name.clone(),
-                (
-                    foreign.params.iter().map(|param| param.typ.clone()).collect(),
-                    foreign.return_type.clone(),
-                ),
-            );
-        }
-        let foreigns = module
-            .foreigns
-            .iter()
-            .map(|foreign| (foreign.name.clone(), foreign.clone()))
-            .collect();
-        let enums = module
-            .enums
-            .iter()
-            .map(|declaration| (declaration.name.clone(), declaration.clone()))
-            .collect();
+    fn new(module: &'m ModuleAst, globals: &'m Globals<'m>) -> Self {
         Self {
             _module: module,
-            signatures,
-            foreigns,
-            enums,
-            strings,
+            globals,
             allocas: String::new(),
             body: String::new(),
             scopes: vec![HashMap::new()],
@@ -388,7 +351,7 @@ impl<'m> FunctionCompiler<'m> {
             },
             Expr::Call(name, args) => {
                 if let Some(typ) = crate::compiler::numeric_result(name)
-                    .filter(|_| !self.signatures.contains_key(name))
+                    .filter(|_| !self.globals.signatures.contains_key(name.as_str()))
                 {
                     return Ok(typ);
                 }
@@ -494,7 +457,7 @@ impl<'m> FunctionCompiler<'m> {
                 if name == "write_file" || name == "print" {
                     return Ok(Type::Unit);
                 }
-                let Some((params, result)) = self.signatures.get(name) else {
+                let Some((params, result)) = self.globals.signatures.get(name.as_str()) else {
                     return err(format!(
                         "llvm backend does not yet support builtin or unknown call {name}"
                     ));
@@ -504,12 +467,14 @@ impl<'m> FunctionCompiler<'m> {
                 }
                 Ok(result.clone())
             }
-            Expr::If(_, then_block, else_block) => {
+            Expr::If(cond, then_block, else_block) => {
                 let then_type = self.infer_block(then_block)?;
-                if then_type != Type::Unit && then_type != Type::Never {
+                if crate::compiler::surface::is_block(cond, else_block) || then_type != Type::Unit && then_type != Type::Never {
                     Ok(then_type)
                 } else {
-                    self.infer_block(else_block)
+                    // Only two diverging arms diverge together.
+                    let else_type = self.infer_block(else_block)?;
+                    Ok(if else_type == Type::Never { then_type } else { else_type })
                 }
             }
             Expr::Index(target, _) => {
@@ -559,7 +524,7 @@ impl<'m> FunctionCompiler<'m> {
                 let Type::Enum(enum_name) = self.infer_expr(scrutinee)? else {
                     return err("llvm match scrutinee must be an enum");
                 };
-                let Some(declaration) = self.enums.get(&enum_name).cloned() else {
+                let Some(declaration) = self.globals.enums.get(enum_name.as_str()).copied() else {
                     return err(format!("llvm backend unknown enum {enum_name}"));
                 };
                 let mut result = Type::Never;
@@ -857,9 +822,8 @@ impl<'m> FunctionCompiler<'m> {
             .checked_mul(stride)
             .and_then(|value| value.checked_add(8))
             .ok_or_else(|| CompileError("llvm array allocation size overflow".to_string()))?;
-        let raw = self.fresh_temp();
+        let raw = self.compile_filled_allocation(byte_len);
         let lenptr = self.fresh_temp();
-        self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {byte_len})"));
         self.emit(format!("{lenptr} = bitcast i8* {raw} to i64*"));
         self.emit(format!("store i64 {len}, i64* {lenptr}"));
         Ok(raw)
@@ -869,9 +833,20 @@ impl<'m> FunctionCompiler<'m> {
         let byte_len = fields
             .checked_mul(8)
             .ok_or_else(|| CompileError("llvm composite allocation size overflow".to_string()))?;
+        Ok(self.compile_filled_allocation(byte_len as u64))
+    }
+
+    /// Allocates memory that the caller fills completely, so it can skip the
+    /// clearing that `heme_rt_malloc` does for reused bytes.
+    fn compile_filled_allocation(&mut self, bytes: u64) -> String {
         let raw = self.fresh_temp();
-        self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {byte_len})"));
-        Ok(raw)
+        if bytes <= 4096 {
+            let size = bytes.max(1).next_multiple_of(16);
+            self.emit(format!("{raw} = call noalias i8* @heme_rt_alloc(i64 {size})"));
+        } else {
+            self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {bytes})"));
+        }
+        raw
     }
 
     fn compile_product<'a>(
@@ -928,9 +903,8 @@ impl<'m> FunctionCompiler<'m> {
             // Mixed records, enum payloads and capture environments retain
             // their uniform eight-byte slots. Box only at that boundary.
             if let Some((ty, bytes)) = float_product(typ) {
-                let raw = self.fresh_temp();
+                let raw = self.compile_filled_allocation(bytes);
                 let slot = self.fresh_temp();
-                self.emit(format!("{raw} = call noalias i8* @heme_rt_malloc(i64 {bytes})"));
                 self.emit(format!("{slot} = bitcast i8* {raw} to {ty}*"));
                 self.emit(format!("store {ty} {value}, {ty}* {slot}"));
                 self.emit(format!("store i8* {raw}, i8** {casted}"));
@@ -1102,7 +1076,7 @@ impl<'m> FunctionCompiler<'m> {
                 Type::Bool,
             )),
             Expr::StringLit(value) => {
-                let Some((global, size)) = self.strings.literals.get(value).cloned() else {
+                let Some((global, size)) = self.globals.literals.get(value).cloned() else {
                     return err("llvm backend missing interned string literal");
                 };
                 let temp = self.fresh_temp();
@@ -1248,7 +1222,7 @@ impl<'m> FunctionCompiler<'m> {
             }
             Expr::Call(name, args) => {
                 if let Some(typ) = crate::compiler::numeric_result(name)
-                    .filter(|_| !self.signatures.contains_key(name))
+                    .filter(|_| !self.globals.signatures.contains_key(name.as_str()))
                 {
                     let (value, from) = self.compile_expr(&args[0])?;
                     if matches!(name.as_str(), "i32" | "i64" | "f32" | "f64") {
@@ -2287,10 +2261,10 @@ impl<'m> FunctionCompiler<'m> {
                     }
                     _ => {}
                 }
-                if let Some(foreign) = self.foreigns.get(name).cloned() {
+                if let Some(foreign) = self.globals.foreigns.get(name.as_str()).copied() {
                     return self.compile_foreign_call(&foreign, args);
                 }
-                let Some((params, result)) = self.signatures.get(name).cloned() else {
+                let Some((params, result)) = self.globals.signatures.get(name.as_str()).cloned() else {
                     return err(format!(
                         "llvm backend does not yet support builtin or unknown call {name}"
                     ));
@@ -2424,7 +2398,7 @@ impl<'m> FunctionCompiler<'m> {
                 self.compile_projection(&record_value, index, element)
             }
             Expr::EnumConstruct { enum_name, variant, payload } => {
-                let Some(declaration) = self.enums.get(enum_name).cloned() else {
+                let Some(declaration) = self.globals.enums.get(enum_name.as_str()).copied() else {
                     return err(format!("llvm backend unknown enum {enum_name}"));
                 };
                 let Some(tag) = declaration.variants.iter().position(|item| item.name == *variant) else {
@@ -2556,7 +2530,7 @@ impl<'m> FunctionCompiler<'m> {
         // Outline worker function: void @worker(i32 %chunk_start, i32 %chunk_end, i8* %env)
         self.par_counter += 1;
         let worker_sym = format!("{}.par.{}", self.fn_symbol, self.par_counter);
-        let mut worker = FunctionCompiler::new(self._module, self.strings);
+        let mut worker = FunctionCompiler::new(self._module, self.globals);
         worker.fn_symbol = worker_sym.clone();
 
         let (w_out, _) = worker.compile_composite_load(
@@ -2610,7 +2584,7 @@ impl<'m> FunctionCompiler<'m> {
         // The output buffer belongs to the caller and predates this mark.
         // Recycle private allocations on the worker that actually made them.
         let scratch = crate::compiler::worker_needs_scratch(body, &element_type, |name| {
-            self.signatures.get(name).is_some_and(|s| crate::compiler::type_is_pointer(&s.1))
+            self.globals.signatures.get(name).is_some_and(|s| crate::compiler::type_is_pointer(&s.1))
         });
         if scratch {
             worker.emit("%scratch = call { i8*, i64 } @heme_rt_heap_mark()");
@@ -2671,17 +2645,18 @@ impl<'m> FunctionCompiler<'m> {
         self.scopes.push(HashMap::new());
         let mut result = None;
         for stmt in block {
+            // The type checker accepts code after a return. It never runs.
             if self.terminated {
-                self.scopes.pop();
-                return err(
-                    "llvm backend does not yet support unreachable statements after terminating control flow",
-                );
+                break;
             }
             match stmt {
                 Stmt::Let {
                     name, typ, expr, ..
                 } => {
                     let value = self.compile_expr(expr)?;
+                    if self.terminated {
+                        break;
+                    }
                     let resolved = typ.clone().unwrap_or(value.1.clone());
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
@@ -2746,11 +2721,9 @@ impl<'m> FunctionCompiler<'m> {
     fn compile_tail_block(&mut self, block: &Block) -> Result<()> {
         self.scopes.push(HashMap::new());
         for stmt in block {
+            // The type checker accepts code after a return. It never runs.
             if self.terminated {
-                self.scopes.pop();
-                return err(
-                    "llvm backend does not yet support unreachable statements after terminating control flow",
-                );
+                break;
             }
             match stmt {
                 Stmt::FinalExpr(expr) => {
@@ -2763,6 +2736,9 @@ impl<'m> FunctionCompiler<'m> {
                     name, typ, expr, ..
                 } => {
                     let value = self.compile_expr(expr)?;
+                    if self.terminated {
+                        break;
+                    }
                     let resolved = typ.clone().unwrap_or(value.1.clone());
                     let value = self.compile_conversion(value, &resolved)?;
                     let ptr = self.fresh_alloca(&resolved)?;
@@ -2960,8 +2936,36 @@ impl<'m> FunctionCompiler<'m> {
             self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
             Ok((temp, result_type))
         } else {
+            if result_type == Type::Never {
+                // Every path left the block before reaching this label.
+                self.emit("unreachable");
+                self.terminated = true;
+            }
             Ok(("0".to_string(), result_type))
         }
+    }
+
+    fn finish_match_arm(
+        &mut self,
+        value: Option<(String, Type)>,
+        result_type: &Type,
+        result_ptr: &Option<String>,
+        merge_label: &str,
+    ) -> Result<()> {
+        if self.terminated {
+            return Ok(());
+        }
+        if let Some(result_ptr) = result_ptr {
+            let llvm = llvm_type(result_type)?;
+            let value = match value {
+                Some(value) => self.compile_conversion(value, result_type)?.0,
+                None => zero_value(result_type)?.to_string(),
+            };
+            self.emit(format!("store {llvm} {value}, {llvm}* {result_ptr}"));
+        }
+        self.emit(format!("br label %{merge_label}"));
+        self.terminated = true;
+        Ok(())
     }
 
     fn compile_match_expr(
@@ -2973,7 +2977,7 @@ impl<'m> FunctionCompiler<'m> {
         let Type::Enum(enum_name) = scrutinee_value.1.clone() else {
             return err("llvm match scrutinee must be an enum");
         };
-        let Some(declaration) = self.enums.get(&enum_name).cloned() else {
+        let Some(declaration) = self.globals.enums.get(enum_name.as_str()).copied() else {
             return err(format!("llvm backend unknown enum {enum_name}"));
         };
         let result_type = self.infer_expr(&Expr::Match(
@@ -2996,6 +3000,16 @@ impl<'m> FunctionCompiler<'m> {
             next_labels.push(self.fresh_label("match.next"));
         }
         for (arm_index, arm) in arms.iter().enumerate() {
+            if arm.variant == crate::compiler::surface::WILDCARD {
+                let arm_label = self.fresh_label("match.rest");
+                self.emit(format!("br label %{arm_label}"));
+                self.terminated = true;
+                self.emit_label(&arm_label);
+                let value = self.compile_block(&arm.body)?;
+                self.finish_match_arm(value, &result_type, &result_ptr, &merge_label)?;
+                self.emit_label(&next_labels[arm_index]);
+                continue;
+            }
             let Some(tag_value) = declaration
                 .variants
                 .iter()
@@ -3041,23 +3055,7 @@ impl<'m> FunctionCompiler<'m> {
             }
             let arm_result = self.compile_block(&arm.body)?;
             self.scopes.pop();
-            if !self.terminated {
-                if let Some(result_ptr) = &result_ptr {
-                    if let Some((value, typ)) = arm_result {
-                        let value = self.compile_conversion((value, typ), &result_type)?;
-                        let llvm = llvm_type(&result_type)?;
-                        self.emit(format!("store {llvm} {}, {llvm}* {result_ptr}", value.0));
-                    } else {
-                        let llvm = llvm_type(&result_type)?;
-                        self.emit(format!(
-                            "store {llvm} {}, {llvm}* {result_ptr}",
-                            zero_value(&result_type)?
-                        ));
-                    }
-                }
-                self.emit(format!("br label %{merge_label}"));
-                self.terminated = true;
-            }
+            self.finish_match_arm(arm_result, &result_type, &result_ptr, &merge_label)?;
 
             self.emit_label(&next_label);
         }
@@ -3070,6 +3068,11 @@ impl<'m> FunctionCompiler<'m> {
             self.emit(format!("{temp} = load {llvm}, {llvm}* {result_ptr}"));
             Ok((temp, result_type))
         } else {
+            if result_type == Type::Never {
+                // Every path left the block before reaching this label.
+                self.emit("unreachable");
+                self.terminated = true;
+            }
             Ok(("0".to_string(), result_type))
         }
     }
@@ -3312,7 +3315,7 @@ impl<'m> FunctionCompiler<'m> {
 
     fn compile_while(&mut self, cond: &Expr, body: &Block) -> Result<()> {
         use crate::compiler::affine::{lower, Plan};
-        let casts = !self.signatures.contains_key("i32") && !self.signatures.contains_key("i64");
+        let casts = !self.globals.signatures.contains_key("i32") && !self.globals.signatures.contains_key("i64");
         match lower(cond, body, casts, |name| self.lookup(name).ok().map(|binding| binding.typ)) {
             Some(Plan::Complete(fast)) => return self.compile_affine_jump(cond, body, &fast),
             // LLVM already vectorizes the bounds-versioned plain sum.
@@ -3865,7 +3868,7 @@ fn expr_reads_var(expr: &Expr, target: &str) -> bool {
 fn compile_function(
     module: &ModuleAst,
     function: &Function,
-    strings: &StringGlobals,
+    globals: &Globals,
     symbol_override: Option<&str>,
     self_call_target: Option<(String, String)>,
     fn_attrs: &str,
@@ -3873,7 +3876,7 @@ fn compile_function(
     let symbol = symbol_override
         .map(str::to_string)
         .unwrap_or_else(|| llvm_user_symbol(&function.name));
-    let mut compiler = FunctionCompiler::new(module, strings);
+    let mut compiler = FunctionCompiler::new(module, globals);
     compiler.self_call_target = self_call_target;
     compiler.fn_symbol = symbol.clone();
     let mut params = Vec::new();
@@ -4447,7 +4450,7 @@ fn llvm_bytes_literal(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("\\{byte:02X}")).collect()
 }
 
-fn collect_string_globals(module: &ModuleAst) -> StringGlobals {
+fn collect_globals(module: &ModuleAst) -> Globals<'_> {
     let mut ordered = Vec::new();
     for function in &module.functions {
         collect_block_strings(&function.body, &mut ordered);
@@ -4470,7 +4473,22 @@ fn collect_string_globals(module: &ModuleAst) -> StringGlobals {
     if !definitions.is_empty() {
         definitions.push('\n');
     }
-    StringGlobals { literals, definitions }
+    let mut signatures: HashMap<&str, (Vec<Type>, Type)> = HashMap::new();
+    for function in &module.functions {
+        let params = function.params.iter().map(|param| param.typ.clone()).collect();
+        signatures.insert(&function.name, (params, function.return_type.clone()));
+    }
+    for foreign in &module.foreigns {
+        let params = foreign.params.iter().map(|param| param.typ.clone()).collect();
+        signatures.insert(&foreign.name, (params, foreign.return_type.clone()));
+    }
+    Globals {
+        literals,
+        definitions,
+        signatures,
+        foreigns: module.foreigns.iter().map(|foreign| (foreign.name.as_str(), foreign)).collect(),
+        enums: module.enums.iter().map(|decl| (decl.name.as_str(), decl)).collect(),
+    }
 }
 
 const MAIN_WRAPPER_IR: &str = r#"
@@ -4551,6 +4569,34 @@ const LINUX_PRIVATE_SLAB_IR: &str = r#"define internal i64* @heme_rt_slab() alwa
 "#;
 
 const HEAP_IR: &str = r#"
+; Allocates a record, enum value or array literal. The size is a nonzero
+; multiple of 16. The caller stores every field, so reused bytes are not
+; cleared. One shared copy keeps call sites small.
+define internal noalias i8* @heme_rt_alloc(i64 %size) noinline nounwind {
+entry:
+  %slab = call i64* @heme_rt_slab()
+  %off_slot = getelementptr i64, i64* %slab, i64 2
+  %end_slot = getelementptr i64, i64* %slab, i64 3
+  %offset = load i64, i64* %off_slot
+  %end = load i64, i64* %end_slot
+  %left = sub i64 %end, %offset
+  %fits = icmp uge i64 %left, %size
+  br i1 %fits, label %bump, label %slow
+
+bump:
+  %base_slot = getelementptr i64, i64* %slab, i64 1
+  %base_int = load i64, i64* %base_slot
+  %base = inttoptr i64 %base_int to i8*
+  %ptr = getelementptr i8, i8* %base, i64 %offset
+  %next = add i64 %offset, %size
+  store i64 %next, i64* %off_slot
+  ret i8* %ptr
+
+slow:
+  %fresh = call noalias i8* @heme_rt_malloc_dirty(i64 %size)
+  ret i8* %fresh
+}
+
 define internal noalias i8* @heme_rt_malloc(i64 %size) noinline nounwind {
 entry:
   %nonzero = icmp eq i64 %size, 0
@@ -7769,10 +7815,10 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
             "llvm backend requires main to take no parameters; use arg_count() and arg(i) with args",
         );
     }
-    let strings = collect_string_globals(module);
+    let globals = collect_globals(module);
     let mut out = format!("target triple = \"{}\"\n\n", target.triple());
     out.push_str(&compile_foreign_declarations(module)?);
-    out.push_str(&strings.definitions);
+    out.push_str(&globals.definitions);
     let memoized: HashSet<String> = module
         .functions
         .iter()
@@ -7788,7 +7834,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
             out.push_str(&compile_function(
                 module,
                 &implementation,
-                &strings,
+                &globals,
                 Some(&format!("heme_impl_{}", function.name)),
                 None,
                 "nounwind",
@@ -7816,7 +7862,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
                 out.push_str(&compile_function(
                     module,
                     function,
-                    &strings,
+                    &globals,
                     Some(&inline1),
                     Some((function.name.clone(), base_symbol.clone())),
                     "alwaysinline nounwind",
@@ -7824,7 +7870,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
                 out.push_str(&compile_function(
                     module,
                     function,
-                    &strings,
+                    &globals,
                     Some(&inline2),
                     Some((function.name.clone(), inline1)),
                     "alwaysinline nounwind",
@@ -7832,7 +7878,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
                 out.push_str(&compile_function(
                     module,
                     function,
-                    &strings,
+                    &globals,
                     final_symbol.as_deref(),
                     Some((function.name.clone(), inline2)),
                     body_attrs,
@@ -7842,7 +7888,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
                 out.push_str(&compile_function(
                     module,
                     function,
-                    &strings,
+                    &globals,
                     Some(&inline1),
                     Some((function.name.clone(), base_symbol)),
                     "alwaysinline nounwind",
@@ -7850,7 +7896,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
                 out.push_str(&compile_function(
                     module,
                     function,
-                    &strings,
+                    &globals,
                     final_symbol.as_deref(),
                     Some((function.name.clone(), inline1)),
                     body_attrs,
@@ -7859,7 +7905,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
                 out.push_str(&compile_function(
                     module,
                     function,
-                    &strings,
+                    &globals,
                     final_symbol.as_deref(),
                     scoped.then(|| (function.name.clone(), base_symbol.clone())),
                     body_attrs,
@@ -7871,7 +7917,7 @@ fn compile_llvm_ir_impl(module: &ModuleAst, target: LlvmTarget) -> Result<String
     out.push_str(exit_value);
     out.push_str("\n}\n");
     target.append_runtime(&mut out);
-    Ok(out)
+    Ok(reachable::prune(&out))
 }
 
 pub fn compile_llvm_ir(module: &ModuleAst) -> Result<String> {
@@ -7913,72 +7959,113 @@ pub fn write_llvm_executable_for_target(
     objects: &[impl AsRef<Path>],
     target: LlvmTarget,
 ) -> Result<()> {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let ir = compile_llvm_ir_for_target(module, target)?;
     let ir_path = output.with_extension("ll");
-    fs::write(&ir_path, ir)
+    fs::write(&ir_path, &ir)
         .map_err(|e| CompileError(format!("failed to write {}: {e}", ir_path.display())))?;
-    let mut command = toolchain_command("clang");
-    command.arg("-O3");
-    if matches!(target, LlvmTarget::LinuxX86_64 | LlvmTarget::LinuxX86_64Libc) {
-        if cfg!(target_os = "macos") {
-            command.args(["--target=x86_64-pc-linux-gnu", "-fuse-ld=lld"]);
+    let mut flags = vec!["-O3"];
+    match target {
+        LlvmTarget::LinuxX86_64 | LlvmTarget::LinuxX86_64Libc => {
+            if cfg!(target_os = "macos") {
+                flags.extend(["--target=x86_64-pc-linux-gnu", "-fuse-ld=lld"]);
+            }
+            if target == LlvmTarget::LinuxX86_64 {
+                flags.extend(["-nostdlib", "-static", "-Wl,-z,noseparate-code"]);
+            } else {
+                flags.push("-pthread");
+            }
         }
-        if target == LlvmTarget::LinuxX86_64 {
-            command.args(["-nostdlib", "-static", "-Wl,-z,noseparate-code"]);
-        } else {
-            command.arg("-pthread");
-        }
-    } else {
-        let arch = if target == LlvmTarget::MacOsArm64 {
-            "arm64"
-        } else {
-            "x86_64"
-        };
-        command.args([
-            "-arch",
-            arch,
-            "-flto",
-            "-Wl,-dead_strip",
-            "-Wno-override-module",
-        ]);
+        LlvmTarget::MacOsArm64 => flags.extend(["-arch", "arm64"]),
+        LlvmTarget::MacOsX86_64 => flags.extend(["-arch", "x86_64"]),
     }
-    command.arg(&ir_path);
+    let runtime = c_runtime(&ir, target);
+    let mut link = toolchain_command("clang");
+    link.args(&flags);
+    if matches!(target, LlvmTarget::MacOsArm64 | LlvmTarget::MacOsX86_64) {
+        // The program and the C runtime are independent, so compile them at
+        // the same time and optimize each once.
+        let program = TempObject(output.with_extension("program.o"));
+        let support = TempObject(output.with_extension("runtime.o"));
+        let mut compile = toolchain_command("clang");
+        compile.args(&flags).args(["-Wno-override-module", "-c"]).arg(&ir_path);
+        compile.arg("-o").arg(&program.0);
+        let mut compile_runtime = toolchain_command("clang");
+        compile_runtime.args(&flags).arg("-c").arg("-o").arg(&support.0);
+        let compile = spawn_clang(compile, None)?;
+        let compile_runtime = spawn_clang(compile_runtime, Some(&runtime));
+        // Wait for both before returning, so no compiler outlives its files.
+        let compiled = finish_clang(compile);
+        finish_clang(compile_runtime?)?;
+        compiled?;
+        link.arg("-Wl,-dead_strip").arg(&program.0).arg(&support.0);
+        for object in objects {
+            link.arg(object.as_ref());
+        }
+        link.arg("-o").arg(output);
+        return finish_clang(spawn_clang(link, None)?);
+    }
+    link.arg(&ir_path);
     for object in objects {
-        command.arg(object.as_ref());
+        link.arg(object.as_ref());
     }
     // Darwin provides libm through libSystem. On hosted Linux it is a
     // separate library and must follow the object files that reference it.
     if target == LlvmTarget::LinuxX86_64Libc {
-        command.arg("-lm");
+        link.arg("-lm");
     }
-    command.arg("-o").arg(output);
-    if target != LlvmTarget::LinuxX86_64 {
-        // Embed the platform bindings so installed compilers need no checkout.
-        command.args(["-x", "c", "-"]).stdin(Stdio::piped());
+    link.arg("-o").arg(output);
+    let runtime = (target == LlvmTarget::LinuxX86_64Libc).then_some(runtime.as_str());
+    finish_clang(spawn_clang(link, runtime)?)
+}
+
+/// The platform bindings a program refers to, as C source. They are embedded
+/// so installed compilers need no checkout.
+fn c_runtime(ir: &str, target: LlvmTarget) -> String {
+    let mut source = String::new();
+    if target != LlvmTarget::LinuxX86_64Libc {
+        if ir.contains("@heme_rt_str_find") {
+            source.push_str("#define HEME_SEARCH\n");
+        }
+        source.push_str(include_str!("runtime/macos.c"));
+        source.push('\n');
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| CompileError(format!("failed to run clang: {e}")))?;
-    let sent = if let Some(mut pipe) = child.stdin.take() {
-        let runtime = if target == LlvmTarget::LinuxX86_64Libc {
-            include_str!("runtime/posix_threads.c")
-        } else {
-            concat!(
-                include_str!("runtime/macos.c"),
-                "\n",
-                include_str!("runtime/posix_threads.c")
-            )
-        };
-        pipe.write_all(runtime.as_bytes())
-    } else {
-        Ok(())
+    if ["@heme_rt_async_", "@heme_rt_par_dispatch", "@heme_rt_detect_cpus"]
+        .iter()
+        .any(|name| ir.contains(name))
+    {
+        source.push_str(include_str!("runtime/posix_threads.c"));
+    }
+    source
+}
+
+struct TempObject(std::path::PathBuf);
+
+impl Drop for TempObject {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+type Clang = (std::process::Child, std::io::Result<()>);
+
+fn spawn_clang(mut command: Command, source: Option<&str>) -> Result<Clang> {
+    use std::io::Write;
+
+    if source.is_some() {
+        command.args(["-x", "c", "-"]).stdin(std::process::Stdio::piped());
+    }
+    let mut child =
+        command.spawn().map_err(|e| CompileError(format!("failed to run clang: {e}")))?;
+    let sent = match (child.stdin.take(), source) {
+        (Some(mut pipe), Some(source)) => pipe.write_all(source.as_bytes()),
+        _ => Ok(()),
     };
-    let status = child
-        .wait()
-        .map_err(|e| CompileError(format!("failed to wait for clang: {e}")))?;
+    Ok((child, sent))
+}
+
+fn finish_clang((mut child, sent): Clang) -> Result<()> {
+    let status =
+        child.wait().map_err(|e| CompileError(format!("failed to wait for clang: {e}")))?;
     sent.map_err(|e| CompileError(format!("failed to send hosted runtime to clang: {e}")))?;
     if !status.success() {
         return err(format!("clang failed with status {status}"));
